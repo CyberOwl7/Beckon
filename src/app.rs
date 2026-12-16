@@ -255,13 +255,13 @@ impl App {
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,
         );
-        let win_key = self.config.start.win_key;
+        let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
         let type_desktop = self.config.search.type_on_desktop;
-        let want_winkey = (win_key || type_desktop) && !self.paused;
-        // Re-install so the hook picks up which of the two is on.
+        let want_winkey = (overrides.any() || type_desktop) && !self.paused;
+        // Re-install so the hook picks up which shortcuts are on.
         self.winkey = None;
         if want_winkey {
-            self.winkey = crate::winkey::WinKeyHook::install(self.hwnd, win_key, type_desktop)
+            self.winkey = crate::winkey::WinKeyHook::install(self.hwnd, overrides, type_desktop)
                 .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
                 .ok();
         }
@@ -410,6 +410,25 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let action = Action::from_wparam(wparam.0);
             let at = (lparam.0 != 0).then(|| unpack_point(lparam));
             with_app(|a| a.perform(action, at));
+            LRESULT(0)
+        }
+        crate::winkey::WM_BECKON_WINKEY => {
+            use crate::winkey::Shortcut;
+            let Some(sc) = Shortcut::from_wparam(wparam.0) else {
+                return LRESULT(0);
+            };
+            let pt = cursor_pos();
+            match sc {
+                Shortcut::QuickSettings => {
+                    with_app(|a| a.perform(Action::Menu(MenuSection::QuickSettings), Some(pt)));
+                }
+                Shortcut::Search => {
+                    if !crate::start::is_visible() {
+                        with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
+                    }
+                }
+                other => crate::bar::shortcut(other, lparam.0 as usize, pt),
+            }
             LRESULT(0)
         }
         crate::winkey::WM_BECKON_TYPED => {

@@ -83,14 +83,24 @@ Click the Beckon button on the bar to open the start menu above it.
 
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
 
-The Windows key keeps opening the Windows Start menu. To make it open Beckon's instead, set:
+The Windows key opens Beckon's start menu. See [Windows shortcuts](#windows-shortcuts) to give it back to Windows.
 
-```toml
-[start]
-win_key = true
-```
+### Windows shortcuts
 
-Win+<key> shortcuts such as Win+E and Win+V keep working either way.
+Beckon answers these Windows key shortcuts instead of Windows, so they open Beckon's versions. Each has its own switch under Settings > Hotkeys > Windows shortcuts, or in `config.toml`:
+
+| Shortcut | Opens | `[windows_shortcuts]` key |
+|---|---|---|
+| Win (alone) | Beckon's start menu | `start` |
+| Win+N | Beckon's notifications | `notifications` |
+| Win+A | Beckon's quick settings, at the pointer | `quick_settings` |
+| Win+S, Win+Q | The start menu, ready to search | `search` |
+| Win+1 to Win+9 | The matching bar item, counting pins and windows from the left | `numbers` |
+| Win+B | The tray icons | `tray` |
+| Win+T | Steps through the window buttons (press T again for the next); release Win to switch | `tasks` |
+| Win+Alt+D | The calendar and notifications panel | `calendar` |
+
+All are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+V, Win+X and Win+Tab always stay with Windows.
 
 ## Search
 
@@ -253,8 +263,17 @@ check_updates = true        # look for a newer release once a day (never install
 items = ["lock", "sleep", "sign_out", "restart", "shut_down", "settings", "quit"]
                             # also "windows_settings"
 
+[windows_shortcuts]         # Windows key shortcuts Beckon answers; false gives one back
+start = true                # Win alone
+notifications = true        # Win+N
+quick_settings = true       # Win+A
+search = true               # Win+S, Win+Q
+numbers = true              # Win+1..9
+tray = true                 # Win+B
+tasks = true                # Win+T
+calendar = true             # Win+Alt+D
+
 [start]
-win_key = false
 sections = ["pinned", "all_apps"]
 show_user = true
 show_media = true
