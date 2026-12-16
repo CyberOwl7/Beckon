@@ -19,6 +19,8 @@ pub struct State {
     pub install_declined: bool,
     /// Unix time of the last check for a newer release.
     pub last_update_check: u64,
+    /// The folder the notification package was last registered for.
+    pub package_dir: Option<String>,
 }
 
 impl State {
