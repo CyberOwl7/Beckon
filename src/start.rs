@@ -479,7 +479,10 @@ impl Start {
                 crate::find::Found::Tab { .. } => "Tab",
                 crate::find::Found::Setting { .. } => "Settings",
             };
-            let title = f.title().to_string();
+            let title = match &f {
+                crate::find::Found::File { .. } => format!("{}   {}", f.title(), f.subtitle()),
+                _ => f.title().to_string(),
+            };
             self.found.push(f);
             scored.push((sc, Res::Found(self.found.len() - 1), title, kind));
         }

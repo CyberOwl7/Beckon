@@ -50,6 +50,12 @@ pub fn score(query: &str, text: &str) -> Option<u32> {
             return None;
         }
     }
+    // Letters scattered across a long name ("wifi" in "Golf With Your
+    // Friends") are noise, not a match.
+    let qlen = q.chars().filter(|c| !c.is_whitespace()).count() as u32;
+    if gaps > qlen * 2 {
+        return None;
+    }
     Some(300u32.saturating_sub(gaps.min(250)))
 }
 
@@ -66,6 +72,7 @@ mod tests {
         let fuzzy = score("ffx", "Firefox").unwrap();
         assert!(prefix > word && word > sub && sub > initials && initials > fuzzy);
         assert!(score("zzz", "Firefox").is_none());
+        assert!(score("wifi", "Golf With Your Friends").is_none());
         assert!(score("vs code", "Visual Studio Code").is_some());
     }
 }

@@ -732,15 +732,22 @@ impl Bar {
         }
         let now = std::time::Instant::now();
         let r = self.full_rect;
+        // The strip between the bar and the screen edge counts as inside, so
+        // a pointer parked at the very edge keeps the bar up.
+        let m = self.monitor.rect;
+        let (top, bottom) = if self.edge == Edge::Bottom {
+            (r.top - 2, m.bottom)
+        } else {
+            (m.top, r.bottom + 2)
+        };
         let inside = self.show_target > 0.0
             && pt.x >= r.left - 2
             && pt.x < r.right + 2
-            && pt.y >= r.top - 2
-            && pt.y < r.bottom + 2;
+            && pt.y >= top
+            && pt.y < bottom;
         if inside || held() {
             self.last_inside = now;
         }
-        let m = self.monitor.rect;
         let at_edge = pt.x >= m.left
             && pt.x < m.right
             && if self.edge == Edge::Bottom {
