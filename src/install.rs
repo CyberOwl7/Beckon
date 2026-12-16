@@ -285,25 +285,61 @@ fn start_menu_shortcut() -> PathBuf {
         .join("Microsoft\\Windows\\Start Menu\\Programs\\Beckon.lnk")
 }
 
-/// Writes the package manifest and logos, then registers them for the exe in `dir`.
-fn register_package(dir: &Path) -> bool {
+/// True when the notification package is registered for `dir` already.
+fn package_current(dir: &Path) -> bool {
+    let state = crate::state::State::load();
+    state.package_dir.as_deref() == Some(&*dir.display().to_string())
+        && powershell(
+            "if (Get-AppxPackage -Name 'Beckon') { exit 0 } else { exit 1 }",
+            Duration::from_secs(30),
+        )
+}
+
+/// Writes the package manifest and logos and returns the PowerShell that
+/// registers them for the exe in `dir`.
+fn package_script(dir: &Path) -> Option<String> {
     let content = crate::paths::data_dir().join("package").join("content");
     let _ = std::fs::remove_dir_all(&content);
-    if std::fs::create_dir_all(content.join("Assets")).is_err() {
-        return false;
-    }
-    let _ = std::fs::write(content.join("AppxManifest.xml"), MANIFEST);
+    std::fs::create_dir_all(content.join("Assets")).ok()?;
+    std::fs::write(content.join("AppxManifest.xml"), MANIFEST).ok()?;
     for (name, bytes) in ASSETS {
         let _ = std::fs::write(content.join("Assets").join(name), bytes);
     }
-    let script = format!(
+    Some(format!(
         "Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage; Add-AppxPackage -Register {} -ExternalLocation {}",
         ps_quote(&content.join("AppxManifest.xml")),
         ps_quote(dir)
+    ))
+}
+
+/// Registers the package, then starts `exe`, from a separate hidden PowerShell
+/// that this process does not wait for. Replacing the package ends every
+/// process that runs with its identity, which can include this installer
+/// (when it is a copy that was registered before), so the work must not
+/// depend on this process staying alive.
+fn register_and_start(dir: &Path, exe: &Path) -> bool {
+    let Some(script) = package_script(dir) else {
+        return false;
+    };
+    let full = format!(
+        "Start-Sleep -Milliseconds 500; {script}; Start-Process -FilePath {}",
+        ps_quote(exe)
     );
-    let ok = powershell(&script, Duration::from_secs(90));
-    tracing::info!(ok, "notification package registered");
-    ok
+    let mut state = crate::state::State::load();
+    state.package_dir = Some(dir.display().to_string());
+    state.save();
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &full,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
 }
 
 // ---------- Install / uninstall ----------
@@ -390,12 +426,16 @@ pub fn install(quiet: bool) -> Result<(), String> {
     }
 
     // Notification access needs the package registered for the installed path.
-    let package = developer_mode() && register_package(&dir);
-
-    std::process::Command::new(&exe)
-        .spawn()
-        .map_err(|e| format!("installed, but could not start Beckon: {e}"))?;
-    tracing::info!(path = %exe.display(), package, "installed");
+    // Re-registering ends processes with the package's identity (maybe this
+    // one), so when it is needed a detached helper does it and starts Beckon.
+    let package = developer_mode();
+    let helper = package && !package_current(&dir) && register_and_start(&dir, &exe);
+    tracing::info!(path = %exe.display(), package, helper, "installed");
+    if !helper {
+        std::process::Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("installed, but could not start Beckon: {e}"))?;
+    }
     if !quiet {
         let mut text = format!(
             "Beckon is installed in {} and is running now.{}",
