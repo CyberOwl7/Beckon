@@ -146,7 +146,8 @@ impl Gfx {
                 delimiter: 0,
                 delimiterCount: 0,
             };
-            let _ = f.SetTrimming(&trim, None);
+            let sign = self.dwrite.CreateEllipsisTrimmingSign(&f).ok();
+            let _ = f.SetTrimming(&trim, sign.as_ref());
         }
         self.formats.borrow_mut().insert(key, f.clone());
         Some(f)
