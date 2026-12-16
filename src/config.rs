@@ -85,6 +85,8 @@ pub struct General {
     pub replace_taskbar: bool,
     /// Restart Beckon automatically after a crash (at most 3 times in 5 minutes).
     pub restart_after_crash: bool,
+    /// Start the installed Beckon when you sign in.
+    pub start_with_windows: bool,
 }
 
 /// Hotkeys as text, for example "Alt+Shift+W". An empty string disables one.
@@ -231,6 +233,7 @@ impl Default for General {
         General {
             replace_taskbar: true,
             restart_after_crash: true,
+            start_with_windows: true,
         }
     }
 }

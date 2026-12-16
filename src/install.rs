@@ -1,0 +1,522 @@
+//! Per-user install: copies beckon.exe to %LOCALAPPDATA%\Programs\Beckon, adds
+//! an Apps & features entry and a Start menu shortcut, starts Beckon when you
+//! sign in, and gives the installed exe notification access (package identity).
+//! No administrator rights are needed. `beckon --uninstall` undoes all of it.
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_STYLE,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Beckon");
+
+const MANIFEST: &str = include_str!("../packaging/AppxManifest.xml");
+const ASSETS: [(&str, &[u8]); 3] = [
+    (
+        "Square150x150Logo.png",
+        include_bytes!("../packaging/Assets/Square150x150Logo.png"),
+    ),
+    (
+        "Square44x44Logo.png",
+        include_bytes!("../packaging/Assets/Square44x44Logo.png"),
+    ),
+    (
+        "StoreLogo.png",
+        include_bytes!("../packaging/Assets/StoreLogo.png"),
+    ),
+];
+
+/// `%LOCALAPPDATA%\Programs\Beckon`.
+pub fn install_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Programs")
+        .join("Beckon")
+}
+
+pub fn installed_exe() -> PathBuf {
+    install_dir().join("beckon.exe")
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// Is this process the installed copy?
+pub fn running_installed() -> bool {
+    std::env::current_exe().is_ok_and(|e| same_path(&e, &installed_exe()))
+}
+
+pub fn is_installed() -> bool {
+    installed_exe().exists()
+}
+
+/// A build inside a source checkout (target\release\beckon.exe next to Cargo.toml).
+pub fn is_dev_build() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent()?.parent()?.parent().map(Path::to_path_buf))
+        .is_some_and(|root| root.join("Cargo.toml").exists())
+}
+
+fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
+    let t = HSTRING::from(text);
+    unsafe { MessageBoxW(None, &t, w!("Beckon"), style | MB_SETFOREGROUND) == IDYES }
+}
+
+// ---------- Registry ----------
+
+fn set_string(root: HKEY, key: PCWSTR, name: &str, value: &str) {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+    unsafe {
+        let mut h = HKEY::default();
+        if RegCreateKeyExW(
+            root,
+            key,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut h,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(h, &HSTRING::from(name), None, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(h);
+        }
+    }
+}
+
+fn set_dword(root: HKEY, key: PCWSTR, name: &str, value: u32) {
+    unsafe {
+        let mut h = HKEY::default();
+        if RegCreateKeyExW(
+            root,
+            key,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut h,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(
+                h,
+                &HSTRING::from(name),
+                None,
+                REG_DWORD,
+                Some(&value.to_le_bytes()),
+            );
+            let _ = RegCloseKey(h);
+        }
+    }
+}
+
+fn get_string(root: HKEY, key: PCWSTR, name: &str) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            root,
+            key,
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    let n = (size as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn delete_value(root: HKEY, key: PCWSTR, name: &str) {
+    unsafe {
+        let _ = RegDeleteKeyValueW(root, key, &HSTRING::from(name));
+    }
+}
+
+/// Developer Mode lets Beckon register its notification package without a certificate.
+fn developer_mode() -> bool {
+    let mut v = 0u32;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
+            w!("AllowDevelopmentWithoutDevLicense"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+        .is_ok()
+            && v == 1
+    }
+}
+
+// ---------- Autostart ----------
+
+/// Starts the installed Beckon when you sign in (or stops doing so). Only the
+/// installed copy manages this, so a test build never takes over autostart.
+pub fn apply_autostart(on: bool) {
+    if !running_installed() {
+        return;
+    }
+    let cmd = format!("\"{}\"", installed_exe().display());
+    let current = get_string(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+    if on && current.as_deref() != Some(cmd.as_str()) {
+        set_string(HKEY_CURRENT_USER, RUN_KEY, "Beckon", &cmd);
+        tracing::info!("autostart on");
+    } else if !on && current.is_some() {
+        delete_value(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+        tracing::info!("autostart off");
+    }
+}
+
+// ---------- Helpers ----------
+
+/// Runs PowerShell with no window and waits up to `timeout`.
+fn powershell(script: &str, timeout: Duration) -> bool {
+    let child = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
+
+fn ps_quote(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "''"))
+}
+
+/// Asks a running Beckon to quit and waits until it has.
+fn stop_running() {
+    let was_running = crate::app::request_quit_quiet();
+    if !was_running {
+        return;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        let open = unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                w!("Local\\Beckon.Instance"),
+            )
+        };
+        match open {
+            Ok(h) => unsafe {
+                let _ = CloseHandle(h);
+            },
+            Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Let it finish restoring the taskbar and exit.
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+fn create_shortcut(lnk: &Path, target: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(target.as_os_str()))?;
+        link.SetDescription(w!("Beckon taskbar"))?;
+        if let Some(dir) = target.parent() {
+            link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        }
+        let file: IPersistFile = link.cast()?;
+        file.Save(&HSTRING::from(lnk.as_os_str()), true)
+    }
+}
+
+fn start_menu_shortcut() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Microsoft\\Windows\\Start Menu\\Programs\\Beckon.lnk")
+}
+
+/// Writes the package manifest and logos, then registers them for the exe in `dir`.
+fn register_package(dir: &Path) -> bool {
+    let content = crate::paths::data_dir().join("package").join("content");
+    let _ = std::fs::remove_dir_all(&content);
+    if std::fs::create_dir_all(content.join("Assets")).is_err() {
+        return false;
+    }
+    let _ = std::fs::write(content.join("AppxManifest.xml"), MANIFEST);
+    for (name, bytes) in ASSETS {
+        let _ = std::fs::write(content.join("Assets").join(name), bytes);
+    }
+    let script = format!(
+        "Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage; Add-AppxPackage -Register {} -ExternalLocation {}",
+        ps_quote(&content.join("AppxManifest.xml")),
+        ps_quote(dir)
+    );
+    let ok = powershell(&script, Duration::from_secs(90));
+    tracing::info!(ok, "notification package registered");
+    ok
+}
+
+// ---------- Install / uninstall ----------
+
+/// Installs (or updates) this exe for the current user and starts it.
+/// `quiet` skips the closing message (the first-run offer already asked).
+pub fn install(quiet: bool) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = install_dir();
+    let exe = installed_exe();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    stop_running();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    if !same_path(&me, &exe) {
+        // The old exe can stay locked for a moment after it exits.
+        let mut tries = 0;
+        loop {
+            match std::fs::copy(&me, &exe) {
+                Ok(_) => break,
+                Err(e) if tries < 20 => {
+                    tries += 1;
+                    tracing::warn!("copy failed, retrying: {e}");
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(format!("could not copy Beckon to {}: {e}", exe.display())),
+            }
+        }
+    }
+
+    // Apps & features.
+    let exe_s = exe.display().to_string();
+    let size_kb = std::fs::metadata(&exe)
+        .map(|m| (m.len() / 1024) as u32)
+        .unwrap_or(0);
+    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayName", "Beckon");
+    set_string(
+        HKEY_CURRENT_USER,
+        UNINSTALL_KEY,
+        "DisplayVersion",
+        env!("CARGO_PKG_VERSION"),
+    );
+    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "Publisher", "Beckon");
+    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayIcon", &exe_s);
+    set_string(
+        HKEY_CURRENT_USER,
+        UNINSTALL_KEY,
+        "InstallLocation",
+        &dir.display().to_string(),
+    );
+    set_string(
+        HKEY_CURRENT_USER,
+        UNINSTALL_KEY,
+        "UninstallString",
+        &format!("\"{exe_s}\" --uninstall"),
+    );
+    set_string(
+        HKEY_CURRENT_USER,
+        UNINSTALL_KEY,
+        "QuietUninstallString",
+        &format!("\"{exe_s}\" --uninstall"),
+    );
+    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "NoModify", 1);
+    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "NoRepair", 1);
+    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "EstimatedSize", size_kb);
+
+    if let Err(e) = create_shortcut(&start_menu_shortcut(), &exe) {
+        tracing::warn!("start menu shortcut not created: {e}");
+    }
+
+    // Start on sign-in, unless turned off in settings.
+    let autostart = crate::config::Config::load()
+        .map(|c| c.general.start_with_windows)
+        .unwrap_or(true);
+    if autostart {
+        set_string(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            "Beckon",
+            &format!("\"{exe_s}\""),
+        );
+    }
+
+    // Notification access needs the package registered for the installed path.
+    let package = developer_mode() && register_package(&dir);
+
+    std::process::Command::new(&exe)
+        .spawn()
+        .map_err(|e| format!("installed, but could not start Beckon: {e}"))?;
+    tracing::info!(path = %exe.display(), package, "installed");
+    if !quiet {
+        let mut text = format!(
+            "Beckon is installed in {} and is running now.{}",
+            dir.display(),
+            if autostart {
+                " It starts when you sign in."
+            } else {
+                ""
+            }
+        );
+        if !package {
+            text.push_str("\n\nTo see notifications in Beckon, turn on Developer Mode (Settings > System > For developers) and install again.");
+        }
+        message(&text, MB_OK | MB_ICONINFORMATION);
+    }
+    Ok(())
+}
+
+/// `beckon --uninstall`: quits Beckon (which brings the Windows taskbar back),
+/// removes autostart, the Apps & features entry, the shortcut and the package,
+/// and deletes the installed files. Asks whether to keep settings.
+pub fn uninstall() {
+    if !message(
+        "Uninstall Beckon? The Windows taskbar comes back.",
+        MB_YESNO | MB_ICONQUESTION,
+    ) {
+        return;
+    }
+    stop_running();
+    // In case Beckon was not running cleanly, make sure the taskbar is back.
+    let mut state = crate::state::State::load();
+    if state.taskbar_hidden {
+        crate::taskbar::restore(&mut state);
+    }
+    delete_value(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
+    }
+    let _ = std::fs::remove_file(start_menu_shortcut());
+    powershell(
+        "Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage",
+        Duration::from_secs(60),
+    );
+
+    let keep = message(
+        "Keep your Beckon settings, pins and zones? Choose No to delete them.",
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if !keep {
+        let _ = std::fs::remove_dir_all(crate::paths::config_dir());
+        let _ = std::fs::remove_dir_all(crate::paths::data_dir().join("package"));
+    }
+
+    // This exe may be the installed one, so delete the folder once it has exited.
+    let dir = install_dir();
+    if dir.exists() {
+        let cmd = format!(
+            "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"",
+            dir.display()
+        );
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    message("Beckon has been removed.", MB_OK | MB_ICONINFORMATION);
+}
+
+/// First run from somewhere else: offer to install. Returns true if Beckon was
+/// installed (and started from its new place), so this process should exit.
+pub fn offer_on_first_run() -> bool {
+    if running_installed() || is_dev_build() {
+        return false;
+    }
+    let mut state = crate::state::State::load();
+    let updating = is_installed();
+    if state.install_declined && !updating {
+        return false;
+    }
+    let text = if updating {
+        "Update the installed Beckon with this version? Your settings, pins and zones are kept."
+    } else {
+        "Install Beckon for your account?\n\nIt is copied to your user folder, starts when you sign in, and can be removed from Apps & features. Choose No to just run it from here."
+    };
+    if !message(text, MB_YESNO | MB_ICONQUESTION) {
+        if !updating {
+            state.install_declined = true;
+            state.save();
+        }
+        return false;
+    }
+    match install(false) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("install failed: {e}");
+            message(
+                &format!("Beckon could not be installed: {e}"),
+                MB_OK | MB_ICONWARNING,
+            );
+            false
+        }
+    }
+}
+
+pub fn show_error(text: &str) {
+    message(
+        &format!("Beckon could not be installed: {text}"),
+        MB_OK | MB_ICONWARNING,
+    );
+}
+
+/// Starts `beckon --install` from this exe (used by the settings button).
+pub fn spawn_installer() {
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::process::Command::new(me).arg("--install").spawn();
+    }
+}
+
+/// Starts `beckon --uninstall` from the installed exe.
+pub fn spawn_uninstaller() {
+    let _ = std::process::Command::new(installed_exe())
+        .arg("--uninstall")
+        .spawn();
+}
