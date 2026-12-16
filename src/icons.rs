@@ -21,10 +21,12 @@ struct Cache {
     wic: Option<IWICImagingFactory>,
     by_hwnd: HashMap<isize, Option<ID2D1Bitmap>>,
     by_app: HashMap<String, Option<ID2D1Bitmap>>,
+    /// Tray icons, by a key that changes whenever the icon does.
+    by_key: HashMap<u64, Option<ID2D1Bitmap>>,
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new(), by_app: HashMap::new() });
+    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new(), by_app: HashMap::new(), by_key: HashMap::new() });
 }
 
 /// Icon for `hwnd`, loaded once and cached. None if the window has no usable icon.
@@ -37,6 +39,7 @@ pub fn for_window(hwnd: HWND) -> Option<ID2D1Bitmap> {
             c.gfx_id = gfx_id;
             c.by_hwnd.clear();
             c.by_app.clear();
+            c.by_key.clear();
         }
         if let Some(b) = c.by_hwnd.get(&(hwnd.0 as isize)) {
             return b.clone();
@@ -52,6 +55,41 @@ pub fn for_window(hwnd: HWND) -> Option<ID2D1Bitmap> {
     })
 }
 
+/// Bitmap for an icon handle we own, cached under `key` (change the key when the icon changes).
+pub fn for_hicon(key: u64, icon: HICON) -> Option<ID2D1Bitmap> {
+    let gfx = crate::render::gfx()?;
+    let gfx_id = std::rc::Rc::as_ptr(&gfx) as usize;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.gfx_id != gfx_id {
+            c.gfx_id = gfx_id;
+            c.by_hwnd.clear();
+            c.by_app.clear();
+            c.by_key.clear();
+        }
+        if let Some(b) = c.by_key.get(&key) {
+            return b.clone();
+        }
+        if c.wic.is_none() {
+            c.wic = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            };
+        }
+        let bmp = c.wic.as_ref().and_then(|wic| to_bitmap(icon, wic, &gfx));
+        c.by_key.insert(key, bmp.clone());
+        bmp
+    })
+}
+
+/// Drops a cached tray icon bitmap.
+pub fn forget_key(key: u64) {
+    CACHE.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.by_key.remove(&key);
+        }
+    });
+}
+
 /// Icon for an app in shell:AppsFolder, by its parsing name. Cached.
 pub fn for_app(id: &str) -> Option<ID2D1Bitmap> {
     let gfx = crate::render::gfx()?;
@@ -62,6 +100,7 @@ pub fn for_app(id: &str) -> Option<ID2D1Bitmap> {
             c.gfx_id = gfx_id;
             c.by_hwnd.clear();
             c.by_app.clear();
+            c.by_key.clear();
         }
         if let Some(b) = c.by_app.get(id) {
             return b.clone();

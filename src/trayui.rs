@@ -1,0 +1,475 @@
+//! Small popups for the tray: a tooltip and the overflow flyout.
+
+use std::cell::RefCell;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::render::{RectF, Rgba, Surface};
+use crate::theme::Theme;
+use crate::tray::{self, Click, TrayIcon};
+use crate::util;
+
+const TIP_CLASS: &str = "Beckon.Tip";
+const FLY_CLASS: &str = "Beckon.TrayFlyout";
+const CELL: f32 = 36.0;
+const COLS: usize = 6;
+const PAD: f32 = 8.0;
+/// Line under the icons naming the hovered one.
+const FOOTER: f32 = 26.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+struct Popup {
+    hwnd: HWND,
+    surface: Option<Surface>,
+    dpi: u32,
+    size: (i32, i32),
+    theme: Theme,
+}
+
+struct Flyout {
+    popup: Popup,
+    icons: Vec<TrayIcon>,
+    origin: POINT,
+    hover: Option<usize>,
+    tracking: bool,
+}
+
+thread_local! {
+    static TIP: RefCell<Option<(Popup, String)>> = const { RefCell::new(None) };
+    static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
+}
+
+fn register(class: &str, proc_: WNDPROC) -> windows::core::Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let name = util::wide(class);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: proc_,
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: util::pcwstr(&name),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        Ok(())
+    }
+}
+
+fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
+    unsafe {
+        let name = util::wide(class);
+        let h = CreateWindowExW(
+            ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            util::pcwstr(&name),
+            w!("Beckon"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?;
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        Ok(h)
+    }
+}
+
+/// Work area and DPI of the monitor at `p`.
+fn monitor_at(p: POINT) -> (RECT, u32) {
+    unsafe {
+        let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(m, &mut mi);
+        let (mut dx, mut dy) = (96, 96);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (mi.rcWork, dx.max(96))
+    }
+}
+
+/// Places a popup of `w`×`h` pixels centered on `anchor.x`, above the anchor
+/// when `above`, else below, kept inside the work area.
+fn place(
+    hwnd: HWND,
+    anchor: POINT,
+    above: bool,
+    w: i32,
+    h: i32,
+    gap: i32,
+    flags: SET_WINDOW_POS_FLAGS,
+) -> POINT {
+    let (work, _) = monitor_at(anchor);
+    let x = (anchor.x - w / 2).clamp(work.left + 4, (work.right - w - 4).max(work.left));
+    let y = if above {
+        anchor.y - gap - h
+    } else {
+        anchor.y + gap
+    };
+    let y = y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top));
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags | SWP_NOACTIVATE);
+    }
+    POINT { x, y }
+}
+
+fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
+    let (w, h) = p.size;
+    if p.surface.is_none() {
+        p.surface = Surface::new(p.hwnd, w as u32, h as u32).ok();
+    } else if let Some(s) = p.surface.as_mut() {
+        let _ = s.resize(w as u32, h as u32);
+    }
+    p.surface.as_ref()
+}
+
+fn panel(theme: &Theme) -> Rgba {
+    if theme.dark {
+        Rgba::hex(0x2B2B2B, 1.0)
+    } else {
+        Rgba::hex(0xF9F9F9, 1.0)
+    }
+}
+
+// ---------- Tooltip ----------
+
+/// Shows `text` near `anchor` (screen pixels), above it when `above`.
+pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
+    if TIP.with(|t| t.borrow().as_ref().is_some_and(|(_, s)| s == text)) {
+        return;
+    }
+    hide_tip();
+    if register(TIP_CLASS, Some(tip_proc)).is_err() {
+        return;
+    }
+    let Ok(hwnd) = create(TIP_CLASS, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) else {
+        return;
+    };
+    let (_, dpi) = monitor_at(anchor);
+    let s = dpi as f32 / 96.0;
+    let lines: Vec<&str> = text.lines().take(6).collect();
+    let tw = crate::render::gfx()
+        .and_then(|g| {
+            let f = g.text_format(12.0, 400, false)?;
+            Some(
+                lines
+                    .iter()
+                    .map(|l| g.measure(l, &f))
+                    .fold(0.0f32, f32::max),
+            )
+        })
+        .unwrap_or(120.0)
+        .min(420.0);
+    let (wd, hd) = (tw.ceil() + 20.0, lines.len().max(1) as f32 * 17.0 + 12.0);
+    let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
+    place(hwnd, anchor, above, w, h, (10.0 * s) as i32, SWP_SHOWWINDOW);
+    let mut p = Popup {
+        hwnd,
+        surface: None,
+        dpi,
+        size: (w, h),
+        theme,
+    };
+    let theme = p.theme;
+    if let Some(surf) = ensure_surface(&mut p) {
+        surf.draw(dpi as f32, |pt| {
+            let r = RectF::new(0.0, 0.0, wd, hd);
+            pt.fill_round_rect(r, 6.0, panel(&theme));
+            pt.stroke_round_rect(r, 6.0, theme.bar_border, 1.0);
+            for (i, l) in lines.iter().enumerate() {
+                pt.text(
+                    l,
+                    RectF::new(10.0, 6.0 + i as f32 * 17.0, wd - 20.0, 17.0),
+                    12.0,
+                    400,
+                    false,
+                    theme.text,
+                );
+            }
+        });
+    }
+    TIP.with(|t| *t.borrow_mut() = Some((p, text.to_string())));
+}
+
+pub fn hide_tip() {
+    if let Some((p, _)) = TIP.with(|t| t.borrow_mut().take()) {
+        unsafe {
+            let _ = DestroyWindow(p.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn tip_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Overflow flyout ----------
+
+pub fn flyout_open() -> bool {
+    FLY.with(|f| f.try_borrow().map(|f| f.is_some()).unwrap_or(true))
+}
+
+/// Opens (or closes, if open) the overflow flyout above or below `anchor`.
+pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
+    hide_tip();
+    if flyout_open() {
+        close_flyout();
+        return;
+    }
+    let (_, overflow) = tray::icons();
+    if overflow.is_empty() || register(FLY_CLASS, Some(fly_proc)).is_err() {
+        return;
+    }
+    let Ok(hwnd) = create(FLY_CLASS, WINDOW_EX_STYLE(0)) else {
+        return;
+    };
+    let (_, dpi) = monitor_at(anchor);
+    let s = dpi as f32 / 96.0;
+    let cols = overflow.len().min(COLS);
+    let rows = overflow.len().div_ceil(COLS);
+    let (wd, hd) = (
+        (cols as f32 * CELL + 2.0 * PAD).max(200.0),
+        rows as f32 * CELL + 2.0 * PAD + FOOTER,
+    );
+    let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
+    let origin = place(hwnd, anchor, above, w, h, (10.0 * s) as i32, SWP_SHOWWINDOW);
+    FLY.with(|f| {
+        *f.borrow_mut() = Some(Flyout {
+            popup: Popup {
+                hwnd,
+                surface: None,
+                dpi,
+                size: (w, h),
+                theme,
+            },
+            icons: overflow,
+            origin,
+            hover: None,
+            tracking: false,
+        })
+    });
+    paint_flyout();
+    crate::winlist::activate(hwnd);
+}
+
+pub fn close_flyout() {
+    if let Some(f) = FLY.with(|f| f.borrow_mut().take()) {
+        unsafe {
+            let _ = DestroyWindow(f.popup.hwnd);
+        }
+    }
+}
+
+fn cell_rect(i: usize) -> RectF {
+    RectF::new(
+        PAD + (i % COLS) as f32 * CELL,
+        PAD + (i / COLS) as f32 * CELL,
+        CELL,
+        CELL,
+    )
+}
+
+fn paint_flyout() {
+    FLY.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else {
+            return;
+        };
+        let Some(f) = f.as_mut() else { return };
+        let (icons, hover) = (f.icons.clone(), f.hover);
+        let s = f.popup.dpi as f32 / 96.0;
+        let (wd, hd) = (f.popup.size.0 as f32 / s, f.popup.size.1 as f32 / s);
+        let theme = f.popup.theme;
+        let dpi = f.popup.dpi as f32;
+        let origin = f.origin;
+        let Some(surf) = ensure_surface(&mut f.popup) else {
+            return;
+        };
+        surf.draw(dpi, |p| {
+            let r = RectF::new(0.0, 0.0, wd, hd);
+            p.fill_round_rect(r, 8.0, panel(&theme));
+            p.stroke_round_rect(r, 8.0, theme.bar_border, 1.0);
+            let label = hover
+                .and_then(|i| icons.get(i))
+                .map(|i| i.tip.lines().next().unwrap_or("").to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Hidden icons".to_string());
+            p.text(
+                &label,
+                RectF::new(
+                    PAD + 4.0,
+                    hd - PAD - FOOTER + 2.0,
+                    wd - 2.0 * PAD - 8.0,
+                    FOOTER - 4.0,
+                ),
+                12.0,
+                400,
+                false,
+                if hover.is_some() {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+            );
+            for (i, icon) in icons.iter().enumerate() {
+                let c = cell_rect(i);
+                if hover == Some(i) {
+                    p.fill_round_rect(c.inset(2.0, 2.0), 6.0, theme.hover);
+                }
+                let ir = RectF::new(
+                    c.x + (c.w - 16.0) / 2.0,
+                    c.y + (c.h - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                );
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                    p.bitmap(&b, ir, 1.0);
+                }
+                tray::set_rect(
+                    icon.id,
+                    RECT {
+                        left: origin.x + (c.x * s) as i32,
+                        top: origin.y + (c.y * s) as i32,
+                        right: origin.x + ((c.x + c.w) * s) as i32,
+                        bottom: origin.y + ((c.y + c.h) * s) as i32,
+                    },
+                );
+            }
+        });
+    });
+}
+
+fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    FLY.with(|f| {
+        let f = f.try_borrow().ok()?;
+        let f = f.as_ref()?;
+        let s = f.popup.dpi as f32 / 96.0;
+        let i = f
+            .icons
+            .iter()
+            .enumerate()
+            .position(|(i, _)| cell_rect(i).contains(x / s, y / s))?;
+        let c = cell_rect(i);
+        // Top edge of the cell: tooltips open above it, clear of the pointer.
+        let center = POINT {
+            x: f.origin.x + ((c.x + c.w / 2.0) * s) as i32,
+            y: f.origin.y + (c.y * s) as i32,
+        };
+        Some((f.icons[i].id, center, f.icons[i].tip.clone()))
+    })
+}
+
+unsafe extern "system" fn fly_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            hide_tip();
+            close_flyout();
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+            close_flyout();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let hit = fly_hit(lparam);
+            let idx = FLY.with(|f| {
+                let mut f = f.try_borrow_mut().ok()?;
+                let f = f.as_mut()?;
+                if !f.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    f.tracking = TrackMouseEvent(&mut tme).is_ok();
+                }
+                let new = hit
+                    .as_ref()
+                    .and_then(|(id, _, _)| f.icons.iter().position(|i| i.id == *id));
+                let changed = new != f.hover;
+                f.hover = new;
+                Some((changed, f.popup.theme))
+            });
+            if let Some((true, theme)) = idx {
+                // The hovered icon's tooltip is shown in the flyout's footer.
+                let _ = theme;
+                if let Some((id, center, _)) = &hit {
+                    tray::click(*id, Click::Hover, *center);
+                }
+                paint_flyout();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            FLY.with(|f| {
+                if let Ok(mut f) = f.try_borrow_mut() {
+                    if let Some(f) = f.as_mut() {
+                        f.hover = None;
+                        f.tracking = false;
+                    }
+                }
+            });
+            hide_tip();
+            paint_flyout();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
+            if let Some((id, center, _)) = fly_hit(lparam) {
+                hide_tip();
+                let kind = match msg {
+                    WM_RBUTTONUP => Click::Right,
+                    WM_LBUTTONDBLCLK => Click::Double,
+                    _ => Click::Left,
+                };
+                // Like Windows: the flyout closes once an icon is used.
+                close_flyout();
+                tray::click(id, kind, center);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

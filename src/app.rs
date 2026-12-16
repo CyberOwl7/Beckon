@@ -31,6 +31,8 @@ const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
 const TIMER_REBUILD_DEBOUNCE: usize = 2;
 const TIMER_WINDOWS_DEBOUNCE: usize = 3;
+const TIMER_TRAY_DEBOUNCE: usize = 4;
+const TIMER_NOTES_POLL: usize = 5;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,22 @@ thread_local! {
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static SELF_BROADCAST_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Call before broadcasting TaskbarCreated ourselves, so we don't react to it.
+pub fn note_self_broadcast() {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    SELF_BROADCAST_AT.with(|c| c.set(now));
+}
+
+fn recent_self_broadcast() -> bool {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let at = SELF_BROADCAST_AT.with(|c| c.get());
+    at != 0 && now.saturating_sub(at) < 3000
+}
+
 /// Zone overlay work, run outside the app borrow because it creates windows.
 #[derive(Clone, Copy)]
 enum Overlay {
@@ -171,6 +189,19 @@ impl App {
         self.bars_broken = false;
         self.apply_taskbar();
         self.apply_bars();
+        self.apply_tray();
+    }
+
+    /// Hosts the tray while Beckon's bars replace the taskbar.
+    fn apply_tray(&mut self) {
+        let t = &self.config.tray;
+        if t.enabled && self.wants_taskbar_hidden() && crate::bar::count() > 0 {
+            crate::tray::start(self.hwnd, &t.pinned, t.show_all);
+            crate::tray::set_options(&t.pinned, t.show_all);
+        } else {
+            crate::trayui::close_flyout();
+            crate::tray::stop();
+        }
     }
 
     fn register_inputs(&mut self) {
@@ -254,6 +285,8 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        crate::trayui::close_flyout();
+        crate::tray::stop();
         crate::winlist::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
@@ -341,11 +374,33 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == TIMER_WINDOWS_DEBOUNCE => {
             let _ = KillTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE);
+            if crate::tray::prune() {
+                crate::bar::repaint_all();
+            }
             if crate::winlist::refresh() {
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
                 crate::bar::repaint_all();
             }
+            LRESULT(0)
+        }
+        crate::notify::WM_BECKON_NOTES => {
+            if crate::notes::on_notes() {
+                crate::bar::repaint_all();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {
+            crate::notes::poll(hwnd);
+            LRESULT(0)
+        }
+        crate::tray::WM_BECKON_TRAY_CHANGED => {
+            let _ = SetTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE, 40, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TRAY_DEBOUNCE => {
+            let _ = KillTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE);
+            crate::bar::repaint_all();
             LRESULT(0)
         }
         WM_BECKON_REBUILD | WM_DISPLAYCHANGE => {
@@ -405,12 +460,22 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         _ => {
             let created = TASKBAR_CREATED_MSG.with(|c| c.get());
             if created != 0 && msg == created {
+                if recent_self_broadcast() {
+                    // Our own request for apps to re-add tray icons.
+                    return LRESULT(0);
+                }
                 // Explorer restarted and rebuilt its taskbar: hide it again.
                 tracing::info!("Explorer recreated the taskbar");
                 with_app(|a| {
                     a.state.original_autohide = None;
                     a.apply_all();
                 });
+                // Apps re-add their tray icons now; make sure ours is the window they find.
+                if crate::tray::is_running() {
+                    crate::tray::raise();
+                    note_self_broadcast();
+                    taskbar::broadcast_taskbar_created();
+                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -571,6 +636,15 @@ pub fn run() -> Result<(), String> {
 
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
+
+    // With package identity Beckon can read notifications for the bell's badge.
+    if crate::notify::has_identity() {
+        tracing::info!("running with package identity");
+        crate::notes::poll(hwnd);
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_NOTES_POLL, 60_000, None);
+        }
+    }
 
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.with(|c| c.set(msg_taskbar_created));

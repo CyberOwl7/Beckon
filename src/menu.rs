@@ -28,6 +28,7 @@ use crate::{apps, layout, search, system, util, winlist};
 const CLASS: &str = "Beckon.Menu";
 const TIMER_CARET: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MENU_REACTIVATE: u32 = WM_APP + 30;
 
 const PAD: f32 = 8.0;
 const SEARCH_H: f32 = 40.0;
@@ -227,6 +228,8 @@ struct Menu {
     size_px: (i32, i32),
     /// The window that was active before the menu opened (for layout actions).
     previous: HWND,
+    /// GetTickCount64 when the menu was last shown.
+    opened_at: u64,
 }
 
 thread_local! {
@@ -320,7 +323,10 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     }
     apply_window_theme(hwnd, theme.dark);
     layout_and_paint();
-    with_menu(|m| m.visible = true);
+    with_menu(|m| {
+        m.visible = true;
+        m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    });
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
@@ -422,6 +428,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             work: RECT::default(),
             size_px: (0, 0),
             previous: HWND::default(),
+            opened_at: 0,
         })
     }
 }
@@ -1409,9 +1416,25 @@ fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE => {
-            // Clicking anywhere else closes the menu.
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
+            // Clicking anywhere else closes the menu. Focus can bounce while the
+            // menu is being brought to the front; that is not a click-away.
+            let settling = with_menu(|m| {
+                windows::Win32::System::SystemInformation::GetTickCount64()
+                    .saturating_sub(m.opened_at)
+                    < 400
+            })
+            .unwrap_or(false);
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
+                let _ = PostMessageW(Some(hwnd), WM_MENU_REACTIVATE, WPARAM(0), LPARAM(0));
+            } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
                 hide();
+            }
+            LRESULT(0)
+        }
+        WM_MENU_REACTIVATE => {
+            if is_visible() {
+                winlist::activate(hwnd);
+                let _ = SetFocus(Some(hwnd));
             }
             LRESULT(0)
         }
