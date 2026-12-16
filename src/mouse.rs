@@ -23,6 +23,7 @@ thread_local! {
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
     /// Window currently being moved or resized by the user (0 if none).
     static MOVING: Cell<isize> = const { Cell::new(0) };
+    static ALLOW_INJECTED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct MouseHooks {
@@ -57,8 +58,9 @@ fn post(action: Action, pt: POINT) {
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        // Ignore clicks synthesized by software (including our own).
-        if info.flags & LLMHF_INJECTED == 0 {
+        // Ignore clicks synthesized by software (including our own), unless
+        // BECKON_ALLOW_INJECTED is set for automated testing.
+        if info.flags & LLMHF_INJECTED == 0 || ALLOW_INJECTED.with(|c| c.get()) {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
                     return LRESULT(1);
@@ -141,6 +143,7 @@ impl MouseHooks {
     /// Installs both hooks on the calling (UI) thread, which must pump messages.
     pub fn install(target: HWND) -> windows::core::Result<MouseHooks> {
         TARGET.with(|c| c.set(target.0 as isize));
+        ALLOW_INJECTED.with(|c| c.set(std::env::var_os("BECKON_ALLOW_INJECTED").is_some()));
         unsafe {
             let ll = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_proc), None, 0)?;
             let movesize = SetWinEventHook(

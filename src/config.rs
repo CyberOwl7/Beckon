@@ -10,6 +10,21 @@ pub struct Config {
     pub mouse: Mouse,
     pub bar: Bar,
     pub menu: Menu,
+    pub zones: Zones,
+}
+
+/// Zone settings. Layouts themselves live in zones.toml, written by the zone editor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Zones {
+    /// Space in pixels between zones and around the screen edge.
+    pub gap: u32,
+}
+
+impl Default for Zones {
+    fn default() -> Self {
+        Zones { gap: 8 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +63,8 @@ pub struct Hotkeys {
     pub quick_settings: String,
     pub apps: String,
     pub layout: String,
+    /// Opens the zone editor on the monitor under the pointer.
+    pub zone_editor: String,
     /// Brings the Windows taskbar back and pauses Beckon. Press again to resume.
     pub escape_hatch: String,
 }
@@ -172,6 +189,7 @@ impl Default for Hotkeys {
             quick_settings: "Alt+Shift+Q".into(),
             apps: "Alt+Shift+A".into(),
             layout: "Alt+Shift+L".into(),
+            zone_editor: "Alt+Shift+Z".into(),
             escape_hatch: "Ctrl+Alt+Shift+B".into(),
         }
     }
