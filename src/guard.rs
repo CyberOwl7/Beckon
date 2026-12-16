@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, SendMessageTimeoutW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, WM_NULL,
+    IsWindow, MessageBoxW, SendMessageTimeoutW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
 };
 
 use crate::state::State;
@@ -24,6 +24,8 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 /// How long Beckon may go without answering before it counts as hung.
 const HANG_TIMEOUT_MS: u32 = 5000;
 /// Crash limit for automatic restarts.
+/// How long Beckon may take to exit after closing its main window.
+const SHUTDOWN_GRACE_MS: u32 = 10_000;
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW_SECS: u64 = 5 * 60;
 
@@ -61,6 +63,15 @@ impl Drop for Proc {
     }
 }
 
+/// Beckon has exited: was it on purpose?
+fn exit_outcome() -> Outcome {
+    if State::load().clean_exit {
+        Outcome::CleanExit
+    } else {
+        Outcome::Crashed
+    }
+}
+
 enum Outcome {
     CleanExit,
     Crashed,
@@ -80,18 +91,29 @@ pub fn run(pid: u32, hwnd: isize) {
     let hwnd = util::isize_to_hwnd(hwnd);
     tracing::info!(pid, "guard watching Beckon");
 
+    let mut unanswered_since: Option<std::time::Instant> = None;
     let outcome = loop {
         let wait = unsafe { WaitForSingleObject(handle.0, PING_EVERY.as_millis() as u32) };
         if wait == WAIT_OBJECT_0 {
-            break if State::load().clean_exit {
-                Outcome::CleanExit
-            } else {
-                Outcome::Crashed
-            };
+            break exit_outcome();
         }
         if wait != WAIT_TIMEOUT {
             tracing::error!("wait failed, treating Beckon as gone");
             break Outcome::Crashed;
+        }
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            // The main window is gone: Beckon is shutting down. Give it time to finish.
+            tracing::info!("Beckon's window closed; waiting for the process to exit");
+            if unsafe { WaitForSingleObject(handle.0, SHUTDOWN_GRACE_MS) } == WAIT_OBJECT_0 {
+                break exit_outcome();
+            }
+            tracing::error!(
+                "Beckon did not exit {SHUTDOWN_GRACE_MS} ms after closing its window; ending it"
+            );
+            unsafe {
+                let _ = TerminateProcess(handle.0, 0xBEC0);
+            }
+            break exit_outcome();
         }
         let mut result = 0usize;
         let answered = unsafe {
@@ -105,17 +127,27 @@ pub fn run(pid: u32, hwnd: isize) {
                 Some(&mut result),
             )
         };
-        if answered.0 == 0 {
-            // No answer: check the process did not simply exit during the ping.
-            if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
-                continue;
-            }
-            tracing::error!("Beckon stopped responding for {HANG_TIMEOUT_MS} ms; ending it");
-            unsafe {
-                let _ = TerminateProcess(handle.0, 0xBEC0);
-            }
-            break Outcome::Hung;
+        if answered.0 != 0 {
+            unanswered_since = None;
+            continue;
         }
+        // No answer. SMTO_ABORTIFHUNG can return early, so measure the real silence
+        // and only act after HANG_TIMEOUT_MS of it.
+        let since = *unanswered_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_millis() < HANG_TIMEOUT_MS as u128 {
+            continue;
+        }
+        if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+            break exit_outcome();
+        }
+        tracing::error!(
+            ms = since.elapsed().as_millis() as u64,
+            "Beckon stopped responding; ending it"
+        );
+        unsafe {
+            let _ = TerminateProcess(handle.0, 0xBEC0);
+        }
+        break Outcome::Hung;
     };
 
     match outcome {
