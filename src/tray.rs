@@ -1,0 +1,663 @@
+//! System tray hosting.
+//!
+//! Apps add tray icons by sending WM_COPYDATA to the first top-level window of
+//! class "Shell_TrayWnd". Beckon creates its own window of that class, kept
+//! above Explorer's, so it receives those messages. Every message is also
+//! forwarded to Explorer, so Explorer's own tray stays complete and nothing is
+//! lost if Beckon stops. App-bar messages (SHAppBarMessage) arrive here too and
+//! are passed straight through to Explorer.
+
+use std::cell::{Cell, RefCell};
+
+use windows::core::{w, GUID};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::util;
+
+const SIGNATURE: i32 = 0x3475_3423;
+const COPYDATA_APPBAR: usize = 0;
+const COPYDATA_NOTIFY: usize = 1;
+const COPYDATA_ICON_RECT: usize = 3;
+
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIM_SETVERSION: u32 = 4;
+const NIF_MESSAGE: u32 = 0x01;
+const NIF_ICON: u32 = 0x02;
+const NIF_TIP: u32 = 0x04;
+const NIF_STATE: u32 = 0x08;
+const NIF_GUID: u32 = 0x20;
+const NIS_HIDDEN: u32 = 0x01;
+const NIN_SELECT: u32 = WM_USER;
+
+const TIMER_RAISE: usize = 1;
+
+pub const WM_BECKON_TRAY_CHANGED: u32 = WM_APP + 10;
+
+/// NOTIFYICONDATAW as sent between processes: handles are always 32 bits.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NotifyIconData32 {
+    cb_size: u32,
+    hwnd: u32,
+    uid: u32,
+    flags: u32,
+    callback: u32,
+    icon: u32,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: GUID,
+    balloon_icon: u32,
+}
+
+#[repr(C)]
+struct ShellTrayData {
+    signature: i32,
+    message: u32,
+    nid: NotifyIconData32,
+}
+
+#[repr(C)]
+struct IconIdentifier {
+    magic: i32,
+    message: i32,
+    cb_size: i32,
+    padding: i32,
+    hwnd: u32,
+    uid: u32,
+    guid: GUID,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayIcon {
+    /// Beckon's own id, stable while the icon exists.
+    pub id: u64,
+    pub hwnd: isize,
+    pub uid: u32,
+    pub guid: Option<GUID>,
+    pub callback: u32,
+    pub icon: isize,
+    /// Bumped whenever the icon image changes (bitmap cache key).
+    pub icon_rev: u64,
+    pub tip: String,
+    pub version: u32,
+    pub hidden: bool,
+    pub exe: String,
+    pub promoted: bool,
+}
+
+impl TrayIcon {
+    pub fn cache_key(&self) -> u64 {
+        (self.id << 20) ^ self.icon_rev
+    }
+
+    pub fn hicon(&self) -> HICON {
+        HICON(self.icon as *mut _)
+    }
+}
+
+struct Tray {
+    hwnd: HWND,
+    notify: HWND,
+    icons: Vec<TrayIcon>,
+    next_id: u64,
+    pinned: Vec<String>,
+    show_all: bool,
+    /// Where each icon was last drawn (screen pixels), for Shell_NotifyIconGetRect.
+    rects: Vec<(u64, RECT)>,
+}
+
+thread_local! {
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    static IN_FORWARD: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
+    TRAY.with(|t| t.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn is_running() -> bool {
+    TRAY.with(|t| t.try_borrow().map(|t| t.is_some()).unwrap_or(true))
+}
+
+/// Icons to show in the bar (promoted) and in the overflow flyout.
+pub fn icons() -> (Vec<TrayIcon>, Vec<TrayIcon>) {
+    with(|t| {
+        let visible: Vec<TrayIcon> = t
+            .icons
+            .iter()
+            .filter(|i| !i.hidden && i.icon != 0)
+            .cloned()
+            .collect();
+        let (shown, overflow): (Vec<_>, Vec<_>) =
+            visible.into_iter().partition(|i| t.show_all || i.promoted);
+        (shown, overflow)
+    })
+    .unwrap_or_default()
+}
+
+pub fn set_options(pinned: &[String], show_all: bool) {
+    with(|t| {
+        t.pinned = pinned.iter().map(|p| p.to_lowercase()).collect();
+        t.show_all = show_all;
+        let promoted = promoted_set();
+        for i in t.icons.iter_mut() {
+            i.promoted = is_promoted(&promoted, &t.pinned, &i.exe, i.uid);
+        }
+    });
+}
+
+/// Records where an icon was drawn, in screen pixels.
+pub fn set_rect(id: u64, r: RECT) {
+    with(|t| {
+        t.rects.retain(|(i, _)| *i != id);
+        t.rects.push((id, r));
+    });
+}
+
+/// Starts hosting the tray. Apps are asked to re-add their icons.
+pub fn start(notify: HWND, pinned: &[String], show_all: bool) {
+    if TRAY.with(|t| t.borrow().is_some()) {
+        raise();
+        return;
+    }
+    let hwnd = match create_window() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("tray host failed: {e}");
+            return;
+        }
+    };
+    TRAY.with(|t| {
+        *t.borrow_mut() = Some(Tray {
+            hwnd,
+            notify,
+            icons: Vec::new(),
+            next_id: 1,
+            pinned: Vec::new(),
+            show_all,
+            rects: Vec::new(),
+        })
+    });
+    set_options(pinned, show_all);
+    raise();
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_RAISE, 2000, None);
+    }
+    tracing::info!("tray host started");
+    crate::app::note_self_broadcast();
+    crate::taskbar::broadcast_taskbar_created();
+}
+
+/// Stops hosting. Explorer already has every icon, because all messages were forwarded.
+pub fn stop() {
+    let tray = TRAY.with(|t| t.borrow_mut().take());
+    if let Some(t) = tray {
+        for i in &t.icons {
+            if i.icon != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(i.icon as *mut _));
+                }
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(t.hwnd);
+        }
+        tracing::info!("tray host stopped");
+    }
+}
+
+/// Keeps our window ahead of Explorer's, so apps find ours first.
+pub fn raise() {
+    if let Some(h) = with(|t| t.hwnd) {
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn create_window() -> windows::core::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = w!("Shell_TrayWnd");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class,
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        // Apps running elevated must still reach us.
+        for m in [WM_COPYDATA, WM_DISPLAYCHANGE] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+        Ok(hwnd)
+    }
+}
+
+/// Explorer's tray window, which gets a copy of every message.
+fn explorer() -> Option<HWND> {
+    crate::taskbar::primary()
+}
+
+fn forward(wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    let target = explorer()?;
+    if IN_FORWARD.with(|f| f.replace(true)) {
+        return None; // never loop back into ourselves
+    }
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            target,
+            WM_COPYDATA,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            3000,
+            Some(&mut result),
+        )
+    };
+    IN_FORWARD.with(|f| f.set(false));
+    (ok.0 != 0).then_some(result as isize)
+}
+
+fn wide_str(buf: &[u16]) -> String {
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn same_icon(i: &TrayIcon, nid: &NotifyIconData32) -> bool {
+    if nid.flags & NIF_GUID != 0 && nid.guid != GUID::zeroed() {
+        return i.guid == Some(nid.guid);
+    }
+    i.hwnd == nid.hwnd as i32 as isize && i.uid == nid.uid
+}
+
+fn copy_icon(h: u32) -> isize {
+    if h == 0 {
+        return 0;
+    }
+    unsafe {
+        CopyIcon(HICON(h as i32 as isize as *mut _))
+            .map(|c| c.0 as isize)
+            .unwrap_or(0)
+    }
+}
+
+fn exe_of(hwnd: isize) -> String {
+    crate::icons::exe_path(util::isize_to_hwnd(hwnd))
+        .and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase()))
+        .unwrap_or_default()
+}
+
+/// (exe file name, UID) pairs the user promoted to the taskbar in Windows settings.
+fn promoted_set() -> Vec<(String, Option<u32>)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\NotifyIconSettings"),
+            Some(0),
+            KEY_READ,
+            &mut root,
+        )
+        .is_err()
+        {
+            return out;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 64];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(
+                root,
+                index,
+                Some(windows::core::PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            index += 1;
+            let sub = util::wide(&String::from_utf16_lossy(&name[..len as usize]));
+            let read_dword = |value: windows::core::PCWSTR| -> Option<u32> {
+                let mut v = 0u32;
+                let mut size = 4u32;
+                RegGetValueW(
+                    root,
+                    util::pcwstr(&sub),
+                    value,
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some(&mut v as *mut _ as *mut _),
+                    Some(&mut size),
+                )
+                .is_ok()
+                .then_some(v)
+            };
+            if read_dword(w!("IsPromoted")) != Some(1) {
+                continue;
+            }
+            let mut buf = [0u16; 520];
+            let mut size = (buf.len() * 2) as u32;
+            if RegGetValueW(
+                root,
+                util::pcwstr(&sub),
+                w!("ExecutablePath"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let path = wide_str(&buf);
+            let file = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+            out.push((file, read_dword(w!("UID"))));
+        }
+        let _ = RegCloseKey(root);
+    }
+    out
+}
+
+fn is_promoted(promoted: &[(String, Option<u32>)], pinned: &[String], exe: &str, uid: u32) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    pinned.iter().any(|p| p == exe)
+        || promoted
+            .iter()
+            .any(|(file, u)| file == exe && u.is_none_or(|u| u == uid))
+}
+
+/// Applies one Shell_NotifyIcon call. Returns the result the app sees.
+fn apply(t: &mut Tray, message: u32, nid: &NotifyIconData32) -> bool {
+    let pos = t.icons.iter().position(|i| same_icon(i, nid));
+    match message {
+        NIM_ADD => {
+            if pos.is_some() {
+                return false;
+            }
+            let hwnd = nid.hwnd as i32 as isize;
+            let exe = exe_of(hwnd);
+            let promoted = is_promoted(&promoted_set(), &t.pinned, &exe, nid.uid);
+            let id = t.next_id;
+            t.next_id += 1;
+            let mut icon = TrayIcon {
+                id,
+                hwnd,
+                uid: nid.uid,
+                guid: (nid.flags & NIF_GUID != 0).then_some(nid.guid),
+                callback: 0,
+                icon: 0,
+                icon_rev: 0,
+                tip: String::new(),
+                version: 0,
+                hidden: false,
+                exe,
+                promoted,
+            };
+            update(&mut icon, nid);
+            t.icons.push(icon);
+            true
+        }
+        NIM_MODIFY => match pos {
+            Some(p) => {
+                update(&mut t.icons[p], nid);
+                true
+            }
+            None => false,
+        },
+        NIM_DELETE => match pos {
+            Some(p) => {
+                let i = t.icons.remove(p);
+                crate::icons::forget_key(i.cache_key());
+                if i.icon != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(i.icon as *mut _));
+                    }
+                }
+                true
+            }
+            None => false,
+        },
+        NIM_SETVERSION => match pos {
+            Some(p) => {
+                t.icons[p].version = nid.version;
+                true
+            }
+            None => false,
+        },
+        _ => true, // NIM_SETFOCUS and anything newer
+    }
+}
+
+fn update(i: &mut TrayIcon, nid: &NotifyIconData32) {
+    if nid.flags & NIF_MESSAGE != 0 {
+        i.callback = nid.callback;
+    }
+    if nid.flags & NIF_ICON != 0 {
+        let new = copy_icon(nid.icon);
+        if i.icon != 0 {
+            crate::icons::forget_key(i.cache_key());
+            unsafe {
+                let _ = DestroyIcon(HICON(i.icon as *mut _));
+            }
+        }
+        i.icon = new;
+        i.icon_rev += 1;
+    }
+    if nid.flags & NIF_TIP != 0 {
+        i.tip = wide_str(&nid.tip);
+    }
+    if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
+        i.hidden = nid.state & NIS_HIDDEN != 0;
+    }
+}
+
+fn icon_rect(id: &IconIdentifier) -> Option<RECT> {
+    with(|t| {
+        let icon = t.icons.iter().find(|i| {
+            if id.guid != GUID::zeroed() {
+                i.guid == Some(id.guid)
+            } else {
+                i.hwnd == id.hwnd as i32 as isize && i.uid == id.uid
+            }
+        })?;
+        t.rects.iter().find(|(k, _)| *k == icon.id).map(|(_, r)| *r)
+    })
+    .flatten()
+}
+
+fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+    match cds.dwData {
+        COPYDATA_NOTIFY if cds.cbData >= 32 => {
+            // Explorer gets the same call first-hand, so its tray stays complete.
+            let _ = forward(wparam, lparam);
+            let mut data: ShellTrayData = unsafe { std::mem::zeroed() };
+            let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    cds.lpData as *const u8,
+                    &mut data as *mut _ as *mut u8,
+                    n,
+                );
+            }
+            if data.signature != SIGNATURE {
+                return LRESULT(0);
+            }
+            let (ok, notify) = with(|t| (apply(t, data.message, &data.nid), t.notify))
+                .unwrap_or((false, HWND::default()));
+            unsafe {
+                let _ = PostMessageW(Some(notify), WM_BECKON_TRAY_CHANGED, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(ok as isize)
+        }
+        COPYDATA_ICON_RECT if cds.cbData as usize >= std::mem::size_of::<IconIdentifier>() => {
+            let id = unsafe { &*(cds.lpData as *const IconIdentifier) };
+            if id.magic != SIGNATURE {
+                return LRESULT(0);
+            }
+            match icon_rect(id) {
+                Some(r) => {
+                    let pack =
+                        |a: i32, b: i32| ((a as u16 as u32) | ((b as u16 as u32) << 16)) as isize;
+                    LRESULT(if id.message == 1 {
+                        pack(r.left, r.top)
+                    } else {
+                        pack(r.right, r.bottom)
+                    })
+                }
+                // Not drawn right now (overflow closed): let Explorer answer.
+                None => LRESULT(forward(wparam, lparam).unwrap_or(0)),
+            }
+        }
+        COPYDATA_APPBAR => LRESULT(forward(wparam, lparam).unwrap_or(0)),
+        _ => LRESULT(forward(wparam, lparam).unwrap_or(0)),
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA => on_copydata(wparam, lparam),
+        WM_TIMER if wparam.0 == TIMER_RAISE => {
+            // Explorer may have put its own tray window back in front.
+            let first = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+            if first != hwnd {
+                tracing::info!("tray host moved back in front of Explorer's");
+                raise();
+                // Icons added meanwhile went only to Explorer: ask apps to re-add them.
+                crate::app::note_self_broadcast();
+                crate::taskbar::broadcast_taskbar_created();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Clicks ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+    Hover,
+}
+
+/// Sends a click to the app that owns icon `id`. `anchor` is the icon's center on screen.
+pub fn click(id: u64, kind: Click, anchor: POINT) {
+    let Some(icon) = with(|t| t.icons.iter().find(|i| i.id == id).cloned()).flatten() else {
+        return;
+    };
+    let hwnd = util::isize_to_hwnd(icon.hwnd);
+    if icon.callback == 0 || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if kind != Click::Hover {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+    let v4 = icon.version >= 4;
+    let send = |m: u32| {
+        let (wp, lp) = if v4 {
+            (
+                ((anchor.x as u16 as u32) | ((anchor.y as u16 as u32) << 16)) as usize,
+                ((m as u16 as u32) | ((icon.uid as u16 as u32) << 16)) as isize,
+            )
+        } else {
+            (icon.uid as usize, m as isize)
+        };
+        unsafe {
+            let _ = SendNotifyMessageW(hwnd, icon.callback, WPARAM(wp), LPARAM(lp));
+        }
+    };
+    match kind {
+        Click::Left => {
+            send(WM_LBUTTONDOWN);
+            send(WM_LBUTTONUP);
+            if v4 {
+                send(NIN_SELECT);
+            }
+        }
+        Click::Right => {
+            send(WM_RBUTTONDOWN);
+            send(WM_RBUTTONUP);
+            if v4 {
+                send(WM_CONTEXTMENU);
+            }
+        }
+        Click::Double => send(WM_LBUTTONDBLCLK),
+        Click::Hover => send(WM_MOUSEMOVE),
+    }
+}
+
+pub fn tip(id: u64) -> Option<String> {
+    with(|t| t.icons.iter().find(|i| i.id == id).map(|i| i.tip.clone()))
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+/// Removes icons whose owner window is gone (apps that crash never remove theirs).
+pub fn prune() -> bool {
+    with(|t| {
+        let before = t.icons.len();
+        t.icons.retain(|i| {
+            let alive = unsafe { IsWindow(Some(util::isize_to_hwnd(i.hwnd))).as_bool() };
+            if !alive && i.icon != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(i.icon as *mut _));
+                }
+            }
+            alive
+        });
+        before != t.icons.len()
+    })
+    .unwrap_or(false)
+}

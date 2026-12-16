@@ -15,10 +15,8 @@ use crate::state::State;
 pub fn taskbar_windows() -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
-        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !h.is_invalid() {
-                out.push(h);
-            }
+        if let Some(h) = primary() {
+            out.push(h);
         }
         let mut after: Option<HWND> = None;
         while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
@@ -40,12 +38,25 @@ pub fn is_taskbar_window(hwnd: HWND) -> bool {
     name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
 
-fn primary() -> Option<HWND> {
+/// Explorer's primary taskbar window. Beckon's own tray host uses the same
+/// class name, so windows of this process are skipped.
+pub fn primary() -> Option<HWND> {
+    let me = std::process::id();
+    let mut after: Option<HWND> = None;
     unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), None)
-            .ok()
-            .filter(|h| !h.is_invalid())
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != me {
+                return Some(h);
+            }
+            after = Some(h);
+        }
     }
+    None
 }
 
 fn appbar_data() -> APPBARDATA {

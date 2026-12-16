@@ -40,6 +40,11 @@ enum Hit {
     Clock,
     /// A task button, by window handle.
     Task(isize),
+    /// A tray icon, by its tray id.
+    Tray(u64),
+    /// The chevron that opens hidden tray icons.
+    Overflow,
+    Bell,
 }
 
 #[derive(Default)]
@@ -47,6 +52,9 @@ struct Layout {
     beckon: RectF,
     clock: RectF,
     tasks: Vec<(RectF, isize)>,
+    tray: Vec<(RectF, u64)>,
+    overflow: Option<RectF>,
+    bell: RectF,
 }
 
 struct Bar {
@@ -155,6 +163,7 @@ fn register_class() -> windows::core::Result<()> {
         let class = util::wide(CLASS);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -452,6 +461,15 @@ impl Bar {
         if let Some((_, h)) = self.layout.tasks.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Task(*h));
         }
+        if let Some((_, id)) = self.layout.tray.iter().find(|(r, _)| r.contains(x, y)) {
+            return Some(Hit::Tray(*id));
+        }
+        if self.layout.overflow.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Overflow);
+        }
+        if self.layout.bell.contains(x, y) {
+            return Some(Hit::Bell);
+        }
         if self.layout.beckon.contains(x, y) {
             Some(Hit::Beckon)
         } else if self.layout.clock.contains(x, y) {
@@ -490,6 +508,16 @@ impl Bar {
             .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
             .collect();
         let active = crate::winlist::active();
+        let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
+            || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
+        {
+            crate::tray::icons()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_tray = crate::tray::is_running();
+        let origin = (self.rect.left, self.rect.top);
+        let scale = self.scale();
 
         let Some(surface) = self.surface.as_ref() else {
             return true;
@@ -499,6 +527,9 @@ impl Bar {
         let date = self.date.clone();
         let mut clock = RectF::default();
         let mut task_rects: Vec<(RectF, isize)> = Vec::new();
+        let mut tray_rects: Vec<(RectF, u64)> = Vec::new();
+        let mut overflow_rect: Option<RectF> = None;
+        let mut bell = RectF::default();
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -537,10 +568,55 @@ impl Bar {
             clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
             fill_state(Hit::Clock, clock);
 
+            // Right group, right to left: bell, tray icons, overflow chevron.
+            let cell = (h - 2.0 * pad).clamp(24.0, 30.0);
+            bell = RectF::new(clock.x - 2.0 - cell, pad, cell, h - 2.0 * pad);
+            fill_state(Hit::Bell, bell);
+            p.glyph('\u{E7E7}', bell, 14.0, theme.text);
+            let mut x = bell.x - 4.0;
+            for icon in tray_shown.iter().rev() {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                fill_state(Hit::Tray(icon.id), r);
+                let ir = RectF::new(
+                    r.x + (r.w - 16.0) / 2.0,
+                    r.y + (r.h - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                );
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                    p.bitmap(&b, ir, 1.0);
+                }
+                crate::tray::set_rect(
+                    icon.id,
+                    RECT {
+                        left: origin.0 + (r.x * scale) as i32,
+                        top: origin.1 + (r.y * scale) as i32,
+                        right: origin.0 + ((r.x + r.w) * scale) as i32,
+                        bottom: origin.1 + ((r.y + r.h) * scale) as i32,
+                    },
+                );
+                tray_rects.push((r, icon.id));
+            }
+            if has_tray && !tray_hidden.is_empty() {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                fill_state(Hit::Overflow, r);
+                let up = self.edge == Edge::Bottom;
+                p.glyph(
+                    if up { '\u{E70E}' } else { '\u{E70D}' },
+                    r,
+                    11.0,
+                    theme.text,
+                );
+                overflow_rect = Some(r);
+            }
+            let right_edge = x;
+
             // The task area sits in the middle of the bar, capped so buttons stay
             // near the center on ultrawide screens.
             let left = beckon.x + beckon.w + 8.0;
-            let right = clock.x - 8.0;
+            let right = right_edge - 8.0;
             let region = (right - left).max(0.0);
             let area = region.min(cfg.task_area_max_width as f32);
             let n = tasks.len().max(1) as f32;
@@ -630,6 +706,9 @@ impl Bar {
             beckon,
             clock,
             tasks: task_rects,
+            tray: tray_rects,
+            overflow: overflow_rect,
+            bell,
         };
         ok
     }
@@ -647,10 +726,56 @@ impl Bar {
                 return;
             }
             Hit::Beckon => Action::Menu(MenuSection::Full),
-            // The notification center and calendar arrive in milestone 7.
-            Hit::Clock => Action::Menu(MenuSection::QuickSettings),
+            Hit::Tray(id) => {
+                crate::trayui::hide_tip();
+                crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
+                return;
+            }
+            Hit::Overflow => {
+                let theme = shared(|s| s.theme);
+                if let Some(theme) = theme {
+                    crate::trayui::toggle_flyout(
+                        self.anchor_for(Hit::Overflow),
+                        self.edge == Edge::Bottom,
+                        theme,
+                    );
+                }
+                return;
+            }
+            // Windows' own notification center with the calendar.
+            Hit::Clock | Hit::Bell => {
+                crate::apps::open("ms-actioncenter:");
+                return;
+            }
         };
         post_action(action);
+    }
+
+    /// Screen point on the bar's inner edge, centered on `hit`; popups open from here.
+    fn anchor_for(&self, hit: Hit) -> POINT {
+        let r = match hit {
+            Hit::Tray(id) => self
+                .layout
+                .tray
+                .iter()
+                .find(|(_, i)| *i == id)
+                .map(|(r, _)| *r),
+            Hit::Overflow => self.layout.overflow,
+            Hit::Bell => Some(self.layout.bell),
+            Hit::Clock => Some(self.layout.clock),
+            _ => None,
+        }
+        .unwrap_or_default();
+        let s = self.scale();
+        let y = if self.edge == Edge::Bottom {
+            self.rect.top
+        } else {
+            self.rect.bottom
+        };
+        POINT {
+            x: self.rect.left + ((r.x + r.w / 2.0) * s) as i32,
+            y,
+        }
     }
 
     fn covered_by_fullscreen(&self) -> bool {
@@ -740,21 +865,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         b.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
                     let h = b.hit(x, y);
-                    std::mem::replace(&mut b.hover, h) != h
+                    let changed = std::mem::replace(&mut b.hover, h) != h;
+                    let tip = match h {
+                        Some(Hit::Tray(id)) if changed => {
+                            Some((id, b.anchor_for(Hit::Tray(id)), b.edge == Edge::Bottom))
+                        }
+                        _ => None,
+                    };
+                    (changed, h, tip)
                 });
-                if changed == Some(true) {
-                    paint(hwnd);
+                if let Some((changed, h, tip)) = changed {
+                    if let Some((id, anchor, above)) = tip {
+                        crate::tray::click(id, crate::tray::Click::Hover, anchor);
+                        match (crate::tray::tip(id), shared(|s| s.theme)) {
+                            (Some(t), Some(theme)) => {
+                                crate::trayui::show_tip(&t, anchor, above, theme)
+                            }
+                            _ => crate::trayui::hide_tip(),
+                        }
+                    } else if changed && !matches!(h, Some(Hit::Tray(_))) {
+                        crate::trayui::hide_tip();
+                    }
+                    if changed {
+                        paint(hwnd);
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            crate::trayui::hide_tip();
             with_bar(hwnd, |b| {
                 b.tracking = false;
                 b.hover = None;
                 b.pressed = None;
             });
             paint(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Some((x, y)) = dip_point(hwnd, lparam) {
+                let hit = with_bar(hwnd, |b| {
+                    let hit = b.hit(x, y);
+                    match hit {
+                        Some(Hit::Tray(id)) => Some((id, b.anchor_for(Hit::Tray(id)))),
+                        _ => {
+                            b.pressed = hit;
+                            None
+                        }
+                    }
+                });
+                if let Some(Some((id, anchor))) = hit {
+                    crate::tray::click(id, crate::tray::Click::Double, anchor);
+                }
+                paint(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -792,8 +957,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
-                if let Some(Some(Hit::Task(h))) = with_bar(hwnd, |b| b.hit(x, y)) {
-                    task_menu(hwnd, util::isize_to_hwnd(h));
+                let hit = with_bar(hwnd, |b| {
+                    let hit = b.hit(x, y);
+                    (hit, hit.map(|h| b.anchor_for(h)))
+                });
+                match hit {
+                    Some((Some(Hit::Task(h)), _)) => task_menu(hwnd, util::isize_to_hwnd(h)),
+                    Some((Some(Hit::Tray(id)), Some(anchor))) => {
+                        crate::trayui::hide_tip();
+                        crate::tray::click(id, crate::tray::Click::Right, anchor);
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)

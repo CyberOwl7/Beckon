@@ -15,8 +15,8 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Done |
 | 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Done |
 | 5. Quick settings | Volume, brightness, media, theme, power, snapping | Done |
-| 6. Zones | FancyZones-style layouts, drag + right-click trigger | This PR |
-| 7. Tray and notifications | Tray icon hosting, notification center | Next |
+| 6. Zones | FancyZones-style layouts, drag + right-click trigger | Done |
+| 7. Tray and notifications | Tray icon hosting, notification center | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -70,6 +70,21 @@ Commands: Settings, Task Manager, File Explorer, Show desktop, Lock, Beckon sett
 pinned = ["Firefox", "Windows Terminal", "Spotify"]   # names as in the Start menu
 width = 440
 ```
+
+## Tray and notifications
+
+Tray icons live in the bar on your main monitor (set `tray_on_all_monitors = true` under `[bar]` for every monitor). Icons you promoted in Windows Settings (Personalization > Taskbar > Other system tray icons) and programs listed in `pinned` show on the bar; the rest are behind the `^` button. Click, double-click, right-click and hover work as they do on the Windows taskbar.
+
+The bell and the clock open the Windows notification center with the calendar.
+
+```toml
+[tray]
+enabled = true                  # false keeps tray icons on the (hidden) Windows taskbar
+pinned = ["discord.exe"]        # always on the bar, by program file name
+show_all = false                # true puts every icon on the bar
+```
+
+How it works: Beckon registers its own tray window, which apps find first, and passes a copy of every message on to Explorer. Explorer's tray stays complete, so if Beckon quits or crashes nothing is lost.
 
 ## Zones
 

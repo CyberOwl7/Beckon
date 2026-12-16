@@ -25,6 +25,8 @@ mod state;
 mod system;
 mod taskbar;
 mod theme;
+mod tray;
+mod trayui;
 mod util;
 mod winlist;
 mod zones;
