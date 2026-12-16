@@ -13,14 +13,34 @@ pub struct Config {
     pub zones: Zones,
     pub tray: Tray,
     pub start: Start,
+    pub footer: Footer,
 }
 
 /// Start menu settings. Pins themselves live in pins.toml.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Start {
     /// The Windows key opens Beckon's start menu instead of Windows Start.
     pub win_key: bool,
+    /// Sections in order: "pinned", "all_apps".
+    pub sections: Vec<String>,
+    /// Your picture and name at the bottom left.
+    pub show_user: bool,
+    /// Size in DIPs.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Start {
+            win_key: false,
+            sections: vec!["pinned".into(), "all_apps".into()],
+            show_user: true,
+            width: 600,
+            height: 700,
+        }
+    }
 }
 
 /// System tray settings.
@@ -67,6 +87,10 @@ pub struct Menu {
     pub pinned: Vec<String>,
     /// Menu width in DIPs.
     pub width: u32,
+    /// What the full menu shows, in order: "windows", "quick", "apps", "commands".
+    pub sections: Vec<String>,
+    /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth, mute.
+    pub quick_tiles: Vec<String>,
 }
 
 impl Default for Menu {
@@ -74,6 +98,14 @@ impl Default for Menu {
         Menu {
             pinned: Vec::new(),
             width: 440,
+            sections: ["windows", "quick", "apps", "commands"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            quick_tiles: ["dark_mode", "night_light", "wifi", "bluetooth"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         }
     }
 }
@@ -87,6 +119,58 @@ pub struct General {
     pub restart_after_crash: bool,
     /// Start the installed Beckon when you sign in.
     pub start_with_windows: bool,
+    /// Presses needed for lock, sign out, restart, shut down and quit (3 = two confirmations).
+    pub confirm_presses: u32,
+    /// Row height in menus and lists: "compact", "normal" or "large".
+    pub density: Density,
+    /// Text size in percent (85 to 130).
+    pub text_scale: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    Normal,
+    Large,
+}
+
+impl Density {
+    pub fn factor(self) -> f32 {
+        match self {
+            Density::Compact => 0.85,
+            Density::Normal => 1.0,
+            Density::Large => 1.2,
+        }
+    }
+}
+
+/// The small icons at the bottom of the start menu and the cursor menu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Footer {
+    /// In order. Any of: lock, sleep, sign_out, restart, shut_down, settings,
+    /// windows_settings, quit.
+    pub items: Vec<String>,
+}
+
+impl Default for Footer {
+    fn default() -> Self {
+        Footer {
+            items: [
+                "lock",
+                "sleep",
+                "sign_out",
+                "restart",
+                "shut_down",
+                "settings",
+                "quit",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        }
+    }
 }
 
 /// Hotkeys as text, for example "Alt+Shift+W". An empty string disables one.
@@ -180,6 +264,10 @@ pub struct Bar {
     pub centered_max_width_pct: u32,
     /// Folder and group pins open their list on hover instead of on click.
     pub folder_open_on_hover: bool,
+    /// Icon size on the bar in DIPs (16 to 32).
+    pub icon_size: u32,
+    /// Width of icon buttons on the bar in DIPs; 0 sizes them from the bar height.
+    pub button_width: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +299,8 @@ impl Default for Bar {
             hide_delay_ms: 1000,
             centered_max_width_pct: 60,
             folder_open_on_hover: false,
+            icon_size: 16,
+            button_width: 0,
         }
     }
 }
@@ -234,6 +324,9 @@ impl Default for General {
             replace_taskbar: true,
             restart_after_crash: true,
             start_with_windows: true,
+            confirm_presses: 3,
+            density: Density::Normal,
+            text_scale: 100,
         }
     }
 }

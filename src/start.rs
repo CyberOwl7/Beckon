@@ -24,74 +24,31 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::pins::{self, Pin, Pins};
 use crate::render::{RectF, Rgba, Surface};
 use crate::theme::Theme;
-use crate::{apps, search, system, util, winlist};
+use crate::{apps, search, util, winlist};
 
 const CLASS: &str = "Beckon.Start";
 const TIMER_CARET: usize = 1;
+const TIMER_LAPSE: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_START_REACTIVATE: u32 = WM_APP + 31;
 
-const WIDTH: f32 = 600.0;
-const MAX_HEIGHT: f32 = 700.0;
 const PAD: f32 = 20.0;
 const SEARCH_H: f32 = 38.0;
 const HEADER_H: f32 = 30.0;
 const COLS: usize = 6;
-const TILE_H: f32 = 84.0;
-const ROW_H: f32 = 36.0;
-const LETTER_H: f32 = 30.0;
-const RESULT_H: f32 = 42.0;
 const FOOTER_H: f32 = 60.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Power {
-    Lock,
-    Sleep,
-    SignOut,
-    Restart,
-    ShutDown,
+fn tile_h() -> f32 {
+    84.0 * crate::render::density()
 }
-
-impl Power {
-    const ALL: [Power; 5] = [
-        Power::Lock,
-        Power::Sleep,
-        Power::SignOut,
-        Power::Restart,
-        Power::ShutDown,
-    ];
-    fn glyph(self) -> char {
-        match self {
-            Power::Lock => '\u{E72E}',
-            Power::Sleep => '\u{E708}',
-            Power::SignOut => '\u{F3B1}',
-            Power::Restart => '\u{E777}',
-            Power::ShutDown => '\u{E7E8}',
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Power::Lock => "Lock",
-            Power::Sleep => "Sleep",
-            Power::SignOut => "Sign out",
-            Power::Restart => "Restart",
-            Power::ShutDown => "Shut down",
-        }
-    }
-    fn needs_confirm(self) -> bool {
-        matches!(self, Power::SignOut | Power::Restart | Power::ShutDown)
-    }
-    fn run(self) {
-        match self {
-            Power::Lock => unsafe {
-                let _ = windows::Win32::System::Shutdown::LockWorkStation();
-            },
-            Power::Sleep => system::sleep(),
-            Power::SignOut => system::sign_out(),
-            Power::Restart => system::restart(),
-            Power::ShutDown => system::shut_down(),
-        }
-    }
+fn row_h() -> f32 {
+    36.0 * crate::render::density()
+}
+fn letter_h() -> f32 {
+    30.0 * crate::render::density()
+}
+fn result_h() -> f32 {
+    42.0 * crate::render::density()
 }
 
 /// A search result.
@@ -125,10 +82,7 @@ enum Hit {
     Jump(char),
     Result(usize),
     User,
-    WinSettings,
-    BeckonSettings,
-    Power,
-    PowerItem(Power),
+    Footer(crate::footer::Item),
 }
 
 #[derive(Default)]
@@ -168,8 +122,9 @@ struct Start {
     scroll: f32,
     content_h: f32,
     jump: bool,
-    power_open: bool,
-    armed: Option<Power>,
+    confirm: crate::footer::Confirm,
+    footer: Vec<crate::footer::Item>,
+    opts: crate::config::Start,
     rename: Option<(usize, String)>,
     hover: Option<Hit>,
     press: Option<Press>,
@@ -232,8 +187,9 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.selected = 0;
         m.scroll = 0.0;
         m.jump = false;
-        m.power_open = false;
-        m.armed = None;
+        m.confirm.clear();
+        m.footer = crate::footer::items(&cfg.footer.items);
+        m.opts = cfg.start.clone();
         m.rename = None;
         m.hover = None;
         m.press = None;
@@ -344,8 +300,9 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             scroll: 0.0,
             content_h: 0.0,
             jump: false,
-            power_open: false,
-            armed: None,
+            confirm: crate::footer::Confirm::default(),
+            footer: Vec::new(),
+            opts: crate::config::Start::default(),
             rename: None,
             hover: None,
             press: None,
@@ -398,9 +355,9 @@ impl Start {
         }
         let s = self.scale();
         let gap = (10.0 * s) as i32;
-        let wp = (WIDTH * s).round() as i32;
+        let wp = (self.opts.width.clamp(420, 1000) as f32 * s).round() as i32;
         let avail = (self.work.bottom - self.work.top) - 2 * gap;
-        let hp = ((MAX_HEIGHT * s).round() as i32).min(avail);
+        let hp = ((self.opts.height.clamp(400, 1200) as f32 * s).round() as i32).min(avail);
         let mid = (self.work.top + self.work.bottom) / 2;
         let above = at.y > mid;
         let x = (at.x - wp / 2).clamp(
@@ -489,7 +446,7 @@ impl Start {
             if app.is_none() && l >= letter {
                 break;
             }
-            y += if app.is_some() { ROW_H } else { LETTER_H };
+            y += if app.is_some() { row_h() } else { letter_h() };
         }
         self.scroll = y;
         self.clamp_scroll();
@@ -501,7 +458,7 @@ impl Start {
         let g = self.rects.grid;
         let tw = g.w / COLS as f32;
         let col = ((x - g.x) / tw).floor().clamp(0.0, COLS as f32 - 1.0) as usize;
-        let row = ((y - g.y) / TILE_H).floor().max(0.0) as usize;
+        let row = ((y - g.y) / tile_h()).floor().max(0.0) as usize;
         (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
     }
 
@@ -604,7 +561,7 @@ impl Start {
                 if self.results.is_empty() {
                     p.text(
                         "No matches",
-                        RectF::new(PAD + 12.0, y, w - 2.0 * PAD, RESULT_H),
+                        RectF::new(PAD + 12.0, y, w - 2.0 * PAD, result_h()),
                         13.0,
                         400,
                         false,
@@ -612,11 +569,11 @@ impl Start {
                     );
                 }
                 for (i, (res, title, kind)) in self.results.iter().enumerate() {
-                    if y + RESULT_H > body_bottom {
+                    if y + result_h() > body_bottom {
                         break;
                     }
-                    let r = RectF::new(PAD, y, w - 2.0 * PAD, RESULT_H);
-                    y += RESULT_H;
+                    let r = RectF::new(PAD, y, w - 2.0 * PAD, result_h());
+                    y += result_h();
                     if i == self.selected {
                         p.fill_round_rect(r, 6.0, theme.hover);
                         p.fill_round_rect(RectF::new(r.x, r.y + 12.0, 3.0, r.h - 24.0), 1.5, theme.accent);
@@ -648,17 +605,25 @@ impl Start {
                 }
             } else {
                 // Pinned grid.
-                p.text("Pinned", RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H), 13.0, 600, false, theme.text);
-                let gy = body_top + HEADER_H;
+                let show_pinned = self.opts.sections.iter().any(|x| x == "pinned");
+                let show_apps = self.opts.sections.iter().any(|x| x == "all_apps");
+                if show_pinned {
+                    p.text("Pinned", RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                }
+                let gy = if show_pinned { body_top + HEADER_H } else { body_top - 8.0 };
                 let gw = w - 2.0 * PAD;
                 let tw = gw / COLS as f32;
-                let n = self.pins.start.len();
-                let grid_rows = n.div_ceil(COLS).clamp(1, 3);
-                rects.grid = RectF::new(PAD, gy, gw, grid_rows as f32 * TILE_H);
-                if n == 0 {
+                let n = if show_pinned { self.pins.start.len() } else { 0 };
+                let grid_rows = if show_pinned {
+                    n.div_ceil(COLS).clamp(1, if show_apps { 3 } else { 6 })
+                } else {
+                    0
+                };
+                rects.grid = RectF::new(PAD, gy, gw, grid_rows as f32 * tile_h());
+                if show_pinned && n == 0 {
                     p.text(
                         "Right-click an app and choose Pin to Start, or drop files on the Beckon button.",
-                        RectF::new(PAD + 8.0, gy, gw - 16.0, TILE_H),
+                        RectF::new(PAD + 8.0, gy, gw - 16.0, tile_h()),
                         12.5,
                         400,
                         false,
@@ -671,13 +636,13 @@ impl Start {
                     let item = order.remove(from);
                     order.insert(to.min(order.len()), item);
                 }
-                for (slot, &i) in order.iter().enumerate().take(COLS * 3) {
+                for (slot, &i) in order.iter().enumerate().take(COLS * grid_rows) {
                     let pin = &self.pins.start[i];
                     let r = RectF::new(
                         PAD + (slot % COLS) as f32 * tw + 2.0,
-                        gy + (slot / COLS) as f32 * TILE_H + 2.0,
+                        gy + (slot / COLS) as f32 * tile_h() + 2.0,
                         tw - 4.0,
-                        TILE_H - 4.0,
+                        tile_h() - 4.0,
                     );
                     let lifted = dragging.is_some_and(|(from, _, _)| from == i);
                     if lifted {
@@ -708,11 +673,14 @@ impl Start {
                 }
 
                 // All apps.
-                let ly = gy + grid_rows as f32 * TILE_H + 8.0;
-                p.text("All apps", RectF::new(PAD + 8.0, ly, 200.0, HEADER_H), 13.0, 600, false, theme.text);
-                let list = RectF::new(PAD, ly + HEADER_H, w - 2.0 * PAD, (body_bottom - 8.0 - (ly + HEADER_H)).max(0.0));
+                let ly = gy + grid_rows as f32 * tile_h() + 8.0;
+                if show_apps {
+                    p.text("All apps", RectF::new(PAD + 8.0, ly, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                }
+                let list_h = if show_apps { (body_bottom - 8.0 - (ly + HEADER_H)).max(0.0) } else { 0.0 };
+                let list = RectF::new(PAD, ly + HEADER_H, w - 2.0 * PAD, list_h);
                 rects.list = list;
-                if self.jump {
+                if self.jump && show_apps {
                     // Letter grid: jump to a letter.
                     let letters: Vec<char> = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
                     let present: Vec<char> = list_rows.iter().filter(|(_, a)| a.is_none()).map(|(l, _)| *l).collect();
@@ -732,7 +700,7 @@ impl Start {
                     p.push_clip(list);
                     let mut y = list.y - self.scroll;
                     for (l, app) in &list_rows {
-                        let rh = if app.is_some() { ROW_H } else { LETTER_H };
+                        let rh = if app.is_some() { row_h() } else { letter_h() };
                         let r = RectF::new(list.x, y, list.w, rh);
                         y += rh;
                         if r.y + r.h < list.y || r.y > list.y + list.h {
@@ -761,8 +729,8 @@ impl Start {
                     }
                     content_h = y + self.scroll - list.y;
                     p.pop_clip();
-                    if self.apps.is_empty() {
-                        p.text("Loading apps…", RectF::new(list.x + 10.0, list.y, list.w, ROW_H), 13.0, 400, false, theme.text_dim);
+                    if self.apps.is_empty() && show_apps {
+                        p.text("Loading apps…", RectF::new(list.x + 10.0, list.y, list.w, row_h()), 13.0, 400, false, theme.text_dim);
                     }
                 }
             }
@@ -773,29 +741,13 @@ impl Start {
             p.fill_round_rect(RectF::new(0.0, fr.y, w, 1.0), 0.0, theme.bar_border);
             let cell = 40.0;
             let cy = fr.y + (FOOTER_H - cell) / 2.0;
-            if self.power_open {
-                let n = Power::ALL.len() as f32;
-                let mut x = w - PAD - n * (cell + 4.0);
-                for pw in Power::ALL {
-                    let r = RectF::new(x, cy, cell, cell);
-                    x += cell + 4.0;
-                    if self.armed == Some(pw) {
-                        p.fill_round_rect(r, 6.0, theme.accent.with_alpha(0.35));
-                    } else {
-                        state(Hit::PowerItem(pw), r);
-                    }
-                    p.glyph(pw.glyph(), r, 15.0, theme.text);
-                    rects.items.push((r, Hit::PowerItem(pw)));
-                }
-                let label = match (self.armed, hover) {
-                    (Some(a), _) => format!("Press {} again", a.label().to_lowercase()),
-                    (None, Some(Hit::PowerItem(pw))) => pw.label().to_string(),
-                    _ => "Power".to_string(),
-                };
-                let lw = w - PAD - n * (cell + 4.0) - PAD - 8.0;
-                p.text(&label, RectF::new(PAD + 8.0, fr.y, lw, FOOTER_H), 13.0, 400, false, theme.text_dim);
-            } else {
-                let ur = RectF::new(PAD - 4.0, cy, 260.0, cell);
+            let footer_hover = match hover {
+                Some(Hit::Footer(it)) => Some(it),
+                _ => None,
+            };
+            let labelled = crate::footer::has_label(&self.footer, footer_hover, &self.confirm);
+            if self.opts.show_user && !labelled {
+                let ur = RectF::new(PAD - 4.0, cy, 240.0, cell);
                 state(Hit::User, ur);
                 let pic = RectF::new(ur.x + 6.0, ur.y + 6.0, 28.0, 28.0);
                 match self.user_pic.as_deref().and_then(|f| crate::icons::for_target(f, false)) {
@@ -807,28 +759,10 @@ impl Start {
                 }
                 p.text(&self.user_name, RectF::new(pic.x + 38.0, ur.y, ur.w - 50.0, ur.h), 13.0, 400, false, theme.text);
                 rects.items.push((ur, Hit::User));
-                let mut x = w - PAD - 3.0 * (cell + 4.0);
-                for (hit, g) in [
-                    (Hit::BeckonSettings, '\u{E771}'),
-                    (Hit::WinSettings, '\u{E713}'),
-                    (Hit::Power, '\u{E7E8}'),
-                ] {
-                    let r = RectF::new(x, cy, cell, cell);
-                    x += cell + 4.0;
-                    state(hit, r);
-                    p.glyph(g, r, 15.0, theme.text);
-                    rects.items.push((r, hit));
-                }
-                let tip = match hover {
-                    Some(Hit::BeckonSettings) => Some("Beckon settings"),
-                    Some(Hit::WinSettings) => Some("Windows Settings"),
-                    Some(Hit::Power) => Some("Power"),
-                    _ => None,
-                };
-                if let Some(t) = tip {
-                    let tw = p.measure(t, 12.0, 400) + 4.0;
-                    p.text(t, RectF::new(w - PAD - 3.0 * (cell + 4.0) - tw - 8.0, fr.y, tw, FOOTER_H), 12.0, 400, false, theme.text_dim);
-                }
+            }
+            let area = RectF::new(PAD, fr.y, w - 2.0 * PAD, FOOTER_H);
+            for (r, it) in crate::footer::draw(p, area, &self.footer, footer_hover, &self.confirm, &theme, PAD + 4.0) {
+                rects.items.push((r, Hit::Footer(it)));
             }
         });
         if self.query.trim().is_empty() && !self.jump {
@@ -928,30 +862,25 @@ fn activate(hit: Hit) {
             hide();
             apps::open("ms-settings:accounts");
         }
-        Hit::WinSettings => {
-            hide();
-            apps::open("ms-settings:");
-        }
-        Hit::BeckonSettings => {
-            hide();
-            open_beckon_settings();
-        }
-        Hit::Power => {
-            with_start(|m| {
-                m.power_open = true;
-                m.armed = None;
-            });
-            paint();
-        }
-        Hit::PowerItem(pw) => {
-            let armed = with_start(|m| m.armed).flatten();
-            if pw.needs_confirm() && armed != Some(pw) {
-                with_start(|m| m.armed = Some(pw));
-                paint();
-                return;
+        Hit::Footer(it) => {
+            let press = with_start(|m| m.confirm.press(crate::footer::key(it), it.risky()));
+            match press {
+                Some(crate::footer::Press::Run) => {
+                    let main = with_start(|m| m.main).unwrap_or_default();
+                    hide();
+                    it.run(main);
+                }
+                Some(crate::footer::Press::Armed) => {
+                    paint();
+                    // Repaint when the confirmation lapses.
+                    if let Some(h) = with_start(|m| m.hwnd) {
+                        unsafe {
+                            SetTimer(Some(h), TIMER_LAPSE, 3100, None);
+                        }
+                    }
+                }
+                _ => {}
             }
-            hide();
-            pw.run();
         }
     }
 }
@@ -1168,10 +1097,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match vk {
                 VK_ESCAPE => {
                     let close = with_start(|m| {
-                        if m.rename.take().is_some() || m.jump || m.power_open {
+                        if m.rename.take().is_some() || m.jump {
                             m.jump = false;
-                            m.power_open = false;
-                            m.armed = None;
+                            m.confirm.clear();
                             false
                         } else if !m.query.is_empty() {
                             m.query.clear();
@@ -1191,7 +1119,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let down = vk == VK_DOWN;
                     with_start(|m| {
                         if m.results.is_empty() {
-                            m.scroll += if down { ROW_H * 3.0 } else { -ROW_H * 3.0 };
+                            m.scroll += if down { row_h() * 3.0 } else { -row_h() * 3.0 };
                             m.clamp_scroll();
                         } else if down {
                             m.selected = (m.selected + 1).min(m.results.len() - 1);
@@ -1251,7 +1179,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 m.caret_on = true;
                 if !renaming {
                     m.jump = false;
-                    m.power_open = false;
                     m.rebuild_results();
                 }
                 true
@@ -1259,6 +1186,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if changed == Some(true) {
                 paint();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_LAPSE => {
+            let _ = KillTimer(Some(hwnd), TIMER_LAPSE);
+            paint();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_CARET => {
@@ -1269,7 +1201,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
             with_start(|m| {
-                m.scroll -= delta / 120.0 * ROW_H * 3.0;
+                m.scroll -= delta / 120.0 * row_h() * 3.0;
                 m.clamp_scroll();
             });
             paint();

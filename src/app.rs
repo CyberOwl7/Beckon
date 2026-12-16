@@ -201,6 +201,13 @@ impl App {
     }
 
     fn apply_all(&mut self) {
+        let g = &self.config.general;
+        crate::render::set_ui(
+            g.text_scale as f32 / 100.0,
+            g.density.factor(),
+            self.config.bar.icon_size as f32,
+        );
+        crate::footer::set_presses(g.confirm_presses);
         self.bars_broken = false;
         self.apply_taskbar();
         self.apply_bars();

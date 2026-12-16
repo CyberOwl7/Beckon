@@ -27,6 +27,7 @@ use crate::{apps, layout, search, system, util, winlist};
 
 const CLASS: &str = "Beckon.Menu";
 const TIMER_CARET: usize = 1;
+const TIMER_LAPSE: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MENU_REACTIVATE: u32 = WM_APP + 30;
 
@@ -37,6 +38,15 @@ const ROW_H: f32 = 36.0;
 const SLIDER_H: f32 = 44.0;
 const TILES_H: f32 = 66.0;
 const TILE_GAP: f32 = 6.0;
+
+/// Height of the icon row at the bottom (none when it has no icons).
+fn footer_h(n: usize) -> f32 {
+    if n == 0 {
+        0.0
+    } else {
+        44.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -88,11 +98,6 @@ enum TileId {
     WiFi,
     Bluetooth,
     NightLight,
-    Lock,
-    Sleep,
-    SignOut,
-    Restart,
-    ShutDown,
     Snap(Snap),
     /// A zone of the target window's monitor, by index.
     Zone(usize),
@@ -100,11 +105,6 @@ enum TileId {
 }
 
 impl TileId {
-    /// Destructive actions need a second press to confirm.
-    fn needs_confirm(self) -> bool {
-        matches!(self, TileId::SignOut | TileId::Restart | TileId::ShutDown)
-    }
-
     fn glyph(self) -> char {
         match self {
             TileId::Mute => '\u{E74F}',
@@ -115,11 +115,6 @@ impl TileId {
             TileId::WiFi => '\u{E701}',
             TileId::Bluetooth => '\u{E702}',
             TileId::NightLight => '\u{E706}',
-            TileId::Lock => '\u{E72E}',
-            TileId::Sleep => '\u{E708}',
-            TileId::SignOut => '\u{E748}',
-            TileId::Restart => '\u{E72C}',
-            TileId::ShutDown => '\u{E7E8}',
             TileId::EditZones => '\u{E70F}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
@@ -218,7 +213,14 @@ struct Menu {
     col: usize,
     hover: Option<(usize, usize)>,
     /// The tile waiting for a confirming second press.
-    armed: Option<TileId>,
+    /// Presses on risky footer icons and commands.
+    confirm: crate::footer::Confirm,
+    footer: Vec<crate::footer::Item>,
+    footer_hover: Option<crate::footer::Item>,
+    footer_rects: Vec<(RectF, crate::footer::Item)>,
+    /// Full menu sections in order, and the Quick settings tiles.
+    sections: Vec<String>,
+    quick_tiles: Vec<String>,
     /// The slider row being dragged with the mouse.
     dragging: Option<usize>,
     row_rects: Vec<RectF>,
@@ -313,7 +315,11 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.selected = 0;
         m.col = 0;
         m.hover = None;
-        m.armed = None;
+        m.confirm.clear();
+        m.footer = crate::footer::items(&cfg.footer.items);
+        m.footer_hover = None;
+        m.sections = cfg.menu.sections.clone();
+        m.quick_tiles = cfg.menu.quick_tiles.clone();
         m.dragging = None;
         m.caret_on = true;
         m.anchor = at;
@@ -421,7 +427,12 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             selected: 0,
             col: 0,
             hover: None,
-            armed: None,
+            confirm: crate::footer::Confirm::default(),
+            footer: Vec::new(),
+            footer_hover: None,
+            footer_rects: Vec::new(),
+            sections: Vec::new(),
+            quick_tiles: Vec::new(),
             dragging: None,
             row_rects: Vec::new(),
             tracking: false,
@@ -652,37 +663,28 @@ impl Menu {
                 }
                 push_group(&mut rows, "Brightness", bright);
 
-                let armed = self.armed;
-                let confirm = |id: TileId, label: &str| {
-                    if armed == Some(id) {
-                        tile(id, "Press again", true)
-                    } else {
-                        tile(id, label, false)
-                    }
-                };
-                push_group(
-                    &mut rows,
-                    "System",
-                    vec![
-                        Row::tiles(vec![
-                            tile(
+                let tiles: Vec<Tile> = self
+                    .quick_tiles
+                    .iter()
+                    .filter_map(|name| {
+                        Some(match name.as_str() {
+                            "dark_mode" => tile(
                                 TileId::DarkMode,
                                 "Dark mode",
                                 crate::theme::system_is_dark(),
                             ),
-                            tile(TileId::NightLight, "Night light", false),
-                            tile(TileId::WiFi, "Wi-Fi", false),
-                            tile(TileId::Bluetooth, "Bluetooth", false),
-                        ]),
-                        Row::tiles(vec![
-                            tile(TileId::Lock, "Lock", false),
-                            tile(TileId::Sleep, "Sleep", false),
-                            confirm(TileId::SignOut, "Sign out"),
-                            confirm(TileId::Restart, "Restart"),
-                            confirm(TileId::ShutDown, "Shut down"),
-                        ]),
-                    ],
-                );
+                            "night_light" => tile(TileId::NightLight, "Night light", false),
+                            "wifi" => tile(TileId::WiFi, "Wi-Fi", false),
+                            "bluetooth" => tile(TileId::Bluetooth, "Bluetooth", false),
+                            "mute" => tile(TileId::Mute, "Mute", system::muted()),
+                            _ => return None,
+                        })
+                    })
+                    .collect();
+                if !tiles.is_empty() {
+                    let rows_: Vec<Row> = tiles.chunks(4).map(|c| Row::tiles(c.to_vec())).collect();
+                    push_group(&mut rows, "System", rows_);
+                }
             }
             MenuSection::Layout => {
                 let target = self.layout_target();
@@ -727,6 +729,10 @@ impl Menu {
                 }
             }
             _ => {}
+        }
+
+        if self.section == MenuSection::Full {
+            rows = order_groups(rows, &self.sections);
         }
 
         if rows.is_empty() {
@@ -803,7 +809,7 @@ impl Menu {
     fn content_height(&self) -> f32 {
         let headers = self.rows.iter().filter(|r| r.header.is_some()).count() as f32;
         let rows: f32 = self.rows.iter().map(|r| r.kind.height()).sum();
-        PAD + SEARCH_H + PAD + headers * HEADER_H + rows + PAD
+        PAD + SEARCH_H + PAD + headers * HEADER_H + rows + PAD + footer_h(self.footer.len())
     }
 
     /// Sizes and positions the window for the current rows. Returns true if the size changed.
@@ -876,6 +882,9 @@ impl Menu {
             self.caret_on,
             self.section,
         );
+        let (footer, footer_hover, confirm) = (&self.footer, self.footer_hover, &self.confirm);
+        let fh = footer_h(footer.len());
+        let mut frects = Vec::new();
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
@@ -919,6 +928,7 @@ impl Menu {
             }
 
             let mut y = PAD + SEARCH_H + PAD;
+            p.push_clip(RectF::new(0.0, y, w, (h - fh - y).max(0.0)));
             for (i, row) in rows.iter().enumerate() {
                 if let Some(hdr) = row.header {
                     p.text(
@@ -934,7 +944,7 @@ impl Menu {
                 let r = RectF::new(PAD, y, w - 2.0 * PAD, row.kind.height());
                 rects.push(r);
                 y += r.h;
-                if y > h {
+                if y > h + r.h {
                     continue;
                 }
                 match &row.kind {
@@ -987,10 +997,23 @@ impl Menu {
                 } else {
                     ix + icon + 12.0
                 };
-                let sub_w = if row.subtitle.is_empty() {
+                let prompt = match row.kind {
+                    Kind::Command(c) => command_item(c).and_then(|it| {
+                        confirm
+                            .remaining(crate::footer::key(it))
+                            .map(|n| crate::footer::prompt(it.label(), n))
+                    }),
+                    _ => None,
+                };
+                let subtitle = prompt.as_deref().unwrap_or(&row.subtitle);
+                let sub_w = if subtitle.is_empty() {
                     0.0
                 } else {
-                    (p.measure(&row.subtitle, 11.5, 400) + 8.0).min(140.0)
+                    (p.measure(subtitle, 11.5, 400) + 8.0).min(if prompt.is_some() {
+                        220.0
+                    } else {
+                        140.0
+                    })
                 };
                 let gap = if sub_w > 0.0 { 12.0 } else { 0.0 };
                 let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - gap - tx, r.h);
@@ -1004,19 +1027,57 @@ impl Menu {
                 );
                 if sub_w > 0.0 {
                     let sr = RectF::new(r.x + r.w - 12.0 - sub_w, r.y, sub_w, r.h);
-                    p.text(&row.subtitle, sr, 11.5, 400, false, theme.text_dim);
+                    p.text(
+                        subtitle,
+                        sr,
+                        11.5,
+                        if prompt.is_some() { 600 } else { 400 },
+                        false,
+                        if prompt.is_some() {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        },
+                    );
                 }
+            }
+            p.pop_clip();
+
+            // Small icons at the bottom: lock, restart, quit...
+            if fh > 0.0 {
+                let top = h - fh;
+                p.fill_round_rect(
+                    RectF::new(PAD, top, w - 2.0 * PAD, 1.0),
+                    0.0,
+                    theme.bar_border,
+                );
+                let area = RectF::new(PAD, top + 1.0, w - 2.0 * PAD, fh - 1.0 - PAD / 2.0);
+                frects =
+                    crate::footer::draw(p, area, footer, footer_hover, confirm, &theme, PAD + 10.0);
             }
         });
         self.row_rects = rects;
+        self.footer_rects = frects;
         ok
     }
 
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
+        if self.footer_at(x, y).is_some()
+            || y >= self.size_px.1 as f32 / self.scale() - footer_h(self.footer.len())
+        {
+            return None;
+        }
         self.row_rects
             .iter()
             .position(|r| r.contains(x, y))
             .filter(|i| self.selectable(*i))
+    }
+
+    fn footer_at(&self, x: f32, y: f32) -> Option<crate::footer::Item> {
+        self.footer_rects
+            .iter()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, it)| *it)
     }
 
     /// Row and tile under a point. Non-tile rows report tile 0.
@@ -1096,6 +1157,35 @@ impl Row {
             header: None,
         }
     }
+}
+
+/// Reorders the full menu's groups (each starts at a row with a header) to
+/// match `order`; groups not listed are left out.
+fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
+    let key = |h: &str| match h {
+        "Windows" => "windows",
+        "Quick settings" => "quick",
+        "Pinned" | "Apps" => "apps",
+        "Commands" => "commands",
+        _ => "",
+    };
+    let mut groups: Vec<(&'static str, Vec<Row>)> = Vec::new();
+    for r in rows {
+        match (r.header, groups.last_mut()) {
+            (Some(h), _) => groups.push((key(h), vec![r])),
+            (None, Some(g)) => g.1.push(r),
+            (None, None) => groups.push(("", vec![r])),
+        }
+    }
+    let mut out = Vec::new();
+    for want in order {
+        for (k, g) in groups.iter_mut() {
+            if *k == want.as_str() {
+                out.append(g);
+            }
+        }
+    }
+    out
 }
 
 fn window_title(h: HWND) -> String {
@@ -1274,25 +1364,49 @@ fn execute(index: usize) {
             apps::launch(&a);
         }
         Kind::Command(c) => {
+            if let Some(it) = command_item(c) {
+                if !press_footer(it) {
+                    return;
+                }
+            }
             hide();
             run_command(c, main);
         }
     }
 }
 
+/// The footer action matching a risky command, so both share one count.
+fn command_item(c: Command) -> Option<crate::footer::Item> {
+    match c {
+        Command::Lock => Some(crate::footer::Item::Lock),
+        Command::Quit => Some(crate::footer::Item::Quit),
+        _ => None,
+    }
+}
+
+/// Counts a press on a risky action. True when it should run now.
+fn press_footer(it: crate::footer::Item) -> bool {
+    let press = with_menu(|m| m.confirm.press(crate::footer::key(it), it.risky()));
+    match press {
+        Some(crate::footer::Press::Run) => true,
+        Some(crate::footer::Press::Armed) => {
+            if let Some(h) = with_menu(|m| m.hwnd) {
+                // Repaint when the confirmation lapses.
+                unsafe {
+                    let _ = SetTimer(Some(h), TIMER_LAPSE, 3100, None);
+                }
+            }
+            paint();
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Runs a tile. Toggles and media keys keep the menu open; everything else closes it.
 fn run_tile(id: TileId) {
-    if id.needs_confirm() && with_menu(|m| m.armed) != Some(Some(id)) {
-        with_menu(|m| {
-            m.armed = Some(id);
-            m.rebuild_keep_selection();
-        });
-        paint();
-        return;
-    }
     let refresh = || {
         with_menu(|m| {
-            m.armed = None;
             m.rebuild_keep_selection();
         });
         paint();
@@ -1323,28 +1437,6 @@ fn run_tile(id: TileId) {
                 TileId::Bluetooth => "ms-settings:bluetooth",
                 _ => "ms-settings:nightlight",
             });
-        }
-        TileId::Lock => {
-            hide();
-            unsafe {
-                let _ = windows::Win32::System::Shutdown::LockWorkStation();
-            }
-        }
-        TileId::Sleep => {
-            hide();
-            system::sleep();
-        }
-        TileId::SignOut => {
-            hide();
-            system::sign_out();
-        }
-        TileId::Restart => {
-            hide();
-            system::restart();
-        }
-        TileId::ShutDown => {
-            hide();
-            system::shut_down();
         }
         TileId::Zone(i) => {
             let target = with_menu(|m| m.layout_target().map(|h| (h, m.gap))).flatten();
@@ -1555,6 +1647,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_LAPSE => {
+            let _ = KillTimer(Some(hwnd), TIMER_LAPSE);
+            paint();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_CARET => {
             with_menu(|m| m.caret_on = !m.caret_on);
             paint();
@@ -1628,8 +1725,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         };
                         m.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
+                    let f = m.footer_at(x, y);
+                    let fc = std::mem::replace(&mut m.footer_hover, f) != f;
                     let h = m.hit(x, y);
-                    std::mem::replace(&mut m.hover, h) != h
+                    (std::mem::replace(&mut m.hover, h) != h) | fc
                 });
                 if changed == Some(true) {
                     paint();
@@ -1641,6 +1740,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_menu(|m| {
                 m.tracking = false;
                 m.hover = None;
+                m.footer_hover = None;
             });
             paint();
             LRESULT(0)
@@ -1652,6 +1752,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             if let Some((x, y)) = dip_point(lparam) {
+                if let Some(it) = with_menu(|m| m.footer_at(x, y)).flatten() {
+                    if press_footer(it) {
+                        let main = with_menu(|m| m.main);
+                        hide();
+                        if let Some(main) = main {
+                            it.run(main);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 let hit = with_menu(|m| {
                     let (i, c) = m.hit(x, y)?;
                     m.selected = i;
