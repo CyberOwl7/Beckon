@@ -32,6 +32,7 @@ const TIMER_CONFIG_DEBOUNCE: usize = 1;
 const TIMER_REBUILD_DEBOUNCE: usize = 2;
 const TIMER_WINDOWS_DEBOUNCE: usize = 3;
 const TIMER_TRAY_DEBOUNCE: usize = 4;
+const TIMER_NOTES_POLL: usize = 5;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +384,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        crate::notify::WM_BECKON_NOTES => {
+            if crate::notes::on_notes() {
+                crate::bar::repaint_all();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {
+            crate::notes::poll(hwnd);
+            LRESULT(0)
+        }
         crate::tray::WM_BECKON_TRAY_CHANGED => {
             let _ = SetTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE, 40, None);
             LRESULT(0)
@@ -623,6 +634,15 @@ pub fn run() -> Result<(), String> {
 
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
+
+    // With package identity Beckon can read notifications for the bell's badge.
+    if crate::notify::has_identity() {
+        tracing::info!("running with package identity");
+        crate::notes::poll(hwnd);
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_NOTES_POLL, 60_000, None);
+        }
+    }
 
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.with(|c| c.set(msg_taskbar_created));

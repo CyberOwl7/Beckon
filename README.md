@@ -75,7 +75,17 @@ width = 440
 
 Tray icons live in the bar on your main monitor (set `tray_on_all_monitors = true` under `[bar]` for every monitor). Icons you promoted in Windows Settings (Personalization > Taskbar > Other system tray icons) and programs listed in `pinned` show on the bar; the rest are behind the `^` button. Click, double-click, right-click and hover work as they do on the Windows taskbar.
 
-The bell and the clock open the Windows notification center with the calendar.
+The clock opens the Windows notification center with the calendar. The bell opens Beckon's own notification panel: notifications grouped by app, newest first, with dismiss, clear app and clear all. A dot on the bell means there are notifications.
+
+Windows only lets apps with package identity read notifications, so the panel needs a one-time setup that registers a tiny "sparse" package for `beckon.exe` (the exe stays where it is):
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File packaging\register.ps1          # self-signed certificate; asks for admin once
+powershell -ExecutionPolicy Bypass -File packaging\register.ps1 -DevMode  # or, with Developer Mode on, no certificate
+```
+
+Then restart Beckon, click the bell and choose Allow. Without the setup, the bell opens the Windows notification center instead. `packaging\unregister.ps1` removes the package. Run `register.ps1` again if you move `beckon.exe`.
 
 ```toml
 [tray]

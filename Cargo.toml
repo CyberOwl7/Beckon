@@ -12,10 +12,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"
 windows-numerics = "0.101"
+windows-future = "0.101"
 
 [dependencies.windows]
 version = "0.101"
 features = [
+    "ApplicationModel",
+    "Foundation_Collections",
+    "UI_Notifications_Management",
+    "Win32_Storage_Packaging_Appx",
     "Win32_Foundation",
     "Win32_Devices_Display",
     "Win32_Graphics_Direct2D",

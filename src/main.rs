@@ -16,6 +16,8 @@ mod layout;
 mod logging;
 mod menu;
 mod monitors;
+mod notes;
+mod notify;
 mod mouse;
 mod overlay;
 mod paths;
