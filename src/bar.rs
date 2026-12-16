@@ -1988,3 +1988,108 @@ fn pin_menu(bar: HWND, index: usize) {
         }
     }
 }
+
+/// Lists the windows that did not fit on a centered bar; picking one activates it.
+fn task_more_menu(bar: HWND, hidden: &[isize]) {
+    let windows = crate::winlist::windows();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, h) in hidden.iter().enumerate() {
+            let hwnd = util::isize_to_hwnd(*h);
+            let Some(t) = windows.iter().find(|t| t.hwnd == hwnd) else {
+                continue;
+            };
+            let mut title: String = t.title.chars().take(60).collect();
+            if title.is_empty() {
+                title = t.exe.clone();
+            }
+            let text = util::wide(&title.replace('&', "&&"));
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, util::pcwstr(&text));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if let Some(h) = (cmd.0 as usize).checked_sub(1).and_then(|i| hidden.get(i)) {
+            crate::winlist::activate(util::isize_to_hwnd(*h));
+        }
+    }
+}
+
+/// Right-click menu for the Beckon button.
+fn beckon_menu(bar: HWND) {
+    const SETTINGS: usize = 1;
+    const MENU: usize = 2;
+    const PINS: usize = 3;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Beckon settings"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU, w!("Open the cursor menu"));
+        let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins.toml"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            SETTINGS => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
+            MENU => post_action(Action::Menu(MenuSection::Full)),
+            PINS => crate::apps::open(
+                &crate::paths::config_dir()
+                    .join("pins.toml")
+                    .to_string_lossy(),
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Where the start menu opens for a Windows key press with the pointer at `pt`:
+/// above the Beckon button of the bar on that monitor (revealing it if hidden).
+pub fn start_anchor(pt: POINT) -> Option<POINT> {
+    BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let i = bars
+            .iter()
+            .position(|x| {
+                let m = x.monitor.rect;
+                pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+            })
+            .unwrap_or(0);
+        let bar = bars.get_mut(i)?;
+        bar.last_inside = std::time::Instant::now();
+        bar.reveal();
+        let r = bar.full_rect;
+        let s = bar.scale();
+        let x = r.left + ((bar.layout.beckon.x + bar.layout.beckon.w / 2.0) * s) as i32;
+        let y = if bar.edge == Edge::Bottom {
+            r.top
+        } else {
+            r.bottom
+        };
+        Some(POINT { x, y })
+    })
+}
