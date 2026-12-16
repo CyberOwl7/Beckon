@@ -1,0 +1,498 @@
+//! The core loop: one UI thread, one hidden main window, a Win32 message loop.
+
+use std::cell::RefCell;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::Config;
+use crate::hotkey::Hotkeys;
+use crate::mouse::MouseHooks;
+use crate::state::State;
+use crate::{taskbar, util};
+
+pub const WM_BECKON_ACTION: u32 = WM_APP + 1;
+pub const WM_BECKON_CONFIG_CHANGED: u32 = WM_APP + 2;
+pub const WM_BECKON_PAUSE: u32 = WM_APP + 3;
+pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
+const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
+
+const TIMER_CONFIG_DEBOUNCE: usize = 1;
+
+/// Which part of the cursor menu a trigger opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuSection {
+    Full,
+    Windows,
+    QuickSettings,
+    Apps,
+    Layout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Menu(MenuSection),
+    ZonesToggle,
+    DragEnded,
+    EscapeHatch,
+}
+
+impl Action {
+    pub fn to_wparam(self) -> usize {
+        match self {
+            Action::None => 0,
+            Action::Menu(MenuSection::Full) => 1,
+            Action::Menu(MenuSection::Windows) => 2,
+            Action::Menu(MenuSection::QuickSettings) => 3,
+            Action::Menu(MenuSection::Apps) => 4,
+            Action::Menu(MenuSection::Layout) => 5,
+            Action::ZonesToggle => 6,
+            Action::DragEnded => 7,
+            Action::EscapeHatch => 8,
+        }
+    }
+
+    pub fn from_wparam(v: usize) -> Action {
+        match v {
+            1 => Action::Menu(MenuSection::Full),
+            2 => Action::Menu(MenuSection::Windows),
+            3 => Action::Menu(MenuSection::QuickSettings),
+            4 => Action::Menu(MenuSection::Apps),
+            5 => Action::Menu(MenuSection::Layout),
+            6 => Action::ZonesToggle,
+            7 => Action::DragEnded,
+            8 => Action::EscapeHatch,
+            _ => Action::None,
+        }
+    }
+}
+
+struct App {
+    hwnd: HWND,
+    config: Config,
+    state: State,
+    hotkeys: Hotkeys,
+    mouse: Option<MouseHooks>,
+    show_hook: HWINEVENTHOOK,
+    paused: bool,
+    msg_taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static MAIN_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.borrow_mut().as_mut().map(f))
+}
+
+impl App {
+    fn wants_taskbar_hidden(&self) -> bool {
+        self.config.general.replace_taskbar && !self.paused
+    }
+
+    fn apply_taskbar(&mut self) {
+        if self.wants_taskbar_hidden() {
+            taskbar::hide(&mut self.state);
+        } else if self.state.taskbar_hidden {
+            taskbar::restore(&mut self.state);
+        }
+    }
+
+    fn register_inputs(&mut self) {
+        self.hotkeys.unregister(self.hwnd);
+        let h = &self.config.hotkeys;
+        let list = [
+            (Action::Menu(MenuSection::Full), h.menu.as_str()),
+            (Action::Menu(MenuSection::Windows), h.windows.as_str()),
+            (
+                Action::Menu(MenuSection::QuickSettings),
+                h.quick_settings.as_str(),
+            ),
+            (Action::Menu(MenuSection::Apps), h.apps.as_str()),
+            (Action::Menu(MenuSection::Layout), h.layout.as_str()),
+            (Action::EscapeHatch, h.escape_hatch.as_str()),
+        ];
+        let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
+        self.hotkeys = hk;
+        crate::mouse::set_options(
+            self.config.mouse.wheel_double_click,
+            self.config.mouse.zone_right_click,
+        );
+    }
+
+    fn reload_config(&mut self) {
+        match Config::load() {
+            Ok(cfg) => {
+                tracing::info!("config reloaded");
+                self.config = cfg;
+                self.register_inputs();
+                self.apply_taskbar();
+            }
+            Err(e) => tracing::error!("config not applied, keeping previous settings: {e}"),
+        }
+    }
+
+    fn perform(&mut self, action: Action, at: Option<POINT>) {
+        if self.paused && action != Action::EscapeHatch {
+            return;
+        }
+        let at = at.unwrap_or_else(cursor_pos);
+        match action {
+            Action::None => {}
+            Action::Menu(section) => {
+                // The cursor menu arrives in milestone 4.
+                tracing::info!(?section, x = at.x, y = at.y, "menu requested");
+            }
+            Action::ZonesToggle => {
+                // Zones arrive in milestone 6.
+                tracing::info!(window = ?crate::mouse::moving_window(), "zones toggle requested");
+            }
+            Action::DragEnded => tracing::debug!("drag ended"),
+            Action::EscapeHatch => self.toggle_pause(),
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        tracing::info!(paused = self.paused, "pause toggled");
+        self.apply_taskbar();
+    }
+
+    fn shutdown(&mut self) {
+        self.hotkeys.unregister(self.hwnd);
+        self.mouse = None;
+        if !self.show_hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.show_hook);
+            }
+        }
+        taskbar::restore(&mut self.state);
+        self.state.clean_exit = true;
+        self.state.save();
+        tracing::info!("clean shutdown");
+    }
+}
+
+fn cursor_pos() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+    }
+    p
+}
+
+fn unpack_point(l: LPARAM) -> POINT {
+    let v = l.0 as u64;
+    POINT {
+        x: (v & 0xFFFF_FFFF) as u32 as i32,
+        y: (v >> 32) as u32 as i32,
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            let action =
+                with_app(|a| a.hotkeys.action_for(wparam.0 as i32)).unwrap_or(Action::None);
+            with_app(|a| a.perform(action, None));
+            LRESULT(0)
+        }
+        WM_BECKON_ACTION => {
+            let action = Action::from_wparam(wparam.0);
+            let at = (lparam.0 != 0).then(|| unpack_point(lparam));
+            with_app(|a| a.perform(action, at));
+            LRESULT(0)
+        }
+        WM_BECKON_CONFIG_CHANGED => {
+            // Editors often write a file in several steps; wait until it settles.
+            let _ = SetTimer(Some(hwnd), TIMER_CONFIG_DEBOUNCE, 250, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CONFIG_DEBOUNCE => {
+            let _ = KillTimer(Some(hwnd), TIMER_CONFIG_DEBOUNCE);
+            with_app(|a| a.reload_config());
+            LRESULT(0)
+        }
+        WM_BECKON_TASKBAR_SHOWN => {
+            if with_app(|a| a.wants_taskbar_hidden() && a.state.taskbar_hidden).unwrap_or(false) {
+                taskbar::rehide();
+            }
+            LRESULT(0)
+        }
+        WM_BECKON_PAUSE => {
+            // Sent by `beckon --restore`: the CLI already restored the taskbar.
+            with_app(|a| {
+                a.state = State::load();
+                if !a.paused {
+                    a.paused = true;
+                    tracing::info!("paused from command line");
+                }
+            });
+            LRESULT(0)
+        }
+        WM_BECKON_QUIT | WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            with_app(|a| a.shutdown());
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_app(|a| a.shutdown());
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => {
+            let created = with_app(|a| a.msg_taskbar_created).unwrap_or(0);
+            if created != 0 && msg == created {
+                // Explorer restarted and rebuilt its taskbar: hide it again.
+                tracing::info!("Explorer recreated the taskbar");
+                with_app(|a| {
+                    a.state.original_autohide = None;
+                    a.apply_taskbar();
+                });
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+/// Fires when any window is shown; we only care about Explorer's taskbar windows.
+unsafe extern "system" fn show_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object == OBJID_WINDOW.0 && taskbar::is_taskbar_window(hwnd) {
+        let main = util::isize_to_hwnd(MAIN_HWND.with(|c| c.get()));
+        let _ = PostMessageW(Some(main), WM_BECKON_TASKBAR_SHOWN, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn explorer_pid() -> u32 {
+    let mut pid = 0u32;
+    if let Some(h) = taskbar::taskbar_windows().first() {
+        unsafe {
+            GetWindowThreadProcessId(*h, Some(&mut pid));
+        }
+    }
+    pid
+}
+
+/// Watches the config folder on a background thread and pokes the UI thread on change.
+fn spawn_config_watcher(hwnd: HWND) {
+    let target = util::hwnd_to_isize(hwnd);
+    let dir = crate::paths::config_dir();
+    std::thread::Builder::new()
+        .name("config-watch".into())
+        .spawn(move || unsafe {
+            let wdir = util::wide(&dir.to_string_lossy());
+            let handle = match FindFirstChangeNotificationW(
+                util::pcwstr(&wdir),
+                false,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::warn!("config hot reload unavailable: {e}");
+                    return;
+                }
+            };
+            loop {
+                if WaitForSingleObject(handle, INFINITE)
+                    != windows::Win32::Foundation::WAIT_OBJECT_0
+                {
+                    break;
+                }
+                let target = util::isize_to_hwnd(target);
+                if PostMessageW(Some(target), WM_BECKON_CONFIG_CHANGED, WPARAM(0), LPARAM(0))
+                    .is_err()
+                {
+                    break; // main window gone
+                }
+                if FindNextChangeNotification(handle).is_err() {
+                    break;
+                }
+            }
+            let _ = FindCloseChangeNotification(handle);
+        })
+        .ok();
+}
+
+struct Mutex(HANDLE);
+impl Drop for Mutex {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn single_instance() -> Option<Mutex> {
+    unsafe {
+        let h = CreateMutexW(None, true, w!("Local\\Beckon.Instance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(Mutex(h))
+    }
+}
+
+fn create_main_window() -> windows::core::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = util::wide(util::MAIN_CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: util::pcwstr(&class),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        // A real (hidden) top-level window, not message-only: it must receive
+        // broadcasts such as TaskbarCreated and WM_ENDSESSION.
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            util::pcwstr(&class),
+            w!("Beckon"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+}
+
+/// Runs Beckon until it is asked to quit.
+pub fn run() -> Result<(), String> {
+    let Some(_instance) = single_instance() else {
+        tracing::info!("Beckon is already running");
+        return Ok(());
+    };
+
+    // Startup safety net: a previous run left the taskbar hidden (power cut, kill -9).
+    let mut state = State::load();
+    if state.taskbar_hidden {
+        tracing::warn!("taskbar was left hidden by a previous run; restoring first");
+        taskbar::restore(&mut state);
+    }
+    state.clean_exit = false;
+    state.save();
+
+    crate::crash::install();
+
+    let config = Config::load().unwrap_or_else(|e| {
+        tracing::error!("config error, using defaults: {e}");
+        Config::default()
+    });
+
+    let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
+    MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
+
+    let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    // Let the broadcast through even if Beckon ever runs elevated.
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, msg_taskbar_created, MSGFLT_ALLOW, None);
+    }
+
+    let mouse = MouseHooks::install(hwnd)
+        .map_err(|e| tracing::error!("mouse hook failed: {e}"))
+        .ok();
+    let show_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(show_proc),
+            explorer_pid(),
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+
+    let mut app = App {
+        hwnd,
+        config,
+        state,
+        hotkeys: Hotkeys::default(),
+        mouse,
+        show_hook,
+        paused: false,
+        msg_taskbar_created,
+    };
+    app.register_inputs();
+    app.apply_taskbar();
+    APP.with(|a| *a.borrow_mut() = Some(app));
+
+    spawn_config_watcher(hwnd);
+    crate::guard::spawn(util::hwnd_to_isize(hwnd));
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    APP.with(|a| a.borrow_mut().take());
+    Ok(())
+}
+
+fn find_running() -> Option<HWND> {
+    let class = util::wide(util::MAIN_CLASS);
+    unsafe {
+        FindWindowW(util::pcwstr(&class), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.is_invalid())
+    }
+}
+
+/// `beckon --restore`: bring the taskbar back now, then pause any running Beckon.
+pub fn request_restore() {
+    taskbar::restore_from_disk();
+    if let Some(h) = find_running() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_BECKON_PAUSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    println!("Windows taskbar restored.");
+}
+
+/// `beckon --quit`: ask a running Beckon to shut down cleanly.
+pub fn request_quit() {
+    match find_running() {
+        Some(h) => unsafe {
+            let _ = PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
+            println!("Asked Beckon to quit.");
+        },
+        None => println!("Beckon is not running."),
+    }
+}
