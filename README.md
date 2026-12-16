@@ -18,7 +18,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each land
 | 6. Zones | FancyZones-style layouts, drag + right-click trigger | Done |
 | 7. Tray and notifications | Tray icon hosting, notification center | Done |
 | 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | Done |
-| 9. Start menu | Pinned shortcuts, all apps, search, account and power | This PR |
+| 9. Start menu | Pinned shortcuts, all apps, search, account and power | Done |
+| 10. Settings app | Every setting in a window, applied live | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -149,7 +150,11 @@ For the wheel double-click, the first middle click still reaches the app under t
 
 ## Settings
 
-Settings live in `%APPDATA%\Beckon\config.toml`, created with defaults on first run. Saved changes apply right away.
+Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, cursor menu, hotkeys, zones, tray, notifications, and general options. Changes apply right away.
+
+To change a hotkey, click it and press the new keys (Esc cancels, Backspace turns it off). Settings warns you if another app already uses that shortcut.
+
+Everything Settings changes is written to `%APPDATA%\Beckon\config.toml`. Your comments and anything you typed by hand stay in the file, so you can keep editing it directly too. The file is created with defaults on first run, and saved changes apply right away.
 
 ```toml
 [general]

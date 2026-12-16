@@ -59,7 +59,11 @@ const COMMANDS: [(Command, &str, &str); 7] = [
         "Minimize every window",
     ),
     (Command::Lock, "Lock", "Lock this PC"),
-    (Command::EditConfig, "Beckon settings", "Open config.toml"),
+    (
+        Command::EditConfig,
+        "Beckon settings",
+        "Bar, start menu, hotkeys, zones",
+    ),
     (
         Command::Quit,
         "Quit Beckon",
@@ -1397,7 +1401,7 @@ fn run_command(c: Command, main: HWND) {
         Command::Lock => unsafe {
             let _ = windows::Win32::System::Shutdown::LockWorkStation();
         },
-        Command::EditConfig => apps::open(&crate::paths::config_file().to_string_lossy()),
+        Command::EditConfig => crate::app::open_settings(main),
         Command::Quit => unsafe {
             let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
         },
