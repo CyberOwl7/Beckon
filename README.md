@@ -11,14 +11,16 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | Milestone | What it adds | Status |
 | --- | --- | --- |
 | 1. Foundation | Message loop, config with hot reload, hotkeys, mouse triggers, taskbar hide/restore, crash safety | Done |
-| 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | This PR |
-| 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Next |
-| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Planned |
+| 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | Done |
+| 3. Window tracking | Task buttons, per-monitor task lists, centered task area | This PR |
+| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Next |
 | 5. Quick settings | Volume, brightness, media, theme, power, snapping | Planned |
 | 6. Zones | FancyZones-style layouts, drag + right-click trigger | Planned |
 | 7. Tray and notifications | Tray icon hosting, notification center | Planned |
 
-After milestone 2, Beckon replaces the Windows taskbar with its own bar on every monitor: a Beckon button on the left and the clock on the right. Task buttons arrive in milestone 3 and the cursor menu in milestone 4; until then, menu triggers are written to the log.
+After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. The cursor menu arrives in milestone 4; until then, menu triggers are written to the log.
+
+Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor and close.
 
 ## Build and run
 
@@ -78,6 +80,10 @@ floating_max_width = 0      # 0 spans the monitor; e.g. 1600 for a centered pill
 blur = true
 theme = "system"            # "dark" or "light"
 show_date = true
+task_scope = "monitor"      # each bar lists the windows on its own monitor; "all" lists every window
+task_area_max_width = 1600  # task buttons stay centered and never spread wider than this
+task_max_width = 200        # widest a single task button gets
+task_labels = true          # false for icon-only buttons
 ```
 
 A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. Both hide while a full-screen app covers their monitor.

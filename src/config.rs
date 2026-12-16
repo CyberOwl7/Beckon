@@ -86,6 +86,21 @@ pub struct Bar {
     pub blur: bool,
     pub theme: ThemeMode,
     pub show_date: bool,
+    /// Which windows each bar lists: those on its own monitor, or all of them.
+    pub task_scope: TaskScope,
+    /// The task area is centered and stops growing at this width (DIPs). Ultrawide friendly.
+    pub task_area_max_width: u32,
+    /// Widest a single task button gets (DIPs).
+    pub task_max_width: u32,
+    /// Show window titles; false gives icon-only buttons.
+    pub task_labels: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskScope {
+    Monitor,
+    All,
 }
 
 impl Default for Bar {
@@ -100,6 +115,10 @@ impl Default for Bar {
             blur: true,
             theme: ThemeMode::System,
             show_date: true,
+            task_scope: TaskScope::Monitor,
+            task_area_max_width: 1600,
+            task_max_width: 200,
+            task_labels: true,
         }
     }
 }

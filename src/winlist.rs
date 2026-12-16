@@ -1,0 +1,336 @@
+//! The list of open app windows (what Alt+Tab would show), kept current by
+//! WinEvent hooks: any relevant event schedules one cheap re-scan.
+
+use std::cell::RefCell;
+
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::util;
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub hwnd: HWND,
+    pub title: String,
+    pub monitor: HMONITOR,
+    pub minimized: bool,
+}
+
+#[derive(Default)]
+struct Tracker {
+    windows: Vec<WindowInfo>,
+    active: Option<HWND>,
+    hooks: Vec<HWINEVENTHOOK>,
+    notify: isize,
+}
+
+thread_local! {
+    static TRACKER: RefCell<Tracker> = RefCell::new(Tracker::default());
+}
+
+/// Posted to the main window when the list may have changed.
+pub const WM_BECKON_WINDOWS_DIRTY: u32 = WM_APP + 7;
+
+/// Snapshot of the current list, in first-seen order.
+pub fn windows() -> Vec<WindowInfo> {
+    TRACKER.with(|t| t.borrow().windows.clone())
+}
+
+pub fn active() -> Option<HWND> {
+    TRACKER.with(|t| t.borrow().active)
+}
+
+fn text_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+/// True for windows that belong on a taskbar.
+pub fn is_task_window(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let app_window = ex.contains(WS_EX_APPWINDOW);
+        if !app_window && (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE)) {
+            return false;
+        }
+        if !app_window {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.is_invalid() {
+                    return false;
+                }
+            }
+        }
+        if is_cloaked(hwnd) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        !matches!(
+            class_of(hwnd).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+    }
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+    let out = &mut *(data.0 as *mut Vec<HWND>);
+    if is_task_window(hwnd) {
+        out.push(hwnd);
+    }
+    BOOL(1)
+}
+
+/// Re-scans all top-level windows. Returns true if anything visible changed.
+pub fn refresh() -> bool {
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut _ as isize));
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let active = (!fg.is_invalid())
+        .then(|| unsafe { GetAncestor(fg, GA_ROOTOWNER) })
+        .filter(|h| !h.is_invalid());
+    TRACKER.with(|t| {
+        let mut t = t.borrow_mut();
+        let before: Vec<(isize, String, isize, bool)> = t
+            .windows
+            .iter()
+            .map(|w| {
+                (
+                    w.hwnd.0 as isize,
+                    w.title.clone(),
+                    w.monitor.0 as isize,
+                    w.minimized,
+                )
+            })
+            .collect();
+        // Keep first-seen order: existing windows stay in place, new ones are appended.
+        t.windows.retain(|w| found.contains(&w.hwnd));
+        for h in &found {
+            if !t.windows.iter().any(|w| w.hwnd == *h) {
+                t.windows.push(WindowInfo {
+                    hwnd: *h,
+                    title: String::new(),
+                    monitor: HMONITOR::default(),
+                    minimized: false,
+                });
+            }
+        }
+        for w in t.windows.iter_mut() {
+            w.title = text_of(w.hwnd);
+            w.monitor = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) };
+            w.minimized = unsafe { IsIconic(w.hwnd).as_bool() };
+        }
+        let after: Vec<(isize, String, isize, bool)> = t
+            .windows
+            .iter()
+            .map(|w| {
+                (
+                    w.hwnd.0 as isize,
+                    w.title.clone(),
+                    w.monitor.0 as isize,
+                    w.minimized,
+                )
+            })
+            .collect();
+        let active_changed = t.active != active;
+        t.active = active;
+        before != after || active_changed
+    })
+}
+
+unsafe extern "system" fn event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Only whole top-level windows matter, never their child objects.
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_NAMECHANGE {
+        // Very frequent: only tracked windows can change what we show.
+        let tracked = TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == hwnd));
+        if !tracked {
+            return;
+        }
+    }
+    let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
+    let _ = PostMessageW(Some(target), WM_BECKON_WINDOWS_DIRTY, WPARAM(0), LPARAM(0));
+}
+
+/// Starts tracking. `notify` receives WM_BECKON_WINDOWS_DIRTY.
+pub fn start(notify: HWND) {
+    TRACKER.with(|t| t.borrow_mut().notify = notify.0 as isize);
+    let ranges = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    ];
+    let hooks: Vec<HWINEVENTHOOK> = ranges
+        .iter()
+        .map(|(a, b)| unsafe {
+            SetWinEventHook(
+                *a,
+                *b,
+                None,
+                Some(event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        })
+        .filter(|h| !h.is_invalid())
+        .collect();
+    TRACKER.with(|t| t.borrow_mut().hooks = hooks);
+    refresh();
+}
+
+pub fn stop() {
+    let hooks = TRACKER.with(|t| std::mem::take(&mut t.borrow_mut().hooks));
+    for h in hooks {
+        unsafe {
+            let _ = UnhookWinEvent(h);
+        }
+    }
+}
+
+/// Brings a window to the front, restoring it if minimized.
+pub fn activate(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() {
+            return;
+        }
+        // Windows refuses focus changes unless the caller owns the foreground input
+        // state. Sharing input with the current foreground thread for a moment lifts that.
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached =
+            fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+    }
+}
+
+pub fn minimize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn toggle_maximize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(
+            hwnd,
+            if IsZoomed(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            },
+        );
+    }
+}
+
+pub fn close(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Moves a window to the next monitor (left to right, wrapping), keeping its
+/// relative position and maximized state.
+pub fn move_to_next_monitor(hwnd: HWND) {
+    let mons = crate::monitors::all();
+    if mons.len() < 2 {
+        return;
+    }
+    let current = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let idx = mons.iter().position(|m| m.handle == current).unwrap_or(0);
+    let (from, to) = (&mons[idx], &mons[(idx + 1) % mons.len()]);
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let (fw, fh) = (
+            (from.work.right - from.work.left) as f32,
+            (from.work.bottom - from.work.top) as f32,
+        );
+        let (tw, th) = (
+            (to.work.right - to.work.left) as f32,
+            (to.work.bottom - to.work.top) as f32,
+        );
+        let rx = (r.left - from.work.left) as f32 / fw;
+        let ry = (r.top - from.work.top) as f32 / fh;
+        let w = ((r.right - r.left) as f32).min(tw);
+        let h = ((r.bottom - r.top) as f32).min(th);
+        let x = to.work.left + (rx * tw) as i32;
+        let y = to.work.top + (ry * th) as i32;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w as i32,
+            h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if maximized {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+}

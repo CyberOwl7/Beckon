@@ -30,6 +30,7 @@ const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
 const TIMER_REBUILD_DEBOUNCE: usize = 2;
+const TIMER_WINDOWS_DEBOUNCE: usize = 3;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +211,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        crate::winlist::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
         self.mouse = None;
@@ -263,6 +265,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_CONFIG_DEBOUNCE => {
             let _ = KillTimer(Some(hwnd), TIMER_CONFIG_DEBOUNCE);
             with_app(|a| a.reload_config());
+            LRESULT(0)
+        }
+        crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
+            // Window events come in bursts; refresh once per burst.
+            let _ = SetTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE, 30, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_WINDOWS_DEBOUNCE => {
+            let _ = KillTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE);
+            if crate::winlist::refresh() {
+                let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
+                crate::icons::retain(&alive);
+                crate::bar::repaint_all();
+            }
             LRESULT(0)
         }
         WM_BECKON_REBUILD | WM_DISPLAYCHANGE => {
@@ -470,6 +486,13 @@ pub fn run() -> Result<(), String> {
     state.save();
 
     crate::crash::install();
+    // COM is needed for icon decoding (WIC).
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
 
     let config = Config::load().unwrap_or_else(|e| {
         tracing::error!("config error, using defaults: {e}");
@@ -514,6 +537,8 @@ pub fn run() -> Result<(), String> {
     app.register_inputs();
     app.apply_all();
     APP.with(|a| *a.borrow_mut() = Some(app));
+    crate::winlist::start(hwnd);
+    crate::bar::repaint_all();
 
     spawn_config_watcher(hwnd);
     crate::guard::spawn(util::hwnd_to_isize(hwnd));

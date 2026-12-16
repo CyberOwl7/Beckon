@@ -289,6 +289,9 @@ impl Rgba {
             a,
         )
     }
+    pub fn with_alpha(self, a: f32) -> Rgba {
+        Rgba(self.0, self.1, self.2, a)
+    }
     fn d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: self.0,
@@ -402,6 +405,19 @@ impl Painter<'_> {
                 &b,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn bitmap(&self, b: &ID2D1Bitmap, r: RectF, opacity: f32) {
+        unsafe {
+            self.gfx.dc.DrawBitmap(
+                b,
+                Some(&r.d2d()),
+                opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
             );
         }
     }

@@ -10,6 +10,7 @@ mod config;
 mod crash;
 mod guard;
 mod hotkey;
+mod icons;
 mod logging;
 mod monitors;
 mod mouse;
@@ -19,6 +20,7 @@ mod state;
 mod taskbar;
 mod theme;
 mod util;
+mod winlist;
 
 use std::process::ExitCode;
 

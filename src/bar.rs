@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, MenuSection, WM_BECKON_ACTION, WM_BECKON_REBUILD};
-use crate::config::{self, BarMode, Edge};
+use crate::config::{self, BarMode, Edge, TaskScope};
 use crate::monitors::{self, Monitor};
 use crate::render::{RectF, Surface};
 use crate::theme::Theme;
@@ -38,12 +38,15 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 enum Hit {
     Beckon,
     Clock,
+    /// A task button, by window handle.
+    Task(isize),
 }
 
 #[derive(Default)]
 struct Layout {
     beckon: RectF,
     clock: RectF,
+    tasks: Vec<(RectF, isize)>,
 }
 
 struct Bar {
@@ -133,6 +136,14 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
         }
     }
     tracing::info!(bars = count(), "bars built");
+}
+
+/// Repaints every bar (the window list or active window changed).
+pub fn repaint_all() {
+    let hwnds: Vec<HWND> = BARS.with(|b| b.borrow().iter().map(|x| x.hwnd).collect());
+    for h in hwnds {
+        paint(h);
+    }
 }
 
 fn register_class() -> windows::core::Result<()> {
@@ -438,6 +449,9 @@ impl Bar {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some((_, h)) = self.layout.tasks.iter().find(|(r, _)| r.contains(x, y)) {
+            return Some(Hit::Task(*h));
+        }
         if self.layout.beckon.contains(x, y) {
             Some(Hit::Beckon)
         } else if self.layout.clock.contains(x, y) {
@@ -470,6 +484,13 @@ impl Bar {
             (12.5, 12.5)
         };
 
+        // Center: task buttons for this monitor's windows.
+        let tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
+            .into_iter()
+            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
+            .collect();
+        let active = crate::winlist::active();
+
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
@@ -477,6 +498,7 @@ impl Bar {
         let pressed = self.pressed;
         let date = self.date.clone();
         let mut clock = RectF::default();
+        let mut task_rects: Vec<(RectF, isize)> = Vec::new();
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -514,6 +536,74 @@ impl Bar {
             let cw = text_w.ceil() + 20.0;
             clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
             fill_state(Hit::Clock, clock);
+
+            // The task area sits in the middle of the bar, capped so buttons stay
+            // near the center on ultrawide screens.
+            let left = beckon.x + beckon.w + 8.0;
+            let right = clock.x - 8.0;
+            let region = (right - left).max(0.0);
+            let area = region.min(cfg.task_area_max_width as f32);
+            let n = tasks.len().max(1) as f32;
+            let label_min = 96.0;
+            let icon_only_w = (h - 2.0 * pad).max(28.0) + 8.0;
+            let mut bw = (area / n).min(cfg.task_max_width as f32);
+            let labels = cfg.task_labels && bw >= label_min;
+            if !labels {
+                bw = icon_only_w.min(area / n).max(24.0);
+            }
+            let total = bw * tasks.len() as f32;
+            let start = (w / 2.0 - total / 2.0).clamp(left, (right - total).max(left));
+            for (i, t) in tasks.iter().enumerate() {
+                let r = RectF::new(start + i as f32 * bw + 1.0, pad, bw - 2.0, h - 2.0 * pad);
+                if r.x + r.w > right + 0.5 {
+                    break; // out of room
+                }
+                let hit = Hit::Task(t.hwnd.0 as isize);
+                let is_active = active == Some(t.hwnd) && !t.minimized;
+                if is_active && hover != Some(hit) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
+                fill_state(hit, r);
+                let icon = 16.0;
+                let ix = if labels {
+                    r.x + 8.0
+                } else {
+                    r.x + (r.w - icon) / 2.0
+                };
+                let iy = r.y + (r.h - icon) / 2.0;
+                let opacity = if t.minimized { 0.6 } else { 1.0 };
+                match crate::icons::for_window(t.hwnd) {
+                    Some(b) => p.bitmap(&b, RectF::new(ix, iy, icon, icon), opacity),
+                    None => p.fill_round_rect(
+                        RectF::new(ix, iy, icon, icon),
+                        4.0,
+                        theme.text_dim.with_alpha(0.4),
+                    ),
+                }
+                if labels {
+                    let tx = ix + icon + 8.0;
+                    let tr = RectF::new(tx, r.y, (r.x + r.w - 8.0) - tx, r.h);
+                    let color = if t.minimized {
+                        theme.text_dim
+                    } else {
+                        theme.text
+                    };
+                    p.text(&t.title, tr, 12.0, 400, false, color);
+                }
+                // Running indicator on the screen-edge side: wider and accent-colored when active.
+                let (pw, pc) = if is_active {
+                    (16.0, theme.accent)
+                } else {
+                    (6.0, theme.text_dim)
+                };
+                let py = if self.edge == Edge::Bottom {
+                    r.y + r.h - 3.0
+                } else {
+                    r.y
+                };
+                p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
+                task_rects.push((r, t.hwnd.0 as isize));
+            }
             if two_lines {
                 let half = clock.h / 2.0;
                 p.text(
@@ -536,12 +626,26 @@ impl Bar {
                 p.text(&clock_text, clock, time_size, 400, true, theme.text);
             }
         });
-        self.layout = Layout { beckon, clock };
+        self.layout = Layout {
+            beckon,
+            clock,
+            tasks: task_rects,
+        };
         ok
     }
 
     fn on_click(&self, hit: Hit) {
         let action = match hit {
+            Hit::Task(h) => {
+                let hwnd = util::isize_to_hwnd(h);
+                let minimized = unsafe { IsIconic(hwnd).as_bool() };
+                if crate::winlist::active() == Some(hwnd) && !minimized {
+                    crate::winlist::minimize(hwnd);
+                } else {
+                    crate::winlist::activate(hwnd);
+                }
+                return;
+            }
             Hit::Beckon => Action::Menu(MenuSection::Full),
             // The notification center and calendar arrive in milestone 7.
             Hit::Clock => Action::Menu(MenuSection::QuickSettings),
@@ -676,10 +780,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            // Middle click on empty bar space opens the menu.
+            // Middle click closes a task, or opens the menu on empty bar space.
             if let Some((x, y)) = dip_point(hwnd, lparam) {
-                if with_bar(hwnd, |b| b.hit(x, y).is_none()) == Some(true) {
-                    post_action(Action::Menu(MenuSection::Full));
+                match with_bar(hwnd, |b| b.hit(x, y)) {
+                    Some(Some(Hit::Task(h))) => crate::winlist::close(util::isize_to_hwnd(h)),
+                    Some(None) => post_action(Action::Menu(MenuSection::Full)),
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some((x, y)) = dip_point(hwnd, lparam) {
+                if let Some(Some(Hit::Task(h))) = with_bar(hwnd, |b| b.hit(x, y)) {
+                    task_menu(hwnd, util::isize_to_hwnd(h));
                 }
             }
             LRESULT(0)
@@ -728,5 +842,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Right-click menu for a task button.
+fn task_menu(bar: HWND, target: HWND) {
+    const CMD_MIN: usize = 1;
+    const CMD_MAX: usize = 2;
+    const CMD_MOVE: usize = 3;
+    const CMD_CLOSE: usize = 4;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let minimized = IsIconic(target).as_bool();
+        let maximized = IsZoomed(target).as_bool();
+        let item = |id: usize, text: &str| {
+            let t = util::wide(text);
+            let _ = AppendMenuW(menu, MF_STRING, id, util::pcwstr(&t));
+        };
+        item(CMD_MIN, if minimized { "Restore" } else { "Minimize" });
+        item(
+            CMD_MAX,
+            if maximized {
+                "Restore down"
+            } else {
+                "Maximize"
+            },
+        );
+        if crate::monitors::all().len() > 1 {
+            item(CMD_MOVE, "Move to next monitor");
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        item(CMD_CLOSE, "Close window");
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // A popup menu only closes on click-away if its owner is the foreground window.
+        let _ = SetForegroundWindow(bar);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            CMD_MIN if minimized => crate::winlist::activate(target),
+            CMD_MIN => crate::winlist::minimize(target),
+            CMD_MAX => crate::winlist::toggle_maximize(target),
+            CMD_MOVE => crate::winlist::move_to_next_monitor(target),
+            CMD_CLOSE => crate::winlist::close(target),
+            _ => {}
+        }
     }
 }
