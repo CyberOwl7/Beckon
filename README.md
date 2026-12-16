@@ -22,7 +22,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 | 10. Settings app | Every setting in a window, applied live | Done |
 | 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | Done |
 | 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | Done |
-| 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | This PR |
+| 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | Done |
+| 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -67,7 +68,7 @@ Click the Beckon button on the bar to open the start menu above it.
 - **Pinned** shortcuts sit at the top: apps, files, folders, shortcuts and websites. Click one to open it. Drag a pin to reorder, or right-click it for Rename, Move left/right, Unpin and Open file location.
 - **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
 - **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
-- **Search:** just type. It finds pins, open windows, apps and a few commands (Settings, Beckon settings, Task Manager). Arrow keys pick a result and Enter opens it.
+- **Search:** just type. It finds pins, open windows, apps, files, open browser tabs, Settings pages and a few commands. Arrow keys pick a result and Enter opens it. See [Search](#search).
 - **Footer:** your account picture and name (opens account settings), then small icons for Lock, Sleep, Sign out, Restart, Shut down, Beckon settings and Quit Beckon. Hover one for its name. See [Confirming risky actions](#confirming-risky-actions).
 
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
@@ -80,6 +81,27 @@ win_key = true
 ```
 
 Win+<key> shortcuts such as Win+E and Win+V keep working either way.
+
+## Search
+
+The start menu and the cursor menu search the same things:
+
+- **Apps, pins and open windows**, as you type.
+- **Settings pages:** "wifi", "bluetooth", "display", "default apps", "uninstall" and so on open the matching Windows Settings page.
+- **Browser tabs** open in Edge, Chrome, Brave, Vivaldi, Opera and Firefox. Picking one brings its window forward and switches to that tab.
+- **Files and folders** in your profile. Beckon asks the Windows Search index and also keeps a small index of its own (Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive, refreshed every 15 minutes), so files show up even when Windows Search is off. Right-click a file in the start menu to pin it or open its location.
+
+Files and tabs arrive a moment after the rest, so typing never waits on them.
+
+**Type on the desktop:** with the desktop in front (no window focused), just start typing. The start menu opens with what you typed in its search box. Ctrl, Alt and Win shortcuts and renaming a desktop icon work as before. Turn it off on the Start menu page in Settings.
+
+```toml
+[search]
+files = true
+tabs = true
+settings = true
+type_on_desktop = true
+```
 
 ## Pins on the bar
 
@@ -216,7 +238,7 @@ width = 600
 height = 700
 
 [menu]
-sections = ["windows", "quick", "apps", "commands"]
+sections = ["windows", "quick", "apps", "search", "commands"]   # "search": files, tabs, Settings pages
 quick_tiles = ["dark_mode", "night_light", "wifi", "bluetooth"]   # also "mute"
 
 [hotkeys]                   # "" turns a hotkey off

@@ -115,6 +115,8 @@ thread_local! {
     static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
     static PENDING_START: std::cell::Cell<Option<(POINT, HWND)>> = const { std::cell::Cell::new(None) };
+    /// A character typed on the desktop, to put in the start menu's search box.
+    static PENDING_TYPED: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
 }
 
 /// Opens Beckon's settings.
@@ -208,6 +210,9 @@ impl App {
             self.config.bar.icon_size as f32,
         );
         crate::footer::set_presses(g.confirm_presses);
+        if self.config.search.files {
+            crate::find::warm_up();
+        }
         self.bars_broken = false;
         self.apply_taskbar();
         self.apply_bars();
@@ -247,15 +252,15 @@ impl App {
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,
         );
-        let want_winkey = self.config.start.win_key && !self.paused;
-        if want_winkey != self.winkey.is_some() {
-            self.winkey = if want_winkey {
-                crate::winkey::WinKeyHook::install(self.hwnd)
-                    .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
-                    .ok()
-            } else {
-                None
-            };
+        let win_key = self.config.start.win_key;
+        let type_desktop = self.config.search.type_on_desktop;
+        let want_winkey = (win_key || type_desktop) && !self.paused;
+        // Re-install so the hook picks up which of the two is on.
+        self.winkey = None;
+        if want_winkey {
+            self.winkey = crate::winkey::WinKeyHook::install(self.hwnd, win_key, type_desktop)
+                .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
+                .ok();
         }
     }
 
@@ -376,6 +381,9 @@ fn open_pending_menu() {
     if let Some((at, main)) = PENDING_START.with(|p| p.take()) {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
             crate::start::toggle(at, &cfg, main);
+            if let Some(c) = PENDING_TYPED.with(|p| p.take()) {
+                crate::start::type_char(c);
+            }
         }
     }
 }
@@ -399,6 +407,19 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let action = Action::from_wparam(wparam.0);
             let at = (lparam.0 != 0).then(|| unpack_point(lparam));
             with_app(|a| a.perform(action, at));
+            LRESULT(0)
+        }
+        crate::winkey::WM_BECKON_TYPED => {
+            if let Some(c) = char::from_u32(wparam.0 as u32) {
+                if crate::start::is_visible() {
+                    crate::start::type_char(c);
+                } else {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    PENDING_TYPED.with(|p| p.set(Some(c)));
+                    with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
+                }
+            }
             LRESULT(0)
         }
         WM_BECKON_CONFIG_CHANGED => {

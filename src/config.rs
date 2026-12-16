@@ -14,6 +14,32 @@ pub struct Config {
     pub tray: Tray,
     pub start: Start,
     pub footer: Footer,
+    pub search: Search,
+}
+
+/// What the start menu and cursor menu search, besides apps and windows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Search {
+    /// Files in your folders (Windows Search index plus Beckon's own index).
+    pub files: bool,
+    /// Tabs open in Edge, Chrome, Brave, Vivaldi, Opera and Firefox.
+    pub tabs: bool,
+    /// Windows Settings pages.
+    pub settings: bool,
+    /// Typing on an empty desktop opens the start menu with what you type.
+    pub type_on_desktop: bool,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            files: true,
+            tabs: true,
+            settings: true,
+            type_on_desktop: true,
+        }
+    }
 }
 
 /// Start menu settings. Pins themselves live in pins.toml.
@@ -87,7 +113,8 @@ pub struct Menu {
     pub pinned: Vec<String>,
     /// Menu width in DIPs.
     pub width: u32,
-    /// What the full menu shows, in order: "windows", "quick", "apps", "commands".
+    /// What the full menu shows, in order: "windows", "quick", "apps", "search"
+    /// (files, tabs and Settings pages while you type), "commands".
     pub sections: Vec<String>,
     /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth, mute.
     pub quick_tiles: Vec<String>,
@@ -98,7 +125,7 @@ impl Default for Menu {
         Menu {
             pinned: Vec::new(),
             width: 440,
-            sections: ["windows", "quick", "apps", "commands"]
+            sections: ["windows", "quick", "apps", "search", "commands"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
