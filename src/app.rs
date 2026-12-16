@@ -233,15 +233,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_BECKON_PAUSE => {
-            // Sent by `beckon --restore`: the CLI already restored the taskbar.
+            // Sent by `beckon --restore`: pause and give the stock taskbar back.
             with_app(|a| {
-                a.state = State::load();
-                if !a.paused {
-                    a.paused = true;
-                    tracing::info!("paused from command line");
-                }
+                a.paused = true;
+                taskbar::restore(&mut a.state);
+                tracing::info!("paused from command line");
             });
-            LRESULT(0)
+            LRESULT(1)
         }
         WM_BECKON_QUIT | WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
@@ -475,13 +473,26 @@ fn find_running() -> Option<HWND> {
     }
 }
 
-/// `beckon --restore`: bring the taskbar back now, then pause any running Beckon.
+/// `beckon --restore`: bring the taskbar back now and pause any running Beckon.
+/// A running Beckon does the restore itself, so it cannot race to hide the taskbar again.
 pub fn request_restore() {
-    taskbar::restore_from_disk();
-    if let Some(h) = find_running() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_BECKON_PAUSE, WPARAM(0), LPARAM(0));
-        }
+    let handled = find_running().is_some_and(|h| {
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                h,
+                WM_BECKON_PAUSE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                3000,
+                Some(&mut result),
+            )
+        };
+        sent.0 != 0 && result == 1
+    });
+    if !handled {
+        taskbar::restore_from_disk();
     }
     println!("Windows taskbar restored.");
 }
