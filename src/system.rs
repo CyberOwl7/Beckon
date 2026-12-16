@@ -1,0 +1,321 @@
+//! Quick-settings back ends: volume, brightness, media keys, theme, power.
+
+use std::cell::RefCell;
+use std::sync::mpsc;
+
+use windows::core::w;
+use windows::Win32::Devices::Display::*;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_APP, WM_SETTINGCHANGE,
+};
+
+// ---------- Volume ----------
+
+fn endpoint() -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let e: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+    }
+}
+
+/// Master volume 0..=100 of the default output, or None without an output device.
+pub fn volume() -> Option<u32> {
+    let v = unsafe { endpoint()?.GetMasterVolumeLevelScalar().ok()? };
+    Some((v * 100.0).round() as u32)
+}
+
+pub fn set_volume(percent: u32) {
+    if let Some(ep) = endpoint() {
+        unsafe {
+            let _ =
+                ep.SetMasterVolumeLevelScalar(percent.min(100) as f32 / 100.0, std::ptr::null());
+            if percent > 0 {
+                let _ = ep.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+}
+
+pub fn muted() -> bool {
+    endpoint()
+        .and_then(|ep| unsafe { ep.GetMute().ok() })
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn toggle_mute() {
+    if let Some(ep) = endpoint() {
+        unsafe {
+            let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let _ = ep.SetMute(!m, std::ptr::null());
+        }
+    }
+}
+
+// ---------- Media keys ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+pub fn media(key: Media) {
+    let vk = match key {
+        Media::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        Media::Next => VK_MEDIA_NEXT_TRACK,
+        Media::Previous => VK_MEDIA_PREV_TRACK,
+    };
+    let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        make(KEYEVENTF_EXTENDEDKEY),
+        make(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+// ---------- Theme ----------
+
+/// Switches Windows (apps and system) between light and dark.
+pub fn toggle_dark_mode() {
+    let to_light: u32 = if crate::theme::system_is_dark() { 1 } else { 0 };
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    unsafe {
+        for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_DWORD.0,
+                Some(&to_light as *const u32 as *const _),
+                4,
+            );
+        }
+        let area = w!("ImmersiveColorSet");
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(area.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            200,
+            None,
+        );
+    }
+}
+
+// ---------- Power ----------
+
+pub fn sleep() {
+    unsafe {
+        let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+    }
+}
+
+pub fn restart() {
+    run_shutdown(&["/r", "/t", "0"]);
+}
+
+pub fn shut_down() {
+    run_shutdown(&["/s", "/t", "0"]);
+}
+
+pub fn sign_out() {
+    run_shutdown(&["/l"]);
+}
+
+fn run_shutdown(args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Err(e) = std::process::Command::new("shutdown.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        tracing::error!("shutdown.exe failed: {e}");
+    }
+}
+
+// ---------- Brightness (DDC/CI) ----------
+//
+// DDC/CI talks to the monitor over its cable and each call can take 50-500 ms,
+// so all of it runs on a worker thread. The UI keeps the last known values.
+
+pub const WM_BECKON_BRIGHTNESS: u32 = WM_APP + 9;
+
+#[derive(Debug, Clone)]
+pub struct Brightness {
+    pub monitor: isize,
+    /// Percent, or None when the monitor does not support DDC/CI brightness.
+    pub percent: Option<u32>,
+}
+
+enum Job {
+    Query(Vec<isize>),
+    Set(isize, u32),
+}
+
+struct Worker {
+    tx: mpsc::Sender<Job>,
+}
+
+thread_local! {
+    static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    static KNOWN: RefCell<Vec<Brightness>> = const { RefCell::new(Vec::new()) };
+}
+
+static RESULTS: std::sync::Mutex<Vec<Brightness>> = std::sync::Mutex::new(Vec::new());
+
+fn with_physical<R>(monitor: isize, f: impl Fn(HANDLE) -> Option<R>) -> Option<R> {
+    unsafe {
+        let hmon = HMONITOR(monitor as *mut _);
+        let mut n = 0u32;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut list = vec![PHYSICAL_MONITOR::default(); n as usize];
+        GetPhysicalMonitorsFromHMONITOR(hmon, &mut list).ok()?;
+        let r = list.iter().find_map(|pm| f(pm.hPhysicalMonitor));
+        let _ = DestroyPhysicalMonitors(&list);
+        r
+    }
+}
+
+fn read(monitor: isize) -> Option<u32> {
+    with_physical(monitor, |h| {
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        let ok = unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } != 0;
+        (ok && max > min).then(|| ((cur - min) * 100 + (max - min) / 2) / (max - min))
+    })
+}
+
+fn write(monitor: isize, percent: u32) {
+    with_physical(monitor, |h| {
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } == 0 || max <= min {
+            return None;
+        }
+        let value = min + (max - min) * percent.min(100) / 100;
+        (unsafe { SetMonitorBrightness(h, value) } != 0).then_some(())
+    });
+}
+
+fn worker(notify: isize) -> Worker {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let _ = std::thread::Builder::new()
+        .name("brightness".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            while let Ok(job) = rx.recv() {
+                // Coalesce: while the user drags a slider only the newest value matters.
+                let mut jobs = vec![job];
+                while let Ok(j) = rx.try_recv() {
+                    jobs.push(j);
+                }
+                let mut latest_set: Vec<(isize, u32)> = Vec::new();
+                let mut queries: Vec<isize> = Vec::new();
+                for j in jobs {
+                    match j {
+                        Job::Set(m, p) => {
+                            latest_set.retain(|(x, _)| *x != m);
+                            latest_set.push((m, p));
+                        }
+                        Job::Query(ms) => queries = ms,
+                    }
+                }
+                for (m, p) in latest_set {
+                    write(m, p);
+                }
+                if !queries.is_empty() {
+                    let results: Vec<Brightness> = queries
+                        .into_iter()
+                        .map(|m| Brightness {
+                            monitor: m,
+                            percent: read(m),
+                        })
+                        .collect();
+                    *RESULTS.lock().unwrap_or_else(|e| e.into_inner()) = results;
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(notify as *mut _)),
+                            WM_BECKON_BRIGHTNESS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        });
+    Worker { tx }
+}
+
+fn send(notify: HWND, job: Job) {
+    WORKER.with(|w| {
+        let mut w = w.borrow_mut();
+        if w.is_none() {
+            *w = Some(worker(notify.0 as isize));
+        }
+        if let Some(w) = w.as_ref() {
+            let _ = w.tx.send(job);
+        }
+    });
+}
+
+/// Asks the monitors for their brightness; `notify` gets WM_BECKON_BRIGHTNESS when known.
+pub fn query_brightness(notify: HWND) {
+    let mons: Vec<isize> = crate::monitors::all()
+        .iter()
+        .map(|m| m.handle.0 as isize)
+        .collect();
+    send(notify, Job::Query(mons));
+}
+
+pub fn set_brightness(notify: HWND, monitor: isize, percent: u32) {
+    KNOWN.with(|k| {
+        if let Some(b) = k.borrow_mut().iter_mut().find(|b| b.monitor == monitor) {
+            b.percent = Some(percent);
+        }
+    });
+    send(notify, Job::Set(monitor, percent));
+}
+
+/// Moves finished query results into the UI thread's cache.
+pub fn take_brightness() {
+    let results = std::mem::take(&mut *RESULTS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !results.is_empty() {
+        tracing::info!(?results, "brightness read");
+        KNOWN.with(|k| *k.borrow_mut() = results);
+    }
+}
+
+pub fn brightness() -> Vec<Brightness> {
+    KNOWN.with(|k| k.borrow().clone())
+}

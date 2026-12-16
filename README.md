@@ -13,9 +13,9 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | 1. Foundation | Message loop, config with hot reload, hotkeys, mouse triggers, taskbar hide/restore, crash safety | Done |
 | 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | Done |
 | 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Done |
-| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | This PR |
-| 5. Quick settings | Volume, brightness, media, theme, power, snapping | Next |
-| 6. Zones | FancyZones-style layouts, drag + right-click trigger | Planned |
+| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Done |
+| 5. Quick settings | Volume, brightness, media, theme, power, snapping | This PR |
+| 6. Zones | FancyZones-style layouts, drag + right-click trigger | Next |
 | 7. Tray and notifications | Tray icon hosting, notification center | Planned |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
@@ -47,7 +47,21 @@ The menu opens at the pointer, below it or above it depending on where there is 
 | `↑` `↓` or `Tab` / `Shift`+`Tab` | Move the selection |
 | `Enter` | Switch to the window, launch the app, or run the command |
 | `Delete` | Close the selected window (middle-click works too) |
+| `←` `→` | Adjust a slider (`Ctrl` for bigger steps), or move between tiles |
+| `Space` | Press the selected tile |
 | `Esc` | Close the menu |
+
+### Quick settings (`Alt`+`Shift`+`Q`)
+
+- **Sound:** volume slider, mute, and previous / play-pause / next for whatever is playing. The full menu also has the volume slider and media buttons.
+- **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
+- **System:** dark mode toggle, night light, Wi-Fi and Bluetooth (these open their Settings pages), lock, sleep, sign out, restart and shut down. Sign out, restart and shut down ask you to press a second time.
+
+Sliders follow the mouse wheel when the pointer is over them.
+
+### Layout (`Alt`+`Shift`+`L`)
+
+Snaps the window that was in front when you opened the menu: halves, thirds, two thirds or maximized. The window's invisible resize borders are accounted for, so edges line up exactly.
 
 Commands: Settings, Task Manager, File Explorer, Show desktop, Lock, Beckon settings (opens `config.toml`) and Quit Beckon. Pin apps to show them before you type:
 

@@ -12,6 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, WM_BECKON_ACTION};
 
+/// dwExtraInfo on any mouse input Beckon synthesizes, so the hook skips it.
+pub const BECKON_INPUT_TAG: usize = 0xBEC0_0001;
+
 thread_local! {
     static TARGET: Cell<isize> = const { Cell::new(0) };
     static WHEEL_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -57,8 +60,10 @@ fn post(action: Action, pt: POINT) {
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        // Ignore clicks synthesized by software (including our own).
-        if info.flags & LLMHF_INJECTED == 0 {
+        // Input from remapping tools (and test automation) counts; only input
+        // Beckon itself injects, tagged with BECKON_INPUT_TAG, is ignored.
+        let ours = info.flags & LLMHF_INJECTED != 0 && info.dwExtraInfo == BECKON_INPUT_TAG;
+        if !ours {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
                     return LRESULT(1);

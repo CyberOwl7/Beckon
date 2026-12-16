@@ -20,9 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::MenuSection;
-use crate::render::{RectF, Rgba, Surface};
+use crate::layout::Snap;
+use crate::render::{Painter, RectF, Rgba, Surface};
 use crate::theme::Theme;
-use crate::{apps, search, util, winlist};
+use crate::{apps, layout, search, system, util, winlist};
 
 const CLASS: &str = "Beckon.Menu";
 const TIMER_CARET: usize = 1;
@@ -32,6 +33,9 @@ const PAD: f32 = 8.0;
 const SEARCH_H: f32 = 40.0;
 const HEADER_H: f32 = 26.0;
 const ROW_H: f32 = 36.0;
+const SLIDER_H: f32 = 44.0;
+const TILES_H: f32 = 66.0;
+const TILE_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -62,12 +66,113 @@ const COMMANDS: [(Command, &str, &str); 7] = [
     ),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderId {
+    Volume,
+    /// Brightness of the monitor with this HMONITOR.
+    Brightness(isize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileId {
+    Mute,
+    DarkMode,
+    Previous,
+    PlayPause,
+    Next,
+    WiFi,
+    Bluetooth,
+    NightLight,
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+    Snap(Snap),
+}
+
+impl TileId {
+    /// Destructive actions need a second press to confirm.
+    fn needs_confirm(self) -> bool {
+        matches!(self, TileId::SignOut | TileId::Restart | TileId::ShutDown)
+    }
+
+    fn glyph(self) -> char {
+        match self {
+            TileId::Mute => '\u{E74F}',
+            TileId::DarkMode => '\u{E790}',
+            TileId::Previous => '\u{E892}',
+            TileId::PlayPause => '\u{E768}',
+            TileId::Next => '\u{E893}',
+            TileId::WiFi => '\u{E701}',
+            TileId::Bluetooth => '\u{E702}',
+            TileId::NightLight => '\u{E706}',
+            TileId::Lock => '\u{E72E}',
+            TileId::Sleep => '\u{E708}',
+            TileId::SignOut => '\u{E748}',
+            TileId::Restart => '\u{E72C}',
+            TileId::ShutDown => '\u{E7E8}',
+            TileId::Snap(_) => ' ',
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Tile {
+    id: TileId,
+    label: String,
+    active: bool,
+}
+
+fn tile(id: TileId, label: &str, active: bool) -> Tile {
+    Tile {
+        id,
+        label: label.into(),
+        active,
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Kind {
     Window(isize),
     App(apps::App),
     Command(Command),
+    Slider(SliderId, u32),
+    Tiles(Vec<Tile>),
     Note,
+}
+
+impl Kind {
+    fn height(&self) -> f32 {
+        match self {
+            Kind::Slider(..) => SLIDER_H,
+            Kind::Tiles(_) => TILES_H,
+            _ => ROW_H,
+        }
+    }
+}
+
+/// The track of a slider row.
+fn slider_track(r: RectF) -> RectF {
+    let x = r.x + 150.0;
+    RectF::new(
+        x,
+        r.y + r.h / 2.0 - 2.0,
+        (r.x + r.w - 52.0 - x).max(40.0),
+        4.0,
+    )
+}
+
+/// Equal-width tiles across a tiles row.
+fn tile_rects(r: RectF, n: usize) -> Vec<RectF> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let inner = r.inset(4.0, 4.0);
+    let w = (inner.w - TILE_GAP * (n as f32 - 1.0)) / n as f32;
+    (0..n)
+        .map(|i| RectF::new(inner.x + i as f32 * (w + TILE_GAP), inner.y, w, inner.h))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -85,13 +190,20 @@ struct Menu {
     surface: Option<Surface>,
     dpi: u32,
     theme: Theme,
+    theme_mode: crate::config::ThemeMode,
     width_dips: f32,
     pinned: Vec<String>,
     section: MenuSection,
     query: String,
     rows: Vec<Row>,
     selected: usize,
-    hover: Option<usize>,
+    /// Selected tile within a tiles row.
+    col: usize,
+    hover: Option<(usize, usize)>,
+    /// The tile waiting for a confirming second press.
+    armed: Option<TileId>,
+    /// The slider row being dragged with the mouse.
+    dragging: Option<usize>,
     row_rects: Vec<RectF>,
     tracking: bool,
     caret_on: bool,
@@ -117,10 +229,20 @@ pub fn is_visible() -> bool {
     with_menu(|m| m.visible).unwrap_or(false)
 }
 
-/// The window that was in front before the menu opened.
-#[allow(dead_code)] // used by window layout actions (milestone 5)
-pub fn previous_window() -> Option<HWND> {
-    with_menu(|m| m.previous).filter(|h| !h.is_invalid())
+/// Called when monitor brightness values arrive from the worker thread.
+pub fn on_brightness() {
+    system::take_brightness();
+    let shown = with_menu(|m| {
+        if m.visible && m.section == MenuSection::QuickSettings {
+            m.rebuild_keep_selection();
+            true
+        } else {
+            false
+        }
+    });
+    if shown == Some(true) {
+        layout_and_paint();
+    }
 }
 
 /// Called when the app list finished loading.
@@ -163,12 +285,16 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
             m.previous = fg;
         }
         m.theme = theme;
+        m.theme_mode = cfg.bar.theme;
         m.width_dips = cfg.menu.width.clamp(320, 800) as f32;
         m.pinned = cfg.menu.pinned.clone();
         m.section = section;
         m.query.clear();
         m.selected = 0;
+        m.col = 0;
         m.hover = None;
+        m.armed = None;
+        m.dragging = None;
         m.caret_on = true;
         m.anchor = at;
         m.place_for(at);
@@ -176,6 +302,9 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.hwnd
     });
     let Some(hwnd) = hwnd else { return };
+    if section == MenuSection::QuickSettings {
+        system::query_brightness(main);
+    }
     apply_window_theme(hwnd, theme.dark);
     layout_and_paint();
     with_menu(|m| m.visible = true);
@@ -259,13 +388,17 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             surface: None,
             dpi: 96,
             theme: Theme::current(crate::config::ThemeMode::System, true),
+            theme_mode: crate::config::ThemeMode::System,
             width_dips: 440.0,
             pinned: Vec::new(),
             section: MenuSection::Full,
             query: String::new(),
             rows: Vec::new(),
             selected: 0,
+            col: 0,
             hover: None,
+            armed: None,
+            dragging: None,
             row_rects: Vec::new(),
             tracking: false,
             caret_on: true,
@@ -430,27 +563,120 @@ impl Menu {
             );
         }
 
+        if self.section == MenuSection::Full && q.is_empty() {
+            // Volume and media controls up front in the full menu.
+            let mut quick = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
+            quick.push(Row::tiles(vec![
+                tile(TileId::Mute, "Mute", system::muted()),
+                tile(TileId::Previous, "Previous", false),
+                tile(TileId::PlayPause, "Play / pause", false),
+                tile(TileId::Next, "Next", false),
+            ]));
+            quick.retain(|r| !matches!(r.kind, Kind::Note));
+            // The windows group stays first; quick controls go after it.
+            let at = rows
+                .iter()
+                .position(|r| r.header.is_some() && r.header != Some("Windows"))
+                .unwrap_or(rows.len());
+            if let Some(first) = quick.first_mut() {
+                first.header = Some("Quick settings");
+            }
+            rows.splice(at..at, quick);
+        }
+
         match self.section {
-            MenuSection::QuickSettings => push_group(
-                &mut rows,
-                "Quick settings",
-                vec![Row {
-                    kind: Kind::Note,
-                    title: "Volume, brightness and more arrive in the next update".into(),
-                    subtitle: String::new(),
-                    header: None,
-                }],
-            ),
-            MenuSection::Layout => push_group(
-                &mut rows,
-                "Layout",
-                vec![Row {
-                    kind: Kind::Note,
-                    title: "Window snapping and zones arrive in a later update".into(),
-                    subtitle: String::new(),
-                    header: None,
-                }],
-            ),
+            MenuSection::QuickSettings => {
+                let mut group = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
+                group.push(Row::tiles(vec![
+                    tile(TileId::Mute, "Mute", system::muted()),
+                    tile(TileId::Previous, "Previous", false),
+                    tile(TileId::PlayPause, "Play / pause", false),
+                    tile(TileId::Next, "Next", false),
+                ]));
+                push_group(&mut rows, "Sound", group);
+
+                let known = system::brightness();
+                let mons = crate::monitors::all();
+                let mut bright: Vec<Row> = known
+                    .iter()
+                    .filter_map(|b| {
+                        let p = b.percent?;
+                        let n = mons
+                            .iter()
+                            .find(|m| m.handle.0 as isize == b.monitor)
+                            .map(|m| m.number)
+                            .unwrap_or(0);
+                        let label = if known.len() > 1 {
+                            format!("Display {n}")
+                        } else {
+                            "Display".into()
+                        };
+                        Some(Row::slider(
+                            SliderId::Brightness(b.monitor),
+                            &label,
+                            Some(p),
+                        ))
+                    })
+                    .collect();
+                if bright.is_empty() {
+                    bright.push(Row::note(if known.is_empty() {
+                        "Reading monitor brightness…"
+                    } else {
+                        "These monitors don't allow brightness control (DDC/CI)"
+                    }));
+                }
+                push_group(&mut rows, "Brightness", bright);
+
+                let armed = self.armed;
+                let confirm = |id: TileId, label: &str| {
+                    if armed == Some(id) {
+                        tile(id, "Press again", true)
+                    } else {
+                        tile(id, label, false)
+                    }
+                };
+                push_group(
+                    &mut rows,
+                    "System",
+                    vec![
+                        Row::tiles(vec![
+                            tile(
+                                TileId::DarkMode,
+                                "Dark mode",
+                                crate::theme::system_is_dark(),
+                            ),
+                            tile(TileId::NightLight, "Night light", false),
+                            tile(TileId::WiFi, "Wi-Fi", false),
+                            tile(TileId::Bluetooth, "Bluetooth", false),
+                        ]),
+                        Row::tiles(vec![
+                            tile(TileId::Lock, "Lock", false),
+                            tile(TileId::Sleep, "Sleep", false),
+                            confirm(TileId::SignOut, "Sign out"),
+                            confirm(TileId::Restart, "Restart"),
+                            confirm(TileId::ShutDown, "Shut down"),
+                        ]),
+                    ],
+                );
+            }
+            MenuSection::Layout => {
+                let target = self.layout_target();
+                let mut group = vec![Row::note(&match target {
+                    Some(h) => format!("Move {}", window_title(h)),
+                    None => "No window to arrange".into(),
+                })];
+                if target.is_some() {
+                    for chunk in layout::ALL.chunks(3) {
+                        group.push(Row::tiles(
+                            chunk
+                                .iter()
+                                .map(|(snap, label)| tile(TileId::Snap(*snap), label, false))
+                                .collect(),
+                        ));
+                    }
+                }
+                push_group(&mut rows, "Layout", group);
+            }
             _ => {}
         }
 
@@ -464,6 +690,31 @@ impl Menu {
         }
         self.rows = rows;
         self.selected = self.first_selectable_from(0, 1);
+        self.col = 0;
+    }
+
+    /// Rebuilds the rows but keeps the cursor where it was (for value updates).
+    fn rebuild_keep_selection(&mut self) {
+        let (sel, col) = (self.selected, self.col);
+        self.rebuild_rows();
+        if self.selectable(sel) {
+            self.selected = sel;
+            self.col = col.min(self.tile_count(sel).saturating_sub(1));
+        }
+    }
+
+    fn tile_count(&self, row: usize) -> usize {
+        match self.rows.get(row).map(|r| &r.kind) {
+            Some(Kind::Tiles(t)) => t.len(),
+            _ => 1,
+        }
+    }
+
+    /// The window that layout actions move: the one in front before the menu opened.
+    fn layout_target(&self) -> Option<HWND> {
+        let h = self.previous;
+        (!h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } && winlist::is_task_window(h))
+            .then_some(h)
     }
 
     fn selectable(&self, i: usize) -> bool {
@@ -495,11 +746,15 @@ impl Menu {
         }
         let start = (self.selected as isize + step).rem_euclid(n) as usize;
         self.selected = self.first_selectable_from(start, step);
+        self.col = self
+            .col
+            .min(self.tile_count(self.selected).saturating_sub(1));
     }
 
     fn content_height(&self) -> f32 {
         let headers = self.rows.iter().filter(|r| r.header.is_some()).count() as f32;
-        PAD + SEARCH_H + PAD + headers * HEADER_H + self.rows.len() as f32 * ROW_H + PAD
+        let rows: f32 = self.rows.iter().map(|r| r.kind.height()).sum();
+        PAD + SEARCH_H + PAD + headers * HEADER_H + rows + PAD
     }
 
     /// Sizes and positions the window for the current rows. Returns true if the size changed.
@@ -565,8 +820,13 @@ impl Menu {
         };
         let rows = &self.rows;
         let query = &self.query;
-        let (selected, hover, caret_on, section) =
-            (self.selected, self.hover, self.caret_on, self.section);
+        let (selected, col, hover, caret_on, section) = (
+            self.selected,
+            self.col,
+            self.hover,
+            self.caret_on,
+            self.section,
+        );
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
@@ -583,6 +843,8 @@ impl Menu {
             if query.is_empty() {
                 let hint = match section {
                     MenuSection::Windows => "Search open windows",
+                    MenuSection::QuickSettings => "Quick settings",
+                    MenuSection::Layout => "Arrange a window",
                     MenuSection::Apps => "Search apps and commands",
                     _ => "Search windows, apps and commands",
                 };
@@ -620,11 +882,24 @@ impl Menu {
                     );
                     y += HEADER_H;
                 }
-                let r = RectF::new(PAD, y, w - 2.0 * PAD, ROW_H);
+                let r = RectF::new(PAD, y, w - 2.0 * PAD, row.kind.height());
                 rects.push(r);
-                y += ROW_H;
+                y += r.h;
                 if y > h {
                     continue;
+                }
+                match &row.kind {
+                    Kind::Slider(id, value) => {
+                        draw_slider(p, &theme, r, *id, &row.title, *value, i == selected);
+                        continue;
+                    }
+                    Kind::Tiles(tiles) => {
+                        let sel = (i == selected).then_some(col);
+                        let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
+                        draw_tiles(p, &theme, r, tiles, sel, hov);
+                        continue;
+                    }
+                    _ => {}
                 }
                 let is_note = matches!(row.kind, Kind::Note);
                 if !is_note && i == selected {
@@ -634,7 +909,7 @@ impl Menu {
                         1.5,
                         theme.accent,
                     );
-                } else if !is_note && hover == Some(i) {
+                } else if !is_note && hover == Some((i, 0)) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
                 }
                 let icon = 20.0;
@@ -668,7 +943,8 @@ impl Menu {
                 } else {
                     (p.measure(&row.subtitle, 11.5, 400) + 8.0).min(140.0)
                 };
-                let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - tx, r.h);
+                let gap = if sub_w > 0.0 { 12.0 } else { 0.0 };
+                let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - gap - tx, r.h);
                 p.text(
                     &row.title,
                     title_r,
@@ -693,6 +969,219 @@ impl Menu {
             .position(|r| r.contains(x, y))
             .filter(|i| self.selectable(*i))
     }
+
+    /// Row and tile under a point. Non-tile rows report tile 0.
+    fn hit(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let i = self.hit_row(x, y)?;
+        match &self.rows[i].kind {
+            Kind::Tiles(t) => tile_rects(self.row_rects[i], t.len())
+                .iter()
+                .position(|r| r.contains(x, y))
+                .map(|c| (i, c)),
+            _ => Some((i, 0)),
+        }
+    }
+
+    /// Sets a slider to `value` and applies it.
+    fn set_slider(&mut self, row: usize, value: u32) {
+        let value = value.min(100);
+        let Some(Kind::Slider(id, v)) = self.rows.get_mut(row).map(|r| &mut r.kind) else {
+            return;
+        };
+        if *v == value {
+            return;
+        }
+        *v = value;
+        match *id {
+            SliderId::Volume => system::set_volume(value),
+            SliderId::Brightness(mon) => system::set_brightness(self.main, mon, value),
+        }
+    }
+
+    fn nudge_slider(&mut self, row: usize, delta: i32) -> bool {
+        if let Some(Kind::Slider(_, v)) = self.rows.get(row).map(|r| &r.kind) {
+            let nv = (*v as i32 + delta).clamp(0, 100) as u32;
+            self.set_slider(row, nv);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Slider value at x (DIPs) for a slider row.
+    fn slider_value_at(&self, row: usize, x: f32) -> Option<u32> {
+        let r = *self.row_rects.get(row)?;
+        let t = slider_track(r);
+        Some((((x - t.x) / t.w).clamp(0.0, 1.0) * 100.0).round() as u32)
+    }
+}
+
+impl Row {
+    fn note(text: &str) -> Row {
+        Row {
+            kind: Kind::Note,
+            title: text.into(),
+            subtitle: String::new(),
+            header: None,
+        }
+    }
+
+    /// A slider row, or a note when the value cannot be read.
+    fn slider(id: SliderId, label: &str, value: Option<u32>) -> Row {
+        match value {
+            Some(v) => Row {
+                kind: Kind::Slider(id, v),
+                title: label.into(),
+                subtitle: String::new(),
+                header: None,
+            },
+            None => Row::note(&format!("{label}: not available")),
+        }
+    }
+
+    fn tiles(tiles: Vec<Tile>) -> Row {
+        Row {
+            kind: Kind::Tiles(tiles),
+            title: String::new(),
+            subtitle: String::new(),
+            header: None,
+        }
+    }
+}
+
+fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    if t.is_empty() {
+        "the window".into()
+    } else {
+        format!("“{t}”")
+    }
+}
+
+fn draw_slider(
+    p: &Painter,
+    theme: &Theme,
+    r: RectF,
+    id: SliderId,
+    label: &str,
+    value: u32,
+    selected: bool,
+) {
+    if selected {
+        p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    let glyph = match id {
+        SliderId::Volume if system::muted() => '\u{E74F}',
+        SliderId::Volume => '\u{E767}',
+        SliderId::Brightness(_) => '\u{E706}',
+    };
+    p.glyph(
+        glyph,
+        RectF::new(r.x + 10.0, r.y, 24.0, r.h),
+        16.0,
+        theme.text,
+    );
+    p.text(
+        label,
+        RectF::new(r.x + 42.0, r.y, 100.0, r.h),
+        13.0,
+        400,
+        false,
+        theme.text,
+    );
+    let t = slider_track(r);
+    let fill = t.w * value as f32 / 100.0;
+    p.fill_round_rect(t, 2.0, theme.text_dim.with_alpha(0.35));
+    p.fill_round_rect(RectF::new(t.x, t.y, fill, t.h), 2.0, theme.accent);
+    let cx = t.x + fill;
+    let cy = t.y + t.h / 2.0;
+    p.fill_circle(
+        cx,
+        cy,
+        9.0,
+        if theme.dark {
+            Rgba::hex(0x454545, 1.0)
+        } else {
+            Rgba::hex(0xFFFFFF, 1.0)
+        },
+    );
+    p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, theme.accent);
+    p.text(
+        &value.to_string(),
+        RectF::new(r.x + r.w - 44.0, r.y, 36.0, r.h),
+        12.5,
+        400,
+        true,
+        theme.text_dim,
+    );
+}
+
+fn draw_tiles(
+    p: &Painter,
+    theme: &Theme,
+    r: RectF,
+    tiles: &[Tile],
+    selected: Option<usize>,
+    hover: Option<usize>,
+) {
+    let base = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
+    for (c, (t, tr)) in tiles.iter().zip(tile_rects(r, tiles.len())).enumerate() {
+        let bg = if t.active {
+            theme.accent
+        } else if selected == Some(c) || hover == Some(c) {
+            theme.hover
+        } else {
+            base
+        };
+        p.fill_round_rect(tr, 6.0, bg);
+        if selected == Some(c) {
+            p.stroke_round_rect(tr, 6.0, theme.accent, 1.5);
+        }
+        let fg = if t.active {
+            if theme.dark {
+                Rgba::hex(0x000000, 0.9)
+            } else {
+                Rgba::hex(0xFFFFFF, 1.0)
+            }
+        } else {
+            theme.text
+        };
+        let icon_r = RectF::new(tr.x, tr.y + 6.0, tr.w, 26.0);
+        if let TileId::Snap(snap) = t.id {
+            draw_snap_preview(p, icon_r, snap, fg);
+        } else {
+            p.glyph(t.id.glyph(), icon_r, 16.0, fg);
+        }
+        p.text(
+            &t.label,
+            RectF::new(tr.x + 4.0, tr.y + tr.h - 26.0, tr.w - 8.0, 20.0),
+            11.5,
+            400,
+            true,
+            fg,
+        );
+    }
+}
+
+/// A tiny screen with the snap region filled in.
+fn draw_snap_preview(p: &Painter, r: RectF, snap: Snap, c: Rgba) {
+    let (w, h) = (34.0, 20.0);
+    let screen = RectF::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
+    p.stroke_round_rect(screen, 3.0, c.with_alpha(0.7), 1.0);
+    let f = snap.frac();
+    let inner = screen.inset(2.0, 2.0);
+    p.fill_round_rect(
+        RectF::new(
+            inner.x + f.0 * inner.w,
+            inner.y + f.1 * inner.h,
+            f.2 * inner.w,
+            f.3 * inner.h,
+        ),
+        2.0,
+        c,
+    );
 }
 
 fn layout_and_paint() {
@@ -720,15 +1209,103 @@ fn execute(index: usize) {
         return;
     };
     let Some(row) = row else { return };
-    if matches!(row.kind, Kind::Note) {
+    match row.kind {
+        Kind::Note | Kind::Slider(..) => {}
+        Kind::Tiles(tiles) => {
+            let col = with_menu(|m| m.col).unwrap_or(0);
+            if let Some(t) = tiles.get(col) {
+                run_tile(t.id);
+            }
+        }
+        Kind::Window(h) => {
+            hide();
+            winlist::activate(util::isize_to_hwnd(h));
+        }
+        Kind::App(a) => {
+            hide();
+            apps::launch(&a);
+        }
+        Kind::Command(c) => {
+            hide();
+            run_command(c, main);
+        }
+    }
+}
+
+/// Runs a tile. Toggles and media keys keep the menu open; everything else closes it.
+fn run_tile(id: TileId) {
+    if id.needs_confirm() && with_menu(|m| m.armed) != Some(Some(id)) {
+        with_menu(|m| {
+            m.armed = Some(id);
+            m.rebuild_keep_selection();
+        });
+        paint();
         return;
     }
-    hide();
-    match row.kind {
-        Kind::Window(h) => winlist::activate(util::isize_to_hwnd(h)),
-        Kind::App(a) => apps::launch(&a),
-        Kind::Command(c) => run_command(c, main),
-        Kind::Note => {}
+    let refresh = || {
+        with_menu(|m| {
+            m.armed = None;
+            m.rebuild_keep_selection();
+        });
+        paint();
+    };
+    match id {
+        TileId::Mute => {
+            system::toggle_mute();
+            refresh();
+        }
+        TileId::Previous => system::media(system::Media::Previous),
+        TileId::PlayPause => system::media(system::Media::PlayPause),
+        TileId::Next => system::media(system::Media::Next),
+        TileId::DarkMode => {
+            system::toggle_dark_mode();
+            let hwnd = with_menu(|m| {
+                m.theme = Theme::current(m.theme_mode, true);
+                (m.hwnd, m.theme.dark)
+            });
+            if let Some((h, dark)) = hwnd {
+                apply_window_theme(h, dark);
+            }
+            refresh();
+        }
+        TileId::WiFi | TileId::Bluetooth | TileId::NightLight => {
+            hide();
+            apps::open(match id {
+                TileId::WiFi => "ms-settings:network-wifi",
+                TileId::Bluetooth => "ms-settings:bluetooth",
+                _ => "ms-settings:nightlight",
+            });
+        }
+        TileId::Lock => {
+            hide();
+            unsafe {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            }
+        }
+        TileId::Sleep => {
+            hide();
+            system::sleep();
+        }
+        TileId::SignOut => {
+            hide();
+            system::sign_out();
+        }
+        TileId::Restart => {
+            hide();
+            system::restart();
+        }
+        TileId::ShutDown => {
+            hide();
+            system::shut_down();
+        }
+        TileId::Snap(snap) => {
+            let target = with_menu(|m| m.layout_target()).flatten();
+            hide();
+            if let Some(h) = target {
+                layout::snap(h, snap);
+                winlist::activate(h);
+            }
+        }
     }
 }
 
@@ -785,7 +1362,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     with_menu(|m| m.move_selection(-1));
                     paint();
                 }
-                VK_RETURN => {
+                VK_LEFT | VK_RIGHT => {
+                    let right = vk == VK_RIGHT;
+                    let big = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let handled = with_menu(|m| {
+                        let i = m.selected;
+                        let step = if big { 10 } else { 2 };
+                        if m.nudge_slider(i, if right { step } else { -step }) {
+                            return true;
+                        }
+                        let n = m.tile_count(i);
+                        if matches!(m.rows.get(i).map(|r| &r.kind), Some(Kind::Tiles(_))) {
+                            m.col = if right {
+                                (m.col + 1) % n
+                            } else {
+                                (m.col + n - 1) % n
+                            };
+                            return true;
+                        }
+                        false
+                    });
+                    if handled != Some(true) {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    paint();
+                }
+                VK_RETURN | VK_SPACE
+                    if vk == VK_RETURN
+                        || with_menu(|m| {
+                            matches!(
+                                m.rows.get(m.selected).map(|r| &r.kind),
+                                Some(Kind::Tiles(_))
+                            )
+                        }) == Some(true) =>
+                {
                     if let Some(i) = with_menu(|m| m.selected) {
                         execute(i);
                     }
@@ -828,6 +1438,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let cut = m.query.rfind(' ').map(|i| i + 1).unwrap_or(0);
                         m.query.truncate(cut);
                     }
+                    // Space on a tile row pressed the tile (see WM_KEYDOWN).
+                    0x20 if m.query.is_empty()
+                        && matches!(
+                            m.rows.get(m.selected).map(|r| &r.kind),
+                            Some(Kind::Tiles(_))
+                        ) =>
+                    {
+                        return false;
+                    }
                     c if c >= 0x20 => {
                         if let Some(c) = char::from_u32(c) {
                             m.query.push(c);
@@ -849,8 +1468,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            if let Some((x, y)) = dip_point(lparam) {
+                let drag = with_menu(|m| {
+                    let i = m.hit_row(x, y)?;
+                    if !matches!(m.rows[i].kind, Kind::Slider(..)) {
+                        return None;
+                    }
+                    let v = m.slider_value_at(i, x)?;
+                    m.selected = i;
+                    m.dragging = Some(i);
+                    m.set_slider(i, v);
+                    Some(())
+                })
+                .flatten();
+                if drag.is_some() {
+                    SetCapture(hwnd);
+                    paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // The wheel adjusts the slider under the pointer.
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let changed = with_menu(|m| {
+                let s = m.scale();
+                let i = m.hit_row(pt.x as f32 / s, pt.y as f32 / s)?;
+                m.nudge_slider(i, if delta > 0 { 2 } else { -2 })
+                    .then_some(())
+            })
+            .flatten();
+            if changed.is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_menu(|m| m.dragging = None);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(lparam) {
+                let dragged = with_menu(|m| {
+                    let i = m.dragging?;
+                    let v = m.slider_value_at(i, x)?;
+                    m.set_slider(i, v);
+                    Some(())
+                })
+                .flatten();
+                if dragged.is_some() {
+                    paint();
+                    return LRESULT(0);
+                }
                 let changed = with_menu(|m| {
                     if !m.tracking {
                         let mut tme = TRACKMOUSEEVENT {
@@ -861,7 +1536,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         };
                         m.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
-                    let h = m.hit_row(x, y);
+                    let h = m.hit(x, y);
                     std::mem::replace(&mut m.hover, h) != h
                 });
                 if changed == Some(true) {
@@ -879,8 +1554,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with_menu(|m| m.dragging.is_some()) == Some(true) {
+                let _ = ReleaseCapture();
+                with_menu(|m| m.dragging = None);
+                return LRESULT(0);
+            }
             if let Some((x, y)) = dip_point(lparam) {
-                if let Some(Some(i)) = with_menu(|m| m.hit_row(x, y)) {
+                let hit = with_menu(|m| {
+                    let (i, c) = m.hit(x, y)?;
+                    m.selected = i;
+                    m.col = c;
+                    Some(i)
+                })
+                .flatten();
+                if let Some(i) = hit {
                     execute(i);
                 }
             }
