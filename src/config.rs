@@ -116,6 +116,8 @@ pub enum BarMode {
     Docked,
     /// A rounded bar hovering above windows with a gap around it.
     Floating,
+    /// A compact pill in the middle of the edge, only as wide as its icons.
+    Centered,
     /// No bar on this monitor.
     Off,
 }
@@ -156,6 +158,15 @@ pub struct Bar {
     pub task_labels: bool,
     /// Show tray icons on every bar, not just the main monitor's.
     pub tray_on_all_monitors: bool,
+    /// Centered and floating bars slide away when the pointer leaves them and come
+    /// back when the pointer touches the screen edge.
+    pub auto_hide: bool,
+    /// With auto_hide: only hide while a window overlaps the bar.
+    pub smart_hide: bool,
+    /// How long after the pointer leaves before the bar hides, in milliseconds.
+    pub hide_delay_ms: u32,
+    /// Widest a centered bar grows, as a percentage of the monitor width.
+    pub centered_max_width_pct: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +181,7 @@ impl Default for Bar {
         Bar {
             edge: Edge::Bottom,
             height: 32,
-            mode: BarMode::Docked,
+            mode: BarMode::Centered,
             monitors: Default::default(),
             floating_margin: 8,
             floating_max_width: 0,
@@ -182,6 +193,10 @@ impl Default for Bar {
             task_max_width: 200,
             task_labels: true,
             tray_on_all_monitors: false,
+            auto_hide: true,
+            smart_hide: false,
+            hide_delay_ms: 1000,
+            centered_max_width_pct: 60,
         }
     }
 }

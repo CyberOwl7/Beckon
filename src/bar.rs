@@ -32,6 +32,10 @@ use crate::util;
 const CLASS: &str = "Beckon.Bar";
 const WM_BAR_APPBAR: u32 = WM_APP + 20;
 const TIMER_CLOCK: usize = 1;
+/// Slide and resize animation frames.
+const TIMER_ANIM: usize = 2;
+/// Auto-hide: watches the pointer while the bar hides itself.
+const TIMER_POLL: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,8 @@ enum Hit {
     /// The chevron that opens hidden tray icons.
     Overflow,
     Bell,
+    /// Centered bar: the button listing task icons that did not fit.
+    TaskMore,
 }
 
 #[derive(Default)]
@@ -55,6 +61,9 @@ struct Layout {
     tray: Vec<(RectF, u64)>,
     overflow: Option<RectF>,
     bell: RectF,
+    task_more: Option<RectF>,
+    /// Windows behind the TaskMore button.
+    task_hidden: Vec<isize>,
 }
 
 struct Bar {
@@ -71,6 +80,20 @@ struct Bar {
     hidden_for_fullscreen: bool,
     time: String,
     date: String,
+    /// Centered bar: current (animated) and wanted window width, in DIPs.
+    cur_w: f32,
+    want_w: f32,
+    /// Auto-hide: 1.0 fully shown, 0.0 slid away; animates toward `show_target`.
+    shown: f32,
+    show_target: f32,
+    /// Last time the pointer was on the bar (or something held it open).
+    last_inside: std::time::Instant,
+    /// Where the bar sits when fully shown, in pixels.
+    full_rect: RECT,
+    placed: bool,
+    animating: bool,
+    /// Whether the window is currently shown (auto-hide hides it when slid away).
+    visible: bool,
 }
 
 struct Shared {
@@ -83,6 +106,32 @@ thread_local! {
     static BARS: RefCell<Vec<Bar>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    /// Open popups (context menus) that keep auto-hiding bars on screen.
+    static HOLD: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Keeps auto-hiding bars shown while a popup opened from them is up.
+pub fn hold(on: bool) {
+    HOLD.with(|h| h.set(if on { h.get() + 1 } else { h.get().saturating_sub(1) }));
+}
+
+/// Slides auto-hidden bars back in (a menu hotkey was pressed).
+pub fn reveal_all() {
+    let hwnds: Vec<HWND> = BARS.with(|b| {
+        b.try_borrow_mut()
+            .map(|mut v| {
+                v.iter_mut()
+                    .filter_map(|bar| {
+                        bar.last_inside = std::time::Instant::now();
+                        bar.reveal().then_some(bar.hwnd)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for h in hwnds {
+        paint(h);
+    }
 }
 
 fn shared<R>(f: impl FnOnce(&Shared) -> R) -> Option<R> {
@@ -196,7 +245,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
             None,
         )?
     };
-    let corner: DWM_WINDOW_CORNER_PREFERENCE = if mode == BarMode::Floating {
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = if mode != BarMode::Docked {
         DWMWCP_ROUND
     } else {
         DWMWCP_DONOTROUND
@@ -231,8 +280,22 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         hidden_for_fullscreen: false,
         time: String::new(),
         date: String::new(),
+        cur_w: 300.0,
+        want_w: 300.0,
+        shown: 1.0,
+        show_target: 1.0,
+        last_inside: std::time::Instant::now(),
+        full_rect: RECT::default(),
+        placed: false,
+        animating: false,
+        visible: true,
     };
     bar.position(cfg);
+    if bar.auto_hides(cfg) {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_POLL, 100, None);
+        }
+    }
     let (w, h) = (
         bar.rect.right - bar.rect.left,
         bar.rect.bottom - bar.rect.top,
@@ -381,6 +444,23 @@ impl Bar {
                 crate::tray::appbar(ABM_SETPOS, &mut abd);
                 abd.rc
             }
+            BarMode::Centered => {
+                let work = self.monitor.work;
+                let margin = (cfg.floating_margin as f32 * s).round() as i32;
+                let width = (self.cur_w * s).round().max(1.0) as i32;
+                let left = work.left + ((work.right - work.left) - width) / 2;
+                let top = if self.edge == Edge::Top {
+                    work.top + margin
+                } else {
+                    work.bottom - margin - h
+                };
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + h,
+                }
+            }
             BarMode::Floating => {
                 let work = self.monitor.work;
                 let margin = (cfg.floating_margin as f32 * s).round() as i32;
@@ -404,6 +484,22 @@ impl Bar {
                 }
             }
         };
+        self.full_rect = rect;
+        let mut rect = rect;
+        if self.mode != BarMode::Docked && self.shown < 1.0 {
+            // Slide toward (and past) the screen edge.
+            let travel = if self.edge == Edge::Bottom {
+                m.bottom - rect.top
+            } else {
+                rect.bottom - m.top
+            };
+            let t = 1.0 - self.shown;
+            let eased = t * t * (3.0 - 2.0 * t);
+            let off = (eased * travel as f32).round() as i32;
+            let off = if self.edge == Edge::Bottom { off } else { -off };
+            rect.top += off;
+            rect.bottom += off;
+        }
         self.rect = rect;
         unsafe {
             let _ = SetWindowPos(
@@ -424,6 +520,148 @@ impl Bar {
             (self.rect.right - self.rect.left) as f32 / s,
             (self.rect.bottom - self.rect.top) as f32 / s,
         )
+    }
+
+    fn auto_hides(&self, cfg: &config::Bar) -> bool {
+        cfg.auto_hide && matches!(self.mode, BarMode::Centered | BarMode::Floating)
+    }
+
+    /// Moves the window to match `cur_w` and `shown`, resizing the surface to fit.
+    fn place(&mut self, cfg: &config::Bar) {
+        self.position(cfg);
+        let (w, h) = (
+            self.rect.right - self.rect.left,
+            self.rect.bottom - self.rect.top,
+        );
+        if let Some(Err(e)) = self.surface.as_mut().map(|s| s.resize(w as u32, h as u32)) {
+            tracing::error!("bar resize failed: {e}");
+        }
+    }
+
+    fn start_anim(&mut self) {
+        if !self.animating {
+            self.animating = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 15, None);
+            }
+        }
+    }
+
+    /// Starts sliding the bar in. Returns true if it was hidden or hiding.
+    fn reveal(&mut self) -> bool {
+        if self.hidden_for_fullscreen || self.show_target >= 1.0 {
+            return false;
+        }
+        self.show_target = 1.0;
+        if !self.visible {
+            self.visible = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.start_anim();
+        true
+    }
+
+    /// One animation frame. Returns false once everything has settled.
+    fn anim_step(&mut self, cfg: &config::Bar) -> bool {
+        let mut busy = false;
+        let dw = self.want_w - self.cur_w;
+        if dw.abs() > 0.5 {
+            self.cur_w += dw * 0.35;
+            if (self.want_w - self.cur_w).abs() <= 0.5 {
+                self.cur_w = self.want_w;
+            }
+            busy = true;
+        } else {
+            self.cur_w = self.want_w;
+        }
+        const STEP: f32 = 1.0 / 9.0; // about 135 ms per slide
+        if self.shown < self.show_target {
+            self.shown = (self.shown + STEP).min(self.show_target);
+            busy = true;
+        } else if self.shown > self.show_target {
+            self.shown = (self.shown - STEP).max(self.show_target);
+            busy = true;
+        }
+        self.place(cfg);
+        if self.shown <= 0.0 && self.show_target <= 0.0 && self.visible {
+            self.visible = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        if !busy {
+            self.animating = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+        }
+        busy
+    }
+
+    /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
+    fn poll(&mut self, cfg: &config::Bar) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        if !self.auto_hides(cfg) || self.hidden_for_fullscreen {
+            return false;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let now = std::time::Instant::now();
+        let r = self.full_rect;
+        let inside = self.show_target > 0.0
+            && pt.x >= r.left - 2
+            && pt.x < r.right + 2
+            && pt.y >= r.top - 2
+            && pt.y < r.bottom + 2;
+        if inside || held() {
+            self.last_inside = now;
+        }
+        let m = self.monitor.rect;
+        let at_edge = pt.x >= m.left
+            && pt.x < m.right
+            && if self.edge == Edge::Bottom {
+                pt.y >= m.bottom - 1 && pt.y < m.bottom
+            } else {
+                pt.y == m.top
+            };
+        let dragging = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        if self.show_target <= 0.0 {
+            let reveal = (at_edge && !dragging) || (cfg.smart_hide && !self.overlapped());
+            if reveal {
+                self.last_inside = now;
+                return self.reveal();
+            }
+            return false;
+        }
+        let idle = now.duration_since(self.last_inside).as_millis() >= cfg.hide_delay_ms as u128;
+        if idle && (!cfg.smart_hide || self.overlapped()) {
+            self.show_target = 0.0;
+            crate::trayui::hide_tip();
+            self.start_anim();
+            return true;
+        }
+        false
+    }
+
+    /// Smart hide: does any app window on this monitor cover the bar's spot?
+    fn overlapped(&self) -> bool {
+        let r = self.full_rect;
+        crate::winlist::windows()
+            .iter()
+            .filter(|t| t.monitor == self.monitor.handle && !t.minimized)
+            .any(|t| unsafe {
+                let mut w = RECT::default();
+                IsWindowVisible(t.hwnd).as_bool()
+                    && GetWindowRect(t.hwnd, &mut w).is_ok()
+                    && w.left < r.right
+                    && w.right > r.left
+                    && w.top < r.bottom
+                    && w.bottom > r.top
+            })
     }
 
     fn update_clock(&mut self) {
@@ -459,6 +697,9 @@ impl Bar {
         if self.layout.overflow.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Overflow);
         }
+        if self.layout.task_more.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::TaskMore);
+        }
         if self.layout.bell.contains(x, y) {
             return Some(Hit::Bell);
         }
@@ -473,6 +714,9 @@ impl Bar {
 
     /// Lays out and draws the bar. Returns false on GPU device loss.
     fn render(&mut self) -> bool {
+        if self.mode == BarMode::Centered {
+            return self.render_centered();
+        }
         let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
             return true;
         };
@@ -709,8 +953,217 @@ impl Bar {
             tray: tray_rects,
             overflow: overflow_rect,
             bell,
+            task_more: None,
+            task_hidden: Vec::new(),
         };
         ok
+    }
+
+    /// The centered pill: everything as icons in one group in the middle of the
+    /// edge, as wide as its contents (up to a share of the monitor).
+    fn render_centered(&mut self) -> bool {
+        let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
+            return true;
+        };
+        let s = self.scale();
+        let h = cfg.clamped_height() as f32;
+        let pad = 4.0;
+        let cell = (h - 2.0 * pad).clamp(20.0, 40.0);
+
+        let tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
+            .into_iter()
+            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
+            .collect();
+        let active = crate::winlist::active();
+        let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
+            || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
+        {
+            crate::tray::icons()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_overflow = crate::tray::is_running() && !tray_hidden.is_empty();
+        let clock_w = crate::render::gfx()
+            .and_then(|g| {
+                let f = g.text_format(12.5, 400, true)?;
+                Some(g.measure(&self.time, &f))
+            })
+            .unwrap_or(40.0)
+            .ceil()
+            + 16.0;
+
+        // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
+        let right_cells = tray_shown.len() + has_overflow as usize + 1;
+        let divider = 9.0;
+        let fixed =
+            pad + cell + 4.0 + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
+        let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
+        let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
+        let n = tasks.len();
+        let (full_task, min_task) = (cell + 8.0, cell);
+        let avail = (max_w - fixed).max(0.0);
+        let (task_w, shown_n, more) = if n as f32 * full_task <= avail {
+            (full_task, n, false)
+        } else if n as f32 * min_task <= avail {
+            (avail / n as f32, n, false)
+        } else {
+            let k = ((avail - cell) / min_task).floor().max(0.0) as usize;
+            (min_task, k.min(n), true)
+        };
+        let want = (fixed + shown_n as f32 * task_w + if more { cell } else { 0.0 }).round();
+        if !self.placed {
+            self.placed = true;
+            self.cur_w = want;
+            self.want_w = want;
+            self.place(&cfg);
+        } else if (want - self.want_w).abs() > 0.5 {
+            self.want_w = want;
+            self.start_anim();
+        }
+
+        let (w, _) = self.size_dips();
+        let x0 = ((w - want) / 2.0).round();
+        let origin = (self.rect.left, self.rect.top);
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
+        let hover = self.hover;
+        let pressed = self.pressed;
+        let edge_bottom = self.edge == Edge::Bottom;
+        let time = self.time.clone();
+        let mut layout = Layout::default();
+        let ok = surface.draw(self.monitor.dpi as f32, |p| {
+            let bg = RectF::new(0.0, 0.0, w, h);
+            p.fill_round_rect(bg, 8.0, theme.bar_bg);
+            p.stroke_round_rect(bg, 8.0, theme.bar_border, 1.0);
+            let fill_state = |hit: Hit, r: RectF| {
+                if pressed == Some(hit) {
+                    p.fill_round_rect(r, 6.0, theme.pressed);
+                } else if hover == Some(hit) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
+            };
+            let mut x = x0 + pad;
+
+            let beckon = RectF::new(x, pad, cell, cell);
+            fill_state(Hit::Beckon, beckon);
+            let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
+            p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
+            p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            layout.beckon = beckon;
+            x += cell + 4.0;
+
+            for t in tasks.iter().take(shown_n) {
+                let r = RectF::new(x + 1.0, pad, task_w - 2.0, cell);
+                x += task_w;
+                let hit = Hit::Task(t.hwnd.0 as isize);
+                let is_active = active == Some(t.hwnd) && !t.minimized;
+                if is_active && hover != Some(hit) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
+                fill_state(hit, r);
+                let icon = 16.0;
+                let ir = RectF::new(r.x + (r.w - icon) / 2.0, r.y + (r.h - icon) / 2.0, icon, icon);
+                let opacity = if t.minimized { 0.6 } else { 1.0 };
+                match crate::icons::for_window(t.hwnd) {
+                    Some(b) => p.bitmap(&b, ir, opacity),
+                    None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
+                }
+                let (pw, pc) = if is_active {
+                    (12.0, theme.accent)
+                } else {
+                    (4.0, theme.text_dim)
+                };
+                let py = if edge_bottom { r.y + r.h - 2.5 } else { r.y - 0.5 };
+                p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
+                layout.tasks.push((r, t.hwnd.0 as isize));
+            }
+            if more {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                fill_state(Hit::TaskMore, r);
+                p.glyph('\u{E712}', r, 12.0, theme.text);
+                layout.task_more = Some(r);
+                layout.task_hidden = tasks[shown_n..].iter().map(|t| t.hwnd.0 as isize).collect();
+            }
+
+            p.fill_round_rect(
+                RectF::new(x + 4.0, pad + cell * 0.2, 1.0, cell * 0.6),
+                0.5,
+                theme.bar_border,
+            );
+            x += divider;
+
+            for icon in &tray_shown {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                fill_state(Hit::Tray(icon.id), r);
+                let ir = RectF::new(r.x + (r.w - 16.0) / 2.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                    p.bitmap(&b, ir, 1.0);
+                }
+                crate::tray::set_rect(
+                    icon.id,
+                    RECT {
+                        left: origin.0 + (r.x * s) as i32,
+                        top: origin.1 + (r.y * s) as i32,
+                        right: origin.0 + ((r.x + r.w) * s) as i32,
+                        bottom: origin.1 + ((r.y + r.h) * s) as i32,
+                    },
+                );
+                layout.tray.push((r, icon.id));
+            }
+            if has_overflow {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                fill_state(Hit::Overflow, r);
+                p.glyph(
+                    if edge_bottom { '\u{E70E}' } else { '\u{E70D}' },
+                    r,
+                    11.0,
+                    theme.text,
+                );
+                layout.overflow = Some(r);
+            }
+            let bell = RectF::new(x, pad, cell, cell);
+            x += cell + 2.0;
+            fill_state(Hit::Bell, bell);
+            p.glyph('\u{E7E7}', bell, 14.0, theme.text);
+            if crate::notes::count() > 0 {
+                p.fill_circle(
+                    bell.x + bell.w / 2.0 + 6.0,
+                    bell.y + bell.h / 2.0 - 6.0,
+                    3.5,
+                    theme.accent,
+                );
+            }
+            layout.bell = bell;
+            let clock = RectF::new(x, pad, clock_w, cell);
+            fill_state(Hit::Clock, clock);
+            p.text(&time, clock, 12.5, 400, true, theme.text);
+            layout.clock = clock;
+        });
+        self.layout = layout;
+        ok
+    }
+
+    /// Hover text for a bar item, if it has one (tray icons have their own).
+    fn tip_text(&self, hit: Hit) -> Option<String> {
+        match hit {
+            Hit::Task(h) => {
+                let hwnd = util::isize_to_hwnd(h);
+                crate::winlist::windows()
+                    .into_iter()
+                    .find(|t| t.hwnd == hwnd)
+                    .map(|t| t.title)
+            }
+            Hit::Clock if self.mode == BarMode::Centered => Some(self.date.clone()),
+            Hit::Beckon => Some("Beckon".into()),
+            Hit::Bell => Some("Notifications".into()),
+            Hit::TaskMore => Some(format!("{} more", self.layout.task_hidden.len())),
+            _ => None,
+        }
+        .filter(|t| !t.is_empty())
     }
 
     fn on_click(&self, hit: Hit) {
@@ -726,6 +1179,7 @@ impl Bar {
                 return;
             }
             Hit::Beckon => Action::Menu(MenuSection::Full),
+            Hit::TaskMore => return, // handled by the caller, outside the bar borrow
             Hit::Tray(id) => {
                 crate::trayui::hide_tip();
                 crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
@@ -771,7 +1225,14 @@ impl Bar {
             Hit::Overflow => self.layout.overflow,
             Hit::Bell => Some(self.layout.bell),
             Hit::Clock => Some(self.layout.clock),
-            _ => None,
+            Hit::Beckon => Some(self.layout.beckon),
+            Hit::TaskMore => self.layout.task_more,
+            Hit::Task(h) => self
+                .layout
+                .tasks
+                .iter()
+                .find(|(_, i)| *i == h)
+                .map(|(r, _)| *r),
         }
         .unwrap_or_default();
         let s = self.scale();
@@ -808,6 +1269,15 @@ impl Bar {
                 && r.bottom >= self.monitor.rect.bottom
         }
     }
+}
+
+/// Something opened from a bar is up, so auto-hiding bars stay shown.
+fn held() -> bool {
+    HOLD.with(|h| h.get()) > 0
+        || crate::trayui::flyout_open()
+        || crate::notes::is_open()
+        || crate::menu::is_visible()
+        || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
 fn post_action(action: Action) {
@@ -874,25 +1344,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     let h = b.hit(x, y);
                     let changed = std::mem::replace(&mut b.hover, h) != h;
+                    let above = b.edge == Edge::Bottom;
                     let tip = match h {
-                        Some(Hit::Tray(id)) if changed => {
-                            Some((id, b.anchor_for(Hit::Tray(id)), b.edge == Edge::Bottom))
+                        Some(hit) if changed => {
+                            let anchor = b.anchor_for(hit);
+                            let text = match hit {
+                                Hit::Tray(_) => None,
+                                // Titles only where the bar shows none itself.
+                                Hit::Task(_)
+                                    if b.mode != BarMode::Centered
+                                        && shared(|s| s.cfg.task_labels).unwrap_or(true) =>
+                                {
+                                    None
+                                }
+                                _ => b.tip_text(hit),
+                            };
+                            Some((hit, anchor, above, text))
                         }
                         _ => None,
                     };
-                    (changed, h, tip)
+                    (changed, tip)
                 });
-                if let Some((changed, h, tip)) = changed {
-                    if let Some((id, anchor, above)) = tip {
-                        crate::tray::click(id, crate::tray::Click::Hover, anchor);
-                        match (crate::tray::tip(id), shared(|s| s.theme)) {
-                            (Some(t), Some(theme)) => {
-                                crate::trayui::show_tip(&t, anchor, above, theme)
+                if let Some((changed, tip)) = changed {
+                    match tip {
+                        Some((Hit::Tray(id), anchor, above, _)) => {
+                            crate::tray::click(id, crate::tray::Click::Hover, anchor);
+                            match (crate::tray::tip(id), shared(|s| s.theme)) {
+                                (Some(t), Some(theme)) => {
+                                    crate::trayui::show_tip(&t, anchor, above, theme)
+                                }
+                                _ => crate::trayui::hide_tip(),
                             }
-                            _ => crate::trayui::hide_tip(),
                         }
-                    } else if changed && !matches!(h, Some(Hit::Tray(_))) {
-                        crate::trayui::hide_tip();
+                        Some((_, anchor, above, Some(text))) => {
+                            if let Some(theme) = shared(|s| s.theme) {
+                                crate::trayui::show_tip(&text, anchor, above, theme);
+                            }
+                        }
+                        _ if changed => crate::trayui::hide_tip(),
+                        _ => {}
                     }
                     if changed {
                         paint(hwnd);
@@ -942,12 +1432,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let clicked = with_bar(hwnd, |b| {
                     let hit = b.hit(x, y);
                     let pressed = b.pressed.take();
-                    if let Some(h) = hit.filter(|h| Some(*h) == pressed) {
+                    let hit = hit.filter(|h| Some(*h) == pressed);
+                    if let Some(h) = hit {
                         b.on_click(h);
                     }
+                    (hit == Some(Hit::TaskMore)).then(|| b.layout.task_hidden.clone())
                 });
-                if clicked.is_some() {
+                if let Some(more) = clicked {
                     paint(hwnd);
+                    if let Some(list) = more {
+                        crate::trayui::hide_tip();
+                        task_more_menu(hwnd, &list);
+                    }
                 }
             }
             LRESULT(0)
@@ -980,6 +1476,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_ANIM => {
+            if let Some(cfg) = shared(|s| s.cfg.clone()) {
+                with_bar(hwnd, |b| b.anim_step(&cfg));
+                paint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_POLL => {
+            if let Some(cfg) = shared(|s| s.cfg.clone()) {
+                if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
+                    paint(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_CLOCK => {
             with_bar(hwnd, |b| b.update_clock());
             paint(hwnd);
@@ -990,14 +1501,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ABN_POSCHANGED => {
                     let cfg = shared(|s| s.cfg.clone());
                     if let Some(cfg) = cfg {
-                        let resized = with_bar(hwnd, |b| {
-                            b.position(&cfg);
-                            let (w, h) = (b.rect.right - b.rect.left, b.rect.bottom - b.rect.top);
-                            b.surface.as_mut().map(|s| s.resize(w as u32, h as u32))
-                        });
-                        if let Some(Some(Err(e))) = resized {
-                            tracing::error!("bar resize failed: {e}");
-                        }
+                        with_bar(hwnd, |b| b.place(&cfg));
                         paint(hwnd);
                     }
                 }
@@ -1009,7 +1513,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let _ = ShowWindow(hwnd, SW_HIDE);
                         } else if !opening && b.hidden_for_fullscreen {
                             b.hidden_for_fullscreen = false;
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            if b.visible {
+                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            }
                         }
                     });
                 }
@@ -1059,6 +1565,7 @@ fn task_menu(bar: HWND, target: HWND) {
         let _ = GetCursorPos(&mut pt);
         // A popup menu only closes on click-away if its owner is the foreground window.
         let _ = SetForegroundWindow(bar);
+        hold(true);
         let cmd = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -1068,6 +1575,7 @@ fn task_menu(bar: HWND, target: HWND) {
             bar,
             None,
         );
+        hold(false);
         let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         match cmd.0 as usize {
@@ -1077,6 +1585,45 @@ fn task_menu(bar: HWND, target: HWND) {
             CMD_MOVE => crate::winlist::move_to_next_monitor(target),
             CMD_CLOSE => crate::winlist::close(target),
             _ => {}
+        }
+    }
+}
+
+/// Lists the windows that did not fit on a centered bar; picking one activates it.
+fn task_more_menu(bar: HWND, hidden: &[isize]) {
+    let windows = crate::winlist::windows();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, h) in hidden.iter().enumerate() {
+            let hwnd = util::isize_to_hwnd(*h);
+            let Some(t) = windows.iter().find(|t| t.hwnd == hwnd) else {
+                continue;
+            };
+            let mut title: String = t.title.chars().take(60).collect();
+            if title.is_empty() {
+                title = t.exe.clone();
+            }
+            let text = util::wide(&title.replace('&', "&&"));
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, util::pcwstr(&text));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if let Some(h) = (cmd.0 as usize).checked_sub(1).and_then(|i| hidden.get(i)) {
+            crate::winlist::activate(util::isize_to_hwnd(*h));
         }
     }
 }

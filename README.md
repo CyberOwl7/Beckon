@@ -6,7 +6,7 @@ Beckon is written in Rust on Microsoft's [`windows`](https://crates.io/crates/wi
 
 ## Status
 
-Beckon is being built in seven milestones. Each lands as its own pull request.
+Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each lands as its own pull request.
 
 | Milestone | What it adds | Status |
 | --- | --- | --- |
@@ -16,7 +16,8 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Done |
 | 5. Quick settings | Volume, brightness, media, theme, power, snapping | Done |
 | 6. Zones | FancyZones-style layouts, drag + right-click trigger | Done |
-| 7. Tray and notifications | Tray icon hosting, notification center | This PR |
+| 7. Tray and notifications | Tray icon hosting, notification center | Done |
+| 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -149,7 +150,7 @@ zone_right_click = true
 [bar]
 edge = "bottom"             # or "top"
 height = 32                 # 24 to 48; 40 and up shows the date under the time
-mode = "docked"             # default for every monitor: "docked", "floating" or "off"
+mode = "centered"           # default for every monitor: "centered", "docked", "floating" or "off"
 monitors = { "2" = "floating" }   # per-monitor overrides; 1 is the leftmost monitor
 floating_margin = 8         # gap around a floating bar
 floating_max_width = 0      # 0 spans the monitor; e.g. 1600 for a centered pill on an ultrawide
@@ -160,9 +161,17 @@ task_scope = "monitor"      # each bar lists the windows on its own monitor; "al
 task_area_max_width = 1600  # task buttons stay centered and never spread wider than this
 task_max_width = 200        # widest a single task button gets
 task_labels = true          # false for icon-only buttons
+auto_hide = true            # centered and floating bars slide away when not in use
+smart_hide = false          # with auto_hide: only hide while a window overlaps the bar
+hide_delay_ms = 1000        # how long after the pointer leaves before the bar hides
+centered_max_width_pct = 60 # widest a centered bar grows, as a share of the monitor
 ```
 
-A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. Both hide while a full-screen app covers their monitor.
+A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
+
+A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. All of them hide while a full-screen app covers their monitor.
+
+With `auto_hide`, centered and floating bars slide off the screen one second after the pointer leaves them. Touch the bottom edge of the monitor (or press a menu hotkey) to bring them back. They stay up while a menu, flyout or panel opened from them is open. With `smart_hide` the bar only hides while a window overlaps it, so it stays visible over an empty desktop.
 
 ## Crash safety
 

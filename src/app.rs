@@ -254,6 +254,7 @@ impl App {
             Action::None => {}
             Action::Menu(section) => {
                 tracing::debug!(?section, x = at.x, y = at.y, "menu");
+                crate::bar::reveal_all();
                 // Opening creates windows, which must not happen inside this borrow.
                 let cfg = self.config.clone();
                 let main = self.hwnd;
