@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -119,14 +121,14 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
     }
     let access = notify::access();
     if access == Access::NoIdentity {
-        crate::apps::open("ms-actioncenter:");
+        crate::system::open_notification_center();
         return;
     }
     let hwnd = match create() {
         Ok(h) => h,
         Err(e) => {
             tracing::error!("notification panel failed: {e}");
-            crate::apps::open("ms-actioncenter:");
+            crate::system::open_notification_center();
             return;
         }
     };
@@ -210,11 +212,26 @@ fn create() -> windows::core::Result<HWND> {
             None,
         )?;
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            4,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const _, 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &kind as *const _ as *const _,
+            4,
+        );
         Ok(hwnd)
     }
 }
@@ -222,7 +239,12 @@ fn create() -> windows::core::Result<HWND> {
 fn apply_theme(hwnd: HWND, dark: bool) {
     let v = windows::core::BOOL::from(dark);
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &v as *const _ as *const _,
+            4,
+        );
     }
 }
 
@@ -260,15 +282,27 @@ impl Panel {
         let hd = self.content_h.min(max_h);
         let (w, h) = ((WIDTH * s).round() as i32, (hd * s).round() as i32);
         let gap = (10.0 * s) as i32;
-        let x = (self.anchor.x - w / 2).clamp(self.work.left + gap, (self.work.right - w - gap).max(self.work.left));
-        let y = if self.above { self.anchor.y - gap - h } else { self.anchor.y + gap };
-        let y = y.clamp(self.work.top + gap, (self.work.bottom - h - gap).max(self.work.top));
+        let x = (self.anchor.x - w / 2).clamp(
+            self.work.left + gap,
+            (self.work.right - w - gap).max(self.work.left),
+        );
+        let y = if self.above {
+            self.anchor.y - gap - h
+        } else {
+            self.anchor.y + gap
+        };
+        let y = y.clamp(
+            self.work.top + gap,
+            (self.work.bottom - h - gap).max(self.work.top),
+        );
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         self.size = (w, h);
         let view = hd - PAD - HEADER_H;
-        self.scroll = self.scroll.clamp(0.0, (self.content_h - PAD - HEADER_H - view).max(0.0));
+        self.scroll = self
+            .scroll
+            .clamp(0.0, (self.content_h - PAD - HEADER_H - view).max(0.0));
     }
 
     fn render(&mut self) -> bool {
@@ -281,19 +315,32 @@ impl Panel {
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
-        let panel = if theme.dark { Rgba::hex(0x202020, 0.85) } else { Rgba::hex(0xF7F7F7, 0.88) };
+        let panel = if theme.dark {
+            Rgba::hex(0x202020, 0.85)
+        } else {
+            Rgba::hex(0xF7F7F7, 0.88)
+        };
         let card_bg = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
         let mut targets: Vec<(RectF, Target)> = Vec::new();
         let hover = self.hover.clone();
         let hover_card = self.hover_card;
         let (access, loading, scroll) = (self.access, self.loading, self.scroll);
         let grouped = groups(&self.notes);
-        let Some(surface) = self.surface.as_ref() else { return true };
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
         let ok = surface.draw(self.dpi as f32, |p| {
             let full = RectF::new(0.0, 0.0, w, h);
             p.fill_round_rect(full, 8.0, panel);
             p.stroke_round_rect(full, 8.0, theme.bar_border, 1.0);
-            p.text("Notifications", RectF::new(PAD + 8.0, PAD, 200.0, HEADER_H - 8.0), 15.0, 600, false, theme.text);
+            p.text(
+                "Notifications",
+                RectF::new(PAD + 8.0, PAD, 200.0, HEADER_H - 8.0),
+                15.0,
+                600,
+                false,
+                theme.text,
+            );
             let mut button = |p: &crate::render::Painter, label: &str, r: RectF, t: Target| {
                 if hover.as_ref() == Some(&t) {
                     p.fill_round_rect(r, 6.0, theme.hover);
@@ -302,32 +349,68 @@ impl Panel {
                 targets.push((r, t));
             };
             if access == Access::Allowed && !grouped.is_empty() {
-                button(p, "Clear all", RectF::new(w - PAD - 84.0, PAD + 6.0, 84.0, 28.0), Target::ClearAll);
+                button(
+                    p,
+                    "Clear all",
+                    RectF::new(w - PAD - 84.0, PAD + 6.0, 84.0, 28.0),
+                    Target::ClearAll,
+                );
             }
             let top = PAD + HEADER_H;
             let body = RectF::new(PAD, top, w - 2.0 * PAD, h - top - PAD);
             let note = |p: &crate::render::Painter, text: &str| {
-                p.text(text, RectF::new(body.x + 8.0, body.y + 4.0, body.w - 16.0, 30.0), 13.0, 400, false, theme.text_dim);
+                p.text(
+                    text,
+                    RectF::new(body.x + 8.0, body.y + 4.0, body.w - 16.0, 30.0),
+                    13.0,
+                    400,
+                    false,
+                    theme.text_dim,
+                );
             };
             match access {
                 Access::NotAsked => {
                     note(p, "Let Beckon read your notifications to list them here.");
-                    button(p, "Allow", RectF::new(body.x + 8.0, body.y + 42.0, 110.0, 32.0), Target::Allow);
+                    button(
+                        p,
+                        "Allow",
+                        RectF::new(body.x + 8.0, body.y + 42.0, 110.0, 32.0),
+                        Target::Allow,
+                    );
                 }
                 Access::Denied => {
                     note(p, "Beckon isn't allowed to read notifications.");
-                    button(p, "Open settings", RectF::new(body.x + 8.0, body.y + 42.0, 130.0, 32.0), Target::OpenSettings);
+                    button(
+                        p,
+                        "Open settings",
+                        RectF::new(body.x + 8.0, body.y + 42.0, 130.0, 32.0),
+                        Target::OpenSettings,
+                    );
                 }
-                Access::NoIdentity => note(p, "Notifications need the one-time setup (see README)."),
-                Access::Allowed if grouped.is_empty() => {
-                    note(p, if loading { "Loading…" } else { "No new notifications" })
+                Access::NoIdentity => {
+                    note(p, "Notifications need the one-time setup (see README).")
                 }
+                Access::Allowed if grouped.is_empty() => note(
+                    p,
+                    if loading {
+                        "Loading…"
+                    } else {
+                        "No new notifications"
+                    },
+                ),
                 Access::Allowed => {
                     let mut y = top - scroll;
                     for (app, notes) in &grouped {
                         // Rows scrolled partly under the header are skipped.
                         if y >= top - 0.5 && y < h {
-                            p.text(app, RectF::new(body.x + 8.0, y, body.w - 60.0, GROUP_H), 12.0, 600, false, theme.text_dim);
+                            p.text(
+                                app,
+                                RectF::new(body.x + 8.0, y, body.w - 60.0, GROUP_H),
+                                12.0,
+                                600,
+                                false,
+                                theme.text_dim,
+                            );
                             let xr = RectF::new(body.x + body.w - 30.0, y + 3.0, 26.0, 24.0);
                             let t = Target::ClearApp(app.clone());
                             if hover.as_ref() == Some(&t) {
@@ -347,8 +430,22 @@ impl Panel {
                             p.fill_round_rect(r, 6.0, if hot { theme.hover } else { card_bg });
                             let age = notify::age(n.time);
                             let aw = p.measure(&age, 11.0, 400) + 4.0;
-                            p.text(&n.title, RectF::new(r.x + 12.0, r.y + 6.0, r.w - 24.0 - aw - 30.0, 22.0), 13.0, 600, false, theme.text);
-                            p.text(&n.body, RectF::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, 22.0), 12.0, 400, false, theme.text_dim);
+                            p.text(
+                                &n.title,
+                                RectF::new(r.x + 12.0, r.y + 6.0, r.w - 24.0 - aw - 30.0, 22.0),
+                                13.0,
+                                600,
+                                false,
+                                theme.text,
+                            );
+                            p.text(
+                                &n.body,
+                                RectF::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, 22.0),
+                                12.0,
+                                400,
+                                false,
+                                theme.text_dim,
+                            );
                             if hot {
                                 let xr = RectF::new(r.x + r.w - 32.0, r.y + 5.0, 26.0, 24.0);
                                 let t = Target::Dismiss(n.id);
@@ -358,7 +455,14 @@ impl Panel {
                                 p.glyph('\u{E711}', xr, 10.0, theme.text);
                                 targets.push((xr, t));
                             } else {
-                                p.text(&age, RectF::new(r.x + r.w - 12.0 - aw, r.y + 6.0, aw, 22.0), 11.0, 400, false, theme.text_dim);
+                                p.text(
+                                    &age,
+                                    RectF::new(r.x + r.w - 12.0 - aw, r.y + 6.0, aw, 22.0),
+                                    11.0,
+                                    400,
+                                    false,
+                                    theme.text_dim,
+                                );
                             }
                             targets.push((r, Target::Card(n.id)));
                         }
@@ -403,7 +507,14 @@ fn act(t: Target) {
             notify::clear(main);
         }
         Target::ClearApp(app) => {
-            let ids = with(|p| p.notes.iter().filter(|n| n.app == app).map(|n| n.id).collect()).unwrap_or_default();
+            let ids = with(|p| {
+                p.notes
+                    .iter()
+                    .filter(|n| n.app == app)
+                    .map(|n| n.id)
+                    .collect()
+            })
+            .unwrap_or_default();
             with(|p| p.notes.retain(|n| n.app != app));
             notify::remove(main, ids);
         }
@@ -421,7 +532,7 @@ fn act(t: Target) {
             // Windows offers no way to run a toast's action for another app;
             // open the Windows panel where it can be clicked.
             close();
-            crate::apps::open("ms-actioncenter:");
+            crate::system::open_notification_center();
             return;
         }
     }

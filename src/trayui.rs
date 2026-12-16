@@ -359,9 +359,10 @@ fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
             .enumerate()
             .position(|(i, _)| cell_rect(i).contains(x / s, y / s))?;
         let c = cell_rect(i);
+        // Top edge of the cell: tooltips open above it, clear of the pointer.
         let center = POINT {
             x: f.origin.x + ((c.x + c.w / 2.0) * s) as i32,
-            y: f.origin.y + ((c.y + c.h / 2.0) * s) as i32,
+            y: f.origin.y + (c.y * s) as i32,
         };
         Some((f.icons[i].id, center, f.icons[i].tip.clone()))
     })
@@ -445,6 +446,8 @@ unsafe extern "system" fn fly_proc(
                     WM_LBUTTONDBLCLK => Click::Double,
                     _ => Click::Left,
                 };
+                // Like Windows: the flyout closes once an icon is used.
+                close_flyout();
                 tray::click(id, kind, center);
             }
             LRESULT(0)

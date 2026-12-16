@@ -7,7 +7,7 @@
 //! lost if Beckon stops. App-bar messages (SHAppBarMessage) arrive here too and
 //! are passed straight through to Explorer.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use windows::core::{w, GUID};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -119,7 +119,6 @@ struct Tray {
 
 thread_local! {
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
-    static IN_FORWARD: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
@@ -274,10 +273,10 @@ fn explorer() -> Option<HWND> {
 }
 
 fn forward(wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    // explorer() never returns our own window, so this cannot loop. Forwards may
+    // nest: Explorer notifies our bars while handling an app-bar call, and they
+    // answer with app-bar calls of their own, which come back through here.
     let target = explorer()?;
-    if IN_FORWARD.with(|f| f.replace(true)) {
-        return None; // never loop back into ourselves
-    }
     let mut result = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -285,12 +284,11 @@ fn forward(wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
             WM_COPYDATA,
             wparam,
             lparam,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
             3000,
             Some(&mut result),
         )
     };
-    IN_FORWARD.with(|f| f.set(false));
     (ok.0 != 0).then_some(result as isize)
 }
 

@@ -70,7 +70,12 @@ pub fn request_access(notify: HWND) {
         op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(
             move |_, _| {
                 unsafe {
-                    let _ = PostMessageW(Some(HWND(target as *mut _)), WM_BECKON_NOTES, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(
+                        Some(HWND(target as *mut _)),
+                        WM_BECKON_NOTES,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
                 Ok(())
             },
@@ -84,18 +89,25 @@ pub fn request_access(notify: HWND) {
 /// Reads the current notifications on a worker thread; `notify` gets WM_BECKON_NOTES.
 pub fn fetch(notify: HWND) {
     let target = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("notifications".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        match read_all() {
-            Ok(notes) => *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes),
-            Err(e) => tracing::warn!("reading notifications failed: {e}"),
-        }
-        unsafe {
-            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_BECKON_NOTES, WPARAM(0), LPARAM(0));
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("notifications".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            match read_all() {
+                Ok(notes) => *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes),
+                Err(e) => tracing::warn!("reading notifications failed: {e}"),
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_BECKON_NOTES,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
 }
 
 /// The newest result of `fetch`, if one arrived since the last call.
@@ -108,7 +120,9 @@ fn read_all() -> windows::core::Result<Vec<Note>> {
     if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
         return Ok(Vec::new());
     }
-    let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
+    let list = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)?
+        .join()?;
     let generic = KnownNotificationBindings::ToastGeneric()?;
     let mut out = Vec::new();
     for i in 0..list.Size()? {
@@ -120,7 +134,11 @@ fn read_all() -> windows::core::Result<Vec<Note>> {
             .map(|s| s.to_string_lossy())
             .unwrap_or_else(|_| "App".into());
         let mut texts: Vec<String> = Vec::new();
-        if let Ok(binding) = n.Notification().and_then(|x| x.Visual()).and_then(|v| v.GetBinding(&generic)) {
+        if let Ok(binding) = n
+            .Notification()
+            .and_then(|x| x.Visual())
+            .and_then(|v| v.GetBinding(&generic))
+        {
             if let Ok(elems) = binding.GetTextElements() {
                 for j in 0..elems.Size().unwrap_or(0) {
                     if let Ok(t) = elems.GetAt(j).and_then(|e| e.Text()) {
@@ -133,7 +151,12 @@ fn read_all() -> windows::core::Result<Vec<Note>> {
             }
         }
         let title = texts.first().cloned().unwrap_or_default();
-        let body = texts.iter().skip(1).cloned().collect::<Vec<_>>().join(" · ");
+        let body = texts
+            .iter()
+            .skip(1)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
         out.push(Note {
             id: n.Id()?,
             app,
@@ -149,30 +172,34 @@ fn read_all() -> windows::core::Result<Vec<Note>> {
 /// Dismisses one notification (on a worker thread), then refreshes.
 pub fn remove(notify: HWND, ids: Vec<u32>) {
     let target = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("notifications".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(l) = UserNotificationListener::Current() {
-            for id in ids {
-                let _ = l.RemoveNotification(id);
+    let _ = std::thread::Builder::new()
+        .name("notifications".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-        }
-        fetch(HWND(target as *mut _));
-    });
+            if let Ok(l) = UserNotificationListener::Current() {
+                for id in ids {
+                    let _ = l.RemoveNotification(id);
+                }
+            }
+            fetch(HWND(target as *mut _));
+        });
 }
 
 pub fn clear(notify: HWND) {
     let target = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("notifications".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(l) = UserNotificationListener::Current() {
-            let _ = l.ClearNotifications();
-        }
-        fetch(HWND(target as *mut _));
-    });
+    let _ = std::thread::Builder::new()
+        .name("notifications".into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            if let Ok(l) = UserNotificationListener::Current() {
+                let _ = l.ClearNotifications();
+            }
+            fetch(HWND(target as *mut _));
+        });
 }
 
 /// "5 min", "2 h", "Yesterday" style age.

@@ -574,7 +574,12 @@ impl Bar {
             fill_state(Hit::Bell, bell);
             p.glyph('\u{E7E7}', bell, 14.0, theme.text);
             if crate::notes::count() > 0 {
-                p.fill_circle(bell.x + bell.w / 2.0 + 6.0, bell.y + bell.h / 2.0 - 6.0, 3.5, theme.accent);
+                p.fill_circle(
+                    bell.x + bell.w / 2.0 + 6.0,
+                    bell.y + bell.h / 2.0 - 6.0,
+                    3.5,
+                    theme.accent,
+                );
             }
             let mut x = bell.x - 4.0;
             for icon in tray_shown.iter().rev() {
@@ -747,12 +752,17 @@ impl Bar {
             }
             // Windows' own notification center with the calendar.
             Hit::Clock => {
-                crate::apps::open("ms-actioncenter:");
+                crate::system::open_notification_center();
                 return;
             }
             Hit::Bell => {
                 if let Some((theme, main)) = shared(|s| (s.theme, s.main)) {
-                    crate::notes::toggle(self.anchor_for(Hit::Bell), self.edge == Edge::Bottom, theme, main);
+                    crate::notes::toggle(
+                        self.anchor_for(Hit::Bell),
+                        self.edge == Edge::Bottom,
+                        theme,
+                        main,
+                    );
                 }
                 return;
             }
