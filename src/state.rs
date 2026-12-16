@@ -15,6 +15,10 @@ pub struct State {
     pub clean_exit: bool,
     /// Unix times of recent crashes, used for the restart limit.
     pub crashes: Vec<u64>,
+    /// The user said no to installing this portable copy; don't ask again.
+    pub install_declined: bool,
+    /// The folder the notification package was last registered for.
+    pub package_dir: Option<String>,
 }
 
 impl State {

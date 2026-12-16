@@ -20,18 +20,34 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each land
 | 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | Done |
 | 9. Start menu | Pinned shortcuts, all apps, search, account and power | Done |
 | 10. Settings app | Every setting in a window, applied live | Done |
-| 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | This PR |
+| 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | Done |
+| 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
 Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor and close.
 
-## Build and run
+## Install
+
+Build Beckon, then install it for your account:
 
 ```powershell
 cargo build --release
-.\target\release\beckon.exe
+.\target\release\beckon.exe --install
 ```
+
+Running a downloaded `beckon.exe` offers the same install. It needs no administrator rights and:
+
+- copies Beckon to `%LOCALAPPDATA%\Programs\Beckon` and starts it from there,
+- starts Beckon when you sign in (switch this off in Settings > General and about),
+- adds Beckon to Apps & features, where Uninstall removes it, and to the Windows Start menu,
+- with Developer Mode on, registers notification access for the installed copy, so the bell shows your notifications.
+
+Beckon is a Windows app, so neither it nor anything it starts opens a console window. To update, install the new version the same way: Beckon closes, the files are replaced, and it starts again with your settings, pins and zones.
+
+`beckon --uninstall` (or Uninstall in Apps & features) quits Beckon, brings the Windows taskbar back, removes autostart, the Start menu shortcut and the notification package, and asks whether to keep your settings.
+
+To try a build without installing it, run `.\target\release\beckon.exe` directly. A build inside the source folder never asks to install and never changes autostart.
 
 Command line:
 
@@ -40,6 +56,41 @@ Command line:
 | `beckon` | Start Beckon (hides the Windows taskbar) |
 | `beckon --restore` | Bring the Windows taskbar back and pause Beckon |
 | `beckon --quit` | Quit a running Beckon cleanly (the taskbar comes back) |
+| `beckon --install` | Install or update Beckon for your account and start it |
+| `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
+
+## The start menu
+
+Click the Beckon button on the bar to open the start menu above it.
+
+- **Pinned** shortcuts sit at the top: apps, files, folders, shortcuts and websites. Click one to open it. Drag a pin to reorder, or right-click it for Rename, Move left/right, Unpin and Open file location.
+- **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
+- **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
+- **Search:** just type. It finds pins, open windows, apps and a few commands (Settings, Beckon settings, Task Manager). Arrow keys pick a result and Enter opens it.
+- **Footer:** your account picture and name (opens account settings), Beckon settings, Windows Settings, and the power button with Lock, Sleep, Sign out, Restart and Shut down. Sign out, restart and shut down ask you to press a second time.
+
+Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
+
+The Windows key keeps opening the Windows Start menu. To make it open Beckon's instead, set:
+
+```toml
+[start]
+win_key = true
+```
+
+Win+<key> shortcuts such as Win+E and Win+V keep working either way.
+
+## Pins on the bar
+
+You can pin shortcuts, folders and groups to the bar. They sit right after the Beckon button.
+
+- **A folder** shows as one icon. Click it to open a list of its shortcuts and files right above the bar; subfolders open as a second list beside it. Click the list's title to open the folder in File Explorer. The list is read fresh each time it opens, so it always matches the folder.
+- **A group** is a list you fill yourself. Drop files or shortcuts on its icon to add them.
+- **Pin one** by right-clicking the Beckon button (Pin a folder to the bar, New group on the bar), from the start menu (right-click, Pin to the bar), or on the Pins page in Beckon Settings, where you can also rename, reorder and remove them.
+- Right-click a pin on the bar for Open folder, Edit, Move left/right and Unpin.
+- Set "Open folder lists on hover" on the Pins page if you'd rather not click.
+
+Bar pins are saved with the start menu pins in `pins.toml`.
 
 ## The start menu
 
