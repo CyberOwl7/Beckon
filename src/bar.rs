@@ -1570,6 +1570,7 @@ fn held() -> bool {
         || crate::start::is_visible()
         || crate::folders::is_open()
         || crate::preview::is_visible()
+        || crate::settings::keeps_bar()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 

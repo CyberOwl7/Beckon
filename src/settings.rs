@@ -193,6 +193,8 @@ enum EditTarget {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
     Nav(usize),
+    /// The "Show bar" switch at the bottom of the sidebar.
+    ShowBar,
     /// Row index and the part of its control (segment, button, -1/+1...).
     Ctl(usize, i32),
 }
@@ -222,6 +224,14 @@ struct Settings {
 
 thread_local! {
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
+    /// Keep the bars up while Settings is open (the sidebar switch).
+    static SHOW_BAR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// True while Settings is open with its "Show bar" switch on: the bars stay
+/// visible so changes to their look can be seen as they are made.
+pub fn keeps_bar() -> bool {
+    SHOW_BAR.with(|c| c.get()) && with_settings(|_| ()).is_some()
 }
 
 fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
@@ -243,6 +253,8 @@ pub fn open(main: HWND) {
         Ok(s) => {
             let hwnd = s.hwnd;
             SETTINGS.with(|c| *c.borrow_mut() = Some(s));
+            SHOW_BAR.with(|c| c.set(true));
+            crate::bar::reveal_all();
             with_settings(|s| s.rebuild());
             paint();
             unsafe {
@@ -1374,6 +1386,23 @@ impl Settings {
                 hits.push((r, Hit::Nav(i)));
             }
 
+            // "Show bar" switch, on every page.
+            let show = SHOW_BAR.with(|c| c.get());
+            let sr = RectF::new(12.0, h - 56.0, NAV_W - 24.0, 40.0);
+            if hover == Some(Hit::ShowBar) {
+                p.fill_round_rect(sr, 6.0, theme.hover.with_alpha(0.6));
+            }
+            p.text("Show bar", RectF::new(sr.x + 10.0, sr.y, sr.w - 70.0, sr.h), 13.0, 400, false, theme.text);
+            let tr = RectF::new(sr.x + sr.w - 54.0, sr.y + 10.0, 44.0, 20.0);
+            if show {
+                p.fill_round_rect(tr, 10.0, theme.accent);
+                p.fill_circle(tr.x + tr.w - 10.0, tr.y + 10.0, 6.0, on_accent);
+            } else {
+                p.stroke_round_rect(tr, 10.0, theme.text_dim, 1.0);
+                p.fill_circle(tr.x + 10.0, tr.y + 10.0, 5.0, theme.text_dim);
+            }
+            hits.push((sr, Hit::ShowBar));
+
             // Page content.
             let cx = NAV_W + 8.0;
             let cw = w - cx - PAD;
@@ -1700,6 +1729,13 @@ fn click(hit: Hit) {
     match hit {
         Hit::Nav(i) => {
             with_settings(|s| s.set_page(PAGES[i].0));
+        }
+        Hit::ShowBar => {
+            let on = !SHOW_BAR.with(|c| c.get());
+            SHOW_BAR.with(|c| c.set(on));
+            if on {
+                crate::bar::reveal_all();
+            }
         }
         Hit::Ctl(i, part) => {
             let Some((row, cfg, hwnd, main)) = with_settings(|s| {
