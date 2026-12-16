@@ -288,6 +288,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_app(|a| a.reload_config());
             LRESULT(0)
         }
+        crate::system::WM_BECKON_BRIGHTNESS => {
+            crate::menu::on_brightness();
+            LRESULT(0)
+        }
         crate::apps::WM_BECKON_APPS_READY => {
             crate::menu::on_apps_ready();
             LRESULT(0)

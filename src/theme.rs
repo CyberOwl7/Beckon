@@ -40,6 +40,11 @@ fn system_uses_light() -> bool {
     personalize_dword(w!("SystemUsesLightTheme")).unwrap_or(0) != 0
 }
 
+/// True when Windows is in dark mode.
+pub fn system_is_dark() -> bool {
+    !system_uses_light()
+}
+
 /// The Windows "Transparency effects" setting (on unless turned off).
 pub fn transparency_enabled() -> bool {
     personalize_dword(w!("EnableTransparency")).unwrap_or(1) != 0
