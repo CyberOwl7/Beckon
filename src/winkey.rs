@@ -1,10 +1,13 @@
-//! Optional: the Windows key opens Beckon's start menu instead of Windows Start,
-//! and typing on an empty desktop opens it with what you typed.
+//! Windows key overrides (on by default, each on its own switch): the Windows
+//! key alone opens Beckon's start menu, and Win+N, Win+A, Win+S/Q, Win+1..9,
+//! Win+B, Win+T and Win+Alt+D open Beckon's versions. Also: typing on an empty
+//! desktop opens the start menu with what you typed.
 //!
-//! A low-level keyboard hook watches the Windows key. When it is pressed and
-//! released on its own (no other key in between), a harmless unassigned key is
-//! injected before the release so Windows does not open its Start menu, and
-//! Beckon opens its own. Win+<key> shortcuts are untouched.
+//! A low-level keyboard hook watches the Windows key. When Beckon takes a
+//! press (Win alone, or one of its Win+<key> shortcuts), a harmless unassigned
+//! key is injected while Win is down so Windows does not open its Start menu,
+//! and the shortcut's own key is kept from Windows. Other Win+<key> shortcuts
+//! are untouched.
 //!
 //! When the desktop itself has focus (not a window, not an icon being
 //! renamed), a letter or digit typed without Ctrl, Alt or Win is kept from the
@@ -22,7 +25,6 @@ thread_local! {
     static TARGET: Cell<isize> = const { Cell::new(0) };
     static WIN_DOWN: Cell<bool> = const { Cell::new(false) };
     static OTHER: Cell<bool> = const { Cell::new(false) };
-    static WIN_KEY: Cell<bool> = const { Cell::new(false) };
     static TYPE_DESKTOP: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -108,6 +110,118 @@ fn send_mask() {
     }
 }
 
+/// What a Windows key shortcut asks Beckon to do; posted to the main window
+/// as WM_BECKON_WINKEY with this in wParam (and a number in lParam for Win+1..9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shortcut {
+    Notifications = 1,
+    QuickSettings = 2,
+    Search = 3,
+    Number = 4,
+    Tray = 5,
+    TaskStep = 6,
+    TaskCommit = 7,
+    Calendar = 8,
+}
+
+impl Shortcut {
+    pub fn from_wparam(v: usize) -> Option<Shortcut> {
+        Some(match v {
+            1 => Shortcut::Notifications,
+            2 => Shortcut::QuickSettings,
+            3 => Shortcut::Search,
+            4 => Shortcut::Number,
+            5 => Shortcut::Tray,
+            6 => Shortcut::TaskStep,
+            7 => Shortcut::TaskCommit,
+            8 => Shortcut::Calendar,
+            _ => return None,
+        })
+    }
+}
+
+pub const WM_BECKON_WINKEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 44;
+
+/// Which shortcuts are on (see `config::WindowsShortcuts`).
+#[derive(Clone, Copy, Default)]
+pub struct Overrides {
+    pub start: bool,
+    pub notifications: bool,
+    pub quick_settings: bool,
+    pub search: bool,
+    pub numbers: bool,
+    pub tray: bool,
+    pub tasks: bool,
+    pub calendar: bool,
+}
+
+impl Overrides {
+    pub fn from_config(c: &crate::config::WindowsShortcuts) -> Overrides {
+        Overrides {
+            start: c.start,
+            notifications: c.notifications,
+            quick_settings: c.quick_settings,
+            search: c.search,
+            numbers: c.numbers,
+            tray: c.tray,
+            tasks: c.tasks,
+            calendar: c.calendar,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.start
+            || self.notifications
+            || self.quick_settings
+            || self.search
+            || self.numbers
+            || self.tray
+            || self.tasks
+            || self.calendar
+    }
+}
+
+thread_local! {
+    static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
+        start: false, notifications: false, quick_settings: false, search: false,
+        numbers: false, tray: false, tasks: false, calendar: false,
+    }) };
+    /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
+    static SWALLOWED: Cell<u16> = const { Cell::new(0) };
+    /// Win+T was pressed during this Windows key press; releasing Win switches.
+    static STEPPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The shortcut for `vk` pressed with the Windows key, if Beckon takes it.
+fn shortcut_for(vk: VIRTUAL_KEY, o: &Overrides) -> Option<(Shortcut, isize)> {
+    let ctrl = key_held(VK_CONTROL);
+    let shift = key_held(VK_SHIFT);
+    let alt = key_held(VK_MENU);
+    if ctrl || shift {
+        // Win+Shift+S (snipping), Win+Ctrl+D (new desktop) and the like stay with Windows.
+        return None;
+    }
+    if alt {
+        return (vk.0 == b'D' as u16 && o.calendar).then_some((Shortcut::Calendar, 0));
+    }
+    match vk.0 {
+        0x4E if o.notifications => Some((Shortcut::Notifications, 0)), // N
+        0x41 if o.quick_settings => Some((Shortcut::QuickSettings, 0)), // A
+        0x53 | 0x51 if o.search => Some((Shortcut::Search, 0)),        // S, Q
+        0x31..=0x39 if o.numbers => Some((Shortcut::Number, (vk.0 - 0x31) as isize)),
+        0x42 if o.tray => Some((Shortcut::Tray, 0)), // B
+        0x54 if o.tasks => Some((Shortcut::TaskStep, 0)), // T
+        _ => None,
+    }
+}
+
+fn post(msg: u32, w: usize, l: isize) {
+    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
+    unsafe {
+        let _ = PostMessageW(Some(target), msg, WPARAM(w), LPARAM(l));
+    }
+}
+
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -127,36 +241,52 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         {
             if let Some(c) = typed_char(vk) {
                 if desktop_focused() {
-                    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
-                    let _ =
-                        PostMessageW(Some(target), WM_BECKON_TYPED, WPARAM(c as usize), LPARAM(0));
+                    post(WM_BECKON_TYPED, c as usize, 0);
                     return LRESULT(1);
                 }
             }
         }
-        if !injected_by_us && WIN_KEY.with(|c| c.get()) {
+        let o = OVERRIDES.with(|c| c.get());
+        if !injected_by_us && o.any() {
             if is_win && down {
                 if !WIN_DOWN.with(|c| c.get()) {
                     WIN_DOWN.with(|c| c.set(true));
                     OTHER.with(|c| c.set(false));
+                    STEPPING.with(|c| c.set(false));
                 }
             } else if is_win {
-                let alone = WIN_DOWN.with(|c| c.replace(false)) && !OTHER.with(|c| c.get());
-                if alone {
+                let was_down = WIN_DOWN.with(|c| c.replace(false));
+                let alone = was_down && !OTHER.with(|c| c.get());
+                if STEPPING.with(|c| c.replace(false)) {
+                    post(WM_BECKON_WINKEY, Shortcut::TaskCommit as usize, 0);
+                }
+                if alone && o.start {
                     send_mask();
-                    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let packed = ((pt.y as u32 as u64) << 32) | (pt.x as u32 as u64);
-                    let _ = PostMessageW(
-                        Some(target),
+                    post(
                         WM_BECKON_ACTION,
-                        WPARAM(Action::StartFromKey.to_wparam()),
-                        LPARAM(packed as isize),
+                        Action::StartFromKey.to_wparam(),
+                        packed as isize,
                     );
                 }
             } else if down && WIN_DOWN.with(|c| c.get()) {
                 OTHER.with(|c| c.set(true));
+                if let Some((s, n)) = shortcut_for(vk, &o) {
+                    // Keep the key from Windows, and press the unassigned mask key
+                    // so releasing Win doesn't open Windows Start.
+                    SWALLOWED.with(|c| c.set(vk.0));
+                    send_mask();
+                    if s == Shortcut::TaskStep {
+                        STEPPING.with(|c| c.set(true));
+                    }
+                    post(WM_BECKON_WINKEY, s as usize, n);
+                    return LRESULT(1);
+                }
+            } else if !down && SWALLOWED.with(|c| c.get()) == vk.0 {
+                SWALLOWED.with(|c| c.set(0));
+                return LRESULT(1);
             }
         }
     }
@@ -164,17 +294,19 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
 }
 
 impl WinKeyHook {
-    /// `win_key`: the Windows key opens Beckon's start menu. `type_desktop`:
+    /// `overrides`: the Windows key shortcuts Beckon takes over. `type_desktop`:
     /// typing on the desktop starts a search.
     pub fn install(
         target: HWND,
-        win_key: bool,
+        overrides: Overrides,
         type_desktop: bool,
     ) -> windows::core::Result<WinKeyHook> {
         TARGET.with(|c| c.set(target.0 as isize));
-        WIN_KEY.with(|c| c.set(win_key));
+        OVERRIDES.with(|c| c.set(overrides));
         TYPE_DESKTOP.with(|c| c.set(type_desktop));
         WIN_DOWN.with(|c| c.set(false));
+        SWALLOWED.with(|c| c.set(0));
+        STEPPING.with(|c| c.set(false));
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), None, 0).map(WinKeyHook) }
     }
 }

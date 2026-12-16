@@ -742,8 +742,8 @@ impl Settings {
                 r.push(toggle(
                     "Windows key opens Beckon's start menu",
                     "Off: the Windows key keeps opening Windows Start",
-                    c.start.win_key,
-                    &["start", "win_key"],
+                    c.windows_shortcuts.start,
+                    &["windows_shortcuts", "start"],
                 ));
                 r.push(row(
                     "Pinned shortcuts",
@@ -1079,6 +1079,56 @@ impl Settings {
                         Ctl::Hotkey(shown),
                         Act::Hotkey(key.to_string()),
                     ));
+                }
+                r.push(header("Windows shortcuts"));
+                r.push(row(
+                    "Beckon answers these instead of Windows",
+                    "Turn one off to give it back. Win+L, Win+D, Win+E, Win+V, Win+X and Win+Tab always stay with Windows",
+                    Ctl::Note,
+                    Act::None,
+                ));
+                let w = &c.windows_shortcuts;
+                for (on, title, desc, key) in [
+                    (w.start, "Win", "Beckon's start menu", "start"),
+                    (
+                        w.notifications,
+                        "Win+N",
+                        "Beckon's notifications",
+                        "notifications",
+                    ),
+                    (
+                        w.quick_settings,
+                        "Win+A",
+                        "Beckon's quick settings",
+                        "quick_settings",
+                    ),
+                    (
+                        w.search,
+                        "Win+S and Win+Q",
+                        "Start menu, ready to search",
+                        "search",
+                    ),
+                    (
+                        w.numbers,
+                        "Win+1 to Win+9",
+                        "Open or switch to that bar item, counting from the left",
+                        "numbers",
+                    ),
+                    (w.tray, "Win+B", "Tray icons", "tray"),
+                    (
+                        w.tasks,
+                        "Win+T",
+                        "Step through the window buttons, release Win to switch",
+                        "tasks",
+                    ),
+                    (
+                        w.calendar,
+                        "Win+Alt+D",
+                        "Calendar and notifications panel",
+                        "calendar",
+                    ),
+                ] {
+                    r.push(toggle(title, desc, on, &["windows_shortcuts", key]));
                 }
             }
             Page::Zones => {

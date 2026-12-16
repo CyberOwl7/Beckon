@@ -15,6 +15,45 @@ pub struct Config {
     pub start: Start,
     pub footer: Footer,
     pub search: Search,
+    pub windows_shortcuts: WindowsShortcuts,
+}
+
+/// Windows key shortcuts that Beckon takes over. Each one on its own switch;
+/// anything not listed here (Win+L, Win+D, Win+E, Win+V, Win+X, Win+Tab) stays with Windows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WindowsShortcuts {
+    /// The Windows key on its own opens Beckon's start menu.
+    pub start: bool,
+    /// Win+N opens Beckon's notifications.
+    pub notifications: bool,
+    /// Win+A opens Beckon's quick settings.
+    pub quick_settings: bool,
+    /// Win+S and Win+Q open Beckon's start menu to search.
+    pub search: bool,
+    /// Win+1 to Win+9 open or switch to the matching bar item.
+    pub numbers: bool,
+    /// Win+B opens the tray icons.
+    pub tray: bool,
+    /// Win+T steps through the window buttons; release Win to switch.
+    pub tasks: bool,
+    /// Win+Alt+D opens Beckon's calendar and notifications panel.
+    pub calendar: bool,
+}
+
+impl Default for WindowsShortcuts {
+    fn default() -> Self {
+        WindowsShortcuts {
+            start: true,
+            notifications: true,
+            quick_settings: true,
+            search: true,
+            numbers: true,
+            tray: true,
+            tasks: true,
+            calendar: true,
+        }
+    }
 }
 
 /// What the start menu and cursor menu search, besides apps and windows.
@@ -46,8 +85,6 @@ impl Default for Search {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Start {
-    /// The Windows key opens Beckon's start menu instead of Windows Start.
-    pub win_key: bool,
     /// Sections in order: "pinned", "all_apps".
     pub sections: Vec<String>,
     /// Your picture and name at the bottom left.
@@ -62,7 +99,6 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Start {
-            win_key: false,
             sections: vec!["pinned".into(), "all_apps".into()],
             show_user: true,
             show_media: true,
