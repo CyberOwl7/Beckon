@@ -5,6 +5,7 @@
 compile_error!("Beckon only builds for Windows targets.");
 
 mod app;
+mod apps;
 mod bar;
 mod config;
 mod crash;
@@ -12,10 +13,12 @@ mod guard;
 mod hotkey;
 mod icons;
 mod logging;
+mod menu;
 mod monitors;
 mod mouse;
 mod paths;
 mod render;
+mod search;
 mod state;
 mod taskbar;
 mod theme;

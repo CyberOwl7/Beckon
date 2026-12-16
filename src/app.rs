@@ -97,6 +97,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static MAIN_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static TASKBAR_CREATED_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PENDING_MENU: std::cell::Cell<Option<(MenuSection, POINT, HWND)>> = const { std::cell::Cell::new(None) };
+    static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` on the app state. Creating or destroying windows inside `f` makes Windows
@@ -192,8 +194,12 @@ impl App {
         match action {
             Action::None => {}
             Action::Menu(section) => {
-                // The cursor menu arrives in milestone 4.
-                tracing::info!(?section, x = at.x, y = at.y, "menu requested");
+                tracing::debug!(?section, x = at.x, y = at.y, "menu");
+                // Opening creates windows, which must not happen inside this borrow.
+                let cfg = self.config.clone();
+                let main = self.hwnd;
+                PENDING_MENU.with(|p| p.set(Some((section, at, main))));
+                PENDING_CFG.with(|p| *p.borrow_mut() = Some(cfg));
             }
             Action::ZonesToggle => {
                 // Zones arrive in milestone 6.
@@ -243,7 +249,22 @@ fn unpack_point(l: LPARAM) -> POINT {
     }
 }
 
+/// Opens a menu requested during the last app-state borrow.
+fn open_pending_menu() {
+    if let Some((section, at, main)) = PENDING_MENU.with(|p| p.take()) {
+        if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
+            crate::menu::toggle(section, at, &cfg, main);
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let result = wndproc_inner(hwnd, msg, wparam, lparam);
+    open_pending_menu();
+    result
+}
+
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
             let action =
@@ -265,6 +286,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_CONFIG_DEBOUNCE => {
             let _ = KillTimer(Some(hwnd), TIMER_CONFIG_DEBOUNCE);
             with_app(|a| a.reload_config());
+            LRESULT(0)
+        }
+        crate::apps::WM_BECKON_APPS_READY => {
+            crate::menu::on_apps_ready();
             LRESULT(0)
         }
         crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
