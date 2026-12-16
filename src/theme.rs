@@ -100,3 +100,27 @@ impl Theme {
         }
     }
 }
+
+/// Makes Win32 popup menus (such as the task button menu) follow light/dark mode.
+/// Uses uxtheme's SetPreferredAppMode (ordinal 135), which Explorer and most
+/// shell tools use; nothing happens if it is missing.
+pub fn apply_menu_mode() {
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
+        let set = GetProcAddress(ux, PCSTR(135 as *const u8));
+        let flush = GetProcAddress(ux, PCSTR(136 as *const u8));
+        if let Some(set) = set {
+            let set: extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            // 2 = force dark, 3 = force light.
+            set(if system_is_dark() { 2 } else { 3 });
+        }
+        if let Some(flush) = flush {
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            flush();
+        }
+    }
+}

@@ -200,6 +200,7 @@ struct Menu {
     surface: Option<Surface>,
     dpi: u32,
     theme: Theme,
+    theme_mode: crate::config::ThemeMode,
     width_dips: f32,
     pinned: Vec<String>,
     /// Zone gap in pixels.
@@ -296,6 +297,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
             m.previous = fg;
         }
         m.theme = theme;
+        m.theme_mode = cfg.bar.theme;
         m.width_dips = cfg.menu.width.clamp(320, 800) as f32;
         m.pinned = cfg.menu.pinned.clone();
         m.gap = cfg.zones.gap;
@@ -399,6 +401,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             surface: None,
             dpi: 96,
             theme: Theme::current(crate::config::ThemeMode::System, true),
+            theme_mode: crate::config::ThemeMode::System,
             width_dips: 440.0,
             pinned: Vec::new(),
             gap: 8,
@@ -578,10 +581,10 @@ impl Menu {
             // Volume and media controls up front in the full menu.
             let mut quick = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
             quick.push(Row::tiles(vec![
+                tile(TileId::Mute, "Mute", system::muted()),
                 tile(TileId::Previous, "Previous", false),
                 tile(TileId::PlayPause, "Play / pause", false),
                 tile(TileId::Next, "Next", false),
-                tile(TileId::Mute, "Mute", system::muted()),
             ]));
             quick.retain(|r| !matches!(r.kind, Kind::Note));
             // The windows group stays first; quick controls go after it.
@@ -978,7 +981,8 @@ impl Menu {
                 } else {
                     (p.measure(&row.subtitle, 11.5, 400) + 8.0).min(140.0)
                 };
-                let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - tx, r.h);
+                let gap = if sub_w > 0.0 { 12.0 } else { 0.0 };
+                let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - gap - tx, r.h);
                 p.text(
                     &row.title,
                     title_r,
@@ -1292,6 +1296,13 @@ fn run_tile(id: TileId) {
         TileId::Next => system::media(system::Media::Next),
         TileId::DarkMode => {
             system::toggle_dark_mode();
+            let hwnd = with_menu(|m| {
+                m.theme = Theme::current(m.theme_mode, true);
+                (m.hwnd, m.theme.dark)
+            });
+            if let Some((h, dark)) = hwnd {
+                apply_window_theme(h, dark);
+            }
             refresh();
         }
         TileId::WiFi | TileId::Bluetooth | TileId::NightLight => {
