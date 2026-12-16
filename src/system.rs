@@ -99,6 +99,42 @@ pub fn media(key: Media) {
     }
 }
 
+/// Presses Win+`key` (for example 'N' for the notification center), tagged as
+/// Beckon's own input.
+pub fn win_key(key: u16) {
+    let make = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: crate::mouse::BECKON_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [
+        make(VK_LWIN, false),
+        make(VIRTUAL_KEY(key), false),
+        make(VIRTUAL_KEY(key), true),
+        make(VK_LWIN, true),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Opens the Windows notification center with the calendar. The
+/// ms-actioncenter: link does nothing while the taskbar is hidden; Win+N works.
+pub fn open_notification_center() {
+    win_key(b'N' as u16);
+}
+
 // ---------- Theme ----------
 
 /// Switches Windows (apps and system) between light and dark.

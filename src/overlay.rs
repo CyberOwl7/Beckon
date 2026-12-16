@@ -114,6 +114,26 @@ pub fn drag_ended() {
         if !h.is_invalid() {
             layout::place_rect(h, r);
             winlist::activate(h);
+            // Some windows finish their own move loop after the end event and
+            // put themselves back where the drag left them; place them again.
+            PENDING_PLACE.with(|p| p.set(Some((h.0 as isize, r))));
+            unsafe {
+                SetTimer(None, 0, 150, Some(replace_after_drag));
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_PLACE: std::cell::Cell<Option<(isize, RECT)>> = const { std::cell::Cell::new(None) };
+}
+
+unsafe extern "system" fn replace_after_drag(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    if let Some((h, r)) = PENDING_PLACE.with(|p| p.take()) {
+        let h = util::isize_to_hwnd(h);
+        if IsWindow(Some(h)).as_bool() {
+            layout::place_rect(h, r);
         }
     }
 }

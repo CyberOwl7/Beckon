@@ -11,6 +11,30 @@ pub struct Config {
     pub bar: Bar,
     pub menu: Menu,
     pub zones: Zones,
+    pub tray: Tray,
+}
+
+/// System tray settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Tray {
+    /// Host tray icons in Beckon's bar. Set to false if an app's tray icon misbehaves.
+    pub enabled: bool,
+    /// Programs whose icons always show on the bar, by file name, e.g. ["discord.exe"].
+    /// Icons you promoted in Windows Settings show too; the rest go behind the ^ button.
+    pub pinned: Vec<String>,
+    /// Show every icon on the bar instead of using the ^ flyout.
+    pub show_all: bool,
+}
+
+impl Default for Tray {
+    fn default() -> Self {
+        Tray {
+            enabled: true,
+            pinned: Vec::new(),
+            show_all: false,
+        }
+    }
 }
 
 /// Zone settings. Layouts themselves live in zones.toml, written by the zone editor.
@@ -130,6 +154,8 @@ pub struct Bar {
     pub task_max_width: u32,
     /// Show window titles; false gives icon-only buttons.
     pub task_labels: bool,
+    /// Show tray icons on every bar, not just the main monitor's.
+    pub tray_on_all_monitors: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +181,7 @@ impl Default for Bar {
             task_area_max_width: 1600,
             task_max_width: 200,
             task_labels: true,
+            tray_on_all_monitors: false,
         }
     }
 }
