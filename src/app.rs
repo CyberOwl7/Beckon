@@ -318,6 +318,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == TIMER_REBUILD_DEBOUNCE => {
             let _ = KillTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE);
+            crate::theme::apply_menu_mode();
             with_app(|a| a.apply_bars());
             LRESULT(0)
         }
@@ -523,6 +524,7 @@ pub fn run() -> Result<(), String> {
         );
     }
 
+    crate::theme::apply_menu_mode();
     let config = Config::load().unwrap_or_else(|e| {
         tracing::error!("config error, using defaults: {e}");
         Config::default()
