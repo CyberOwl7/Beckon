@@ -149,6 +149,8 @@ pub struct General {
     pub restart_after_crash: bool,
     /// Start the installed Beckon when you sign in.
     pub start_with_windows: bool,
+    /// Check GitHub for a newer release once a day (it only tells you).
+    pub check_updates: bool,
     /// Presses needed for lock, sign out, restart, shut down and quit (3 = two confirmations).
     pub confirm_presses: u32,
     /// Row height in menus and lists: "compact", "normal" or "large".
@@ -366,6 +368,7 @@ impl Default for General {
             replace_taskbar: true,
             restart_after_crash: true,
             start_with_windows: true,
+            check_updates: true,
             confirm_presses: 3,
             density: Density::Normal,
             text_scale: 100,

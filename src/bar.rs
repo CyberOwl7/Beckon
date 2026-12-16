@@ -732,15 +732,22 @@ impl Bar {
         }
         let now = std::time::Instant::now();
         let r = self.full_rect;
+        // The strip between the bar and the screen edge counts as inside, so
+        // a pointer parked at the very edge keeps the bar up.
+        let m = self.monitor.rect;
+        let (top, bottom) = if self.edge == Edge::Bottom {
+            (r.top - 2, m.bottom)
+        } else {
+            (m.top, r.bottom + 2)
+        };
         let inside = self.show_target > 0.0
             && pt.x >= r.left - 2
             && pt.x < r.right + 2
-            && pt.y >= r.top - 2
-            && pt.y < r.bottom + 2;
+            && pt.y >= top
+            && pt.y < bottom;
         if inside || held() {
             self.last_inside = now;
         }
-        let m = self.monitor.rect;
         let at_edge = pt.x >= m.left
             && pt.x < m.right
             && if self.edge == Edge::Bottom {
@@ -933,6 +940,9 @@ impl Bar {
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            if crate::update::available().is_some() {
+                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
+            }
             let mut pins_end = beckon.x + beckon.w;
             for (i, pin) in bar_pins.iter().enumerate() {
                 let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
@@ -1250,6 +1260,9 @@ impl Bar {
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            if crate::update::available().is_some() {
+                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
+            }
             layout.beckon = beckon;
             x += cell + 4.0;
             for (i, pin) in bar_pins.iter().enumerate() {
@@ -2006,8 +2019,257 @@ fn task_menu(bar: HWND, target: HWND) {
             }
             n if n >= CMD_DESK => {
                 if let Err(e) = crate::vdesk::move_window(target, n - CMD_DESK) {
-                    crate::install::show_error(&e);
+                    crate::install::show_message(&e);
                 }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Lists the windows that did not fit on a centered bar; picking one activates it.
+fn task_more_menu(bar: HWND, hidden: &[isize]) {
+    let windows = crate::winlist::windows();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, h) in hidden.iter().enumerate() {
+            let hwnd = util::isize_to_hwnd(*h);
+            let Some(t) = windows.iter().find(|t| t.hwnd == hwnd) else {
+                continue;
+            };
+            let mut title: String = t.title.chars().take(60).collect();
+            if title.is_empty() {
+                title = t.exe.clone();
+            }
+            let text = util::wide(&title.replace('&', "&&"));
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, util::pcwstr(&text));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if let Some(h) = (cmd.0 as usize).checked_sub(1).and_then(|i| hidden.get(i)) {
+            crate::winlist::activate(util::isize_to_hwnd(*h));
+        }
+    }
+}
+
+/// Lists virtual desktops; picking one switches to it.
+fn desktops_menu(bar: HWND) {
+    const NEW: usize = 1;
+    const BASE: usize = 100;
+    let (desks, cur) = crate::vdesk::list();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, d) in desks.iter().enumerate() {
+            let t = util::wide(&d.name.replace('&', "&&"));
+            let flags = if i == cur {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, BASE + i, util::pcwstr(&t));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, NEW, w!("New desktop"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            NEW => crate::vdesk::create(),
+            n if n >= BASE => crate::vdesk::switch_to(n - BASE),
+            _ => {}
+        }
+    }
+}
+
+/// Right-click menu for the Beckon button.
+fn beckon_menu(bar: HWND) {
+    const SETTINGS: usize = 1;
+    const MENU: usize = 2;
+    const PINS: usize = 3;
+    const PIN_FOLDER: usize = 4;
+    const NEW_GROUP: usize = 5;
+    const UPDATE: usize = 6;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, PIN_FOLDER, w!("Pin a folder to the bar…"));
+        let _ = AppendMenuW(menu, MF_STRING, NEW_GROUP, w!("New group on the bar"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let update = crate::update::available();
+        if let Some(u) = &update {
+            let t = util::wide(&format!("Update Beckon to {}", u.version));
+            let _ = AppendMenuW(menu, MF_STRING, UPDATE, util::pcwstr(&t));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Beckon settings"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU, w!("Open the cursor menu"));
+        let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            SETTINGS => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
+            UPDATE => {
+                if let Some(u) = update {
+                    crate::update::install(u);
+                }
+            }
+            MENU => post_action(Action::Menu(MenuSection::Full)),
+            PINS => crate::settings::open_pins(shared(|s| s.main).unwrap_or_default()),
+            PIN_FOLDER => {
+                if let Some(path) = crate::settings::pick(bar, true) {
+                    let mut pins = crate::pins::Pins::load();
+                    if pins.add_bar(crate::pins::for_path(&path)) {
+                        pins.save();
+                    }
+                    reload_pins();
+                }
+            }
+            NEW_GROUP => {
+                let mut pins = crate::pins::Pins::load();
+                pins.new_group();
+                pins.save();
+                reload_pins();
+                crate::settings::open_pins(shared(|s| s.main).unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the start menu opens for a Windows key press with the pointer at `pt`:
+/// above the Beckon button of the bar on that monitor (revealing it if hidden).
+pub fn start_anchor(pt: POINT) -> Option<POINT> {
+    BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let i = bars
+            .iter()
+            .position(|x| {
+                let m = x.monitor.rect;
+                pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+            })
+            .unwrap_or(0);
+        let bar = bars.get_mut(i)?;
+        bar.last_inside = std::time::Instant::now();
+        bar.reveal();
+        let r = bar.full_rect;
+        let s = bar.scale();
+        let x = r.left + ((bar.layout.beckon.x + bar.layout.beckon.w / 2.0) * s) as i32;
+        let y = if bar.edge == Edge::Bottom {
+            r.top
+        } else {
+            r.bottom
+        };
+        Some(POINT { x, y })
+    })
+}
+
+/// Right-click menu for a pin on the bar.
+fn pin_menu(bar: HWND, index: usize) {
+    const OPEN: usize = 1;
+    const EDIT: usize = 2;
+    const UNPIN: usize = 3;
+    const LEFT: usize = 4;
+    const RIGHT: usize = 5;
+    let Some((pin, count, main)) = shared(|s| {
+        s.pins
+            .get(index)
+            .cloned()
+            .map(|p| (p, s.pins.len(), s.main))
+    })
+    .flatten() else {
+        return;
+    };
+    let real_folder = !pin.group && std::path::Path::new(&pin.target).is_dir();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        if real_folder {
+            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open folder"));
+        } else if !pin.group {
+            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open"));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, EDIT, w!("Edit"));
+        if index > 0 {
+            let _ = AppendMenuW(menu, MF_STRING, LEFT, w!("Move left"));
+        }
+        if index + 1 < count {
+            let _ = AppendMenuW(menu, MF_STRING, RIGHT, w!("Move right"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, UNPIN, w!("Unpin from the bar"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let cmd = cmd.0 as usize;
+        match cmd {
+            OPEN => crate::pins::launch(&pin),
+            EDIT => crate::settings::open_pins(main),
+            UNPIN | LEFT | RIGHT => {
+                let mut pins = crate::pins::Pins::load();
+                if index < pins.bar.len() {
+                    match cmd {
+                        UNPIN => {
+                            pins.bar.remove(index);
+                        }
+                        LEFT => pins.bar.swap(index, index - 1),
+                        _ => pins.bar.swap(index, index + 1),
+                    }
+                    pins.save();
+                }
+                crate::folders::close_all();
+                reload_pins();
             }
             _ => {}
         }

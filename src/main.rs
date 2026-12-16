@@ -6,6 +6,7 @@ compile_error!("Beckon only builds for Windows targets.");
 
 mod app;
 mod apps;
+mod backup;
 mod bar;
 mod config;
 mod crash;
@@ -38,6 +39,7 @@ mod taskbar;
 mod theme;
 mod tray;
 mod trayui;
+mod update;
 mod user;
 mod util;
 mod vdesk;
@@ -53,6 +55,7 @@ enum Mode {
     Restore,
     Quit,
     Install,
+    Update,
     Uninstall,
     Help,
 }
@@ -75,6 +78,7 @@ fn parse_args() -> Result<Mode, String> {
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
         Some("--install") => Ok(Mode::Install),
+        Some("--update") => Ok(Mode::Update),
         Some("--uninstall") => Ok(Mode::Uninstall),
         Some("--help") | Some("-h") | Some("/?") => Ok(Mode::Help),
         Some(other) => Err(format!("unknown argument: {other}")),
@@ -88,6 +92,7 @@ USAGE:
   beckon --restore   Bring the Windows taskbar back and pause Beckon
   beckon --quit      Quit a running Beckon cleanly
   beckon --install   Install (or update) Beckon for this account and start it
+  beckon --update    Like --install, without the confirmation message
   beckon --uninstall Remove Beckon, bring the Windows taskbar back
 ";
 
@@ -129,6 +134,17 @@ fn main() -> ExitCode {
                 Err(e) => {
                     tracing::error!("install failed: {e}");
                     install::show_error(&e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Mode::Update => {
+            let _log = logging::init("install");
+            match install::install(true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!("update failed: {e}");
+                    install::show_message(&format!("Beckon could not update: {e}"));
                     ExitCode::FAILURE
                 }
             }
