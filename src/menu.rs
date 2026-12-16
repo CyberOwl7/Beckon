@@ -147,6 +147,8 @@ enum Kind {
     Window(isize),
     App(apps::App),
     Command(Command),
+    /// A file, browser tab or Settings page.
+    Found(crate::find::Found),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
     Note,
@@ -221,6 +223,11 @@ struct Menu {
     /// Full menu sections in order, and the Quick settings tiles.
     sections: Vec<String>,
     quick_tiles: Vec<String>,
+    /// Files and tabs from the search worker, the request they answer, and its query.
+    found_extra: Vec<(u32, crate::find::Found)>,
+    found_gen: u64,
+    found_query: String,
+    search: crate::config::Search,
     /// The slider row being dragged with the mouse.
     dragging: Option<usize>,
     row_rects: Vec<RectF>,
@@ -320,6 +327,9 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();
+        m.search = cfg.search.clone();
+        m.found_extra.clear();
+        m.found_query.clear();
         m.dragging = None;
         m.caret_on = true;
         m.anchor = at;
@@ -433,6 +443,10 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             footer_rects: Vec::new(),
             sections: Vec::new(),
             quick_tiles: Vec::new(),
+            found_extra: Vec::new(),
+            found_gen: 0,
+            found_query: String::new(),
+            search: crate::config::Search::default(),
             dragging: None,
             row_rects: Vec::new(),
             tracking: false,
@@ -597,6 +611,47 @@ impl Menu {
                 "Commands",
                 scored.into_iter().take(limit).map(|(_, r)| r).collect(),
             );
+        }
+
+        if show_apps && self.sections.iter().any(|s| s == "search")
+            || self.section == MenuSection::Apps
+        {
+            if q != self.found_query {
+                self.found_query = q.clone();
+                self.found_extra.clear();
+                self.found_gen =
+                    crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
+            }
+            let row_of = |f: crate::find::Found| Row {
+                title: f.title().to_string(),
+                subtitle: f.subtitle(),
+                kind: Kind::Found(f),
+                header: None,
+            };
+            if self.search.settings {
+                let group: Vec<Row> = crate::find::settings(&q)
+                    .into_iter()
+                    .take(3)
+                    .map(|(_, f)| row_of(f))
+                    .collect();
+                push_group(&mut rows, "Settings", group);
+            }
+            let tabs: Vec<Row> = self
+                .found_extra
+                .iter()
+                .filter(|(_, f)| matches!(f, crate::find::Found::Tab { .. }))
+                .take(5)
+                .map(|(_, f)| row_of(f.clone()))
+                .collect();
+            push_group(&mut rows, "Browser tabs", tabs);
+            let files: Vec<Row> = self
+                .found_extra
+                .iter()
+                .filter(|(_, f)| matches!(f, crate::find::Found::File { .. }))
+                .take(6)
+                .map(|(_, f)| row_of(f.clone()))
+                .collect();
+            push_group(&mut rows, "Files", files);
         }
 
         if self.section == MenuSection::Full && q.is_empty() {
@@ -977,6 +1032,12 @@ impl Menu {
                 let bmp = match &row.kind {
                     Kind::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw)),
                     Kind::App(a) => crate::icons::for_app(&a.id),
+                    Kind::Found(crate::find::Found::File { path, .. }) => {
+                        crate::icons::for_target(path, true)
+                    }
+                    Kind::Found(crate::find::Found::Tab { hwnd, .. }) => {
+                        crate::icons::for_window(util::isize_to_hwnd(*hwnd))
+                    }
                     _ => None,
                 };
                 match (&row.kind, bmp) {
@@ -986,6 +1047,9 @@ impl Menu {
                         p.fill_circle(ix + icon / 2.0, iy + icon / 2.0, 2.5, theme.text_dim);
                     }
                     (Kind::Note, None) => {}
+                    (Kind::Found(f), None) => {
+                        p.glyph(f.glyph(), RectF::new(ix, iy, icon, icon), 15.0, theme.text)
+                    }
                     (_, None) => p.fill_round_rect(
                         RectF::new(ix, iy, icon, icon),
                         4.0,
@@ -1167,6 +1231,7 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
         "Quick settings" => "quick",
         "Pinned" | "Apps" => "apps",
         "Commands" => "commands",
+        "Settings" | "Browser tabs" | "Files" => "search",
         _ => "",
     };
     let mut groups: Vec<(&'static str, Vec<Row>)> = Vec::new();
@@ -1359,6 +1424,10 @@ fn execute(index: usize) {
             hide();
             winlist::activate(util::isize_to_hwnd(h));
         }
+        Kind::Found(f) => {
+            hide();
+            f.open();
+        }
         Kind::App(a) => {
             hide();
             apps::launch(&a);
@@ -1511,6 +1580,22 @@ fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        crate::find::WM_BECKON_FOUND => {
+            let got = with_menu(|m| {
+                if m.visible && wparam.0 as u64 == m.found_gen {
+                    if let Some(r) = crate::find::results(m.found_gen) {
+                        m.found_extra = r;
+                        m.rebuild_keep_selection();
+                        return true;
+                    }
+                }
+                false
+            });
+            if got == Some(true) {
+                layout_and_paint();
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             // Clicking anywhere else closes the menu. Focus can bounce while the
             // menu is being brought to the front; that is not a click-away.

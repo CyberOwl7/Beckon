@@ -69,7 +69,7 @@ fn text_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-fn class_of(hwnd: HWND) -> String {
+pub fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n])

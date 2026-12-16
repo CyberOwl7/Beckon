@@ -58,6 +58,8 @@ enum Res {
     App(usize),
     Window(isize),
     Command(Cmd),
+    /// A file, browser tab or Settings page, by index into `found`.
+    Found(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,13 @@ struct Start {
     apps: Vec<apps::App>,
     query: String,
     results: Vec<(Res, String, &'static str)>,
+    /// Files, tabs and Settings pages for the current results.
+    found: Vec<crate::find::Found>,
+    /// The worker's latest files and tabs, the request they answer, and its query.
+    found_extra: Vec<(u32, crate::find::Found)>,
+    found_gen: u64,
+    found_query: String,
+    search: crate::config::Search,
     selected: usize,
     scroll: f32,
     content_h: f32,
@@ -159,6 +168,24 @@ pub fn on_apps_ready() {
     }
 }
 
+/// Types `c` into the search box (typing on the desktop starts a search).
+pub fn type_char(c: char) {
+    let shown = with_start(|m| {
+        if !m.visible {
+            return false;
+        }
+        m.rename = None;
+        m.query.push(c);
+        m.caret_on = true;
+        m.jump = false;
+        m.rebuild_results();
+        true
+    });
+    if shown == Some(true) {
+        paint();
+    }
+}
+
 /// Opens the start menu from `at` (the Beckon button's inner edge), or closes it.
 pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     if is_visible() {
@@ -190,6 +217,10 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.confirm.clear();
         m.footer = crate::footer::items(&cfg.footer.items);
         m.opts = cfg.start.clone();
+        m.search = cfg.search.clone();
+        m.found.clear();
+        m.found_extra.clear();
+        m.found_query.clear();
         m.rename = None;
         m.hover = None;
         m.press = None;
@@ -296,6 +327,11 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             apps: Vec::new(),
             query: String::new(),
             results: Vec::new(),
+            found: Vec::new(),
+            found_extra: Vec::new(),
+            found_gen: 0,
+            found_query: String::new(),
+            search: crate::config::Search::default(),
             selected: 0,
             scroll: 0.0,
             content_h: 0.0,
@@ -382,7 +418,14 @@ impl Start {
     fn rebuild_results(&mut self) {
         let q = self.query.trim().to_string();
         self.results.clear();
+        self.found.clear();
         self.selected = 0;
+        if q != self.found_query {
+            self.found_query = q.clone();
+            self.found_extra.clear();
+            self.found_gen =
+                crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
+        }
         if q.is_empty() {
             return;
         }
@@ -410,6 +453,23 @@ impl Start {
             if let Some(sc) = search::score(&q, name) {
                 scored.push((sc, Res::Command(c), name.to_string(), "Command"));
             }
+        }
+        let mut found: Vec<(u32, crate::find::Found)> = if self.search.settings {
+            crate::find::settings(&q)
+        } else {
+            Vec::new()
+        };
+        found.extend(self.found_extra.iter().cloned());
+        for (sc, f) in found {
+            let kind = match &f {
+                crate::find::Found::File { folder: true, .. } => "Folder",
+                crate::find::Found::File { .. } => "File",
+                crate::find::Found::Tab { .. } => "Tab",
+                crate::find::Found::Setting { .. } => "Settings",
+            };
+            let title = f.title().to_string();
+            self.found.push(f);
+            scored.push((sc, Res::Found(self.found.len() - 1), title, kind));
         }
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         self.results = scored
@@ -586,6 +646,13 @@ impl Start {
                         Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_app(&a.id)),
                         Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw)),
                         Res::Command(_) => None,
+                        Res::Found(j) => match self.found.get(*j) {
+                            Some(crate::find::Found::File { path, .. }) => crate::icons::for_target(path, true),
+                            Some(crate::find::Found::Tab { hwnd, .. }) => {
+                                crate::icons::for_window(util::isize_to_hwnd(*hwnd))
+                            }
+                            _ => None,
+                        },
                     };
                     match bmp {
                         Some(b) => p.bitmap(&b, ir, 1.0),
@@ -593,6 +660,7 @@ impl Start {
                             let g = match res {
                                 Res::Command(Cmd::TaskManager) => '\u{E9D9}',
                                 Res::Command(_) => '\u{E713}',
+                                Res::Found(j) => self.found.get(*j).map(|f| f.glyph()).unwrap_or('\u{E8A5}'),
                                 _ => '\u{E8A5}',
                             };
                             p.glyph(g, ir, 16.0, theme.text);
@@ -830,16 +898,19 @@ fn activate(hit: Hit) {
         Hit::Result(i) => {
             let r = with_start(|m| {
                 m.results.get(i).map(|(r, _, _)| match r {
-                    Res::Pin(j) => (Some(m.pins.start.get(*j).cloned()), None, None, None),
-                    Res::App(j) => (None, m.apps.get(*j).cloned(), None, None),
-                    Res::Window(h) => (None, None, Some(*h), None),
-                    Res::Command(c) => (None, None, None, Some(*c)),
+                    Res::Pin(j) => (Some(m.pins.start.get(*j).cloned()), None, None, None, None),
+                    Res::App(j) => (None, m.apps.get(*j).cloned(), None, None, None),
+                    Res::Window(h) => (None, None, Some(*h), None, None),
+                    Res::Command(c) => (None, None, None, Some(*c), None),
+                    Res::Found(j) => (None, None, None, None, m.found.get(*j).cloned()),
                 })
             })
             .flatten();
-            if let Some((pin, app, win, cmd)) = r {
+            if let Some((pin, app, win, cmd, found)) = r {
                 hide();
-                if let Some(Some(p)) = pin {
+                if let Some(f) = found {
+                    f.open();
+                } else if let Some(Some(p)) = pin {
                     pins::launch(&p);
                 } else if let Some(a) = app {
                     apps::launch(&a);
@@ -917,6 +988,14 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                     let at = pin_index(&p.target);
                     (p, at)
                 }),
+                Some(Res::Found(j)) => match m.found.get(*j) {
+                    Some(crate::find::Found::File { path, .. }) => {
+                        let p = pins::for_path(path);
+                        let at = pin_index(&p.target);
+                        Some((p, at))
+                    }
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
@@ -1078,6 +1157,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 } else {
                     hide();
                 }
+            }
+            LRESULT(0)
+        }
+        crate::find::WM_BECKON_FOUND => {
+            let got = with_start(|m| {
+                if m.visible && wparam.0 as u64 == m.found_gen {
+                    if let Some(r) = crate::find::results(m.found_gen) {
+                        let sel = m.selected;
+                        m.found_extra = r;
+                        m.rebuild_results();
+                        m.selected = sel.min(m.results.len().saturating_sub(1));
+                        return true;
+                    }
+                }
+                false
+            });
+            if got == Some(true) {
+                paint();
             }
             LRESULT(0)
         }
