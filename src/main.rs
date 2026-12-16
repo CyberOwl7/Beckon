@@ -18,6 +18,7 @@ mod icons;
 mod install;
 mod layout;
 mod logging;
+mod media;
 mod menu;
 mod monitors;
 mod mouse;

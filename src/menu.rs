@@ -37,6 +37,7 @@ const HEADER_H: f32 = 26.0;
 const ROW_H: f32 = 36.0;
 const SLIDER_H: f32 = 44.0;
 const TILES_H: f32 = 66.0;
+const NOW_H: f32 = 52.0;
 const TILE_GAP: f32 = 6.0;
 
 /// Height of the icon row at the bottom (none when it has no icons).
@@ -113,7 +114,13 @@ impl TileId {
             TileId::Mute => '\u{E74F}',
             TileId::DarkMode => '\u{E790}',
             TileId::Previous => '\u{E892}',
-            TileId::PlayPause => '\u{E768}',
+            TileId::PlayPause => {
+                if crate::media::now().is_some_and(|m| m.playing) {
+                    '\u{E769}'
+                } else {
+                    '\u{E768}'
+                }
+            }
             TileId::Next => '\u{E893}',
             TileId::WiFi => '\u{E701}',
             TileId::Bluetooth => '\u{E702}',
@@ -154,6 +161,8 @@ enum Kind {
     Command(Command),
     /// A file, browser tab or Settings page.
     Found(crate::find::Found),
+    /// What's playing: cover art, title and artist (not selectable).
+    NowPlaying(crate::media::NowPlaying),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
     Note,
@@ -164,6 +173,7 @@ impl Kind {
         match self {
             Kind::Slider(..) => SLIDER_H,
             Kind::Tiles(_) => TILES_H,
+            Kind::NowPlaying(_) => NOW_H,
             _ => ROW_H,
         }
     }
@@ -279,6 +289,19 @@ pub fn on_brightness() {
 }
 
 /// Called when the app list finished loading.
+/// Repaints with the new song when the menu is open.
+pub fn on_media() {
+    let shown = with_menu(|m| {
+        if m.visible {
+            m.rebuild_keep_selection();
+        }
+        m.visible
+    });
+    if shown == Some(true) {
+        layout_and_paint();
+    }
+}
+
 pub fn on_apps_ready() {
     apps::take_ready();
     let hwnd = with_menu(|m| {
@@ -673,6 +696,9 @@ impl Menu {
         if self.section == MenuSection::Full && q.is_empty() {
             // Volume and media controls up front in the full menu.
             let mut quick = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
+            if let Some(np) = crate::media::now() {
+                quick.push(Row::now_playing(np));
+            }
             quick.push(Row::tiles(vec![
                 tile(TileId::Mute, "Mute", system::muted()),
                 tile(TileId::Previous, "Previous", false),
@@ -694,6 +720,9 @@ impl Menu {
         match self.section {
             MenuSection::QuickSettings => {
                 let mut group = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
+                if let Some(np) = crate::media::now() {
+                    group.push(Row::now_playing(np));
+                }
                 group.push(Row::tiles(vec![
                     tile(TileId::Mute, "Mute", system::muted()),
                     tile(TileId::Previous, "Previous", false),
@@ -846,7 +875,7 @@ impl Menu {
     fn selectable(&self, i: usize) -> bool {
         self.rows
             .get(i)
-            .is_some_and(|r| !matches!(r.kind, Kind::Note))
+            .is_some_and(|r| !matches!(r.kind, Kind::Note | Kind::NowPlaying(_)))
     }
 
     fn first_selectable_from(&self, start: usize, step: isize) -> usize {
@@ -1021,6 +1050,35 @@ impl Menu {
                 match &row.kind {
                     Kind::Slider(id, value) => {
                         draw_slider(p, &theme, r, *id, &row.title, *value, i == selected);
+                        continue;
+                    }
+                    Kind::NowPlaying(np) => {
+                        let art = RectF::new(r.x + 8.0, r.y + 6.0, r.h - 12.0, r.h - 12.0);
+                        match crate::media::art() {
+                            Some(b) => p.bitmap(&b, art, 1.0),
+                            None => {
+                                p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
+                                p.glyph('\u{E8D6}', art, 16.0, theme.text_dim);
+                            }
+                        }
+                        let tx = art.x + art.w + 12.0;
+                        let tw = r.x + r.w - 8.0 - tx;
+                        p.text(
+                            &np.title,
+                            RectF::new(tx, r.y + 7.0, tw, 20.0),
+                            13.0,
+                            600,
+                            false,
+                            theme.text,
+                        );
+                        p.text(
+                            &np.artist,
+                            RectF::new(tx, r.y + 26.0, tw, 18.0),
+                            11.5,
+                            400,
+                            false,
+                            theme.text_dim,
+                        );
                         continue;
                     }
                     Kind::Tiles(tiles) => {
@@ -1229,6 +1287,15 @@ impl Row {
         }
     }
 
+    fn now_playing(np: crate::media::NowPlaying) -> Row {
+        Row {
+            title: np.title.clone(),
+            subtitle: np.artist.clone(),
+            kind: Kind::NowPlaying(np),
+            header: None,
+        }
+    }
+
     fn tiles(tiles: Vec<Tile>) -> Row {
         Row {
             kind: Kind::Tiles(tiles),
@@ -1430,7 +1497,7 @@ fn execute(index: usize) {
     };
     let Some(row) = row else { return };
     match row.kind {
-        Kind::Note | Kind::Slider(..) => {}
+        Kind::Note | Kind::Slider(..) | Kind::NowPlaying(_) => {}
         Kind::Tiles(tiles) => {
             let col = with_menu(|m| m.col).unwrap_or(0);
             if let Some(t) = tiles.get(col) {
@@ -1502,9 +1569,9 @@ fn run_tile(id: TileId) {
             system::toggle_mute();
             refresh();
         }
-        TileId::Previous => system::media(system::Media::Previous),
-        TileId::PlayPause => system::media(system::Media::PlayPause),
-        TileId::Next => system::media(system::Media::Next),
+        TileId::Previous => crate::media::command(crate::media::Cmd::Previous),
+        TileId::PlayPause => crate::media::command(crate::media::Cmd::PlayPause),
+        TileId::Next => crate::media::command(crate::media::Cmd::Next),
         TileId::DarkMode => {
             system::toggle_dark_mode();
             let hwnd = with_menu(|m| {

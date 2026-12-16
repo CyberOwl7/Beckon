@@ -24,7 +24,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 | 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | Done |
 | 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | Done |
 | 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | Done |
-| 15. Previews and desktops | Live window previews on hover, virtual desktop switcher, move windows between desktops | This PR |
+| 15. Previews and desktops | Live window previews on hover, virtual desktop switcher, move windows between desktops | Done |
+| 16. Media | What's playing with cover art and controls in quick settings, the start menu and an optional bar player | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -75,6 +76,8 @@ Click the Beckon button on the bar to open the start menu above it.
 - **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
 - **Search:** just type. It finds pins, open windows, apps, files, open browser tabs, Settings pages and a few commands. Arrow keys pick a result and Enter opens it. See [Search](#search).
 - **Footer:** your account picture and name (opens account settings), then small icons for Lock, Sleep, Sign out, Restart, Shut down, Beckon settings and Quit Beckon. Hover one for its name. See [Confirming risky actions](#confirming-risky-actions).
+
+- **Now playing** shows above the footer while something plays: cover, title and artist (click to bring the app forward), plus previous, play/pause and next. Turn it off with `show_media = false` under `[start]`.
 
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
 
@@ -137,6 +140,7 @@ The menu opens at the pointer, below it or above it depending on where there is 
 ### Quick settings (`Alt`+`Shift`+`Q`)
 
 - **Sound:** volume slider, mute, and previous / play-pause / next for whatever is playing. The full menu also has the volume slider and media buttons.
+- **Now playing:** the song or video playing in any app that reports it to Windows (Spotify, browsers, media players), with its cover art. Previous, play/pause and next control that app directly.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
 - **System:** dark mode toggle, night light, Wi-Fi and Bluetooth (these open their Settings pages), plus mute. Pick and order the tiles on the Menus and sizes page in Settings.
 
@@ -239,6 +243,7 @@ items = ["lock", "sleep", "sign_out", "restart", "shut_down", "settings", "quit"
 win_key = false
 sections = ["pinned", "all_apps"]
 show_user = true
+show_media = true
 width = 600
 height = 700
 
@@ -282,6 +287,7 @@ button_width = 0            # 0 sizes task buttons to the bar height
 previews = true             # live window previews on hover
 show_desktops = true        # desktop button when there are 2+ virtual desktops
 all_desktops = false        # list windows from every virtual desktop
+media_player = false        # compact player (cover, song, play/pause) on the bar
 ```
 
 A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
