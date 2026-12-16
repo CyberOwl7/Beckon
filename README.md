@@ -17,7 +17,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each land
 | 5. Quick settings | Volume, brightness, media, theme, power, snapping | Done |
 | 6. Zones | FancyZones-style layouts, drag + right-click trigger | Done |
 | 7. Tray and notifications | Tray icon hosting, notification center | Done |
-| 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | This PR |
+| 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | Done |
+| 9. Start menu | Pinned shortcuts, all apps, search, account and power | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -37,6 +38,27 @@ Command line:
 | `beckon` | Start Beckon (hides the Windows taskbar) |
 | `beckon --restore` | Bring the Windows taskbar back and pause Beckon |
 | `beckon --quit` | Quit a running Beckon cleanly (the taskbar comes back) |
+
+## The start menu
+
+Click the Beckon button on the bar to open the start menu above it.
+
+- **Pinned** shortcuts sit at the top: apps, files, folders, shortcuts and websites. Click one to open it. Drag a pin to reorder, or right-click it for Rename, Move left/right, Unpin and Open file location.
+- **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
+- **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
+- **Search:** just type. It finds pins, open windows, apps and a few commands (Settings, Beckon settings, Task Manager). Arrow keys pick a result and Enter opens it.
+- **Footer:** your account picture and name (opens account settings), Beckon settings, Windows Settings, and the power button with Lock, Sleep, Sign out, Restart and Shut down. Sign out, restart and shut down ask you to press a second time.
+
+Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
+
+The Windows key keeps opening the Windows Start menu. To make it open Beckon's instead, set:
+
+```toml
+[start]
+win_key = true
+```
+
+Win+<key> shortcuts such as Win+E and Win+V keep working either way.
 
 ## The cursor menu
 

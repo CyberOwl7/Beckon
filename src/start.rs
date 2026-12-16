@@ -1,0 +1,1355 @@
+//! The start menu: opens above the Beckon button with pinned shortcuts, all
+//! apps, a search box and a power button. Pins live in pins.toml.
+
+use std::cell::RefCell;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::pins::{self, Pin, Pins};
+use crate::render::{RectF, Rgba, Surface};
+use crate::theme::Theme;
+use crate::{apps, search, system, util, winlist};
+
+const CLASS: &str = "Beckon.Start";
+const TIMER_CARET: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_START_REACTIVATE: u32 = WM_APP + 31;
+
+const WIDTH: f32 = 600.0;
+const MAX_HEIGHT: f32 = 700.0;
+const PAD: f32 = 20.0;
+const SEARCH_H: f32 = 38.0;
+const HEADER_H: f32 = 30.0;
+const COLS: usize = 6;
+const TILE_H: f32 = 84.0;
+const ROW_H: f32 = 36.0;
+const LETTER_H: f32 = 30.0;
+const RESULT_H: f32 = 42.0;
+const FOOTER_H: f32 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Power {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+}
+
+impl Power {
+    const ALL: [Power; 5] = [
+        Power::Lock,
+        Power::Sleep,
+        Power::SignOut,
+        Power::Restart,
+        Power::ShutDown,
+    ];
+    fn glyph(self) -> char {
+        match self {
+            Power::Lock => '\u{E72E}',
+            Power::Sleep => '\u{E708}',
+            Power::SignOut => '\u{F3B1}',
+            Power::Restart => '\u{E777}',
+            Power::ShutDown => '\u{E7E8}',
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Power::Lock => "Lock",
+            Power::Sleep => "Sleep",
+            Power::SignOut => "Sign out",
+            Power::Restart => "Restart",
+            Power::ShutDown => "Shut down",
+        }
+    }
+    fn needs_confirm(self) -> bool {
+        matches!(self, Power::SignOut | Power::Restart | Power::ShutDown)
+    }
+    fn run(self) {
+        match self {
+            Power::Lock => unsafe {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            },
+            Power::Sleep => system::sleep(),
+            Power::SignOut => system::sign_out(),
+            Power::Restart => system::restart(),
+            Power::ShutDown => system::shut_down(),
+        }
+    }
+}
+
+/// A search result.
+#[derive(Debug, Clone)]
+enum Res {
+    Pin(usize),
+    App(usize),
+    Window(isize),
+    Command(Cmd),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cmd {
+    Settings,
+    BeckonSettings,
+    TaskManager,
+}
+
+const COMMANDS: [(Cmd, &str); 3] = [
+    (Cmd::Settings, "Settings"),
+    (Cmd::BeckonSettings, "Beckon settings"),
+    (Cmd::TaskManager, "Task Manager"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hit {
+    Pin(usize),
+    App(usize),
+    /// A letter heading in All apps (opens the letter grid).
+    Letter,
+    Jump(char),
+    Result(usize),
+    User,
+    WinSettings,
+    BeckonSettings,
+    Power,
+    PowerItem(Power),
+}
+
+#[derive(Default)]
+struct Rects {
+    pins: Vec<RectF>,
+    grid: RectF,
+    list: RectF,
+    items: Vec<(RectF, Hit)>,
+}
+
+struct Press {
+    pin: usize,
+    x: f32,
+    y: f32,
+    dragging: bool,
+    /// Slot the pin would land in.
+    to: usize,
+}
+
+struct Start {
+    hwnd: HWND,
+    main: HWND,
+    surface: Option<Surface>,
+    dpi: u32,
+    theme: Theme,
+    visible: bool,
+    opened_at: u64,
+    tracking: bool,
+    caret_on: bool,
+    work: RECT,
+    size_px: (i32, i32),
+    pins: Pins,
+    apps: Vec<apps::App>,
+    query: String,
+    results: Vec<(Res, String, &'static str)>,
+    selected: usize,
+    scroll: f32,
+    content_h: f32,
+    jump: bool,
+    power_open: bool,
+    armed: Option<Power>,
+    rename: Option<(usize, String)>,
+    hover: Option<Hit>,
+    press: Option<Press>,
+    rects: Rects,
+    user_name: String,
+    user_pic: Option<String>,
+}
+
+thread_local! {
+    static START: RefCell<Option<Start>> = const { RefCell::new(None) };
+}
+
+fn with_start<R>(f: impl FnOnce(&mut Start) -> R) -> Option<R> {
+    START.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn is_visible() -> bool {
+    with_start(|m| m.visible).unwrap_or(false)
+}
+
+/// Called when the app list finished loading.
+pub fn on_apps_ready() {
+    let shown = with_start(|m| {
+        if m.visible {
+            m.apps = apps::all();
+            m.rebuild_results();
+        }
+        m.visible
+    });
+    if shown == Some(true) {
+        paint();
+    }
+}
+
+/// Opens the start menu from `at` (the Beckon button's inner edge), or closes it.
+pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
+    if is_visible() {
+        hide();
+        return;
+    }
+    if START.with(|m| m.borrow().is_none()) {
+        match create(main) {
+            Ok(s) => START.with(|m| *m.borrow_mut() = Some(s)),
+            Err(e) => {
+                tracing::error!("could not create start menu: {e}");
+                return;
+            }
+        }
+    }
+    crate::menu::hide();
+    apps::ensure_loaded(main);
+    apps::take_ready();
+    let theme = Theme::current(cfg.bar.theme, true);
+    let hwnd = with_start(|m| {
+        m.theme = theme;
+        m.pins = Pins::load();
+        m.apps = apps::all();
+        m.query.clear();
+        m.results.clear();
+        m.selected = 0;
+        m.scroll = 0.0;
+        m.jump = false;
+        m.power_open = false;
+        m.armed = None;
+        m.rename = None;
+        m.hover = None;
+        m.press = None;
+        m.caret_on = true;
+        m.place(at);
+        m.hwnd
+    });
+    let Some(hwnd) = hwnd else { return };
+    apply_window_theme(hwnd, theme.dark);
+    paint();
+    with_start(|m| {
+        m.visible = true;
+        m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    });
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
+    }
+    winlist::activate(hwnd);
+    unsafe {
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+pub fn hide() {
+    let hwnd = with_start(|m| {
+        let was = m.visible;
+        m.visible = false;
+        was.then_some(m.hwnd)
+    })
+    .flatten();
+    if let Some(h) = hwnd {
+        apps::invalidate();
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_CARET);
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn create(main: HWND) -> windows::core::Result<Start> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = util::wide(CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: util::pcwstr(&class),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_ACCEPTFILES,
+            util::pcwstr(&class),
+            w!("Beckon Start"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        DragAcceptFiles(hwnd, true);
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &kind as *const _ as *const _,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+        let (user_name, user_pic) = crate::user::current();
+        Ok(Start {
+            hwnd,
+            main,
+            surface: None,
+            dpi: 96,
+            theme: Theme::current(crate::config::ThemeMode::System, true),
+            visible: false,
+            opened_at: 0,
+            tracking: false,
+            caret_on: true,
+            work: RECT::default(),
+            size_px: (0, 0),
+            pins: Pins::default(),
+            apps: Vec::new(),
+            query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            scroll: 0.0,
+            content_h: 0.0,
+            jump: false,
+            power_open: false,
+            armed: None,
+            rename: None,
+            hover: None,
+            press: None,
+            rects: Rects::default(),
+            user_name,
+            user_pic,
+        })
+    }
+}
+
+fn apply_window_theme(hwnd: HWND, dark: bool) {
+    let v = windows::core::BOOL::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &v as *const _ as *const _,
+            std::mem::size_of::<windows::core::BOOL>() as u32,
+        );
+    }
+}
+
+fn letter_of(name: &str) -> char {
+    name.chars()
+        .next()
+        .filter(|c| c.is_alphabetic())
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('#')
+}
+
+impl Start {
+    fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    /// Sizes the window and puts it next to `at`, above it on the lower half of the screen.
+    fn place(&mut self, at: POINT) {
+        unsafe {
+            let mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                self.work = mi.rcWork;
+            }
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            self.dpi = dx.max(96);
+        }
+        let s = self.scale();
+        let gap = (10.0 * s) as i32;
+        let wp = (WIDTH * s).round() as i32;
+        let avail = (self.work.bottom - self.work.top) - 2 * gap;
+        let hp = ((MAX_HEIGHT * s).round() as i32).min(avail);
+        let mid = (self.work.top + self.work.bottom) / 2;
+        let above = at.y > mid;
+        let x = (at.x - wp / 2).clamp(
+            self.work.left + gap,
+            (self.work.right - gap - wp).max(self.work.left),
+        );
+        let y = if above { at.y - gap - hp } else { at.y + gap }.clamp(
+            self.work.top + gap,
+            (self.work.bottom - gap - hp).max(self.work.top),
+        );
+        self.size_px = (wp, hp);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, wp, hp, SWP_NOACTIVATE);
+        }
+    }
+
+    fn size_dips(&self) -> (f32, f32) {
+        let s = self.scale();
+        (self.size_px.0 as f32 / s, self.size_px.1 as f32 / s)
+    }
+
+    fn rebuild_results(&mut self) {
+        let q = self.query.trim().to_string();
+        self.results.clear();
+        self.selected = 0;
+        if q.is_empty() {
+            return;
+        }
+        let mut scored: Vec<(u32, Res, String, &'static str)> = Vec::new();
+        for (i, p) in self.pins.start.iter().enumerate() {
+            if let Some(sc) = search::score(&q, &p.name) {
+                scored.push((sc + 60, Res::Pin(i), p.name.clone(), "Pinned"));
+            }
+        }
+        for w in winlist::windows_mru() {
+            let best = search::score(&q, &w.title).max(search::score(&q, &w.exe));
+            if let Some(sc) = best {
+                scored.push((sc + 20, Res::Window(w.hwnd.0 as isize), w.title, "Window"));
+            }
+        }
+        for (i, a) in self.apps.iter().enumerate() {
+            if self.pins.is_start_pinned(&pins::app_target(&a.id)) {
+                continue; // already listed as a pin
+            }
+            if let Some(sc) = search::score(&q, &a.name) {
+                scored.push((sc + 40, Res::App(i), a.name.clone(), "App"));
+            }
+        }
+        for (c, name) in COMMANDS {
+            if let Some(sc) = search::score(&q, name) {
+                scored.push((sc, Res::Command(c), name.to_string(), "Command"));
+            }
+        }
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        self.results = scored
+            .into_iter()
+            .take(30)
+            .map(|(_, r, t, k)| (r, t, k))
+            .collect();
+    }
+
+    fn list_rows(&self) -> Vec<(char, Option<usize>)> {
+        // (letter, None) is a heading; (letter, Some(i)) an app row.
+        let mut rows = Vec::new();
+        let mut last = None;
+        for (i, a) in self.apps.iter().enumerate() {
+            let l = letter_of(&a.name);
+            if last != Some(l) {
+                rows.push((l, None));
+                last = Some(l);
+            }
+            rows.push((l, Some(i)));
+        }
+        rows
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = (self.content_h - self.rects.list.h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max);
+    }
+
+    /// Scrolls All apps so `letter` is at the top.
+    fn jump_to(&mut self, letter: char) {
+        let mut y = 0.0;
+        for (l, app) in self.list_rows() {
+            if app.is_none() && l >= letter {
+                break;
+            }
+            y += if app.is_some() { ROW_H } else { LETTER_H };
+        }
+        self.scroll = y;
+        self.clamp_scroll();
+        self.jump = false;
+    }
+
+    /// The pin slot under a point in the grid.
+    fn slot_at(&self, x: f32, y: f32) -> usize {
+        let g = self.rects.grid;
+        let tw = g.w / COLS as f32;
+        let col = ((x - g.x) / tw).floor().clamp(0.0, COLS as f32 - 1.0) as usize;
+        let row = ((y - g.y) / TILE_H).floor().max(0.0) as usize;
+        (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.rects
+            .items
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, h)| *h)
+    }
+
+    fn render(&mut self) -> bool {
+        let (wp, hp) = self.size_px;
+        if self.surface.is_none() {
+            match Surface::new(self.hwnd, wp as u32, hp as u32) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => {
+                    tracing::error!("start surface failed: {e}");
+                    return true;
+                }
+            }
+        } else if let Some(s) = self.surface.as_mut() {
+            if let Err(e) = s.resize(wp as u32, hp as u32) {
+                tracing::error!("start resize failed: {e}");
+            }
+        }
+        let (w, h) = self.size_dips();
+        let theme = self.theme;
+        let panel = if theme.dark {
+            Rgba::hex(0x202020, 0.86)
+        } else {
+            Rgba::hex(0xF3F3F3, 0.88)
+        };
+        let field = if theme.dark {
+            Rgba::hex(0xFFFFFF, 0.06)
+        } else {
+            Rgba::hex(0xFFFFFF, 0.8)
+        };
+        let footer_bg = if theme.dark {
+            Rgba::hex(0x000000, 0.18)
+        } else {
+            Rgba::hex(0x000000, 0.04)
+        };
+        let list_rows = self.list_rows();
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
+        let mut rects = Rects::default();
+        let mut content_h = 0.0;
+        let hover = self.hover;
+        let press = self.press.as_ref().map(|p| (p.pin, p.dragging, p.to));
+        let ok = surface.draw(self.dpi as f32, |p| {
+            p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
+            p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
+            let state = |hit: Hit, r: RectF| {
+                if hover == Some(hit) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
+            };
+
+            // Search box, or the rename field.
+            let sb = RectF::new(PAD, PAD, w - 2.0 * PAD, SEARCH_H);
+            p.fill_round_rect(sb, 6.0, field);
+            p.fill_round_rect(
+                RectF::new(sb.x + 6.0, sb.y + sb.h - 2.0, sb.w - 12.0, 2.0),
+                1.0,
+                theme.accent,
+            );
+            p.glyph('\u{E721}', RectF::new(sb.x + 6.0, sb.y, 28.0, sb.h), 13.0, theme.text_dim);
+            let tr = RectF::new(sb.x + 38.0, sb.y, sb.w - 52.0, sb.h);
+            let (text, hint) = match &self.rename {
+                Some((_, t)) => (t.as_str(), "Type a new name, then press Enter"),
+                None => (self.query.as_str(), "Search apps, windows and pins"),
+            };
+            if self.rename.is_some() {
+                p.text("Rename:", RectF::new(tr.x, tr.y, 70.0, tr.h), 13.0, 600, false, theme.text_dim);
+            }
+            let tr = if self.rename.is_some() {
+                RectF::new(tr.x + 70.0, tr.y, tr.w - 70.0, tr.h)
+            } else {
+                tr
+            };
+            if text.is_empty() {
+                p.text(hint, tr, 14.0, 400, false, theme.text_dim);
+            } else {
+                p.text(text, tr, 14.0, 400, false, theme.text);
+            }
+            if self.caret_on {
+                let cx = (tr.x + p.measure(text, 14.0, 400) + 1.0).min(tr.x + tr.w);
+                p.fill_round_rect(RectF::new(cx, sb.y + 10.0, 1.5, sb.h - 20.0), 0.0, theme.text);
+            }
+
+            let body_top = PAD + SEARCH_H + 12.0;
+            let body_bottom = h - FOOTER_H;
+
+            if !self.query.trim().is_empty() {
+                // Search results.
+                let mut y = body_top;
+                if self.results.is_empty() {
+                    p.text(
+                        "No matches",
+                        RectF::new(PAD + 12.0, y, w - 2.0 * PAD, RESULT_H),
+                        13.0,
+                        400,
+                        false,
+                        theme.text_dim,
+                    );
+                }
+                for (i, (res, title, kind)) in self.results.iter().enumerate() {
+                    if y + RESULT_H > body_bottom {
+                        break;
+                    }
+                    let r = RectF::new(PAD, y, w - 2.0 * PAD, RESULT_H);
+                    y += RESULT_H;
+                    if i == self.selected {
+                        p.fill_round_rect(r, 6.0, theme.hover);
+                        p.fill_round_rect(RectF::new(r.x, r.y + 12.0, 3.0, r.h - 24.0), 1.5, theme.accent);
+                    } else {
+                        state(Hit::Result(i), r);
+                    }
+                    let ir = RectF::new(r.x + 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
+                    let bmp = match res {
+                        Res::Pin(j) => self.pins.start.get(*j).and_then(pin_icon),
+                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_app(&a.id)),
+                        Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw)),
+                        Res::Command(_) => None,
+                    };
+                    match bmp {
+                        Some(b) => p.bitmap(&b, ir, 1.0),
+                        None => {
+                            let g = match res {
+                                Res::Command(Cmd::TaskManager) => '\u{E9D9}',
+                                Res::Command(_) => '\u{E713}',
+                                _ => '\u{E8A5}',
+                            };
+                            p.glyph(g, ir, 16.0, theme.text);
+                        }
+                    }
+                    let tx = ir.x + ir.w + 12.0;
+                    p.text(title, RectF::new(tx, r.y, r.x + r.w - 100.0 - tx, r.h), 13.0, 400, false, theme.text);
+                    p.text(kind, RectF::new(r.x + r.w - 96.0, r.y, 84.0, r.h), 11.5, 400, false, theme.text_dim);
+                    rects.items.push((r, Hit::Result(i)));
+                }
+            } else {
+                // Pinned grid.
+                p.text("Pinned", RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                let gy = body_top + HEADER_H;
+                let gw = w - 2.0 * PAD;
+                let tw = gw / COLS as f32;
+                let n = self.pins.start.len();
+                let grid_rows = n.div_ceil(COLS).clamp(1, 3);
+                rects.grid = RectF::new(PAD, gy, gw, grid_rows as f32 * TILE_H);
+                if n == 0 {
+                    p.text(
+                        "Right-click an app and choose Pin to Start, or drop files on the Beckon button.",
+                        RectF::new(PAD + 8.0, gy, gw - 16.0, TILE_H),
+                        12.5,
+                        400,
+                        false,
+                        theme.text_dim,
+                    );
+                }
+                let dragging = press.filter(|(_, d, _)| *d);
+                let mut order: Vec<usize> = (0..n).collect();
+                if let Some((from, _, to)) = dragging {
+                    let item = order.remove(from);
+                    order.insert(to.min(order.len()), item);
+                }
+                for (slot, &i) in order.iter().enumerate().take(COLS * 3) {
+                    let pin = &self.pins.start[i];
+                    let r = RectF::new(
+                        PAD + (slot % COLS) as f32 * tw + 2.0,
+                        gy + (slot / COLS) as f32 * TILE_H + 2.0,
+                        tw - 4.0,
+                        TILE_H - 4.0,
+                    );
+                    let lifted = dragging.is_some_and(|(from, _, _)| from == i);
+                    if lifted {
+                        p.fill_round_rect(r, 6.0, theme.pressed);
+                    } else {
+                        state(Hit::Pin(i), r);
+                    }
+                    let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
+                    match pin_icon(pin) {
+                        Some(b) => p.bitmap(&b, ir, 1.0),
+                        None => p.glyph(
+                            if pins::is_url(&pin.target) { '\u{E774}' } else { '\u{E8A5}' },
+                            ir,
+                            24.0,
+                            theme.text,
+                        ),
+                    }
+                    p.text(
+                        &pin.name,
+                        RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0),
+                        12.0,
+                        400,
+                        true,
+                        theme.text,
+                    );
+                    rects.pins.push(r);
+                    rects.items.push((r, Hit::Pin(i)));
+                }
+
+                // All apps.
+                let ly = gy + grid_rows as f32 * TILE_H + 8.0;
+                p.text("All apps", RectF::new(PAD + 8.0, ly, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                let list = RectF::new(PAD, ly + HEADER_H, w - 2.0 * PAD, (body_bottom - 8.0 - (ly + HEADER_H)).max(0.0));
+                rects.list = list;
+                if self.jump {
+                    // Letter grid: jump to a letter.
+                    let letters: Vec<char> = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
+                    let present: Vec<char> = list_rows.iter().filter(|(_, a)| a.is_none()).map(|(l, _)| *l).collect();
+                    let cols = 7usize;
+                    let cw = (list.w / cols as f32).min(64.0);
+                    let x0 = list.x + (list.w - cw * cols as f32) / 2.0;
+                    for (i, l) in letters.iter().enumerate() {
+                        let r = RectF::new(x0 + (i % cols) as f32 * cw + 2.0, list.y + 8.0 + (i / cols) as f32 * 44.0, cw - 4.0, 40.0);
+                        let on = present.contains(l);
+                        if on {
+                            state(Hit::Jump(*l), r);
+                            rects.items.push((r, Hit::Jump(*l)));
+                        }
+                        p.text(&l.to_string(), r, 15.0, 600, true, if on { theme.text } else { theme.text_dim.with_alpha(0.35) });
+                    }
+                } else {
+                    p.push_clip(list);
+                    let mut y = list.y - self.scroll;
+                    for (l, app) in &list_rows {
+                        let rh = if app.is_some() { ROW_H } else { LETTER_H };
+                        let r = RectF::new(list.x, y, list.w, rh);
+                        y += rh;
+                        if r.y + r.h < list.y || r.y > list.y + list.h {
+                            continue;
+                        }
+                        let visible = RectF::new(r.x, r.y.max(list.y), r.w, (r.y + r.h).min(list.y + list.h) - r.y.max(list.y));
+                        match app {
+                            None => {
+                                let lr = RectF::new(r.x + 4.0, r.y + 3.0, 28.0, rh - 6.0);
+                                state(Hit::Letter, lr);
+                                p.text(&l.to_string(), lr, 13.0, 600, true, theme.accent);
+                                rects.items.push((RectF::new(lr.x, visible.y, lr.w, visible.h), Hit::Letter));
+                            }
+                            Some(i) => {
+                                let a = &self.apps[*i];
+                                state(Hit::App(*i), r);
+                                let ir = RectF::new(r.x + 10.0, r.y + (rh - 22.0) / 2.0, 22.0, 22.0);
+                                match crate::icons::for_app(&a.id) {
+                                    Some(b) => p.bitmap(&b, ir, 1.0),
+                                    None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.3)),
+                                }
+                                p.text(&a.name, RectF::new(ir.x + 34.0, r.y, r.w - 60.0, rh), 13.0, 400, false, theme.text);
+                                rects.items.push((visible, Hit::App(*i)));
+                            }
+                        }
+                    }
+                    content_h = y + self.scroll - list.y;
+                    p.pop_clip();
+                    if self.apps.is_empty() {
+                        p.text("Loading apps…", RectF::new(list.x + 10.0, list.y, list.w, ROW_H), 13.0, 400, false, theme.text_dim);
+                    }
+                }
+            }
+
+            // Footer: account, settings, power.
+            let fr = RectF::new(0.0, h - FOOTER_H, w, FOOTER_H);
+            p.fill_round_rect(fr, 0.0, footer_bg);
+            p.fill_round_rect(RectF::new(0.0, fr.y, w, 1.0), 0.0, theme.bar_border);
+            let cell = 40.0;
+            let cy = fr.y + (FOOTER_H - cell) / 2.0;
+            if self.power_open {
+                let n = Power::ALL.len() as f32;
+                let mut x = w - PAD - n * (cell + 4.0);
+                for pw in Power::ALL {
+                    let r = RectF::new(x, cy, cell, cell);
+                    x += cell + 4.0;
+                    if self.armed == Some(pw) {
+                        p.fill_round_rect(r, 6.0, theme.accent.with_alpha(0.35));
+                    } else {
+                        state(Hit::PowerItem(pw), r);
+                    }
+                    p.glyph(pw.glyph(), r, 15.0, theme.text);
+                    rects.items.push((r, Hit::PowerItem(pw)));
+                }
+                let label = match (self.armed, hover) {
+                    (Some(a), _) => format!("Press {} again", a.label().to_lowercase()),
+                    (None, Some(Hit::PowerItem(pw))) => pw.label().to_string(),
+                    _ => "Power".to_string(),
+                };
+                let lw = w - PAD - n * (cell + 4.0) - PAD - 8.0;
+                p.text(&label, RectF::new(PAD + 8.0, fr.y, lw, FOOTER_H), 13.0, 400, false, theme.text_dim);
+            } else {
+                let ur = RectF::new(PAD - 4.0, cy, 260.0, cell);
+                state(Hit::User, ur);
+                let pic = RectF::new(ur.x + 6.0, ur.y + 6.0, 28.0, 28.0);
+                match self.user_pic.as_deref().and_then(|f| crate::icons::for_target(f, false)) {
+                    Some(b) => p.bitmap(&b, pic, 1.0),
+                    None => {
+                        p.fill_circle(pic.x + 14.0, pic.y + 14.0, 14.0, theme.text_dim.with_alpha(0.25));
+                        p.glyph('\u{E77B}', pic, 14.0, theme.text);
+                    }
+                }
+                p.text(&self.user_name, RectF::new(pic.x + 38.0, ur.y, ur.w - 50.0, ur.h), 13.0, 400, false, theme.text);
+                rects.items.push((ur, Hit::User));
+                let mut x = w - PAD - 3.0 * (cell + 4.0);
+                for (hit, g) in [
+                    (Hit::BeckonSettings, '\u{E771}'),
+                    (Hit::WinSettings, '\u{E713}'),
+                    (Hit::Power, '\u{E7E8}'),
+                ] {
+                    let r = RectF::new(x, cy, cell, cell);
+                    x += cell + 4.0;
+                    state(hit, r);
+                    p.glyph(g, r, 15.0, theme.text);
+                    rects.items.push((r, hit));
+                }
+                let tip = match hover {
+                    Some(Hit::BeckonSettings) => Some("Beckon settings"),
+                    Some(Hit::WinSettings) => Some("Windows Settings"),
+                    Some(Hit::Power) => Some("Power"),
+                    _ => None,
+                };
+                if let Some(t) = tip {
+                    let tw = p.measure(t, 12.0, 400) + 4.0;
+                    p.text(t, RectF::new(w - PAD - 3.0 * (cell + 4.0) - tw - 8.0, fr.y, tw, FOOTER_H), 12.0, 400, false, theme.text_dim);
+                }
+            }
+        });
+        if self.query.trim().is_empty() && !self.jump {
+            self.content_h = content_h;
+        }
+        self.rects = rects;
+        ok
+    }
+}
+
+fn pin_icon(pin: &Pin) -> Option<ID2D1Bitmap> {
+    if pins::is_url(&pin.target) {
+        return None;
+    }
+    crate::icons::for_target(&pin.target, true)
+}
+
+fn paint() {
+    let ok = with_start(|m| m.render());
+    if ok == Some(false) {
+        crate::render::reset_gfx();
+        with_start(|m| m.surface = None);
+    }
+}
+
+fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    with_start(|m| {
+        let s = m.scale();
+        (x / s, y / s)
+    })
+}
+
+fn open_beckon_settings() {
+    let main = with_start(|m| m.main).unwrap_or_default();
+    crate::app::open_settings(main);
+}
+
+fn run_cmd(c: Cmd) {
+    match c {
+        Cmd::Settings => apps::open("ms-settings:"),
+        Cmd::BeckonSettings => open_beckon_settings(),
+        Cmd::TaskManager => apps::open("taskmgr.exe"),
+    }
+}
+
+/// Opens what a click or Enter picked. The menu hides first so the target gets focus.
+fn activate(hit: Hit) {
+    match hit {
+        Hit::Pin(i) => {
+            let pin = with_start(|m| m.pins.start.get(i).cloned()).flatten();
+            if let Some(pin) = pin {
+                hide();
+                pins::launch(&pin);
+            }
+        }
+        Hit::App(i) => {
+            let app = with_start(|m| m.apps.get(i).cloned()).flatten();
+            if let Some(a) = app {
+                hide();
+                apps::launch(&a);
+            }
+        }
+        Hit::Result(i) => {
+            let r = with_start(|m| {
+                m.results.get(i).map(|(r, _, _)| match r {
+                    Res::Pin(j) => (Some(m.pins.start.get(*j).cloned()), None, None, None),
+                    Res::App(j) => (None, m.apps.get(*j).cloned(), None, None),
+                    Res::Window(h) => (None, None, Some(*h), None),
+                    Res::Command(c) => (None, None, None, Some(*c)),
+                })
+            })
+            .flatten();
+            if let Some((pin, app, win, cmd)) = r {
+                hide();
+                if let Some(Some(p)) = pin {
+                    pins::launch(&p);
+                } else if let Some(a) = app {
+                    apps::launch(&a);
+                } else if let Some(h) = win {
+                    winlist::activate(util::isize_to_hwnd(h));
+                } else if let Some(c) = cmd {
+                    run_cmd(c);
+                }
+            }
+        }
+        Hit::Letter => {
+            with_start(|m| m.jump = true);
+            paint();
+        }
+        Hit::Jump(l) => {
+            with_start(|m| m.jump_to(l));
+            paint();
+        }
+        Hit::User => {
+            hide();
+            apps::open("ms-settings:accounts");
+        }
+        Hit::WinSettings => {
+            hide();
+            apps::open("ms-settings:");
+        }
+        Hit::BeckonSettings => {
+            hide();
+            open_beckon_settings();
+        }
+        Hit::Power => {
+            with_start(|m| {
+                m.power_open = true;
+                m.armed = None;
+            });
+            paint();
+        }
+        Hit::PowerItem(pw) => {
+            let armed = with_start(|m| m.armed).flatten();
+            if pw.needs_confirm() && armed != Some(pw) {
+                with_start(|m| m.armed = Some(pw));
+                paint();
+                return;
+            }
+            hide();
+            pw.run();
+        }
+    }
+}
+
+/// Context menu for a pin, an app or a search result.
+fn context_menu(hwnd: HWND, hit: Hit) {
+    const OPEN: usize = 1;
+    const PIN: usize = 2;
+    const UNPIN: usize = 3;
+    const RENAME: usize = 4;
+    const LEFT: usize = 5;
+    const RIGHT: usize = 6;
+    const LOCATION: usize = 7;
+    let info = with_start(|m| {
+        let pin_index = |target: &str| {
+            m.pins
+                .start
+                .iter()
+                .position(|p| p.target.eq_ignore_ascii_case(target))
+        };
+        match hit {
+            Hit::Pin(i) => m.pins.start.get(i).map(|p| (p.clone(), Some(i))),
+            Hit::App(i) => m.apps.get(i).map(|a| {
+                let p = pins::for_app(a);
+                let at = pin_index(&p.target);
+                (p, at)
+            }),
+            Hit::Result(i) => match m.results.get(i).map(|r| &r.0) {
+                Some(Res::Pin(j)) => m.pins.start.get(*j).map(|p| (p.clone(), Some(*j))),
+                Some(Res::App(j)) => m.apps.get(*j).map(|a| {
+                    let p = pins::for_app(a);
+                    let at = pin_index(&p.target);
+                    (p, at)
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
+    .flatten();
+    let Some((pin, pinned_at)) = info else { return };
+    let count = with_start(|m| m.pins.start.len()).unwrap_or(0);
+    let is_file =
+        !pin.target.to_ascii_lowercase().starts_with("shell:") && !pins::is_url(&pin.target);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let item = |id: usize, text: &str| {
+            let t = util::wide(text);
+            let _ = AppendMenuW(menu, MF_STRING, id, util::pcwstr(&t));
+        };
+        item(OPEN, "Open");
+        match pinned_at {
+            Some(i) => {
+                item(UNPIN, "Unpin from Start");
+                if matches!(hit, Hit::Pin(_)) {
+                    item(RENAME, "Rename");
+                    if i > 0 {
+                        item(LEFT, "Move left");
+                    }
+                    if i + 1 < count {
+                        item(RIGHT, "Move right");
+                    }
+                }
+            }
+            None => item(PIN, "Pin to Start"),
+        }
+        if is_file {
+            item(LOCATION, "Open file location");
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            OPEN => {
+                hide();
+                pins::launch(&pin);
+            }
+            PIN => {
+                with_start(|m| {
+                    m.pins = Pins::load();
+                    if m.pins.add_start(pin.clone()) {
+                        m.pins.save();
+                    }
+                    m.rebuild_results();
+                });
+                paint();
+            }
+            UNPIN => {
+                with_start(|m| {
+                    m.pins = Pins::load();
+                    m.pins.remove_start(&pin.target);
+                    m.pins.save();
+                    m.rebuild_results();
+                });
+                paint();
+            }
+            RENAME => {
+                if let Some(i) = pinned_at {
+                    with_start(|m| {
+                        m.query.clear();
+                        m.rename = Some((i, pin.name.clone()));
+                    });
+                    paint();
+                }
+            }
+            LEFT | RIGHT => {
+                if let Some(i) = pinned_at {
+                    let j = if cmd.0 as usize == LEFT { i - 1 } else { i + 1 };
+                    with_start(|m| {
+                        m.pins.start.swap(i, j);
+                        m.pins.save();
+                    });
+                    paint();
+                }
+            }
+            LOCATION => {
+                hide();
+                let arg = format!("/select,\"{}\"", pin.target);
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                    None,
+                    &windows::core::HSTRING::from("open"),
+                    &windows::core::HSTRING::from("explorer.exe"),
+                    &windows::core::HSTRING::from(arg),
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Files dropped on the menu become pins.
+fn on_drop(hdrop: HDROP) {
+    let mut paths = Vec::new();
+    unsafe {
+        let n = DragQueryFileW(hdrop, u32::MAX, None);
+        for i in 0..n {
+            let len = DragQueryFileW(hdrop, i, None) as usize;
+            let mut buf = vec![0u16; len + 1];
+            DragQueryFileW(hdrop, i, Some(&mut buf));
+            paths.push(String::from_utf16_lossy(&buf[..len]));
+        }
+        DragFinish(hdrop);
+    }
+    if pins::pin_paths_to_start(&paths) > 0 {
+        with_start(|m| m.pins = Pins::load());
+        paint();
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            let settling = with_start(|m| {
+                windows::Win32::System::SystemInformation::GetTickCount64()
+                    .saturating_sub(m.opened_at)
+                    < 400
+            })
+            .unwrap_or(false);
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
+                if settling {
+                    let _ = PostMessageW(Some(hwnd), WM_START_REACTIVATE, WPARAM(0), LPARAM(0));
+                } else {
+                    hide();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_START_REACTIVATE => {
+            if is_visible() {
+                winlist::activate(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            on_drop(HDROP(wparam.0 as *mut _));
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            match vk {
+                VK_ESCAPE => {
+                    let close = with_start(|m| {
+                        if m.rename.take().is_some() || m.jump || m.power_open {
+                            m.jump = false;
+                            m.power_open = false;
+                            m.armed = None;
+                            false
+                        } else if !m.query.is_empty() {
+                            m.query.clear();
+                            m.rebuild_results();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if close == Some(true) {
+                        hide();
+                    } else {
+                        paint();
+                    }
+                }
+                VK_DOWN | VK_UP => {
+                    let down = vk == VK_DOWN;
+                    with_start(|m| {
+                        if m.results.is_empty() {
+                            m.scroll += if down { ROW_H * 3.0 } else { -ROW_H * 3.0 };
+                            m.clamp_scroll();
+                        } else if down {
+                            m.selected = (m.selected + 1).min(m.results.len() - 1);
+                        } else {
+                            m.selected = m.selected.saturating_sub(1);
+                        }
+                    });
+                    paint();
+                }
+                VK_RETURN => {
+                    let rename = with_start(|m| m.rename.take()).flatten();
+                    if let Some((i, name)) = rename {
+                        with_start(|m| {
+                            let name = name.trim();
+                            if let Some(p) = m.pins.start.get_mut(i) {
+                                if !name.is_empty() {
+                                    p.name = name.to_string();
+                                    m.pins.save();
+                                }
+                            }
+                        });
+                        paint();
+                    } else if with_start(|m| !m.results.is_empty()) == Some(true) {
+                        let i = with_start(|m| m.selected).unwrap_or(0);
+                        activate(Hit::Result(i));
+                    }
+                }
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch = wparam.0 as u32;
+            let changed = with_start(|m| {
+                let renaming = m.rename.is_some();
+                let text = match m.rename.as_mut() {
+                    Some((_, t)) => t,
+                    None => &mut m.query,
+                };
+                match ch {
+                    0x08 => {
+                        text.pop();
+                    }
+                    0x7F => {
+                        let trimmed = text.trim_end().len();
+                        text.truncate(trimmed);
+                        let cut = text.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                        text.truncate(cut);
+                    }
+                    c if c >= 0x20 => {
+                        if let Some(c) = char::from_u32(c) {
+                            text.push(c);
+                        }
+                    }
+                    _ => return false,
+                }
+                m.caret_on = true;
+                if !renaming {
+                    m.jump = false;
+                    m.power_open = false;
+                    m.rebuild_results();
+                }
+                true
+            });
+            if changed == Some(true) {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CARET => {
+            with_start(|m| m.caret_on = !m.caret_on);
+            paint();
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_start(|m| {
+                m.scroll -= delta / 120.0 * ROW_H * 3.0;
+                m.clamp_scroll();
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Some((x, y)) = dip_point(lparam) {
+                with_start(|m| {
+                    if let Some(Hit::Pin(i)) = m.hit(x, y) {
+                        m.press = Some(Press {
+                            pin: i,
+                            x,
+                            y,
+                            dragging: false,
+                            to: i,
+                        });
+                    }
+                });
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some((x, y)) = dip_point(lparam) {
+                let changed = with_start(|m| {
+                    if !m.tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        m.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    }
+                    let to = m.slot_at(x, y);
+                    if let Some(p) = m.press.as_mut() {
+                        if !p.dragging && ((x - p.x).abs() > 6.0 || (y - p.y).abs() > 6.0) {
+                            p.dragging = true;
+                        }
+                        if p.dragging {
+                            let moved = p.to != to;
+                            p.to = to;
+                            return moved;
+                        }
+                    }
+                    let h = m.hit(x, y);
+                    std::mem::replace(&mut m.hover, h) != h
+                });
+                if changed == Some(true) {
+                    paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_start(|m| {
+                m.tracking = false;
+                m.hover = None;
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let Some((x, y)) = dip_point(lparam) else {
+                return LRESULT(0);
+            };
+            let press = with_start(|m| m.press.take()).flatten();
+            if let Some(p) = press.as_ref().filter(|p| p.dragging) {
+                with_start(|m| {
+                    if p.pin < m.pins.start.len() {
+                        let pin = m.pins.start.remove(p.pin);
+                        let to = p.to.min(m.pins.start.len());
+                        m.pins.start.insert(to, pin);
+                        m.pins.save();
+                    }
+                });
+                paint();
+                return LRESULT(0);
+            }
+            if let Some(hit) = with_start(|m| m.hit(x, y)).flatten() {
+                activate(hit);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if with_start(|m| m.press.as_ref().is_some_and(|p| p.dragging)) == Some(true)
+                && HWND(lparam.0 as *mut _) != hwnd
+            {
+                with_start(|m| m.press = None);
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some((x, y)) = dip_point(lparam) {
+                if let Some(hit) = with_start(|m| m.hit(x, y)).flatten() {
+                    context_menu(hwnd, hit);
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
