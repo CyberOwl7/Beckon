@@ -9,6 +9,25 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub mouse: Mouse,
     pub bar: Bar,
+    pub menu: Menu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Menu {
+    /// Apps shown before you type, by name as in the Start menu, e.g. ["Firefox", "Terminal"].
+    pub pinned: Vec<String>,
+    /// Menu width in DIPs.
+    pub width: u32,
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Menu {
+            pinned: Vec::new(),
+            width: 440,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

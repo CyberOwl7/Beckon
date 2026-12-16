@@ -20,10 +20,11 @@ struct Cache {
     gfx_id: usize,
     wic: Option<IWICImagingFactory>,
     by_hwnd: HashMap<isize, Option<ID2D1Bitmap>>,
+    by_app: HashMap<String, Option<ID2D1Bitmap>>,
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new() });
+    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new(), by_app: HashMap::new() });
 }
 
 /// Icon for `hwnd`, loaded once and cached. None if the window has no usable icon.
@@ -35,6 +36,7 @@ pub fn for_window(hwnd: HWND) -> Option<ID2D1Bitmap> {
         if c.gfx_id != gfx_id {
             c.gfx_id = gfx_id;
             c.by_hwnd.clear();
+            c.by_app.clear();
         }
         if let Some(b) = c.by_hwnd.get(&(hwnd.0 as isize)) {
             return b.clone();
@@ -48,6 +50,70 @@ pub fn for_window(hwnd: HWND) -> Option<ID2D1Bitmap> {
         c.by_hwnd.insert(hwnd.0 as isize, bmp.clone());
         bmp
     })
+}
+
+/// Icon for an app in shell:AppsFolder, by its parsing name. Cached.
+pub fn for_app(id: &str) -> Option<ID2D1Bitmap> {
+    let gfx = crate::render::gfx()?;
+    let gfx_id = std::rc::Rc::as_ptr(&gfx) as usize;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.gfx_id != gfx_id {
+            c.gfx_id = gfx_id;
+            c.by_hwnd.clear();
+            c.by_app.clear();
+        }
+        if let Some(b) = c.by_app.get(id) {
+            return b.clone();
+        }
+        if c.wic.is_none() {
+            c.wic = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            };
+        }
+        let bmp = c.wic.as_ref().and_then(|wic| load_app(id, wic, &gfx));
+        c.by_app.insert(id.to_string(), bmp.clone());
+        bmp
+    })
+}
+
+fn load_app(id: &str, wic: &IWICImagingFactory, gfx: &crate::render::Gfx) -> Option<ID2D1Bitmap> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    };
+    unsafe {
+        let path = windows::core::HSTRING::from(format!("shell:AppsFolder\\{id}"));
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: 32, cy: 32 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+        let result = (|| {
+            let src = wic
+                .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
+                .ok()?;
+            let conv = wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .ok()?;
+            gfx.dc
+                .CreateBitmapFromWicBitmap(&conv, None)
+                .ok()
+                .and_then(|b| b.cast().ok())
+        })();
+        let _ = DeleteObject(hbmp.into());
+        result
+    }
 }
 
 /// Drops icons of windows that no longer exist.

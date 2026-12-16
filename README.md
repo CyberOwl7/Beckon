@@ -12,13 +12,13 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | --- | --- | --- |
 | 1. Foundation | Message loop, config with hot reload, hotkeys, mouse triggers, taskbar hide/restore, crash safety | Done |
 | 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | Done |
-| 3. Window tracking | Task buttons, per-monitor task lists, centered task area | This PR |
-| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Next |
-| 5. Quick settings | Volume, brightness, media, theme, power, snapping | Planned |
+| 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Done |
+| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | This PR |
+| 5. Quick settings | Volume, brightness, media, theme, power, snapping | Next |
 | 6. Zones | FancyZones-style layouts, drag + right-click trigger | Planned |
 | 7. Tray and notifications | Tray icon hosting, notification center | Planned |
 
-After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. The cursor menu arrives in milestone 4; until then, menu triggers are written to the log.
+After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
 Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor and close.
 
@@ -36,6 +36,26 @@ Command line:
 | `beckon` | Start Beckon (hides the Windows taskbar) |
 | `beckon --restore` | Bring the Windows taskbar back and pause Beckon |
 | `beckon --quit` | Quit a running Beckon cleanly (the taskbar comes back) |
+
+## The cursor menu
+
+The menu opens at the pointer, below it or above it depending on where there is room, and closes when you click elsewhere or press `Esc`. Start typing to search open windows, installed apps (desktop and Store apps) and commands together.
+
+| Key | Action |
+| --- | --- |
+| Type | Search |
+| `↑` `↓` or `Tab` / `Shift`+`Tab` | Move the selection |
+| `Enter` | Switch to the window, launch the app, or run the command |
+| `Delete` | Close the selected window (middle-click works too) |
+| `Esc` | Close the menu |
+
+Commands: Settings, Task Manager, File Explorer, Show desktop, Lock, Beckon settings (opens `config.toml`) and Quit Beckon. Pin apps to show them before you type:
+
+```toml
+[menu]
+pinned = ["Firefox", "Windows Terminal", "Spotify"]   # names as in the Start menu
+width = 440
+```
 
 ## Triggers
 

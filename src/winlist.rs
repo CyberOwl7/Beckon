@@ -18,12 +18,16 @@ pub struct WindowInfo {
     pub title: String,
     pub monitor: HMONITOR,
     pub minimized: bool,
+    /// Program file name, e.g. "firefox.exe".
+    pub exe: String,
 }
 
 #[derive(Default)]
 struct Tracker {
     windows: Vec<WindowInfo>,
     active: Option<HWND>,
+    /// Window handles, most recently active first.
+    mru: Vec<isize>,
     hooks: Vec<HWINEVENTHOOK>,
     notify: isize,
 }
@@ -38,6 +42,21 @@ pub const WM_BECKON_WINDOWS_DIRTY: u32 = WM_APP + 7;
 /// Snapshot of the current list, in first-seen order.
 pub fn windows() -> Vec<WindowInfo> {
     TRACKER.with(|t| t.borrow().windows.clone())
+}
+
+/// Windows ordered by most recent activation (the active window first).
+pub fn windows_mru() -> Vec<WindowInfo> {
+    TRACKER.with(|t| {
+        let t = t.borrow();
+        let mut list = t.windows.clone();
+        list.sort_by_key(|w| {
+            t.mru
+                .iter()
+                .position(|h| *h == w.hwnd.0 as isize)
+                .unwrap_or(usize::MAX)
+        });
+        list
+    })
 }
 
 pub fn active() -> Option<HWND> {
@@ -142,11 +161,15 @@ pub fn refresh() -> bool {
         t.windows.retain(|w| found.contains(&w.hwnd));
         for h in &found {
             if !t.windows.iter().any(|w| w.hwnd == *h) {
+                let exe = crate::icons::exe_path(*h)
+                    .and_then(|p| p.rsplit('\\').next().map(str::to_string))
+                    .unwrap_or_default();
                 t.windows.push(WindowInfo {
                     hwnd: *h,
                     title: String::new(),
                     monitor: HMONITOR::default(),
                     minimized: false,
+                    exe,
                 });
             }
         }
@@ -169,6 +192,13 @@ pub fn refresh() -> bool {
             .collect();
         let active_changed = t.active != active;
         t.active = active;
+        if let Some(a) = active {
+            let a = a.0 as isize;
+            t.mru.retain(|h| *h != a);
+            t.mru.insert(0, a);
+        }
+        let alive: Vec<isize> = t.windows.iter().map(|w| w.hwnd.0 as isize).collect();
+        t.mru.retain(|h| alive.contains(h));
         before != after || active_changed
     })
 }
