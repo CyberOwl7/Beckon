@@ -282,7 +282,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     .to_string()
                     .unwrap_or_default();
                 if area == "ImmersiveColorSet" {
-                    crate::bar::on_theme_changed();
+                    // Light/dark, accent or transparency changed. Transparency decides
+                    // whether bars get a blur backdrop, so rebuild rather than repaint.
+                    let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 300, None);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

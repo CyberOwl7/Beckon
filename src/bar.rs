@@ -98,6 +98,12 @@ pub fn destroy_all() {
 pub fn rebuild(cfg: &config::Bar, main: HWND) {
     destroy_all();
     let theme = Theme::current(cfg.theme, cfg.blur);
+    tracing::info!(
+        dark = theme.dark,
+        blur = cfg.blur,
+        transparency = crate::theme::transparency_enabled(),
+        "bar theme"
+    );
     SHARED.with(|s| {
         *s.borrow_mut() = Some(Shared {
             cfg: cfg.clone(),
@@ -127,20 +133,6 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
         }
     }
     tracing::info!(bars = count(), "bars built");
-}
-
-/// Re-reads light/dark and accent colors and repaints.
-pub fn on_theme_changed() {
-    SHARED.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.theme = Theme::current(s.cfg.theme, s.cfg.blur);
-        }
-    });
-    let hwnds: Vec<HWND> = BARS.with(|b| b.borrow().iter().map(|x| x.hwnd).collect());
-    for h in hwnds {
-        apply_dark_mode(h);
-        paint(h);
-    }
 }
 
 fn register_class() -> windows::core::Result<()> {
@@ -198,7 +190,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         );
     }
     apply_dark_mode(hwnd);
-    if cfg.blur {
+    if cfg.blur && crate::theme::transparency_enabled() {
         enable_blur(hwnd);
     }
     // Every bar registers as an app bar so it hears about full-screen apps;

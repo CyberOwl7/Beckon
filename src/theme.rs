@@ -19,21 +19,30 @@ pub struct Theme {
     pub accent: Rgba,
 }
 
-fn system_uses_light() -> bool {
+fn personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let ok = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some(&mut value as *mut u32 as *mut _),
             Some(&mut size),
         )
     };
-    ok.is_ok() && value != 0
+    ok.is_ok().then_some(value)
+}
+
+fn system_uses_light() -> bool {
+    personalize_dword(w!("SystemUsesLightTheme")).unwrap_or(0) != 0
+}
+
+/// The Windows "Transparency effects" setting (on unless turned off).
+pub fn transparency_enabled() -> bool {
+    personalize_dword(w!("EnableTransparency")).unwrap_or(1) != 0
 }
 
 fn accent() -> Rgba {
@@ -52,8 +61,15 @@ impl Theme {
             ThemeMode::Light => false,
             ThemeMode::System => !system_uses_light(),
         };
-        // With blur behind, the fill can be more see-through.
-        let bg_alpha = if blur { 0.72 } else { 0.92 };
+        // With blur behind, the fill can be more see-through. With Windows
+        // transparency effects off, the bar is opaque like the rest of Windows.
+        let bg_alpha = if !transparency_enabled() {
+            1.0
+        } else if blur {
+            0.72
+        } else {
+            0.92
+        };
         if dark {
             Theme {
                 dark,
