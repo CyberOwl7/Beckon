@@ -227,6 +227,15 @@ Open **Beckon Settings** from the start menu (the gear at the bottom), by right-
 
 While Settings is open, the bar on every monitor stays visible so you can see changes to its look as you make them. The **Show bar** switch at the bottom of the sidebar turns that off, for example to try auto-hide.
 
+### Drag and drop on the bar
+
+- Drag a pin or window button sideways to reorder it. Pin order is saved; window order lasts while those windows are open.
+- Drag a window button into the pin area to pin its app.
+- Drag a pin more than a short distance off the bar and release to unpin it (the hint says "Release to unpin").
+- Drop a pin or window onto the middle of a group or folder pin to add it there.
+- Files and shortcuts dropped from Explorer onto the bar become bar pins at the drop position (onto a group: added to the group; onto the Beckon button: pinned to Start).
+- A drag only starts after the pointer moves a few pixels, so normal clicks still work.
+
 To change a hotkey, click it and press the new keys (Esc cancels, Backspace turns it off). Settings warns you if another app already uses that shortcut.
 
 Everything Settings changes is written to `%APPDATA%\Beckon\config.toml`. Your comments and anything you typed by hand stay in the file, so you can keep editing it directly too. The file is created with defaults on first run, and saved changes apply right away.
