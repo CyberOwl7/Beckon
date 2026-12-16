@@ -102,6 +102,9 @@ enum TileId {
     /// A zone of the target window's monitor, by index.
     Zone(usize),
     EditZones,
+    /// Switch to the virtual desktop with this index.
+    Desktop(usize),
+    NewDesktop,
 }
 
 impl TileId {
@@ -116,6 +119,8 @@ impl TileId {
             TileId::Bluetooth => '\u{E702}',
             TileId::NightLight => '\u{E706}',
             TileId::EditZones => '\u{E70F}',
+            TileId::Desktop(_) => '\u{E7C4}',
+            TileId::NewDesktop => '\u{E710}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
@@ -538,6 +543,17 @@ impl Menu {
             }
             let group: Vec<Row> = scored.into_iter().take(limit).map(|(_, r)| r).collect();
             push_group(&mut rows, "Windows", group);
+            let (desks, cur) = crate::vdesk::list();
+            if q.is_empty() && desks.len() > 1 {
+                let mut tiles: Vec<Tile> = desks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| tile(TileId::Desktop(i), &d.name, i == cur))
+                    .collect();
+                tiles.push(tile(TileId::NewDesktop, "New desktop", false));
+                let group: Vec<Row> = tiles.chunks(4).map(|c| Row::tiles(c.to_vec())).collect();
+                push_group(&mut rows, "Desktops", group);
+            }
         }
 
         if show_apps {
@@ -1232,6 +1248,7 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
         "Pinned" | "Apps" => "apps",
         "Commands" => "commands",
         "Settings" | "Browser tabs" | "Files" => "search",
+        "Desktops" => "desktops",
         _ => "",
     };
     let mut groups: Vec<(&'static str, Vec<Row>)> = Vec::new();
@@ -1518,6 +1535,14 @@ fn run_tile(id: TileId) {
                     }
                 }
             }
+        }
+        TileId::Desktop(i) => {
+            hide();
+            crate::vdesk::switch_to(i);
+        }
+        TileId::NewDesktop => {
+            hide();
+            crate::vdesk::create();
         }
         TileId::EditZones => {
             let at = with_menu(|m| (m.anchor, m.main));

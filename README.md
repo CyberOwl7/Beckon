@@ -23,11 +23,16 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 | 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | Done |
 | 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | Done |
 | 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | Done |
-| 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | This PR |
+| 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | Done |
+| 15. Previews and desktops | Live window previews on hover, virtual desktop switcher, move windows between desktops | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
-Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor and close.
+Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor, move to another desktop and close.
+
+**Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows. Click the preview to switch to the window, or middle-click it (or its ✕) to close it. Turn previews off with `previews = false` under `[bar]`.
+
+**Virtual desktops:** with two or more desktops, the bar shows a small button with the current desktop's number after your pins. Click it for a list of desktops (and New desktop), or scroll over it to step through them. The cursor menu has a Desktops row too. Each bar lists only the current desktop's windows; set `all_desktops = true` to list them all. Moving another app's window to a different desktop relies on Explorer internals that Microsoft changes between Windows versions; Beckon supports Windows 11 24H2 and later and tells you if your build isn't supported.
 
 ## Install
 
@@ -238,7 +243,7 @@ width = 600
 height = 700
 
 [menu]
-sections = ["windows", "quick", "apps", "search", "commands"]   # "search": files, tabs, Settings pages
+sections = ["windows", "desktops", "quick", "apps", "search", "commands"]   # "search": files, tabs, Settings pages
 quick_tiles = ["dark_mode", "night_light", "wifi", "bluetooth"]   # also "mute"
 
 [hotkeys]                   # "" turns a hotkey off
@@ -274,6 +279,9 @@ hide_delay_ms = 1000        # how long after the pointer leaves before the bar h
 centered_max_width_pct = 60 # widest a centered bar grows, as a share of the monitor
 icon_size = 16              # 12 to 32
 button_width = 0            # 0 sizes task buttons to the bar height
+previews = true             # live window previews on hover
+show_desktops = true        # desktop button when there are 2+ virtual desktops
+all_desktops = false        # list windows from every virtual desktop
 ```
 
 A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
