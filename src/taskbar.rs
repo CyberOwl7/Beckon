@@ -120,20 +120,13 @@ pub fn restore_from_disk() {
 }
 
 /// Asks every app to re-add its tray icon to the Windows tray. Windows sends this
-/// message itself whenever Explorer recreates the taskbar.
+/// message itself whenever Explorer recreates the taskbar. Posted, not sent, so a
+/// slow or hung app cannot delay the caller.
 pub fn broadcast_taskbar_created() {
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         if msg != 0 {
-            let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
-                msg,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                1000,
-                None,
-            );
+            let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0));
         }
     }
 }

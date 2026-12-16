@@ -5,15 +5,19 @@
 compile_error!("Beckon only builds for Windows targets.");
 
 mod app;
+mod bar;
 mod config;
 mod crash;
 mod guard;
 mod hotkey;
 mod logging;
+mod monitors;
 mod mouse;
 mod paths;
+mod render;
 mod state;
 mod taskbar;
+mod theme;
 mod util;
 
 use std::process::ExitCode;

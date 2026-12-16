@@ -1,0 +1,415 @@
+//! GPU rendering: Direct3D 11 device -> Direct2D device context -> DXGI
+//! composition swap chain -> DirectComposition visual on the window.
+//! Windows using this must have WS_EX_NOREDIRECTIONBITMAP so that the
+//! per-pixel alpha we draw is what the user sees.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::core::{Interface, HSTRING};
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+/// Shared GPU objects, one set per UI thread.
+pub struct Gfx {
+    d3d: ID3D11Device,
+    dxgi_factory: IDXGIFactory2,
+    pub dc: ID2D1DeviceContext,
+    dcomp: IDCompositionDevice,
+    pub dwrite: IDWriteFactory,
+    formats: RefCell<HashMap<(u32, u32, bool), IDWriteTextFormat>>,
+}
+
+thread_local! {
+    static GFX: RefCell<Option<std::rc::Rc<Gfx>>> = const { RefCell::new(None) };
+}
+
+/// The shared graphics objects, created on first use. None if no GPU path works at all.
+pub fn gfx() -> Option<std::rc::Rc<Gfx>> {
+    GFX.with(|g| {
+        let mut g = g.borrow_mut();
+        if g.is_none() {
+            match Gfx::new() {
+                Ok(x) => *g = Some(std::rc::Rc::new(x)),
+                Err(e) => tracing::error!("graphics init failed: {e}"),
+            }
+        }
+        g.clone()
+    })
+}
+
+/// Drops the shared objects (after device loss); the next `gfx()` recreates them.
+pub fn reset_gfx() {
+    GFX.with(|g| *g.borrow_mut() = None);
+}
+
+fn create_d3d(kind: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            kind,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+    }
+    device.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+}
+
+impl Gfx {
+    fn new() -> windows::core::Result<Gfx> {
+        unsafe {
+            let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE)
+                .or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?;
+            let dxgi_device: IDXGIDevice = d3d.cast()?;
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Gfx {
+                d3d,
+                dxgi_factory,
+                dc,
+                dcomp,
+                dwrite,
+                formats: RefCell::new(HashMap::new()),
+            })
+        }
+    }
+
+    /// A cached text format. `size` is in DIPs.
+    pub fn text_format(&self, size: f32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
+        let key = ((size * 10.0) as u32, weight, center);
+        if let Some(f) = self.formats.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let make = |family: &str| unsafe {
+            self.dwrite.CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT(weight as i32),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                &HSTRING::from(""),
+            )
+        };
+        let f = make("Segoe UI Variable Text")
+            .or_else(|_| make("Segoe UI"))
+            .ok()?;
+        unsafe {
+            let _ = f.SetTextAlignment(if center {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            });
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = f.SetTrimming(&trim, None);
+        }
+        self.formats.borrow_mut().insert(key, f.clone());
+        Some(f)
+    }
+
+    /// Width in DIPs of `text` in `format` (unconstrained).
+    pub fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            match self.dwrite.CreateTextLayout(&w, format, 10_000.0, 1_000.0) {
+                Ok(layout) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        return m.widthIncludingTrailingWhitespace;
+                    }
+                    0.0
+                }
+                Err(_) => 0.0,
+            }
+        }
+    }
+}
+
+/// One window's swap chain and composition visual.
+pub struct Surface {
+    gfx: std::rc::Rc<Gfx>,
+    swap: IDXGISwapChain1,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    width: u32,
+    height: u32,
+}
+
+impl Surface {
+    pub fn new(hwnd: HWND, width: u32, height: u32) -> windows::core::Result<Surface> {
+        let gfx = gfx().ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+        })?;
+        let (width, height) = (width.max(1), height.max(1));
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let swap = gfx
+                .dxgi_factory
+                .CreateSwapChainForComposition(&gfx.d3d, &desc, None)?;
+            let target = gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = gfx.dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            gfx.dcomp.Commit()?;
+            Ok(Surface {
+                gfx,
+                swap,
+                _target: target,
+                _visual: visual,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> windows::core::Result<()> {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        unsafe {
+            self.gfx.dc.SetTarget(None);
+            self.swap.ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )?;
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    /// Draws one frame. `dpi` scales DIPs to pixels, so `draw` works in DIPs.
+    /// Returns false when the GPU device was lost and everything must be recreated.
+    pub fn draw(&self, dpi: f32, draw: impl FnOnce(&Painter)) -> bool {
+        let dc = &self.gfx.dc;
+        unsafe {
+            let surface: IDXGISurface = match self.swap.GetBuffer(0) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!("GetBuffer failed: {e}");
+                    return false;
+                }
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bitmap = match dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!("CreateBitmapFromDxgiSurface failed: {e}");
+                    return false;
+                }
+            };
+            dc.SetTarget(&bitmap);
+            dc.SetDpi(dpi, dpi);
+            dc.BeginDraw();
+            dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            draw(&Painter { gfx: &self.gfx });
+            let end = dc.EndDraw(None, None);
+            dc.SetTarget(None);
+            if let Err(e) = end {
+                tracing::error!("EndDraw failed: {e}");
+                return false;
+            }
+            let hr = self.swap.Present(1, DXGI_PRESENT(0));
+            if hr.is_err() {
+                tracing::error!("Present failed: {hr:?}");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgba(pub f32, pub f32, pub f32, pub f32);
+
+impl Rgba {
+    pub fn hex(rgb: u32, a: f32) -> Rgba {
+        Rgba(
+            ((rgb >> 16) & 0xFF) as f32 / 255.0,
+            ((rgb >> 8) & 0xFF) as f32 / 255.0,
+            (rgb & 0xFF) as f32 / 255.0,
+            a,
+        )
+    }
+    fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: self.0,
+            g: self.1,
+            b: self.2,
+            a: self.3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> RectF {
+        RectF { x, y, w, h }
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+    pub fn inset(&self, dx: f32, dy: f32) -> RectF {
+        RectF::new(
+            self.x + dx,
+            self.y + dy,
+            (self.w - 2.0 * dx).max(0.0),
+            (self.h - 2.0 * dy).max(0.0),
+        )
+    }
+    fn d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
+}
+
+/// Drawing helpers over the device context, all in DIPs.
+pub struct Painter<'a> {
+    gfx: &'a Gfx,
+}
+
+impl Painter<'_> {
+    fn brush(&self, c: Rgba) -> Option<ID2D1SolidColorBrush> {
+        unsafe { self.gfx.dc.CreateSolidColorBrush(&c.d2d(), None).ok() }
+    }
+
+    pub fn fill_round_rect(&self, r: RectF, radius: f32, c: Rgba) {
+        if let Some(b) = self.brush(c) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.gfx.dc.FillRoundedRectangle(&rr, &b) };
+        }
+    }
+
+    pub fn stroke_round_rect(&self, r: RectF, radius: f32, c: Rgba, width: f32) {
+        if let Some(b) = self.brush(c) {
+            let half = width / 2.0;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.inset(half, half).d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.gfx.dc.DrawRoundedRectangle(&rr, &b, width, None) };
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, c: Rgba) {
+        if let Some(b) = self.brush(c) {
+            let e = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.gfx.dc.FillEllipse(&e, &b) };
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, c: Rgba, width: f32) {
+        if let Some(b) = self.brush(c) {
+            let e = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.gfx.dc.DrawEllipse(&e, &b, width, None) };
+        }
+    }
+
+    /// Text vertically centered in `r`; trimmed if it does not fit.
+    pub fn text(&self, s: &str, r: RectF, size: f32, weight: u32, center: bool, c: Rgba) {
+        let (Some(fmt), Some(b)) = (self.gfx.text_format(size, weight, center), self.brush(c))
+        else {
+            return;
+        };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.gfx.dc.DrawText(
+                &w,
+                &fmt,
+                &r.d2d(),
+                &b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
+        self.gfx
+            .text_format(size, weight, false)
+            .map(|f| self.gfx.measure(s, &f))
+            .unwrap_or(0.0)
+    }
+}
