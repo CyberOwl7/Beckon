@@ -713,6 +713,31 @@ impl Settings {
                     Ctl::Note,
                     Act::None,
                 ));
+                r.push(header("Search"));
+                r.push(toggle(
+                    "Start typing on the desktop to search",
+                    "When the desktop is in front, letters and digits open the start menu with what you type",
+                    c.search.type_on_desktop,
+                    &["search", "type_on_desktop"],
+                ));
+                r.push(toggle(
+                    "Search files",
+                    "Your folders, through the Windows Search index and Beckon's own index",
+                    c.search.files,
+                    &["search", "files"],
+                ));
+                r.push(toggle(
+                    "Search browser tabs",
+                    "Edge, Chrome, Brave, Vivaldi, Opera and Firefox",
+                    c.search.tabs,
+                    &["search", "tabs"],
+                ));
+                r.push(toggle(
+                    "Search Settings pages",
+                    "",
+                    c.search.settings,
+                    &["search", "settings"],
+                ));
             }
             Page::Pins => {
                 let pins = crate::pins::Pins::load();
@@ -953,6 +978,7 @@ impl Settings {
                         ("windows", "Open windows"),
                         ("quick", "Quick settings"),
                         ("apps", "Apps"),
+                        ("search", "Files, tabs and Settings pages"),
                         ("commands", "Commands"),
                     ],
                     &c.menu.sections,
