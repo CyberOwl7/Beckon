@@ -90,16 +90,25 @@ struct App {
     paused: bool,
     /// Set when no bar could be created; the stock taskbar stays so the user is never left without one.
     bars_broken: bool,
-    msg_taskbar_created: u32,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static MAIN_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static TASKBAR_CREATED_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Runs `f` on the app state. Creating or destroying windows inside `f` makes Windows
+/// send messages straight back to our window procedures on this thread; those
+/// re-entrant calls find the state busy and get None instead of panicking.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.borrow_mut().as_mut().map(f))
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut app) => app.as_mut().map(f),
+        Err(_) => {
+            tracing::debug!("app state busy (re-entrant message)");
+            None
+        }
+    })
 }
 
 impl App {
@@ -308,7 +317,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => {
-            let created = with_app(|a| a.msg_taskbar_created).unwrap_or(0);
+            let created = TASKBAR_CREATED_MSG.with(|c| c.get());
             if created != 0 && msg == created {
                 // Explorer restarted and rebuilt its taskbar: hide it again.
                 tracing::info!("Explorer recreated the taskbar");
@@ -469,6 +478,7 @@ pub fn run() -> Result<(), String> {
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
 
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED_MSG.with(|c| c.set(msg_taskbar_created));
     // Let the broadcast through even if Beckon ever runs elevated.
     unsafe {
         let _ = ChangeWindowMessageFilterEx(hwnd, msg_taskbar_created, MSGFLT_ALLOW, None);
@@ -498,7 +508,6 @@ pub fn run() -> Result<(), String> {
         show_hook,
         paused: false,
         bars_broken: false,
-        msg_taskbar_created,
     };
     app.register_inputs();
     app.apply_all();
