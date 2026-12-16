@@ -52,6 +52,8 @@ pub struct Start {
     pub sections: Vec<String>,
     /// Your picture and name at the bottom left.
     pub show_user: bool,
+    /// What's playing, with play/pause and skip, above the footer.
+    pub show_media: bool,
     /// Size in DIPs.
     pub width: u32,
     pub height: u32,
@@ -63,6 +65,7 @@ impl Default for Start {
             win_key: false,
             sections: vec!["pinned".into(), "all_apps".into()],
             show_user: true,
+            show_media: true,
             width: 600,
             height: 700,
         }
@@ -301,6 +304,8 @@ pub struct Bar {
     pub show_desktops: bool,
     /// List windows from every virtual desktop, not only the current one.
     pub all_desktops: bool,
+    /// A compact player (cover, song, play/pause) on the bar while something plays.
+    pub media_player: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +342,7 @@ impl Default for Bar {
             previews: true,
             show_desktops: true,
             all_desktops: false,
+            media_player: false,
         }
     }
 }

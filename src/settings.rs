@@ -687,6 +687,12 @@ impl Settings {
                     &["bar", "previews"],
                 ));
                 r.push(toggle(
+                    "Compact player on the bar",
+                    "Cover, song and play/pause while something plays",
+                    c.bar.media_player,
+                    &["bar", "media_player"],
+                ));
+                r.push(toggle(
                     "Virtual desktop button",
                     "Shows when you have two or more desktops; click to switch, scroll to step through them",
                     c.bar.show_desktops,
@@ -730,6 +736,12 @@ impl Settings {
                     "Add, reorder, rename and remove them on the Pins page",
                     Ctl::Note,
                     Act::None,
+                ));
+                r.push(toggle(
+                    "Show what's playing",
+                    "Song, cover and play/pause above the footer while music or video plays",
+                    c.start.show_media,
+                    &["start", "show_media"],
                 ));
                 r.push(header("Search"));
                 r.push(toggle(
