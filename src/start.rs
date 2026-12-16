@@ -965,6 +965,8 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     const LEFT: usize = 5;
     const RIGHT: usize = 6;
     const LOCATION: usize = 7;
+    const PIN_BAR: usize = 8;
+    const UNPIN_BAR: usize = 9;
     let info = with_start(|m| {
         let pin_index = |target: &str| {
             m.pins
@@ -1017,6 +1019,11 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 }
             }
             None => item(PIN, "Pin to Start"),
+        }
+        if Pins::load().is_bar_pinned(&pin.target) {
+            item(UNPIN_BAR, "Unpin from the bar");
+        } else {
+            item(PIN_BAR, "Pin to the bar");
         }
         if is_file {
             item(LOCATION, "Open file location");
@@ -1075,6 +1082,21 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                     });
                     paint();
                 }
+            }
+            PIN_BAR | UNPIN_BAR => {
+                let mut all = Pins::load();
+                if cmd.0 as usize == PIN_BAR {
+                    all.add_bar(Pin {
+                        group: false,
+                        items: Vec::new(),
+                        ..pin.clone()
+                    });
+                } else {
+                    all.remove_bar(&pin.target);
+                }
+                all.save();
+                with_start(|m| m.pins = all);
+                crate::bar::reload_pins();
             }
             LOCATION => {
                 hide();

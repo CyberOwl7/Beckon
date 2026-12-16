@@ -19,7 +19,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each land
 | 7. Tray and notifications | Tray icon hosting, notification center | Done |
 | 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | Done |
 | 9. Start menu | Pinned shortcuts, all apps, search, account and power | Done |
-| 10. Settings app | Every setting in a window, applied live | This PR |
+| 10. Settings app | Every setting in a window, applied live | Done |
+| 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -60,6 +61,18 @@ win_key = true
 ```
 
 Win+<key> shortcuts such as Win+E and Win+V keep working either way.
+
+## Pins on the bar
+
+You can pin shortcuts, folders and groups to the bar. They sit right after the Beckon button.
+
+- **A folder** shows as one icon. Click it to open a list of its shortcuts and files right above the bar; subfolders open as a second list beside it. Click the list's title to open the folder in File Explorer. The list is read fresh each time it opens, so it always matches the folder.
+- **A group** is a list you fill yourself. Drop files or shortcuts on its icon to add them.
+- **Pin one** by right-clicking the Beckon button (Pin a folder to the bar, New group on the bar), from the start menu (right-click, Pin to the bar), or on the Pins page in Beckon Settings, where you can also rename, reorder and remove them.
+- Right-click a pin on the bar for Open folder, Edit, Move left/right and Unpin.
+- Set "Open folder lists on hover" on the Pins page if you'd rather not click.
+
+Bar pins are saved with the start menu pins in `pins.toml`.
 
 ## The cursor menu
 

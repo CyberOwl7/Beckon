@@ -35,6 +35,7 @@ const CTL_H: f32 = 30.0;
 enum Page {
     Bar,
     Start,
+    Pins,
     Menu,
     Hotkeys,
     Zones,
@@ -43,9 +44,10 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, char); 8] = [
+const PAGES: [(Page, &str, char); 9] = [
     (Page::Bar, "Bar", '\u{E75B}'),
     (Page::Start, "Start menu", '\u{E8FC}'),
+    (Page::Pins, "Pins", '\u{E718}'),
     (Page::Menu, "Cursor menu", '\u{E8A9}'),
     (Page::Hotkeys, "Hotkeys", '\u{E765}'),
     (Page::Zones, "Zones", '\u{E80A}'),
@@ -70,6 +72,8 @@ enum Ctl {
     Buttons(Vec<String>),
     /// A zone layout preview with previous/next/edit buttons.
     Zones(Vec<crate::layout::Frac>),
+    /// A text field being edited (renaming a pin).
+    Edit(String),
 }
 
 /// What a row changes.
@@ -84,6 +88,10 @@ enum Act {
     Hotkey(String),
     StartPin(usize),
     StartPinAdd,
+    BarPin(usize),
+    BarAdd,
+    GroupItem(usize, usize),
+    GroupAdd(usize),
     MenuPinRemove(usize),
     TrayPin(String),
     ZoneMonitor(usize),
@@ -169,6 +177,12 @@ fn name_of<T: serde::Serialize>(v: &T) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum EditTarget {
+    Start(usize),
+    Bar(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
     Nav(usize),
     /// Row index and the part of its control (segment, button, -1/+1...).
@@ -193,6 +207,8 @@ struct Settings {
     recording: Option<String>,
     /// A problem to show next to a hotkey (config key, text).
     hotkey_warn: Option<(String, String)>,
+    /// A pin being renamed and the text typed so far.
+    editing: Option<(EditTarget, String)>,
     size_px: (i32, i32),
 }
 
@@ -228,6 +244,13 @@ pub fn open(main: HWND) {
         }
         Err(e) => tracing::error!("could not open settings: {e}"),
     }
+}
+
+/// Opens settings on the Pins page.
+pub fn open_pins(main: HWND) {
+    open(main);
+    with_settings(|s| s.set_page(Page::Pins));
+    paint();
 }
 
 /// Re-reads the config and repaints (it changed on disk, maybe by hand).
@@ -319,6 +342,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             tracking: false,
             recording: None,
             hotkey_warn: None,
+            editing: None,
             size_px: (rc.right - rc.left, rc.bottom - rc.top),
         })
     }
@@ -630,8 +654,30 @@ impl Settings {
                     c.start.win_key,
                     &["start", "win_key"],
                 ));
-                r.push(header("Pinned"));
+                r.push(row(
+                    "Pinned shortcuts",
+                    "Add, reorder, rename and remove them on the Pins page",
+                    Ctl::Note,
+                    Act::None,
+                ));
+            }
+            Page::Pins => {
                 let pins = crate::pins::Pins::load();
+                let edit = |t: EditTarget| {
+                    self.editing
+                        .as_ref()
+                        .filter(|(e, _)| *e == t)
+                        .map(|(_, text)| Ctl::Edit(text.clone()))
+                };
+                let pin_buttons = || {
+                    Ctl::Buttons(vec![
+                        "Up".into(),
+                        "Down".into(),
+                        "Rename".into(),
+                        "Remove".into(),
+                    ])
+                };
+                r.push(header("Start menu"));
                 if pins.start.is_empty() {
                     r.push(row(
                         "Nothing pinned yet",
@@ -644,15 +690,65 @@ impl Settings {
                     r.push(row(
                         &p.name,
                         &p.target,
-                        Ctl::Buttons(vec!["Up".into(), "Down".into(), "Remove".into()]),
+                        edit(EditTarget::Start(i)).unwrap_or_else(pin_buttons),
                         Act::StartPin(i),
                     ));
                 }
                 r.push(row(
-                    "Add a pin",
+                    "Add to the start menu",
                     "Any file, folder or shortcut",
                     Ctl::Buttons(vec!["Add file…".into(), "Add folder…".into()]),
                     Act::StartPinAdd,
+                ));
+                r.push(header("Bar"));
+                r.push(toggle(
+                    "Open folder lists on hover",
+                    "Off: click a folder or group on the bar to open its list",
+                    c.bar.folder_open_on_hover,
+                    &["bar", "folder_open_on_hover"],
+                ));
+                if pins.bar.is_empty() {
+                    r.push(row(
+                        "Nothing pinned to the bar yet",
+                        "Pin a folder to get a list of its shortcuts right on the bar",
+                        Ctl::Note,
+                        Act::None,
+                    ));
+                }
+                for (i, p) in pins.bar.iter().enumerate() {
+                    let desc = if p.group {
+                        format!("Group of {} shortcuts", p.items.len())
+                    } else {
+                        p.target.clone()
+                    };
+                    r.push(row(
+                        &p.name,
+                        &desc,
+                        edit(EditTarget::Bar(i)).unwrap_or_else(pin_buttons),
+                        Act::BarPin(i),
+                    ));
+                    if p.group {
+                        for (k, item) in p.items.iter().enumerate() {
+                            r.push(row(
+                                &format!("      {}", item.name),
+                                &item.target,
+                                Ctl::Buttons(vec!["Remove".into()]),
+                                Act::GroupItem(i, k),
+                            ));
+                        }
+                        r.push(row(
+                            &format!("      Add to {}", p.name),
+                            "Or drop files on the group's icon on the bar",
+                            Ctl::Buttons(vec!["Add file…".into(), "Add folder…".into()]),
+                            Act::GroupAdd(i),
+                        ));
+                    }
+                }
+                r.push(row(
+                    "Add to the bar",
+                    "A folder opens as a list of its shortcuts; a group is a list you fill yourself",
+                    Ctl::Buttons(vec!["Add folder…".into(), "Add file…".into(), "New group".into()]),
+                    Act::BarAdd,
                 ));
             }
             Page::Menu => {
@@ -1065,6 +1161,15 @@ impl Settings {
                             hits.push((br, Hit::Ctl(i, k as i32)));
                         }
                     }
+                    Ctl::Edit(text) => {
+                        p.fill_round_rect(cr, 5.0, field);
+                        p.stroke_round_rect(cr, 5.0, theme.accent, 2.0);
+                        let tr = cr.inset(10.0, 0.0);
+                        p.text(text, tr, 13.0, 400, false, theme.text);
+                        let x = (tr.x + p.measure(text, 13.0, 400) + 1.0).min(tr.x + tr.w);
+                        p.fill_round_rect(RectF::new(x, cr.y + 7.0, 1.5, cr.h - 14.0), 0.0, theme.text);
+                        hits.push((cr, Hit::Ctl(i, 0)));
+                    }
                     Ctl::Zones(fracs) => {
                         let pv = RectF::new(cr.x, r.y + (r.h - 44.0) / 2.0, 104.0, 44.0);
                         p.fill_round_rect(pv, 4.0, field);
@@ -1110,6 +1215,7 @@ impl Settings {
         self.scroll = 0.0;
         self.recording = None;
         self.hotkey_warn = None;
+        self.editing = None;
         self.rebuild();
     }
 
@@ -1142,6 +1248,7 @@ fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
                 .sum::<f32>()
                 - 6.0
         }
+        Ctl::Edit(_) => 260.0,
         Ctl::Zones(..) => {
             114.0
                 + ["Previous", "Next", "Edit zones"]
@@ -1155,7 +1262,7 @@ fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
 // ---------- Actions ----------
 
 /// Shows a file or folder picker; returns the chosen path.
-fn pick(owner: HWND, folder: bool) -> Option<String> {
+pub fn pick(owner: HWND, folder: bool) -> Option<String> {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
@@ -1178,7 +1285,40 @@ fn pick(owner: HWND, folder: bool) -> Option<String> {
     }
 }
 
+/// Saves the name typed into the rename field.
+fn commit_edit() {
+    let Some((target, text)) = with_settings(|s| s.editing.take()).flatten() else {
+        return;
+    };
+    let name = text.trim();
+    if name.is_empty() {
+        return;
+    }
+    let mut pins = crate::pins::Pins::load();
+    let pin = match target {
+        EditTarget::Start(i) => pins.start.get_mut(i),
+        EditTarget::Bar(i) => pins.bar.get_mut(i),
+    };
+    if let Some(p) = pin {
+        p.name = name.to_string();
+        pins.save();
+        crate::bar::reload_pins();
+    }
+}
+
 fn click(hit: Hit) {
+    // Clicking anywhere but the rename field saves the new name.
+    let in_field = match hit {
+        Hit::Ctl(i, _) => {
+            with_settings(|s| matches!(s.rows.get(i).map(|r| &r.ctl), Some(Ctl::Edit(_))))
+                == Some(true)
+        }
+        _ => false,
+    };
+    if !in_field && with_settings(|s| s.editing.is_some()) == Some(true) {
+        commit_edit();
+        with_settings(|s| s.rebuild());
+    }
     match hit {
         Hit::Nav(i) => {
             with_settings(|s| s.set_page(PAGES[i].0));
@@ -1236,18 +1376,73 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
             }
         }
-        (Act::StartPin(i), _) => {
+        (_, Ctl::Edit(_)) => {}
+        (Act::StartPin(i), _) | (Act::BarPin(i), _) => {
+            let bar = matches!(row.act, Act::BarPin(_));
             let mut pins = crate::pins::Pins::load();
-            let n = pins.start.len();
+            let list = if bar { &mut pins.bar } else { &mut pins.start };
+            let n = list.len();
             match part {
-                0 if *i > 0 && *i < n => pins.start.swap(*i, i - 1),
-                1 if *i + 1 < n => pins.start.swap(*i, i + 1),
+                0 if *i > 0 && *i < n => list.swap(*i, i - 1),
+                1 if *i + 1 < n => list.swap(*i, i + 1),
                 2 if *i < n => {
-                    pins.start.remove(*i);
+                    let target = if bar {
+                        EditTarget::Bar(*i)
+                    } else {
+                        EditTarget::Start(*i)
+                    };
+                    let name = list[*i].name.clone();
+                    with_settings(|s| s.editing = Some((target, name)));
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                    return;
+                }
+                3 if *i < n => {
+                    list.remove(*i);
                 }
                 _ => return,
             }
             pins.save();
+            crate::bar::reload_pins();
+        }
+        (Act::BarAdd, _) => {
+            let mut pins = crate::pins::Pins::load();
+            let changed = match part {
+                0 | 1 => {
+                    pick(hwnd, part == 0).is_some_and(|p| pins.add_bar(crate::pins::for_path(&p)))
+                }
+                _ => {
+                    let g = pins.new_group();
+                    let name = pins.bar[g].name.clone();
+                    with_settings(|s| s.editing = Some((EditTarget::Bar(g), name)));
+                    true
+                }
+            };
+            if changed {
+                pins.save();
+                crate::bar::reload_pins();
+            }
+        }
+        (Act::GroupItem(g, k), _) => {
+            let mut pins = crate::pins::Pins::load();
+            if let Some(grp) = pins.bar.get_mut(*g) {
+                if *k < grp.items.len() {
+                    grp.items.remove(*k);
+                    pins.save();
+                    crate::bar::reload_pins();
+                }
+            }
+        }
+        (Act::GroupAdd(g), _) => {
+            if let Some(path) = pick(hwnd, part == 1) {
+                let mut pins = crate::pins::Pins::load();
+                if let Some(grp) = pins.bar.get_mut(*g) {
+                    grp.items.push(crate::pins::for_path(&path));
+                    pins.save();
+                    crate::bar::reload_pins();
+                }
+            }
         }
         (Act::StartPinAdd, _) => {
             if let Some(p) = pick(hwnd, part == 1) {
@@ -1528,12 +1723,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Some(h) => click(h),
                     None => {
+                        if with_settings(|s| s.editing.is_some()) == Some(true) {
+                            commit_edit();
+                            with_settings(|s| s.rebuild());
+                            paint();
+                        }
                         if with_settings(|s| s.recording.take().is_some()) == Some(true) {
                             paint();
                         }
                     }
                 }
             }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if with_settings(|s| s.editing.is_some()) == Some(true) => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if vk == VK_RETURN {
+                commit_edit();
+            } else if vk == VK_ESCAPE {
+                with_settings(|s| s.editing = None);
+            } else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            with_settings(|s| s.rebuild());
+            paint();
+            LRESULT(0)
+        }
+        WM_CHAR if with_settings(|s| s.editing.is_some()) == Some(true) => {
+            let ch = wparam.0 as u32;
+            with_settings(|s| {
+                if let Some((_, text)) = s.editing.as_mut() {
+                    match ch {
+                        0x08 => {
+                            text.pop();
+                        }
+                        c if c >= 0x20 && c != 0x7F => {
+                            if let Some(c) = char::from_u32(c) {
+                                text.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                s.rebuild();
+            });
+            paint();
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
