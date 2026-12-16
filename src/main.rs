@@ -10,6 +10,7 @@ mod bar;
 mod config;
 mod crash;
 mod folders;
+mod footer;
 mod guard;
 mod hotkey;
 mod icons;
