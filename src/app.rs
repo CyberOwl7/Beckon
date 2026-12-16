@@ -49,6 +49,7 @@ pub enum Action {
     ZonesToggle,
     DragEnded,
     EscapeHatch,
+    ZoneEditor,
 }
 
 impl Action {
@@ -63,6 +64,7 @@ impl Action {
             Action::ZonesToggle => 6,
             Action::DragEnded => 7,
             Action::EscapeHatch => 8,
+            Action::ZoneEditor => 9,
         }
     }
 
@@ -76,6 +78,7 @@ impl Action {
             6 => Action::ZonesToggle,
             7 => Action::DragEnded,
             8 => Action::EscapeHatch,
+            9 => Action::ZoneEditor,
             _ => Action::None,
         }
     }
@@ -99,6 +102,24 @@ thread_local! {
     static TASKBAR_CREATED_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static PENDING_MENU: std::cell::Cell<Option<(MenuSection, POINT, HWND)>> = const { std::cell::Cell::new(None) };
     static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
+    static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
+}
+
+/// Zone overlay work, run outside the app borrow because it creates windows.
+#[derive(Clone, Copy)]
+enum Overlay {
+    Drag(HWND, crate::theme::Theme, u32),
+    DragEnded,
+    Editor(POINT, crate::theme::Theme, u32),
+}
+
+fn run_pending_overlay() {
+    match PENDING_OVERLAY.with(|p| p.take()) {
+        Some(Overlay::Drag(h, theme, gap)) => crate::overlay::toggle_drag(h, theme, gap),
+        Some(Overlay::DragEnded) => crate::overlay::drag_ended(),
+        Some(Overlay::Editor(at, theme, gap)) => crate::overlay::open_editor(at, theme, gap),
+        None => {}
+    }
 }
 
 /// Runs `f` on the app state. Creating or destroying windows inside `f` makes Windows
@@ -164,6 +185,7 @@ impl App {
             ),
             (Action::Menu(MenuSection::Apps), h.apps.as_str()),
             (Action::Menu(MenuSection::Layout), h.layout.as_str()),
+            (Action::ZoneEditor, h.zone_editor.as_str()),
             (Action::EscapeHatch, h.escape_hatch.as_str()),
         ];
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
@@ -175,8 +197,14 @@ impl App {
     }
 
     fn reload_config(&mut self) {
+        // zones.toml lives next to config.toml, so any change re-reads both.
+        crate::zones::load();
         match Config::load() {
             Ok(cfg) => {
+                let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
+                if same {
+                    return;
+                }
                 tracing::info!("config reloaded");
                 self.config = cfg;
                 self.register_inputs();
@@ -202,10 +230,19 @@ impl App {
                 PENDING_CFG.with(|p| *p.borrow_mut() = Some(cfg));
             }
             Action::ZonesToggle => {
-                // Zones arrive in milestone 6.
-                tracing::info!(window = ?crate::mouse::moving_window(), "zones toggle requested");
+                let Some(target) = crate::mouse::moving_window() else {
+                    return;
+                };
+                let theme = crate::theme::Theme::current(self.config.bar.theme, false);
+                PENDING_OVERLAY
+                    .with(|p| p.set(Some(Overlay::Drag(target, theme, self.config.zones.gap))));
             }
-            Action::DragEnded => tracing::debug!("drag ended"),
+            Action::DragEnded => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragEnded))),
+            Action::ZoneEditor => {
+                let theme = crate::theme::Theme::current(self.config.bar.theme, false);
+                PENDING_OVERLAY
+                    .with(|p| p.set(Some(Overlay::Editor(at, theme, self.config.zones.gap))));
+            }
             Action::EscapeHatch => self.toggle_pause(),
         }
     }
@@ -261,6 +298,7 @@ fn open_pending_menu() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let result = wndproc_inner(hwnd, msg, wparam, lparam);
     open_pending_menu();
+    run_pending_overlay();
     result
 }
 
@@ -524,6 +562,7 @@ pub fn run() -> Result<(), String> {
         );
     }
 
+    crate::zones::load();
     crate::theme::apply_menu_mode();
     let config = Config::load().unwrap_or_else(|e| {
         tracing::error!("config error, using defaults: {e}");

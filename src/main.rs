@@ -17,6 +17,7 @@ mod logging;
 mod menu;
 mod monitors;
 mod mouse;
+mod overlay;
 mod paths;
 mod render;
 mod search;
@@ -26,6 +27,7 @@ mod taskbar;
 mod theme;
 mod util;
 mod winlist;
+mod zones;
 
 use std::process::ExitCode;
 

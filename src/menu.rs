@@ -89,6 +89,9 @@ enum TileId {
     Restart,
     ShutDown,
     Snap(Snap),
+    /// A zone of the target window's monitor, by index.
+    Zone(usize),
+    EditZones,
 }
 
 impl TileId {
@@ -112,7 +115,8 @@ impl TileId {
             TileId::SignOut => '\u{E748}',
             TileId::Restart => '\u{E72C}',
             TileId::ShutDown => '\u{E7E8}',
-            TileId::Snap(_) => ' ',
+            TileId::EditZones => '\u{E70F}',
+            TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
 }
@@ -122,6 +126,8 @@ struct Tile {
     id: TileId,
     label: String,
     active: bool,
+    /// Drawn as a small screen with this region filled, instead of a glyph.
+    preview: Option<layout::Frac>,
 }
 
 fn tile(id: TileId, label: &str, active: bool) -> Tile {
@@ -129,6 +135,10 @@ fn tile(id: TileId, label: &str, active: bool) -> Tile {
         id,
         label: label.into(),
         active,
+        preview: match id {
+            TileId::Snap(s) => Some(s.frac()),
+            _ => None,
+        },
     }
 }
 
@@ -193,6 +203,8 @@ struct Menu {
     theme_mode: crate::config::ThemeMode,
     width_dips: f32,
     pinned: Vec<String>,
+    /// Zone gap in pixels.
+    gap: u32,
     section: MenuSection,
     query: String,
     rows: Vec<Row>,
@@ -288,6 +300,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.theme_mode = cfg.bar.theme;
         m.width_dips = cfg.menu.width.clamp(320, 800) as f32;
         m.pinned = cfg.menu.pinned.clone();
+        m.gap = cfg.zones.gap;
         m.section = section;
         m.query.clear();
         m.selected = 0;
@@ -391,6 +404,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             theme_mode: crate::config::ThemeMode::System,
             width_dips: 440.0,
             pinned: Vec::new(),
+            gap: 8,
             section: MenuSection::Full,
             query: String::new(),
             rows: Vec::new(),
@@ -665,7 +679,7 @@ impl Menu {
                     Some(h) => format!("Move {}", window_title(h)),
                     None => "No window to arrange".into(),
                 })];
-                if target.is_some() {
+                if let Some(h) = target {
                     for chunk in layout::ALL.chunks(3) {
                         group.push(Row::tiles(
                             chunk
@@ -674,8 +688,32 @@ impl Menu {
                                 .collect(),
                         ));
                     }
+                    push_group(&mut rows, "Layout", group);
+                    let mut zone_rows = Vec::new();
+                    if let Some((fracs, _)) = crate::overlay::zones_for_window(h, self.gap) {
+                        let tiles: Vec<Tile> = fracs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| Tile {
+                                id: TileId::Zone(i),
+                                label: format!("Zone {}", i + 1),
+                                active: false,
+                                preview: Some(*f),
+                            })
+                            .collect();
+                        for chunk in tiles.chunks(4) {
+                            zone_rows.push(Row::tiles(chunk.to_vec()));
+                        }
+                    }
+                    zone_rows.push(Row::tiles(vec![tile(
+                        TileId::EditZones,
+                        "Edit zones",
+                        false,
+                    )]));
+                    push_group(&mut rows, "Zones", zone_rows);
+                } else {
+                    push_group(&mut rows, "Layout", group);
                 }
-                push_group(&mut rows, "Layout", group);
             }
             _ => {}
         }
@@ -1149,8 +1187,8 @@ fn draw_tiles(
             theme.text
         };
         let icon_r = RectF::new(tr.x, tr.y + 6.0, tr.w, 26.0);
-        if let TileId::Snap(snap) = t.id {
-            draw_snap_preview(p, icon_r, snap, fg);
+        if let Some(f) = t.preview {
+            draw_preview(p, icon_r, f, fg);
         } else {
             p.glyph(t.id.glyph(), icon_r, 16.0, fg);
         }
@@ -1166,11 +1204,10 @@ fn draw_tiles(
 }
 
 /// A tiny screen with the snap region filled in.
-fn draw_snap_preview(p: &Painter, r: RectF, snap: Snap, c: Rgba) {
+fn draw_preview(p: &Painter, r: RectF, f: layout::Frac, c: Rgba) {
     let (w, h) = (34.0, 20.0);
     let screen = RectF::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
     p.stroke_round_rect(screen, 3.0, c.with_alpha(0.7), 1.0);
-    let f = snap.frac();
     let inner = screen.inset(2.0, 2.0);
     p.fill_round_rect(
         RectF::new(
@@ -1297,6 +1334,34 @@ fn run_tile(id: TileId) {
         TileId::ShutDown => {
             hide();
             system::shut_down();
+        }
+        TileId::Zone(i) => {
+            let target = with_menu(|m| m.layout_target().map(|h| (h, m.gap))).flatten();
+            hide();
+            if let Some((h, gap)) = target {
+                if let Some((_, rects)) = crate::overlay::zones_for_window(h, gap) {
+                    if let Some(r) = rects.get(i) {
+                        layout::place_rect(h, *r);
+                        winlist::activate(h);
+                    }
+                }
+            }
+        }
+        TileId::EditZones => {
+            let at = with_menu(|m| (m.anchor, m.main));
+            hide();
+            if let Some((at, main)) = at {
+                // The app opens the editor with the current theme and gap settings.
+                let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(main),
+                        crate::app::WM_BECKON_ACTION,
+                        WPARAM(crate::app::Action::ZoneEditor.to_wparam()),
+                        LPARAM(packed as isize),
+                    );
+                }
+            }
         }
         TileId::Snap(snap) => {
             let target = with_menu(|m| m.layout_target()).flatten();

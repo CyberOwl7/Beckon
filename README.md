@@ -14,9 +14,9 @@ Beckon is being built in seven milestones. Each lands as its own pull request.
 | 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | Done |
 | 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Done |
 | 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Done |
-| 5. Quick settings | Volume, brightness, media, theme, power, snapping | This PR |
-| 6. Zones | FancyZones-style layouts, drag + right-click trigger | Next |
-| 7. Tray and notifications | Tray icon hosting, notification center | Planned |
+| 5. Quick settings | Volume, brightness, media, theme, power, snapping | Done |
+| 6. Zones | FancyZones-style layouts, drag + right-click trigger | This PR |
+| 7. Tray and notifications | Tray icon hosting, notification center | Next |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -71,6 +71,22 @@ pinned = ["Firefox", "Windows Terminal", "Spotify"]   # names as in the Start me
 width = 440
 ```
 
+## Zones
+
+Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.
+
+- **Drag into a zone:** while dragging a window by its title bar, click the right mouse button. The zones appear; release the left button over one to snap the window into it. Click right again to hide the zones and drop normally.
+- **Span zones:** hold `Ctrl` while dragging over zones to cover every zone between the first and the current one.
+- **From the menu:** `Alt`+`Shift`+`L` lists the zones of the window's monitor under "Zones".
+- **Edit zones:** `Alt`+`Shift`+`Z` (or "Edit zones" in the Layout menu) opens the editor on the monitor under the pointer. Click a zone to split it, `Shift`+click to split it across, drag a line to resize, right-click a line to merge the zones on both sides. Keys `1`–`7` start from a preset (two, three or four columns, wide center, grid, priority grid, two rows), `Backspace` clears, `Enter` saves and `Esc` cancels.
+
+Layouts are saved in `%APPDATA%\Beckon\zones.toml`, which you can also edit by hand. The gap between zones is set in config.toml:
+
+```toml
+[zones]
+gap = 8   # pixels between zones and around the edge
+```
+
 ## Triggers
 
 | Default | Action |
@@ -98,6 +114,7 @@ windows = "Alt+Shift+W"
 quick_settings = "Alt+Shift+Q"
 apps = "Alt+Shift+A"
 layout = "Alt+Shift+L"
+zone_editor = "Alt+Shift+Z"
 escape_hatch = "Ctrl+Alt+Shift+B"
 
 [mouse]
