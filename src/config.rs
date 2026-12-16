@@ -113,7 +113,7 @@ pub struct Menu {
     pub pinned: Vec<String>,
     /// Menu width in DIPs.
     pub width: u32,
-    /// What the full menu shows, in order: "windows", "quick", "apps", "search"
+    /// What the full menu shows, in order: "windows", "desktops", "quick", "apps", "search"
     /// (files, tabs and Settings pages while you type), "commands".
     pub sections: Vec<String>,
     /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth, mute.
@@ -125,7 +125,7 @@ impl Default for Menu {
         Menu {
             pinned: Vec::new(),
             width: 440,
-            sections: ["windows", "quick", "apps", "search", "commands"]
+            sections: ["windows", "desktops", "quick", "apps", "search", "commands"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -295,6 +295,12 @@ pub struct Bar {
     pub icon_size: u32,
     /// Width of icon buttons on the bar in DIPs; 0 sizes them from the bar height.
     pub button_width: u32,
+    /// Live previews when hovering task buttons.
+    pub previews: bool,
+    /// A virtual desktop button on the bar when there are two or more desktops.
+    pub show_desktops: bool,
+    /// List windows from every virtual desktop, not only the current one.
+    pub all_desktops: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +334,9 @@ impl Default for Bar {
             folder_open_on_hover: false,
             icon_size: 16,
             button_width: 0,
+            previews: true,
+            show_desktops: true,
+            all_desktops: false,
         }
     }
 }

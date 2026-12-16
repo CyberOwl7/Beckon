@@ -30,12 +30,12 @@ const PAD: f32 = 8.0;
 const FOOTER: f32 = 26.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-struct Popup {
-    hwnd: HWND,
-    surface: Option<Surface>,
-    dpi: u32,
-    size: (i32, i32),
-    theme: Theme,
+pub(crate) struct Popup {
+    pub hwnd: HWND,
+    pub surface: Option<Surface>,
+    pub dpi: u32,
+    pub size: (i32, i32),
+    pub theme: Theme,
 }
 
 struct Flyout {
@@ -51,7 +51,7 @@ thread_local! {
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
 
-fn register(class: &str, proc_: WNDPROC) -> windows::core::Result<()> {
+pub(crate) fn register(class: &str, proc_: WNDPROC) -> windows::core::Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let name = util::wide(class);
@@ -69,7 +69,7 @@ fn register(class: &str, proc_: WNDPROC) -> windows::core::Result<()> {
     }
 }
 
-fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
+pub(crate) fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
     unsafe {
         let name = util::wide(class);
         let h = CreateWindowExW(
@@ -98,7 +98,7 @@ fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
 }
 
 /// Work area and DPI of the monitor at `p`.
-fn monitor_at(p: POINT) -> (RECT, u32) {
+pub(crate) fn monitor_at(p: POINT) -> (RECT, u32) {
     unsafe {
         let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -114,7 +114,7 @@ fn monitor_at(p: POINT) -> (RECT, u32) {
 
 /// Places a popup of `w`×`h` pixels centered on `anchor.x`, above the anchor
 /// when `above`, else below, kept inside the work area.
-fn place(
+pub(crate) fn place(
     hwnd: HWND,
     anchor: POINT,
     above: bool,
@@ -137,7 +137,7 @@ fn place(
     POINT { x, y }
 }
 
-fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
+pub(crate) fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
     let (w, h) = p.size;
     if p.surface.is_none() {
         p.surface = Surface::new(p.hwnd, w as u32, h as u32).ok();
@@ -147,7 +147,7 @@ fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
     p.surface.as_ref()
 }
 
-fn panel(theme: &Theme) -> Rgba {
+pub(crate) fn panel(theme: &Theme) -> Rgba {
     if theme.dark {
         Rgba::hex(0x2B2B2B, 1.0)
     } else {

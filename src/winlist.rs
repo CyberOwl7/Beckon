@@ -75,6 +75,28 @@ pub fn class_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+thread_local! {
+    static ALL_DESKTOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// List windows from every virtual desktop (true) or only the current one.
+pub fn set_all_desktops(on: bool) {
+    ALL_DESKTOPS.with(|c| c.set(on));
+}
+
+fn cloak_reason(hwnd: HWND) -> u32 {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    cloaked
+}
+
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     unsafe {
@@ -108,7 +130,13 @@ pub fn is_task_window(hwnd: HWND) -> bool {
             }
         }
         if is_cloaked(hwnd) {
-            return false;
+            // Windows on other virtual desktops are cloaked by the shell.
+            let other_desktop = ALL_DESKTOPS.with(|c| c.get())
+                && cloak_reason(hwnd) == 2 // DWM_CLOAKED_SHELL
+                && crate::vdesk::on_other_desktop(hwnd);
+            if !other_desktop {
+                return false;
+            }
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));

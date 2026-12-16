@@ -53,6 +53,25 @@ enum Hit {
     TaskMore,
     /// A shortcut, folder or group pinned to the bar, by index.
     Pin(usize),
+    /// The virtual desktop button.
+    Desktops,
+}
+
+/// The virtual desktop button: the current desktop's number in a small frame.
+fn draw_desktops(p: &crate::render::Painter, r: RectF, current: usize, theme: &Theme) {
+    let s = (r.h * 0.5).round();
+    let f = RectF::new(r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0, s, s);
+    p.stroke_round_rect(f, 3.0, theme.text_dim, 1.2);
+    p.text(&(current + 1).to_string(), f, 10.5, 600, true, theme.text);
+}
+
+/// (count, current) when the bar should show the desktop button.
+fn desktops_shown(cfg: &crate::config::Bar) -> Option<(usize, usize)> {
+    if !cfg.show_desktops {
+        return None;
+    }
+    let (all, cur) = crate::vdesk::list();
+    (all.len() > 1).then_some((all.len(), cur))
 }
 
 #[derive(Default)]
@@ -65,6 +84,7 @@ struct Layout {
     bell: RectF,
     task_more: Option<RectF>,
     pins: Vec<(RectF, usize)>,
+    desktops: Option<RectF>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
 }
@@ -741,6 +761,9 @@ impl Bar {
         if let Some((_, i)) = self.layout.pins.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Pin(*i));
         }
+        if self.layout.desktops.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Desktops);
+        }
         if let Some((_, id)) = self.layout.tray.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Tray(*id));
         }
@@ -819,6 +842,8 @@ impl Bar {
         let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
+        let desk = desktops_shown(&cfg);
+        let mut desk_rect: Option<RectF> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -857,6 +882,13 @@ impl Bar {
                 }
                 draw_pin(p, pin, r, &theme);
                 pin_rects.push((r, i));
+            }
+            if let Some((_, cur)) = desk {
+                let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
+                pins_end = r.x + r.w;
+                fill_state(Hit::Desktops, r);
+                draw_desktops(p, r, cur, &theme);
+                desk_rect = Some(r);
             }
 
             let text_w = if two_lines {
@@ -1024,6 +1056,7 @@ impl Bar {
             bell,
             task_more: None,
             pins: pin_rects,
+            desktops: desk_rect,
             task_hidden: Vec::new(),
         };
         ok
@@ -1072,8 +1105,18 @@ impl Bar {
         } else {
             bar_pins.len() as f32 * cell + 4.0
         };
-        let fixed =
-            pad + cell + 4.0 + pins_w + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
+        let desk = desktops_shown(&cfg);
+        let desk_w = if desk.is_some() { cell + 4.0 } else { 0.0 };
+        let fixed = pad
+            + cell
+            + 4.0
+            + pins_w
+            + desk_w
+            + divider
+            + right_cells as f32 * cell
+            + 2.0
+            + clock_w
+            + pad;
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
         let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
         let n = tasks.len();
@@ -1147,6 +1190,13 @@ impl Bar {
             }
             if !bar_pins.is_empty() {
                 x += 4.0;
+            }
+            if let Some((_, cur)) = desk {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell + 4.0;
+                fill_state(Hit::Desktops, r);
+                draw_desktops(p, r, cur, &theme);
+                layout.desktops = Some(r);
             }
 
             for t in tasks.iter().take(shown_n) {
@@ -1272,6 +1322,11 @@ impl Bar {
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
             Hit::TaskMore => Some(format!("{} more", self.layout.task_hidden.len())),
+            Hit::Desktops => {
+                let (all, cur) = crate::vdesk::list();
+                all.get(cur)
+                    .map(|d| format!("{}\nClick for all desktops, scroll to switch", d.name))
+            }
             _ => None,
         }
         .filter(|t| !t.is_empty())
@@ -1310,7 +1365,7 @@ impl Bar {
                     crate::pins::launch(&pin);
                 }
             }
-            Hit::TaskMore => {} // handled by the caller, outside the bar borrow
+            Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
             Hit::Tray(id) => {
                 crate::trayui::hide_tip();
                 crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
@@ -1354,6 +1409,7 @@ impl Bar {
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
+            Hit::Desktops => self.layout.desktops,
             Hit::Pin(i) => self
                 .layout
                 .pins
@@ -1412,6 +1468,7 @@ fn held() -> bool {
         || crate::menu::is_visible()
         || crate::start::is_visible()
         || crate::folders::is_open()
+        || crate::preview::is_visible()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
@@ -1489,6 +1546,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let anchor = b.anchor_for(hit);
                             let text = match hit {
                                 Hit::Tray(_) => None,
+                                Hit::Task(_) if shared(|s| s.cfg.previews).unwrap_or(false) => None,
                                 // Titles only where the bar shows none itself.
                                 Hit::Task(_)
                                     if b.mode != BarMode::Centered
@@ -1505,7 +1563,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (changed, tip)
                 });
                 if let Some((changed, tip)) = changed {
+                    let previews = shared(|s| s.cfg.previews).unwrap_or(false);
+                    let on_task = matches!(tip, Some((Hit::Task(_), ..)));
                     match tip {
+                        Some((Hit::Task(h), anchor, above, _)) if previews => {
+                            crate::trayui::hide_tip();
+                            if let Some(theme) = shared(|s| s.theme) {
+                                crate::preview::hover(util::isize_to_hwnd(h), anchor, above, theme);
+                            }
+                        }
                         Some((Hit::Tray(id), anchor, above, _)) => {
                             crate::tray::click(id, crate::tray::Click::Hover, anchor);
                             match (crate::tray::tip(id), shared(|s| s.theme)) {
@@ -1541,6 +1607,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         _ if changed => crate::trayui::hide_tip(),
                         _ => {}
                     }
+                    if changed && !on_task {
+                        crate::preview::leave();
+                    }
                     if changed {
                         paint(hwnd);
                     }
@@ -1550,6 +1619,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSELEAVE => {
             crate::trayui::hide_tip();
+            crate::preview::leave();
             with_bar(hwnd, |b| {
                 b.tracking = false;
                 b.hover = None;
@@ -1593,15 +1663,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(h) = hit {
                         b.on_click(h);
                     }
-                    (hit == Some(Hit::TaskMore)).then(|| b.layout.task_hidden.clone())
+                    if matches!(hit, Some(Hit::Task(_))) {
+                        crate::preview::hide();
+                    }
+                    (
+                        (hit == Some(Hit::TaskMore)).then(|| b.layout.task_hidden.clone()),
+                        hit == Some(Hit::Desktops),
+                    )
                 });
-                if let Some(more) = clicked {
+                if let Some((more, desks)) = clicked {
                     paint(hwnd);
                     if let Some(list) = more {
                         crate::trayui::hide_tip();
                         task_more_menu(hwnd, &list);
                     }
+                    if desks {
+                        crate::trayui::hide_tip();
+                        desktops_menu(hwnd);
+                        paint(hwnd);
+                    }
                 }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // The wheel over the desktop button switches desktops.
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let on = with_bar(hwnd, |b| {
+                let s = b.scale();
+                b.hit(pt.x as f32 / s, pt.y as f32 / s) == Some(Hit::Desktops)
+            });
+            if on == Some(true) {
+                crate::vdesk::step(if delta > 0 { -1 } else { 1 });
             }
             LRESULT(0)
         }
@@ -1623,7 +1721,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (hit, hit.map(|h| b.anchor_for(h)))
                 });
                 match hit {
-                    Some((Some(Hit::Task(h)), _)) => task_menu(hwnd, util::isize_to_hwnd(h)),
+                    Some((Some(Hit::Task(h)), _)) => {
+                        crate::preview::hide();
+                        task_menu(hwnd, util::isize_to_hwnd(h))
+                    }
+                    Some((Some(Hit::Desktops), _)) => desktops_menu(hwnd),
                     Some((Some(Hit::Beckon), _)) => beckon_menu(hwnd),
                     Some((Some(Hit::Pin(i)), _)) => {
                         crate::trayui::hide_tip();
@@ -1741,6 +1843,7 @@ fn task_menu(bar: HWND, target: HWND) {
     const CMD_MOVE: usize = 3;
     const CMD_CLOSE: usize = 4;
     const CMD_PIN: usize = 5;
+    const CMD_DESK: usize = 100;
     let exe = crate::icons::exe_path(target);
     let pinned = exe
         .as_deref()
@@ -1767,6 +1870,21 @@ fn task_menu(bar: HWND, target: HWND) {
         }
         if exe.is_some() && !pinned {
             item(CMD_PIN, "Pin to Start");
+        }
+        let (desks, cur_desk) = crate::vdesk::list();
+        if desks.len() > 1 {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, d) in desks.iter().enumerate() {
+                    let t = util::wide(&d.name.replace('&', "&&"));
+                    let flags = if i == cur_desk {
+                        MF_STRING | MF_GRAYED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(sub, flags, CMD_DESK + i, util::pcwstr(&t));
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Move to desktop"));
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         item(CMD_CLOSE, "Close window");
@@ -1796,6 +1914,11 @@ fn task_menu(bar: HWND, target: HWND) {
             CMD_PIN => {
                 if let Some(e) = exe {
                     crate::pins::pin_paths_to_start(&[e]);
+                }
+            }
+            n if n >= CMD_DESK => {
+                if let Err(e) = crate::vdesk::move_window(target, n - CMD_DESK) {
+                    crate::install::show_error(&e);
                 }
             }
             _ => {}
@@ -1838,6 +1961,48 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
         let _ = DestroyMenu(menu);
         if let Some(h) = (cmd.0 as usize).checked_sub(1).and_then(|i| hidden.get(i)) {
             crate::winlist::activate(util::isize_to_hwnd(*h));
+        }
+    }
+}
+
+/// Lists virtual desktops; picking one switches to it.
+fn desktops_menu(bar: HWND) {
+    const NEW: usize = 1;
+    const BASE: usize = 100;
+    let (desks, cur) = crate::vdesk::list();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, d) in desks.iter().enumerate() {
+            let t = util::wide(&d.name.replace('&', "&&"));
+            let flags = if i == cur {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, BASE + i, util::pcwstr(&t));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, NEW, w!("New desktop"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            NEW => crate::vdesk::create(),
+            n if n >= BASE => crate::vdesk::switch_to(n - BASE),
+            _ => {}
         }
     }
 }

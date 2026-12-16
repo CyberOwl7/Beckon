@@ -681,6 +681,24 @@ impl Settings {
                 ));
                 r.push(header("Tasks"));
                 r.push(toggle(
+                    "Live previews",
+                    "Hover a window's button to see it",
+                    c.bar.previews,
+                    &["bar", "previews"],
+                ));
+                r.push(toggle(
+                    "Virtual desktop button",
+                    "Shows when you have two or more desktops; click to switch, scroll to step through them",
+                    c.bar.show_desktops,
+                    &["bar", "show_desktops"],
+                ));
+                r.push(toggle(
+                    "Windows from every desktop",
+                    "Off: each bar lists only the current desktop's windows",
+                    c.bar.all_desktops,
+                    &["bar", "all_desktops"],
+                ));
+                r.push(toggle(
                     "Window titles on task buttons",
                     "Docked and floating bars; the centered bar is always icons only",
                     c.bar.task_labels,
@@ -976,6 +994,7 @@ impl Settings {
                     &["menu", "sections"],
                     &[
                         ("windows", "Open windows"),
+                        ("desktops", "Virtual desktops"),
                         ("quick", "Quick settings"),
                         ("apps", "Apps"),
                         ("search", "Files, tabs and Settings pages"),

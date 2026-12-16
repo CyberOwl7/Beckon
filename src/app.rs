@@ -210,6 +210,8 @@ impl App {
             self.config.bar.icon_size as f32,
         );
         crate::footer::set_presses(g.confirm_presses);
+        crate::winlist::set_all_desktops(self.config.bar.all_desktops);
+        crate::winlist::refresh();
         if self.config.search.files {
             crate::find::warm_up();
         }
