@@ -9,6 +9,7 @@ mod apps;
 mod bar;
 mod config;
 mod crash;
+mod folders;
 mod guard;
 mod hotkey;
 mod icons;

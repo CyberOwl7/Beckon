@@ -51,6 +51,8 @@ enum Hit {
     Bell,
     /// Centered bar: the button listing task icons that did not fit.
     TaskMore,
+    /// A shortcut, folder or group pinned to the bar, by index.
+    Pin(usize),
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ struct Layout {
     overflow: Option<RectF>,
     bell: RectF,
     task_more: Option<RectF>,
+    pins: Vec<(RectF, usize)>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
 }
@@ -100,6 +103,41 @@ struct Shared {
     cfg: config::Bar,
     main: HWND,
     theme: Theme,
+    /// Shortcuts, folders and groups pinned to the bar (pins.toml).
+    pins: Vec<crate::pins::Pin>,
+}
+
+/// Re-reads the bar's pins from pins.toml and repaints.
+pub fn reload_pins() {
+    let pins = crate::pins::Pins::load().bar;
+    SHARED.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            if let Some(s) = s.as_mut() {
+                s.pins = pins;
+            }
+        }
+    });
+    repaint_all();
+}
+
+/// Draws a bar pin's icon in `r`.
+fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
+    let ir = RectF::new(
+        r.x + (r.w - 16.0) / 2.0,
+        r.y + (r.h - 16.0) / 2.0,
+        16.0,
+        16.0,
+    );
+    let bmp = if pin.group || crate::pins::is_url(&pin.target) {
+        None
+    } else {
+        crate::icons::for_target(&pin.target, true)
+    };
+    match bmp {
+        Some(b) => p.bitmap(&b, ir, 1.0),
+        None if pin.group => p.glyph('\u{E8B7}', r, 15.0, theme.accent),
+        None => p.glyph('\u{E8A5}', r, 14.0, theme.text),
+    }
 }
 
 thread_local! {
@@ -175,6 +213,7 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
             cfg: cfg.clone(),
             main,
             theme,
+            pins: crate::pins::Pins::load().bar,
         })
     });
     if let Err(e) = register_class() {
@@ -699,6 +738,9 @@ impl Bar {
         if let Some((_, h)) = self.layout.tasks.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Task(*h));
         }
+        if let Some((_, i)) = self.layout.pins.iter().find(|(r, _)| r.contains(x, y)) {
+            return Some(Hit::Pin(*i));
+        }
         if let Some((_, id)) = self.layout.tray.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Tray(*id));
         }
@@ -774,6 +816,9 @@ impl Bar {
         let mut tray_rects: Vec<(RectF, u64)> = Vec::new();
         let mut overflow_rect: Option<RectF> = None;
         let mut bell = RectF::default();
+        let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let open_pin = crate::folders::open_pin();
+        let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -801,6 +846,18 @@ impl Bar {
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            let mut pins_end = beckon.x + beckon.w;
+            for (i, pin) in bar_pins.iter().enumerate() {
+                let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
+                pins_end = r.x + r.w;
+                if open_pin == Some(i) {
+                    p.fill_round_rect(r, 6.0, theme.pressed);
+                } else {
+                    fill_state(Hit::Pin(i), r);
+                }
+                draw_pin(p, pin, r, &theme);
+                pin_rects.push((r, i));
+            }
 
             let text_w = if two_lines {
                 p.measure(&self.time, time_size, 400)
@@ -867,7 +924,7 @@ impl Bar {
 
             // The task area sits in the middle of the bar, capped so buttons stay
             // near the center on ultrawide screens.
-            let left = beckon.x + beckon.w + 8.0;
+            let left = pins_end + 8.0;
             let right = right_edge - 8.0;
             let region = (right - left).max(0.0);
             let area = region.min(cfg.task_area_max_width as f32);
@@ -962,6 +1019,7 @@ impl Bar {
             overflow: overflow_rect,
             bell,
             task_more: None,
+            pins: pin_rects,
             task_hidden: Vec::new(),
         };
         ok
@@ -1003,7 +1061,15 @@ impl Bar {
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
         let right_cells = tray_shown.len() + has_overflow as usize + 1;
         let divider = 9.0;
-        let fixed = pad + cell + 4.0 + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
+        let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let open_pin = crate::folders::open_pin();
+        let pins_w = if bar_pins.is_empty() {
+            0.0
+        } else {
+            bar_pins.len() as f32 * cell + 4.0
+        };
+        let fixed =
+            pad + cell + 4.0 + pins_w + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
         let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
         let n = tasks.len();
@@ -1059,6 +1125,20 @@ impl Bar {
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
             layout.beckon = beckon;
             x += cell + 4.0;
+            for (i, pin) in bar_pins.iter().enumerate() {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                if open_pin == Some(i) {
+                    p.fill_round_rect(r, 6.0, theme.pressed);
+                } else {
+                    fill_state(Hit::Pin(i), r);
+                }
+                draw_pin(p, pin, r, &theme);
+                layout.pins.push((r, i));
+            }
+            if !bar_pins.is_empty() {
+                x += 4.0;
+            }
 
             for t in tasks.iter().take(shown_n) {
                 let r = RectF::new(x + 1.0, pad, task_w - 2.0, cell);
@@ -1180,6 +1260,7 @@ impl Bar {
             }
             Hit::Clock if self.mode == BarMode::Centered => Some(self.date.clone()),
             Hit::Beckon => Some("Beckon".into()),
+            Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
             Hit::TaskMore => Some(format!("{} more", self.layout.task_hidden.len())),
             _ => None,
@@ -1200,6 +1281,25 @@ impl Bar {
             }
             Hit::Beckon => {
                 post_action_at(Action::Start, self.anchor_for(Hit::Beckon));
+            }
+            Hit::Pin(i) => {
+                let Some((pin, theme)) =
+                    shared(|s| s.pins.get(i).cloned().map(|p| (p, s.theme))).flatten()
+                else {
+                    return;
+                };
+                crate::trayui::hide_tip();
+                if pin.is_folder() {
+                    crate::folders::toggle(
+                        i,
+                        &pin,
+                        self.anchor_for(Hit::Pin(i)),
+                        self.edge == Edge::Bottom,
+                        theme,
+                    );
+                } else {
+                    crate::pins::launch(&pin);
+                }
             }
             Hit::TaskMore => {} // handled by the caller, outside the bar borrow
             Hit::Tray(id) => {
@@ -1245,6 +1345,12 @@ impl Bar {
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
+            Hit::Pin(i) => self
+                .layout
+                .pins
+                .iter()
+                .find(|(_, k)| *k == i)
+                .map(|(r, _)| *r),
             Hit::Task(h) => self
                 .layout
                 .tasks
@@ -1296,6 +1402,7 @@ fn held() -> bool {
         || crate::notes::is_open()
         || crate::menu::is_visible()
         || crate::start::is_visible()
+        || crate::folders::is_open()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
@@ -1399,6 +1506,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 _ => crate::trayui::hide_tip(),
                             }
                         }
+                        Some((Hit::Pin(i), anchor, above, text)) => {
+                            let hover_open = shared(|s| {
+                                s.cfg.folder_open_on_hover
+                                    && s.pins.get(i).is_some_and(|p| p.is_folder())
+                            })
+                            .unwrap_or(false);
+                            if hover_open {
+                                crate::trayui::hide_tip();
+                                if crate::folders::open_pin() != Some(i) {
+                                    let pin = shared(|s| s.pins.get(i).cloned()).flatten();
+                                    if let (Some(pin), Some(theme)) = (pin, shared(|s| s.theme)) {
+                                        crate::folders::toggle(i, &pin, anchor, above, theme);
+                                    }
+                                }
+                            } else if let (Some(text), Some(theme)) = (text, shared(|s| s.theme)) {
+                                crate::trayui::show_tip(&text, anchor, above, theme);
+                            }
+                        }
                         Some((_, anchor, above, Some(text))) => {
                             if let Some(theme) = shared(|s| s.theme) {
                                 crate::trayui::show_tip(&text, anchor, above, theme);
@@ -1491,6 +1616,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Some((Some(Hit::Task(h)), _)) => task_menu(hwnd, util::isize_to_hwnd(h)),
                     Some((Some(Hit::Beckon), _)) => beckon_menu(hwnd),
+                    Some((Some(Hit::Pin(i)), _)) => {
+                        crate::trayui::hide_tip();
+                        pin_menu(hwnd, i);
+                    }
                     Some((Some(Hit::Tray(id)), Some(anchor))) => {
                         crate::trayui::hide_tip();
                         crate::tray::click(id, crate::tray::Click::Right, anchor);
@@ -1512,9 +1641,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 DragQueryFileW(hdrop, i, Some(&mut buf));
                 paths.push(String::from_utf16_lossy(&buf[..len]));
             }
+            let mut pt = POINT::default();
+            let _ = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt);
             DragFinish(hdrop);
-            let added = crate::pins::pin_paths_to_start(&paths);
-            tracing::info!(added, "files dropped on the bar pinned to Start");
+            let s = with_bar(hwnd, |b| b.scale()).unwrap_or(1.0);
+            let on = with_bar(hwnd, |b| b.hit(pt.x as f32 / s, pt.y as f32 / s)).flatten();
+            let group = match on {
+                Some(Hit::Pin(i)) => shared(|s| s.pins.get(i).is_some_and(|p| p.group))
+                    .unwrap_or(false)
+                    .then_some(i),
+                _ => None,
+            };
+            if let Some(g) = group {
+                // Dropped on a group: the files join it.
+                let mut pins = crate::pins::Pins::load();
+                if let Some(grp) = pins.bar.get_mut(g) {
+                    for path in &paths {
+                        grp.items.push(crate::pins::for_path(path));
+                    }
+                    pins.save();
+                }
+                reload_pins();
+            } else {
+                let added = crate::pins::pin_paths_to_start(&paths);
+                tracing::info!(added, "files dropped on the bar pinned to Start");
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_ANIM => {
@@ -1687,11 +1838,16 @@ fn beckon_menu(bar: HWND) {
     const SETTINGS: usize = 1;
     const MENU: usize = 2;
     const PINS: usize = 3;
+    const PIN_FOLDER: usize = 4;
+    const NEW_GROUP: usize = 5;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, PIN_FOLDER, w!("Pin a folder to the bar…"));
+        let _ = AppendMenuW(menu, MF_STRING, NEW_GROUP, w!("New group on the bar"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Beckon settings"));
         let _ = AppendMenuW(menu, MF_STRING, MENU, w!("Open the cursor menu"));
-        let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins.toml"));
+        let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(bar);
@@ -1711,11 +1867,23 @@ fn beckon_menu(bar: HWND) {
         match cmd.0 as usize {
             SETTINGS => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
             MENU => post_action(Action::Menu(MenuSection::Full)),
-            PINS => crate::apps::open(
-                &crate::paths::config_dir()
-                    .join("pins.toml")
-                    .to_string_lossy(),
-            ),
+            PINS => crate::settings::open_pins(shared(|s| s.main).unwrap_or_default()),
+            PIN_FOLDER => {
+                if let Some(path) = crate::settings::pick(bar, true) {
+                    let mut pins = crate::pins::Pins::load();
+                    if pins.add_bar(crate::pins::for_path(&path)) {
+                        pins.save();
+                    }
+                    reload_pins();
+                }
+            }
+            NEW_GROUP => {
+                let mut pins = crate::pins::Pins::load();
+                pins.new_group();
+                pins.save();
+                reload_pins();
+                crate::settings::open_pins(shared(|s| s.main).unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -1746,4 +1914,77 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         };
         Some(POINT { x, y })
     })
+}
+
+/// Right-click menu for a pin on the bar.
+fn pin_menu(bar: HWND, index: usize) {
+    const OPEN: usize = 1;
+    const EDIT: usize = 2;
+    const UNPIN: usize = 3;
+    const LEFT: usize = 4;
+    const RIGHT: usize = 5;
+    let Some((pin, count, main)) = shared(|s| {
+        s.pins
+            .get(index)
+            .cloned()
+            .map(|p| (p, s.pins.len(), s.main))
+    })
+    .flatten() else {
+        return;
+    };
+    let real_folder = !pin.group && std::path::Path::new(&pin.target).is_dir();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        if real_folder {
+            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open folder"));
+        } else if !pin.group {
+            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open"));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, EDIT, w!("Edit"));
+        if index > 0 {
+            let _ = AppendMenuW(menu, MF_STRING, LEFT, w!("Move left"));
+        }
+        if index + 1 < count {
+            let _ = AppendMenuW(menu, MF_STRING, RIGHT, w!("Move right"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, UNPIN, w!("Unpin from the bar"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let cmd = cmd.0 as usize;
+        match cmd {
+            OPEN => crate::pins::launch(&pin),
+            EDIT => crate::settings::open_pins(main),
+            UNPIN | LEFT | RIGHT => {
+                let mut pins = crate::pins::Pins::load();
+                if index < pins.bar.len() {
+                    match cmd {
+                        UNPIN => {
+                            pins.bar.remove(index);
+                        }
+                        LEFT => pins.bar.swap(index, index - 1),
+                        _ => pins.bar.swap(index, index + 1),
+                    }
+                    pins.save();
+                }
+                crate::folders::close_all();
+                reload_pins();
+            }
+            _ => {}
+        }
+    }
 }

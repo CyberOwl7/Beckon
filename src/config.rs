@@ -176,6 +176,8 @@ pub struct Bar {
     pub hide_delay_ms: u32,
     /// Widest a centered bar grows, as a percentage of the monitor width.
     pub centered_max_width_pct: u32,
+    /// Folder and group pins open their list on hover instead of on click.
+    pub folder_open_on_hover: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +208,7 @@ impl Default for Bar {
             smart_hide: false,
             hide_delay_ms: 1000,
             centered_max_width_pct: 60,
+            folder_open_on_hover: false,
         }
     }
 }
