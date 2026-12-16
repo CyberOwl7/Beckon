@@ -255,6 +255,7 @@ impl App {
     fn reload_config(&mut self) {
         // zones.toml lives next to config.toml, so any change re-reads both.
         crate::zones::load();
+        crate::bar::reload_pins();
         match Config::load() {
             Ok(cfg) => {
                 let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
