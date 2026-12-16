@@ -8,6 +8,7 @@ pub struct Config {
     pub general: General,
     pub hotkeys: Hotkeys,
     pub mouse: Mouse,
+    pub bar: Bar,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +40,81 @@ pub struct Mouse {
     pub wheel_double_click: bool,
     /// While dragging a window with the left button, click right to show zones.
     pub zone_right_click: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarMode {
+    /// Attached to the screen edge; windows do not cover it.
+    Docked,
+    /// A rounded bar hovering above windows with a gap around it.
+    Floating,
+    /// No bar on this monitor.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub edge: Edge,
+    /// Bar height in DIPs (24 to 48).
+    pub height: u32,
+    /// Default mode for every monitor.
+    pub mode: BarMode,
+    /// Per-monitor overrides by number (1 = leftmost), e.g. { "2" = "floating" }.
+    pub monitors: std::collections::BTreeMap<String, BarMode>,
+    /// Gap around a floating bar, in DIPs.
+    pub floating_margin: u32,
+    /// Maximum width of a floating bar in DIPs; 0 spans the monitor.
+    pub floating_max_width: u32,
+    /// Windows 11 acrylic blur behind the bar.
+    pub blur: bool,
+    pub theme: ThemeMode,
+    pub show_date: bool,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Bar {
+            edge: Edge::Bottom,
+            height: 32,
+            mode: BarMode::Docked,
+            monitors: Default::default(),
+            floating_margin: 8,
+            floating_max_width: 0,
+            blur: true,
+            theme: ThemeMode::System,
+            show_date: true,
+        }
+    }
+}
+
+impl Bar {
+    pub fn mode_for(&self, monitor_number: usize) -> BarMode {
+        self.monitors
+            .get(&monitor_number.to_string())
+            .copied()
+            .unwrap_or(self.mode)
+    }
+
+    pub fn clamped_height(&self) -> u32 {
+        self.height.clamp(24, 48)
+    }
 }
 
 impl Default for General {
@@ -119,5 +195,14 @@ mod tests {
         let cfg: Config = toml::from_str("[general]\nreplace_taskbar = false\n").unwrap();
         assert!(!cfg.general.replace_taskbar);
         assert_eq!(cfg.hotkeys.menu, "Alt+`");
+    }
+
+    #[test]
+    fn per_monitor_modes() {
+        let cfg: Config =
+            toml::from_str("[bar]\nmode = \"docked\"\nmonitors = { \"2\" = \"floating\" }\n")
+                .unwrap();
+        assert_eq!(cfg.bar.mode_for(1), BarMode::Docked);
+        assert_eq!(cfg.bar.mode_for(2), BarMode::Floating);
     }
 }

@@ -24,10 +24,12 @@ use crate::{taskbar, util};
 pub const WM_BECKON_ACTION: u32 = WM_APP + 1;
 pub const WM_BECKON_CONFIG_CHANGED: u32 = WM_APP + 2;
 pub const WM_BECKON_PAUSE: u32 = WM_APP + 3;
+pub const WM_BECKON_REBUILD: u32 = WM_APP + 6;
 pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
 const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
+const TIMER_REBUILD_DEBOUNCE: usize = 2;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +88,8 @@ struct App {
     mouse: Option<MouseHooks>,
     show_hook: HWINEVENTHOOK,
     paused: bool,
+    /// Set when no bar could be created; the stock taskbar stays so the user is never left without one.
+    bars_broken: bool,
     msg_taskbar_created: u32,
 }
 
@@ -100,7 +104,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 impl App {
     fn wants_taskbar_hidden(&self) -> bool {
-        self.config.general.replace_taskbar && !self.paused
+        self.config.general.replace_taskbar && !self.paused && !self.bars_broken
     }
 
     fn apply_taskbar(&mut self) {
@@ -109,6 +113,31 @@ impl App {
         } else if self.state.taskbar_hidden {
             taskbar::restore(&mut self.state);
         }
+    }
+
+    /// Builds the bars, or removes them while paused. If bars should exist but none
+    /// could be created, the stock taskbar comes back.
+    fn apply_bars(&mut self) {
+        if self.paused {
+            crate::bar::destroy_all();
+            return;
+        }
+        self.bars_broken = false;
+        crate::bar::rebuild(&self.config.bar, self.hwnd);
+        let expected = crate::monitors::all()
+            .iter()
+            .any(|m| self.config.bar.mode_for(m.number) != crate::config::BarMode::Off);
+        if expected && crate::bar::count() == 0 {
+            tracing::error!("no bar could be created; keeping the Windows taskbar");
+            self.bars_broken = true;
+            self.apply_taskbar();
+        }
+    }
+
+    fn apply_all(&mut self) {
+        self.bars_broken = false;
+        self.apply_taskbar();
+        self.apply_bars();
     }
 
     fn register_inputs(&mut self) {
@@ -139,7 +168,7 @@ impl App {
                 tracing::info!("config reloaded");
                 self.config = cfg;
                 self.register_inputs();
-                self.apply_taskbar();
+                self.apply_all();
             }
             Err(e) => tracing::error!("config not applied, keeping previous settings: {e}"),
         }
@@ -168,10 +197,11 @@ impl App {
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         tracing::info!(paused = self.paused, "pause toggled");
-        self.apply_taskbar();
+        self.apply_all();
     }
 
     fn shutdown(&mut self) {
+        crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
         self.mouse = None;
         if !self.show_hook.is_invalid() {
@@ -226,6 +256,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|a| a.reload_config());
             LRESULT(0)
         }
+        WM_BECKON_REBUILD | WM_DISPLAYCHANGE => {
+            // Monitors or DPI changed, or the GPU was reset. Several of these can
+            // arrive together; rebuild once things settle.
+            let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 300, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_REBUILD_DEBOUNCE => {
+            let _ = KillTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE);
+            with_app(|a| a.apply_bars());
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if lparam.0 != 0 {
+                let area = PCWSTR(lparam.0 as *const u16)
+                    .to_string()
+                    .unwrap_or_default();
+                if area == "ImmersiveColorSet" {
+                    crate::bar::on_theme_changed();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_BECKON_TASKBAR_SHOWN => {
             if with_app(|a| a.wants_taskbar_hidden() && a.state.taskbar_hidden).unwrap_or(false) {
                 taskbar::rehide();
@@ -236,6 +288,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Sent by `beckon --restore`: pause and give the stock taskbar back.
             with_app(|a| {
                 a.paused = true;
+                crate::bar::destroy_all();
                 taskbar::restore(&mut a.state);
                 tracing::info!("paused from command line");
             });
@@ -261,7 +314,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 tracing::info!("Explorer recreated the taskbar");
                 with_app(|a| {
                     a.state.original_autohide = None;
-                    a.apply_taskbar();
+                    a.apply_all();
                 });
                 return LRESULT(0);
             }
@@ -444,10 +497,11 @@ pub fn run() -> Result<(), String> {
         mouse,
         show_hook,
         paused: false,
+        bars_broken: false,
         msg_taskbar_created,
     };
     app.register_inputs();
-    app.apply_taskbar();
+    app.apply_all();
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     spawn_config_watcher(hwnd);
