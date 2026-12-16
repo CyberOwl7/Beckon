@@ -1,0 +1,1560 @@
+//! Beckon Settings: a window with one page per area. Every change is written to
+//! config.toml right away (keeping comments and hand edits, via toml_edit), and
+//! Beckon's file watcher applies it live.
+
+use std::cell::RefCell;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::Config;
+use crate::render::{Painter, RectF, Rgba, Surface};
+use crate::theme::Theme;
+use crate::{monitors, util, zones};
+
+pub const CLASS: &str = "Beckon.Settings";
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const HOTKEY_PROBE_ID: i32 = 0xBEC;
+
+const NAV_W: f32 = 240.0;
+const PAD: f32 = 28.0;
+const ROW_H: f32 = 64.0;
+const ROW_SHORT_H: f32 = 48.0;
+const HEADER_H: f32 = 40.0;
+const CTL_H: f32 = 30.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Bar,
+    Start,
+    Menu,
+    Hotkeys,
+    Zones,
+    Tray,
+    Notifications,
+    About,
+}
+
+const PAGES: [(Page, &str, char); 8] = [
+    (Page::Bar, "Bar", '\u{E75B}'),
+    (Page::Start, "Start menu", '\u{E8FC}'),
+    (Page::Menu, "Cursor menu", '\u{E8A9}'),
+    (Page::Hotkeys, "Hotkeys", '\u{E765}'),
+    (Page::Zones, "Zones", '\u{E80A}'),
+    (Page::Tray, "Tray", '\u{E9E9}'),
+    (Page::Notifications, "Notifications", '\u{E7E7}'),
+    (Page::About, "General and about", '\u{E946}'),
+];
+
+/// What a row shows on its right side.
+#[derive(Debug, Clone)]
+enum Ctl {
+    Header,
+    Note,
+    Toggle(bool),
+    /// Options as (value, label) and the current value.
+    Choice(Vec<(String, String)>, String),
+    Number {
+        value: i64,
+        unit: &'static str,
+    },
+    Hotkey(String),
+    Buttons(Vec<String>),
+    /// A zone layout preview with previous/next/edit buttons.
+    Zones(Vec<crate::layout::Frac>),
+}
+
+/// What a row changes.
+#[derive(Debug, Clone)]
+enum Act {
+    None,
+    /// A config value at this path.
+    Set(Vec<String>),
+    /// Like Set, but the first option removes the key ("same as default").
+    SetOrRemove(Vec<String>),
+    Number(Vec<String>, i64, i64, i64),
+    Hotkey(String),
+    StartPin(usize),
+    StartPinAdd,
+    MenuPinRemove(usize),
+    TrayPin(String),
+    ZoneMonitor(usize),
+    NotifyAccess,
+    About(AboutAct),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AboutAct {
+    Folders,
+    Pause,
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    title: String,
+    desc: String,
+    ctl: Ctl,
+    act: Act,
+}
+
+fn row(title: &str, desc: &str, ctl: Ctl, act: Act) -> Row {
+    Row {
+        title: title.into(),
+        desc: desc.into(),
+        ctl,
+        act,
+    }
+}
+
+fn header(title: &str) -> Row {
+    row(title, "", Ctl::Header, Act::None)
+}
+
+fn path(p: &[&str]) -> Vec<String> {
+    p.iter().map(|s| s.to_string()).collect()
+}
+
+fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect()
+}
+
+fn toggle(title: &str, desc: &str, on: bool, p: &[&str]) -> Row {
+    row(title, desc, Ctl::Toggle(on), Act::Set(path(p)))
+}
+
+fn choice(title: &str, desc: &str, o: &[(&str, &str)], cur: &str, p: &[&str]) -> Row {
+    row(
+        title,
+        desc,
+        Ctl::Choice(opts(o), cur.to_string()),
+        Act::Set(path(p)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn number(
+    title: &str,
+    desc: &str,
+    v: i64,
+    unit: &'static str,
+    p: &[&str],
+    min: i64,
+    max: i64,
+    step: i64,
+) -> Row {
+    row(
+        title,
+        desc,
+        Ctl::Number { value: v, unit },
+        Act::Number(path(p), min, max, step),
+    )
+}
+
+/// serde's lowercase name of an enum value ("centered", "bottom", ...).
+fn name_of<T: serde::Serialize>(v: &T) -> String {
+    toml::Value::try_from(v)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hit {
+    Nav(usize),
+    /// Row index and the part of its control (segment, button, -1/+1...).
+    Ctl(usize, i32),
+}
+
+struct Settings {
+    hwnd: HWND,
+    main: HWND,
+    surface: Option<Surface>,
+    dpi: u32,
+    theme: Theme,
+    cfg: Config,
+    page: Page,
+    rows: Vec<Row>,
+    scroll: f32,
+    content_h: f32,
+    hover: Option<Hit>,
+    hits: Vec<(RectF, Hit)>,
+    tracking: bool,
+    /// The hotkey being recorded, by config key.
+    recording: Option<String>,
+    /// A problem to show next to a hotkey (config key, text).
+    hotkey_warn: Option<(String, String)>,
+    size_px: (i32, i32),
+}
+
+thread_local! {
+    static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
+}
+
+fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
+    SETTINGS.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Opens the settings window, or brings it to the front.
+pub fn open(main: HWND) {
+    if let Some(h) = with_settings(|s| s.hwnd) {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+        }
+        crate::winlist::activate(h);
+        return;
+    }
+    match create(main) {
+        Ok(s) => {
+            let hwnd = s.hwnd;
+            SETTINGS.with(|c| *c.borrow_mut() = Some(s));
+            with_settings(|s| s.rebuild());
+            paint();
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            crate::winlist::activate(hwnd);
+        }
+        Err(e) => tracing::error!("could not open settings: {e}"),
+    }
+}
+
+/// Re-reads the config and repaints (it changed on disk, maybe by hand).
+pub fn on_config_changed() {
+    let open = with_settings(|s| {
+        if let Ok(cfg) = Config::load() {
+            s.cfg = cfg;
+        }
+        s.rebuild();
+    });
+    if open.is_some() {
+        paint();
+    }
+}
+
+fn create(main: HWND) -> windows::core::Result<Settings> {
+    let cfg = Config::load().unwrap_or_default();
+    let theme = Theme::current(cfg.bar.theme, false);
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = util::wide(CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as _))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
+            lpszClassName: util::pcwstr(&class),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        // Open centered on the monitor under the pointer.
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let work = mi.rcWork;
+        let dpi = monitors::all()
+            .into_iter()
+            .find(|m| m.handle == mon)
+            .map(|m| m.dpi)
+            .unwrap_or(96);
+        let s = dpi as f32 / 96.0;
+        let (w, h) = (
+            ((960.0 * s) as i32).min(work.right - work.left),
+            ((700.0 * s) as i32).min(work.bottom - work.top),
+        );
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
+            util::pcwstr(&class),
+            w!("Beckon Settings"),
+            WS_OVERLAPPEDWINDOW,
+            work.left + (work.right - work.left - w) / 2,
+            work.top + (work.bottom - work.top - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        let dark = windows::core::BOOL::from(theme.dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<windows::core::BOOL>() as u32,
+        );
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        Ok(Settings {
+            hwnd,
+            main,
+            surface: None,
+            dpi: GetDpiForWindow(hwnd).max(96),
+            theme,
+            cfg,
+            page: Page::Bar,
+            rows: Vec::new(),
+            scroll: 0.0,
+            content_h: 0.0,
+            hover: None,
+            hits: Vec::new(),
+            tracking: false,
+            recording: None,
+            hotkey_warn: None,
+            size_px: (rc.right - rc.left, rc.bottom - rc.top),
+        })
+    }
+}
+
+// ---------- Writing config.toml ----------
+
+/// Sets (or with None removes) the value at `path` in config.toml, keeping
+/// everything else in the file as it is.
+fn write_value(path: &[String], value: Option<toml_edit::Value>) {
+    let file = crate::paths::config_file();
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = match text.parse() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("config.toml has a syntax error, not changed: {e}");
+            return;
+        }
+    };
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut item = doc.as_item_mut();
+    for seg in parents {
+        if item.get(seg).is_none() {
+            if let Some(t) = item.as_table_like_mut() {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                t.insert(seg, toml_edit::Item::Table(table));
+            }
+        }
+        item = &mut item[seg.as_str()];
+    }
+    let Some(table) = item.as_table_like_mut() else {
+        tracing::error!(?path, "config path is not a table");
+        return;
+    };
+    match value {
+        Some(mut v) => {
+            if let Some(old) = table.get(last).and_then(|i| i.as_value()) {
+                *v.decor_mut() = old.decor().clone();
+            }
+            table.insert(last, toml_edit::Item::Value(v));
+        }
+        None => {
+            table.remove(last);
+        }
+    }
+    if let Err(e) = std::fs::write(&file, doc.to_string()) {
+        tracing::error!("could not save config.toml: {e}");
+    }
+}
+
+fn str_array(list: &[String]) -> toml_edit::Value {
+    let mut a = toml_edit::Array::new();
+    for s in list {
+        a.push(s.as_str());
+    }
+    toml_edit::Value::Array(a)
+}
+
+// ---------- Hotkey names ----------
+
+fn key_name(vk: VIRTUAL_KEY) -> Option<String> {
+    let v = vk.0;
+    let s = match vk {
+        _ if (0x41..=0x5A).contains(&v) || (0x30..=0x39).contains(&v) => {
+            (v as u8 as char).to_string()
+        }
+        _ if (VK_F1.0..=VK_F24.0).contains(&v) => format!("F{}", v - VK_F1.0 + 1),
+        VK_OEM_3 => "`".into(),
+        VK_OEM_MINUS => "-".into(),
+        VK_OEM_PLUS => "=".into(),
+        VK_OEM_4 => "[".into(),
+        VK_OEM_6 => "]".into(),
+        VK_OEM_1 => ";".into(),
+        VK_OEM_7 => "'".into(),
+        VK_OEM_COMMA => ",".into(),
+        VK_OEM_PERIOD => ".".into(),
+        VK_OEM_2 => "/".into(),
+        VK_OEM_5 => "\\".into(),
+        VK_SPACE => "Space".into(),
+        VK_TAB => "Tab".into(),
+        VK_RETURN => "Enter".into(),
+        VK_ESCAPE => "Esc".into(),
+        VK_UP => "Up".into(),
+        VK_DOWN => "Down".into(),
+        VK_LEFT => "Left".into(),
+        VK_RIGHT => "Right".into(),
+        VK_HOME => "Home".into(),
+        VK_END => "End".into(),
+        VK_PRIOR => "PageUp".into(),
+        VK_NEXT => "PageDown".into(),
+        VK_INSERT => "Insert".into(),
+        VK_DELETE => "Delete".into(),
+        VK_BACK => "Backspace".into(),
+        VK_PAUSE => "Pause".into(),
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn is_modifier(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_SHIFT
+            | VK_CONTROL
+            | VK_MENU
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
+
+fn down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
+
+const HOTKEYS: [(&str, &str, &str); 7] = [
+    (
+        "menu",
+        "Cursor menu",
+        "Everything: windows, apps, quick settings",
+    ),
+    ("windows", "Open windows", "Switch between open windows"),
+    (
+        "quick_settings",
+        "Quick settings",
+        "Volume, brightness, media, power",
+    ),
+    ("apps", "Apps", "Search and start apps"),
+    ("layout", "Layout", "Snap the active window"),
+    (
+        "zone_editor",
+        "Zone editor",
+        "Edit the zones of the monitor under the pointer",
+    ),
+    (
+        "escape_hatch",
+        "Escape hatch",
+        "Brings back the Windows taskbar and pauses Beckon; press again to resume",
+    ),
+];
+
+fn hotkey_value(cfg: &Config, key: &str) -> String {
+    let h = &cfg.hotkeys;
+    match key {
+        "menu" => &h.menu,
+        "windows" => &h.windows,
+        "quick_settings" => &h.quick_settings,
+        "apps" => &h.apps,
+        "layout" => &h.layout,
+        "zone_editor" => &h.zone_editor,
+        _ => &h.escape_hatch,
+    }
+    .clone()
+}
+
+// ---------- Pages ----------
+
+impl Settings {
+    fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    fn rebuild(&mut self) {
+        self.rows = self.build_rows();
+    }
+
+    fn build_rows(&self) -> Vec<Row> {
+        let c = &self.cfg;
+        let mut r = Vec::new();
+        match self.page {
+            Page::Bar => {
+                let modes = [
+                    ("centered", "Centered"),
+                    ("floating", "Floating"),
+                    ("docked", "Docked"),
+                    ("off", "Off"),
+                ];
+                r.push(header("Layout"));
+                r.push(choice(
+                    "Bar style",
+                    "Centered is a compact pill in the middle; floating spans the screen with a gap; docked reserves space",
+                    &modes,
+                    &name_of(&c.bar.mode),
+                    &["bar", "mode"],
+                ));
+                for m in monitors::all() {
+                    let cur = c
+                        .bar
+                        .monitors
+                        .get(&m.number.to_string())
+                        .map(name_of)
+                        .unwrap_or_else(|| "default".into());
+                    let mut o = vec![("default", "Same as above")];
+                    o.extend(modes);
+                    r.push(row(
+                        &format!("Monitor {}", m.number),
+                        &format!(
+                            "{} × {}",
+                            m.rect.right - m.rect.left,
+                            m.rect.bottom - m.rect.top
+                        ),
+                        Ctl::Choice(opts(&o), cur),
+                        Act::SetOrRemove(path(&["bar", "monitors", &m.number.to_string()])),
+                    ));
+                }
+                r.push(choice(
+                    "Screen edge",
+                    "",
+                    &[("bottom", "Bottom"), ("top", "Top")],
+                    &name_of(&c.bar.edge),
+                    &["bar", "edge"],
+                ));
+                r.push(number(
+                    "Height",
+                    "24 to 48",
+                    c.bar.height as i64,
+                    "px",
+                    &["bar", "height"],
+                    24,
+                    48,
+                    2,
+                ));
+                r.push(number(
+                    "Centered bar width limit",
+                    "Past this share of the monitor, icons shrink and then overflow",
+                    c.bar.centered_max_width_pct as i64,
+                    "%",
+                    &["bar", "centered_max_width_pct"],
+                    20,
+                    100,
+                    5,
+                ));
+                r.push(header("Hiding"));
+                r.push(toggle(
+                    "Hide when not in use",
+                    "Centered and floating bars slide away; touch the screen edge to bring them back",
+                    c.bar.auto_hide,
+                    &["bar", "auto_hide"],
+                ));
+                r.push(toggle(
+                    "Only hide when a window overlaps the bar",
+                    "Smart hide: stays visible over an empty desktop",
+                    c.bar.smart_hide,
+                    &["bar", "smart_hide"],
+                ));
+                r.push(number(
+                    "Hide after",
+                    "How long after the pointer leaves",
+                    c.bar.hide_delay_ms as i64,
+                    "ms",
+                    &["bar", "hide_delay_ms"],
+                    250,
+                    5000,
+                    250,
+                ));
+                r.push(header("Look"));
+                r.push(choice(
+                    "Theme",
+                    "",
+                    &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
+                    &name_of(&c.bar.theme),
+                    &["bar", "theme"],
+                ));
+                r.push(toggle(
+                    "Blur behind the bar",
+                    "Needs Windows transparency effects",
+                    c.bar.blur,
+                    &["bar", "blur"],
+                ));
+                r.push(toggle(
+                    "Show the date",
+                    "Docked and floating bars; the centered bar shows it on hover",
+                    c.bar.show_date,
+                    &["bar", "show_date"],
+                ));
+                r.push(header("Tasks"));
+                r.push(toggle(
+                    "Window titles on task buttons",
+                    "Docked and floating bars; the centered bar is always icons only",
+                    c.bar.task_labels,
+                    &["bar", "task_labels"],
+                ));
+                r.push(choice(
+                    "Windows on each bar",
+                    "",
+                    &[("monitor", "This monitor's"), ("all", "All")],
+                    &name_of(&c.bar.task_scope),
+                    &["bar", "task_scope"],
+                ));
+                r.push(toggle(
+                    "Tray icons on every bar",
+                    "Off: only on the main monitor",
+                    c.bar.tray_on_all_monitors,
+                    &["bar", "tray_on_all_monitors"],
+                ));
+            }
+            Page::Start => {
+                r.push(toggle(
+                    "Windows key opens Beckon's start menu",
+                    "Off: the Windows key keeps opening Windows Start",
+                    c.start.win_key,
+                    &["start", "win_key"],
+                ));
+                r.push(header("Pinned"));
+                let pins = crate::pins::Pins::load();
+                if pins.start.is_empty() {
+                    r.push(row(
+                        "Nothing pinned yet",
+                        "Right-click an app in the start menu and choose Pin to Start",
+                        Ctl::Note,
+                        Act::None,
+                    ));
+                }
+                for (i, p) in pins.start.iter().enumerate() {
+                    r.push(row(
+                        &p.name,
+                        &p.target,
+                        Ctl::Buttons(vec!["Up".into(), "Down".into(), "Remove".into()]),
+                        Act::StartPin(i),
+                    ));
+                }
+                r.push(row(
+                    "Add a pin",
+                    "Any file, folder or shortcut",
+                    Ctl::Buttons(vec!["Add file…".into(), "Add folder…".into()]),
+                    Act::StartPinAdd,
+                ));
+            }
+            Page::Menu => {
+                r.push(toggle(
+                    "Double-click the mouse wheel to open the menu",
+                    "The menu opens at the pointer",
+                    c.mouse.wheel_double_click,
+                    &["mouse", "wheel_double_click"],
+                ));
+                r.push(toggle(
+                    "Right-click while dragging a window to show zones",
+                    "Hold the left button on a window, then click right",
+                    c.mouse.zone_right_click,
+                    &["mouse", "zone_right_click"],
+                ));
+                r.push(number(
+                    "Menu width",
+                    "",
+                    c.menu.width as i64,
+                    "px",
+                    &["menu", "width"],
+                    320,
+                    800,
+                    20,
+                ));
+                r.push(header("Pinned apps"));
+                if c.menu.pinned.is_empty() {
+                    r.push(row(
+                        "No pinned apps",
+                        "Apps listed under [menu] pinned in config.toml show before you type",
+                        Ctl::Note,
+                        Act::None,
+                    ));
+                }
+                for (i, name) in c.menu.pinned.iter().enumerate() {
+                    r.push(row(
+                        name,
+                        "",
+                        Ctl::Buttons(vec!["Remove".into()]),
+                        Act::MenuPinRemove(i),
+                    ));
+                }
+            }
+            Page::Hotkeys => {
+                r.push(row(
+                    "Click a shortcut, then press the new keys",
+                    "Esc cancels, Backspace turns a shortcut off",
+                    Ctl::Note,
+                    Act::None,
+                ));
+                for (key, title, desc) in HOTKEYS {
+                    let warn = self
+                        .hotkey_warn
+                        .as_ref()
+                        .filter(|(k, _)| k == key)
+                        .map(|(_, t)| t.clone());
+                    let shown = if self.recording.as_deref() == Some(key) {
+                        "Press keys…".to_string()
+                    } else {
+                        hotkey_value(c, key)
+                    };
+                    r.push(row(
+                        title,
+                        &warn.unwrap_or_else(|| desc.to_string()),
+                        Ctl::Hotkey(shown),
+                        Act::Hotkey(key.to_string()),
+                    ));
+                }
+            }
+            Page::Zones => {
+                r.push(number(
+                    "Gap between zones",
+                    "",
+                    c.zones.gap as i64,
+                    "px",
+                    &["zones", "gap"],
+                    0,
+                    32,
+                    2,
+                ));
+                r.push(header("Layouts"));
+                for m in monitors::all() {
+                    let name = zones::layout_name(&m);
+                    let label = zones::PRESETS
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, l)| l.to_string())
+                        .unwrap_or_else(|| "Custom".into());
+                    r.push(row(
+                        &format!("Monitor {}", m.number),
+                        &label,
+                        Ctl::Zones(zones::layout_for(&m)),
+                        Act::ZoneMonitor(m.number),
+                    ));
+                }
+            }
+            Page::Tray => {
+                r.push(toggle(
+                    "Show tray icons on the bar",
+                    "Turn off if an app's tray icon misbehaves",
+                    c.tray.enabled,
+                    &["tray", "enabled"],
+                ));
+                r.push(toggle(
+                    "Show every icon",
+                    "Off: only the icons below that are on, the rest behind the ^ button",
+                    c.tray.show_all,
+                    &["tray", "show_all"],
+                ));
+                r.push(header("Icons on the bar"));
+                let (a, b) = crate::tray::icons();
+                let mut seen = std::collections::BTreeMap::new();
+                for icon in a.iter().chain(b.iter()) {
+                    if icon.exe.is_empty() {
+                        continue;
+                    }
+                    seen.entry(icon.exe.to_lowercase()).or_insert((
+                        icon.exe.clone(),
+                        icon.tip.clone(),
+                        icon.promoted,
+                    ));
+                }
+                for p in &c.tray.pinned {
+                    seen.entry(p.to_lowercase()).or_insert((
+                        p.clone(),
+                        "Not running".into(),
+                        false,
+                    ));
+                }
+                if seen.is_empty() {
+                    r.push(row(
+                        "No tray icons yet",
+                        "Icons show up here while their apps run",
+                        Ctl::Note,
+                        Act::None,
+                    ));
+                }
+                for (lower, (exe, tip, promoted)) in seen {
+                    let pinned = c.tray.pinned.iter().any(|p| p.to_lowercase() == lower);
+                    let desc = if promoted && !pinned {
+                        "Shown because it is turned on in Windows Settings".to_string()
+                    } else {
+                        tip.lines().next().unwrap_or("").to_string()
+                    };
+                    r.push(row(
+                        &exe,
+                        &desc,
+                        Ctl::Toggle(pinned || promoted),
+                        Act::TrayPin(exe.clone()),
+                    ));
+                }
+            }
+            Page::Notifications => {
+                let identity = crate::notify::has_identity();
+                r.push(row(
+                    "Package identity",
+                    if identity {
+                        "Registered: Beckon can read your notifications"
+                    } else {
+                        "Not registered. Install Beckon, or run packaging\\register.ps1, to see notifications in Beckon"
+                    },
+                    Ctl::Note,
+                    Act::None,
+                ));
+                let (status, buttons) = match crate::notify::access() {
+                    crate::notify::Access::Allowed => {
+                        ("Allowed", vec!["Open Windows settings".to_string()])
+                    }
+                    crate::notify::Access::Denied => (
+                        "Denied",
+                        vec!["Ask again".into(), "Open Windows settings".into()],
+                    ),
+                    crate::notify::Access::NotAsked => (
+                        "Not asked yet",
+                        vec!["Allow access".into(), "Open Windows settings".into()],
+                    ),
+                    crate::notify::Access::NoIdentity => (
+                        "Needs package identity",
+                        vec!["Open Windows settings".into()],
+                    ),
+                };
+                r.push(row(
+                    "Notification access",
+                    status,
+                    Ctl::Buttons(buttons),
+                    Act::NotifyAccess,
+                ));
+            }
+            Page::About => {
+                r.push(toggle(
+                    "Replace the Windows taskbar",
+                    "Off: the Windows taskbar stays and Beckon's bar sits beside it",
+                    c.general.replace_taskbar,
+                    &["general", "replace_taskbar"],
+                ));
+                r.push(toggle(
+                    "Restart Beckon after a crash",
+                    "At most 3 times in 5 minutes",
+                    c.general.restart_after_crash,
+                    &["general", "restart_after_crash"],
+                ));
+                r.push(header("Files"));
+                r.push(row(
+                    "Settings and logs",
+                    "config.toml, pins.toml and zones.toml, and the log files",
+                    Ctl::Buttons(vec![
+                        "Edit config.toml".into(),
+                        "Settings folder".into(),
+                        "Logs folder".into(),
+                    ]),
+                    Act::About(AboutAct::Folders),
+                ));
+                r.push(header("Beckon"));
+                r.push(row(
+                    &format!("Beckon {}", env!("CARGO_PKG_VERSION")),
+                    "A taskbar for Windows 11",
+                    Ctl::Note,
+                    Act::None,
+                ));
+                r.push(row(
+                    "Pause Beckon",
+                    "Brings back the Windows taskbar; the escape hatch hotkey resumes",
+                    Ctl::Buttons(vec!["Pause".into(), "Quit Beckon".into()]),
+                    Act::About(AboutAct::Pause),
+                ));
+            }
+        }
+        r
+    }
+
+    fn row_height(r: &Row) -> f32 {
+        match r.ctl {
+            Ctl::Header => HEADER_H,
+            _ if r.desc.is_empty() => ROW_SHORT_H,
+            Ctl::Zones(..) => ROW_H + 8.0,
+            _ => ROW_H,
+        }
+    }
+
+    fn render(&mut self) -> bool {
+        let (wp, hp) = self.size_px;
+        if wp <= 0 || hp <= 0 {
+            return true;
+        }
+        if self.surface.is_none() {
+            match Surface::new(self.hwnd, wp as u32, hp as u32) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => {
+                    tracing::error!("settings surface failed: {e}");
+                    return true;
+                }
+            }
+        } else if let Some(s) = self.surface.as_mut() {
+            if let Err(e) = s.resize(wp as u32, hp as u32) {
+                tracing::error!("settings resize failed: {e}");
+            }
+        }
+        let s = self.scale();
+        let (w, h) = (wp as f32 / s, hp as f32 / s);
+        let theme = self.theme;
+        let bg = if theme.dark {
+            Rgba::hex(0x202020, 1.0)
+        } else {
+            Rgba::hex(0xF3F3F3, 1.0)
+        };
+        let card = if theme.dark {
+            Rgba::hex(0x2B2B2B, 1.0)
+        } else {
+            Rgba::hex(0xFFFFFF, 1.0)
+        };
+        let field = if theme.dark {
+            Rgba::hex(0xFFFFFF, 0.08)
+        } else {
+            Rgba::hex(0x000000, 0.05)
+        };
+        let on_accent = if theme.dark {
+            Rgba::hex(0x000000, 1.0)
+        } else {
+            Rgba::hex(0xFFFFFF, 1.0)
+        };
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
+        let mut hits: Vec<(RectF, Hit)> = Vec::new();
+        let hover = self.hover;
+        let page = self.page;
+        let rows = &self.rows;
+        let scroll = self.scroll;
+        let recording = self.recording.clone();
+        let mut content_h = 0.0;
+        let ok = surface.draw(self.dpi as f32, |p| {
+            p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
+
+            // Navigation.
+            p.text("Beckon Settings", RectF::new(PAD, 18.0, NAV_W - PAD, 32.0), 14.0, 600, false, theme.text);
+            let mut y = 64.0;
+            for (i, (pg, label, g)) in PAGES.iter().enumerate() {
+                let r = RectF::new(12.0, y, NAV_W - 24.0, 38.0);
+                y += 40.0;
+                if *pg == page {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                    p.fill_round_rect(RectF::new(r.x, r.y + 11.0, 3.0, 16.0), 1.5, theme.accent);
+                } else if hover == Some(Hit::Nav(i)) {
+                    p.fill_round_rect(r, 6.0, theme.hover.with_alpha(0.6));
+                }
+                p.glyph(*g, RectF::new(r.x + 10.0, r.y, 24.0, r.h), 14.0, theme.text);
+                p.text(label, RectF::new(r.x + 44.0, r.y, r.w - 50.0, r.h), 13.5, 400, false, theme.text);
+                hits.push((r, Hit::Nav(i)));
+            }
+
+            // Page content.
+            let cx = NAV_W + 8.0;
+            let cw = w - cx - PAD;
+            let title = PAGES.iter().find(|(pg, _, _)| *pg == page).map(|(_, l, _)| *l).unwrap_or("");
+            let area = RectF::new(cx, 0.0, w - cx, h);
+            p.push_clip(area);
+            let mut y = 20.0 - scroll;
+            p.text(title, RectF::new(cx, y, cw, 44.0), 26.0, 600, false, theme.text);
+            y += 64.0;
+            for (i, row) in rows.iter().enumerate() {
+                let rh = Settings::row_height(row);
+                let r = RectF::new(cx, y, cw, rh);
+                y += rh + if matches!(row.ctl, Ctl::Header) { 0.0 } else { 4.0 };
+                if r.y > h || r.y + r.h < 0.0 {
+                    continue;
+                }
+                if matches!(row.ctl, Ctl::Header) {
+                    p.text(&row.title, RectF::new(r.x + 2.0, r.y + 10.0, r.w, r.h - 10.0), 14.0, 600, false, theme.text);
+                    continue;
+                }
+                p.fill_round_rect(r, 6.0, card);
+                let ctl_w = control_width(p, &row.ctl);
+                let tx = r.x + 18.0;
+                let tw = (r.w - 36.0 - ctl_w - 16.0).max(80.0);
+                if row.desc.is_empty() {
+                    p.text(&row.title, RectF::new(tx, r.y, tw, r.h), 14.0, 400, false, theme.text);
+                } else {
+                    p.text(&row.title, RectF::new(tx, r.y + r.h / 2.0 - 22.0, tw, 22.0), 14.0, 400, false, theme.text);
+                    p.text(&row.desc, RectF::new(tx, r.y + r.h / 2.0, tw, 20.0), 12.0, 400, false, theme.text_dim);
+                }
+                let cr = RectF::new(r.x + r.w - 18.0 - ctl_w, r.y + (r.h - CTL_H) / 2.0, ctl_w, CTL_H);
+                let hov = |part: i32| hover == Some(Hit::Ctl(i, part));
+                match &row.ctl {
+                    Ctl::Header | Ctl::Note => {}
+                    Ctl::Toggle(on) => {
+                        let tr = RectF::new(cr.x + cr.w - 44.0, cr.y + 5.0, 44.0, 20.0);
+                        let label = if *on { "On" } else { "Off" };
+                        p.text(label, RectF::new(cr.x, cr.y, cr.w - 52.0, cr.h), 13.0, 400, false, theme.text);
+                        if *on {
+                            p.fill_round_rect(tr, 10.0, theme.accent);
+                            p.fill_circle(tr.x + tr.w - 10.0, tr.y + 10.0, if hov(0) { 7.0 } else { 6.0 }, on_accent);
+                        } else {
+                            p.stroke_round_rect(tr, 10.0, theme.text_dim, 1.0);
+                            p.fill_circle(tr.x + 10.0, tr.y + 10.0, if hov(0) { 6.0 } else { 5.0 }, theme.text_dim);
+                        }
+                        hits.push((cr, Hit::Ctl(i, 0)));
+                    }
+                    Ctl::Choice(options, cur) => {
+                        let mut x = cr.x;
+                        for (k, (v, label)) in options.iter().enumerate() {
+                            let bw = p.measure(label, 13.0, 400) + 24.0;
+                            let br = RectF::new(x, cr.y, bw, cr.h);
+                            x += bw + 4.0;
+                            let selected = v == cur;
+                            if selected {
+                                p.fill_round_rect(br, 5.0, theme.accent);
+                            } else {
+                                p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
+                            }
+                            p.text(label, br, 13.0, 400, true, if selected { on_accent } else { theme.text });
+                            hits.push((br, Hit::Ctl(i, k as i32)));
+                        }
+                    }
+                    Ctl::Number { value, unit } => {
+                        let minus = RectF::new(cr.x, cr.y, 32.0, cr.h);
+                        let plus = RectF::new(cr.x + cr.w - 32.0, cr.y, 32.0, cr.h);
+                        for (part, r2, g) in [(-1, minus, '\u{E738}'), (1, plus, '\u{E710}')] {
+                            p.fill_round_rect(r2, 5.0, if hov(part) { theme.hover } else { field });
+                            p.glyph(g, r2, 11.0, theme.text);
+                            hits.push((r2, Hit::Ctl(i, part)));
+                        }
+                        p.text(&format!("{value} {unit}"), RectF::new(minus.x + 32.0, cr.y, cr.w - 64.0, cr.h), 13.0, 400, true, theme.text);
+                    }
+                    Ctl::Hotkey(text) => {
+                        let br = RectF::new(cr.x, cr.y, cr.w - 36.0, cr.h);
+                        let rec = recording.is_some() && matches!(&row.act, Act::Hotkey(k) if recording.as_deref() == Some(k.as_str()));
+                        if rec {
+                            p.stroke_round_rect(br, 5.0, theme.accent, 2.0);
+                        } else {
+                            p.fill_round_rect(br, 5.0, if hov(0) { theme.hover } else { field });
+                        }
+                        let shown = if text.is_empty() { "Off" } else { text.as_str() };
+                        p.text(shown, br, 13.0, if rec { 400 } else { 600 }, true, if text.is_empty() { theme.text_dim } else { theme.text });
+                        hits.push((br, Hit::Ctl(i, 0)));
+                        let xr = RectF::new(cr.x + cr.w - 32.0, cr.y, 32.0, cr.h);
+                        if hov(1) {
+                            p.fill_round_rect(xr, 5.0, theme.hover);
+                        }
+                        p.glyph('\u{E711}', xr, 10.0, theme.text_dim);
+                        hits.push((xr, Hit::Ctl(i, 1)));
+                    }
+                    Ctl::Buttons(labels) => {
+                        let mut x = cr.x;
+                        for (k, label) in labels.iter().enumerate() {
+                            let bw = p.measure(label, 13.0, 400) + 28.0;
+                            let br = RectF::new(x, cr.y, bw, cr.h);
+                            x += bw + 6.0;
+                            p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
+                            p.text(label, br, 13.0, 400, true, theme.text);
+                            hits.push((br, Hit::Ctl(i, k as i32)));
+                        }
+                    }
+                    Ctl::Zones(fracs) => {
+                        let pv = RectF::new(cr.x, r.y + (r.h - 44.0) / 2.0, 104.0, 44.0);
+                        p.fill_round_rect(pv, 4.0, field);
+                        for f in fracs {
+                            let z = RectF::new(pv.x + 3.0 + f.0 * (pv.w - 6.0), pv.y + 3.0 + f.1 * (pv.h - 6.0), f.2 * (pv.w - 6.0), f.3 * (pv.h - 6.0)).inset(1.5, 1.5);
+                            p.fill_round_rect(z, 2.0, theme.accent.with_alpha(0.55));
+                        }
+                        let mut x = pv.x + pv.w + 10.0;
+                        for (k, label) in ["Previous", "Next", "Edit zones"].iter().enumerate() {
+                            let bw = p.measure(label, 13.0, 400) + 24.0;
+                            let br = RectF::new(x, cr.y, bw, cr.h);
+                            x += bw + 6.0;
+                            p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
+                            p.text(label, br, 13.0, 400, true, theme.text);
+                            hits.push((br, Hit::Ctl(i, k as i32)));
+                        }
+                    }
+                }
+            }
+            content_h = y + scroll + 20.0;
+            p.pop_clip();
+        });
+        self.content_h = content_h;
+        self.hits = hits;
+        ok
+    }
+
+    fn clamp_scroll(&mut self) {
+        let h = self.size_px.1 as f32 / self.scale();
+        self.scroll = self.scroll.clamp(0.0, (self.content_h - h).max(0.0));
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, h)| *h)
+    }
+
+    fn set_page(&mut self, page: Page) {
+        self.page = page;
+        self.scroll = 0.0;
+        self.recording = None;
+        self.hotkey_warn = None;
+        self.rebuild();
+    }
+
+    /// Re-reads config.toml after our own write, so the page shows what was saved.
+    fn reload(&mut self) {
+        if let Ok(cfg) = Config::load() {
+            self.cfg = cfg;
+        }
+        self.rebuild();
+    }
+}
+
+fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
+    match ctl {
+        Ctl::Header | Ctl::Note => 0.0,
+        Ctl::Toggle(_) => 96.0,
+        Ctl::Choice(options, _) => {
+            options
+                .iter()
+                .map(|(_, l)| p.measure(l, 13.0, 400) + 28.0)
+                .sum::<f32>()
+                - 4.0
+        }
+        Ctl::Number { .. } => 150.0,
+        Ctl::Hotkey(_) => 210.0,
+        Ctl::Buttons(labels) => {
+            labels
+                .iter()
+                .map(|l| p.measure(l, 13.0, 400) + 34.0)
+                .sum::<f32>()
+                - 6.0
+        }
+        Ctl::Zones(..) => {
+            114.0
+                + ["Previous", "Next", "Edit zones"]
+                    .iter()
+                    .map(|l| p.measure(l, 13.0, 400) + 30.0)
+                    .sum::<f32>()
+        }
+    }
+}
+
+// ---------- Actions ----------
+
+/// Shows a file or folder picker; returns the chosen path.
+fn pick(owner: HWND, folder: bool) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut o = dlg.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS;
+        if folder {
+            o |= FOS_PICKFOLDERS;
+        }
+        dlg.SetOptions(o).ok()?;
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+fn click(hit: Hit) {
+    match hit {
+        Hit::Nav(i) => {
+            with_settings(|s| s.set_page(PAGES[i].0));
+        }
+        Hit::Ctl(i, part) => {
+            let Some((row, cfg, hwnd, main)) = with_settings(|s| {
+                s.rows
+                    .get(i)
+                    .cloned()
+                    .map(|r| (r, s.cfg.clone(), s.hwnd, s.main))
+            })
+            .flatten() else {
+                return;
+            };
+            run(&row, part, &cfg, hwnd, main);
+            with_settings(|s| s.reload());
+        }
+    }
+    paint();
+}
+
+fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
+    match (&row.act, &row.ctl) {
+        (Act::Set(p), Ctl::Toggle(on)) => write_value(p, Some((!on).into())),
+        (Act::Set(p), Ctl::Choice(o, _)) => {
+            if let Some((v, _)) = o.get(part as usize) {
+                write_value(p, Some(v.as_str().into()));
+            }
+        }
+        (Act::SetOrRemove(p), Ctl::Choice(o, _)) => match part {
+            0 => write_value(p, None),
+            k => {
+                if let Some((v, _)) = o.get(k as usize) {
+                    write_value(p, Some(v.as_str().into()));
+                }
+            }
+        },
+        (Act::Number(p, min, max, step), Ctl::Number { value, .. }) => {
+            let v = (value + step * part as i64).clamp(*min, *max);
+            if v != *value {
+                write_value(p, Some(v.into()));
+            }
+        }
+        (Act::Hotkey(key), _) => {
+            if part == 1 {
+                write_value(&path(&["hotkeys", key]), Some("".into()));
+                with_settings(|s| s.recording = None);
+            } else {
+                with_settings(|s| {
+                    s.hotkey_warn = None;
+                    s.recording = Some(key.clone());
+                });
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+        }
+        (Act::StartPin(i), _) => {
+            let mut pins = crate::pins::Pins::load();
+            let n = pins.start.len();
+            match part {
+                0 if *i > 0 && *i < n => pins.start.swap(*i, i - 1),
+                1 if *i + 1 < n => pins.start.swap(*i, i + 1),
+                2 if *i < n => {
+                    pins.start.remove(*i);
+                }
+                _ => return,
+            }
+            pins.save();
+        }
+        (Act::StartPinAdd, _) => {
+            if let Some(p) = pick(hwnd, part == 1) {
+                crate::pins::pin_paths_to_start(&[p]);
+            }
+        }
+        (Act::MenuPinRemove(i), _) => {
+            let mut list = cfg.menu.pinned.clone();
+            if *i < list.len() {
+                list.remove(*i);
+                write_value(&path(&["menu", "pinned"]), Some(str_array(&list)));
+            }
+        }
+        (Act::TrayPin(exe), Ctl::Toggle(on)) => {
+            let mut list = cfg.tray.pinned.clone();
+            let lower = exe.to_lowercase();
+            if *on {
+                list.retain(|p| p.to_lowercase() != lower);
+            } else {
+                list.push(exe.clone());
+            }
+            write_value(&path(&["tray", "pinned"]), Some(str_array(&list)));
+        }
+        (Act::ZoneMonitor(n), _) => {
+            let Some(m) = monitors::all().into_iter().find(|m| m.number == *n) else {
+                return;
+            };
+            if part == 2 {
+                let at = POINT {
+                    x: (m.rect.left + m.rect.right) / 2,
+                    y: (m.rect.top + m.rect.bottom) / 2,
+                };
+                post_action(main, crate::app::Action::ZoneEditor, at);
+                return;
+            }
+            let cur = zones::layout_name(&m);
+            let idx = zones::PRESETS.iter().position(|(p, _)| *p == cur);
+            let len = zones::PRESETS.len();
+            let next = match (idx, part) {
+                (Some(k), 0) => (k + len - 1) % len,
+                (Some(k), _) => (k + 1) % len,
+                (None, _) => 0,
+            };
+            zones::assign_preset(&m, zones::PRESETS[next].0);
+        }
+        (Act::NotifyAccess, Ctl::Buttons(labels)) => {
+            match labels.get(part as usize).map(String::as_str) {
+                Some("Allow access") | Some("Ask again") => crate::notify::request_access(main),
+                _ => crate::apps::open("ms-settings:privacy-notifications"),
+            }
+        }
+        (Act::About(AboutAct::Folders), _) => match part {
+            0 => crate::apps::open(&crate::paths::config_file().to_string_lossy()),
+            1 => crate::apps::open(&crate::paths::config_dir().to_string_lossy()),
+            _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
+        },
+        (Act::About(AboutAct::Pause), _) => {
+            if part == 0 {
+                post_action(main, crate::app::Action::EscapeHatch, POINT::default());
+            } else {
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn post_action(main: HWND, action: crate::app::Action, at: POINT) {
+    let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
+    unsafe {
+        let _ = PostMessageW(
+            Some(main),
+            crate::app::WM_BECKON_ACTION,
+            WPARAM(action.to_wparam()),
+            LPARAM(packed as isize),
+        );
+    }
+}
+
+/// A key pressed while recording a hotkey. Returns true if it was used.
+fn record_key(vk: VIRTUAL_KEY) -> bool {
+    let Some((key, cfg, hwnd)) =
+        with_settings(|s| s.recording.clone().map(|k| (k, s.cfg.clone(), s.hwnd))).flatten()
+    else {
+        return false;
+    };
+    if is_modifier(vk) {
+        return true;
+    }
+    let (ctrl, alt, shift, win) = (
+        down(VK_CONTROL),
+        down(VK_MENU),
+        down(VK_SHIFT),
+        down(VK_LWIN) || down(VK_RWIN),
+    );
+    let plain = !(ctrl || alt || shift || win);
+    if plain && vk == VK_ESCAPE {
+        with_settings(|s| s.recording = None);
+        return true;
+    }
+    if plain && vk == VK_BACK {
+        write_value(&path(&["hotkeys", &key]), Some("".into()));
+        with_settings(|s| {
+            s.recording = None;
+            s.reload();
+        });
+        return true;
+    }
+    let Some(name) = key_name(vk) else {
+        return true;
+    };
+    if plain {
+        with_settings(|s| {
+            s.hotkey_warn = Some((key.clone(), "Add Ctrl, Alt, Shift or Win".into()))
+        });
+        return true;
+    }
+    let mut text = String::new();
+    for (on, m) in [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift"), (win, "Win")] {
+        if on {
+            text.push_str(m);
+            text.push('+');
+        }
+    }
+    text.push_str(&name);
+    // Is it free? Beckon's own shortcuts are registered already, so only probe new ones.
+    let ours = HOTKEYS
+        .iter()
+        .any(|(k, _, _)| hotkey_value(&cfg, k).eq_ignore_ascii_case(&text));
+    let mut warn = None;
+    if ours && !hotkey_value(&cfg, &key).eq_ignore_ascii_case(&text) {
+        warn = Some("Beckon already uses this shortcut".to_string());
+    } else if !ours {
+        if let Ok(chord) = crate::hotkey::parse(&text) {
+            let mods = HOT_KEY_MODIFIERS(chord.mods) | MOD_NOREPEAT;
+            unsafe {
+                if RegisterHotKey(Some(hwnd), HOTKEY_PROBE_ID, mods, chord.vk).is_ok() {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PROBE_ID);
+                } else {
+                    warn = Some("Another app already uses this shortcut".to_string());
+                }
+            }
+        }
+    }
+    match warn {
+        Some(w) => {
+            with_settings(|s| s.hotkey_warn = Some((key, format!("{text}: {w}"))));
+        }
+        None => {
+            write_value(&path(&["hotkeys", &key]), Some(text.as_str().into()));
+            with_settings(|s| {
+                s.recording = None;
+                s.hotkey_warn = None;
+                s.reload();
+            });
+        }
+    }
+    true
+}
+
+fn paint() {
+    let ok = with_settings(|s| {
+        s.rebuild_if_recording();
+        s.render()
+    });
+    if ok == Some(false) {
+        crate::render::reset_gfx();
+        with_settings(|s| s.surface = None);
+    }
+}
+
+impl Settings {
+    fn rebuild_if_recording(&mut self) {
+        if self.page == Page::Hotkeys {
+            self.rebuild();
+        }
+    }
+}
+
+fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    with_settings(|s| {
+        let k = s.scale();
+        (x / k, y / k)
+    })
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let (w, h) = (
+                (lparam.0 & 0xFFFF) as i32,
+                ((lparam.0 >> 16) & 0xFFFF) as i32,
+            );
+            with_settings(|s| {
+                s.size_px = (w, h);
+                s.clamp_scroll();
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let r = &*(lparam.0 as *const RECT);
+            with_settings(|s| s.dpi = ((wparam.0 & 0xFFFF) as u32).max(96));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            mmi.ptMinTrackSize = POINT {
+                x: (720.0 * s) as i32,
+                y: (480.0 * s) as i32,
+            };
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+            windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            paint();
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_settings(|s| {
+                s.scroll -= delta / 120.0 * 60.0;
+                s.clamp_scroll();
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some((x, y)) = dip_point(lparam) {
+                let changed = with_settings(|s| {
+                    if !s.tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        s.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    }
+                    let h = s.hit(x, y);
+                    std::mem::replace(&mut s.hover, h) != h
+                });
+                if changed == Some(true) {
+                    paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_settings(|s| {
+                s.tracking = false;
+                s.hover = None;
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some((x, y)) = dip_point(lparam) {
+                let hit = with_settings(|s| s.hit(x, y)).flatten();
+                match hit {
+                    Some(h) => click(h),
+                    None => {
+                        if with_settings(|s| s.recording.take().is_some()) == Some(true) {
+                            paint();
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if record_key(vk) {
+                paint();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SYSCHAR | WM_SYSKEYUP if with_settings(|s| s.recording.is_some()) == Some(true) => {
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            SETTINGS.with(|s| {
+                if let Ok(mut s) = s.try_borrow_mut() {
+                    *s = None;
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

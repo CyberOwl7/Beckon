@@ -112,7 +112,8 @@ pub fn is_task_window(hwnd: HWND) -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
+        // Beckon's own windows stay off the bar, except its settings window.
+        if pid == std::process::id() && class_of(hwnd) != crate::settings::CLASS {
             return false;
         }
         if GetWindowTextLengthW(hwnd) == 0 {
