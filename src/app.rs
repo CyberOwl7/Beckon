@@ -443,6 +443,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::start::on_apps_ready();
             LRESULT(0)
         }
+        crate::media::WM_BECKON_MEDIA => {
+            crate::bar::repaint_all();
+            crate::menu::on_media();
+            crate::start::on_media();
+            LRESULT(0)
+        }
         crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
             // Window events come in bursts; refresh once per burst.
             let _ = SetTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE, 30, None);
@@ -760,6 +766,7 @@ pub fn run() -> Result<(), String> {
     app.apply_all();
     APP.with(|a| *a.borrow_mut() = Some(app));
     crate::winlist::start(hwnd);
+    crate::media::start(hwnd);
     crate::bar::repaint_all();
 
     spawn_config_watcher(hwnd);

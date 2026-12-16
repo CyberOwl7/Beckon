@@ -55,6 +55,56 @@ enum Hit {
     Pin(usize),
     /// The virtual desktop button.
     Desktops,
+    /// The compact player: song (opens the app) and its play/pause button.
+    MediaInfo,
+    MediaPlay,
+}
+
+const PLAYER_W: f32 = 200.0;
+
+/// The compact player, if it is on and something is playing.
+fn player_shown(cfg: &crate::config::Bar) -> Option<crate::media::NowPlaying> {
+    cfg.media_player.then(crate::media::now).flatten()
+}
+
+/// Draws the compact player in `r`; returns (info, button) rects.
+fn draw_player(
+    p: &crate::render::Painter,
+    r: RectF,
+    np: &crate::media::NowPlaying,
+    hover: Option<Hit>,
+    theme: &Theme,
+) -> (RectF, RectF) {
+    let btn = RectF::new(r.x + r.w - r.h, r.y, r.h, r.h);
+    let info = RectF::new(r.x, r.y, r.w - r.h, r.h);
+    if hover == Some(Hit::MediaInfo) {
+        p.fill_round_rect(info, 6.0, theme.hover);
+    }
+    if hover == Some(Hit::MediaPlay) {
+        p.fill_round_rect(btn, 6.0, theme.hover);
+    }
+    let a = (r.h - 8.0).max(12.0);
+    let art = RectF::new(r.x + 4.0, r.y + (r.h - a) / 2.0, a, a);
+    match crate::media::art() {
+        Some(b) => p.bitmap(&b, art, 1.0),
+        None => p.glyph('\u{E8D6}', art, 12.0, theme.text_dim),
+    }
+    let tx = art.x + art.w + 8.0;
+    p.text(
+        &np.line(),
+        RectF::new(tx, r.y, info.x + info.w - tx - 2.0, r.h),
+        12.0,
+        400,
+        false,
+        theme.text,
+    );
+    p.glyph(
+        if np.playing { '\u{E769}' } else { '\u{E768}' },
+        btn,
+        12.0,
+        theme.text,
+    );
+    (info, btn)
 }
 
 /// The virtual desktop button: the current desktop's number in a small frame.
@@ -85,6 +135,8 @@ struct Layout {
     task_more: Option<RectF>,
     pins: Vec<(RectF, usize)>,
     desktops: Option<RectF>,
+    /// Compact player: (info, play button).
+    player: Option<(RectF, RectF)>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
 }
@@ -764,6 +816,14 @@ impl Bar {
         if self.layout.desktops.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Desktops);
         }
+        if let Some((info, btn)) = self.layout.player {
+            if btn.contains(x, y) {
+                return Some(Hit::MediaPlay);
+            }
+            if info.contains(x, y) {
+                return Some(Hit::MediaInfo);
+            }
+        }
         if let Some((_, id)) = self.layout.tray.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Tray(*id));
         }
@@ -844,6 +904,8 @@ impl Bar {
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
         let desk = desktops_shown(&cfg);
         let mut desk_rect: Option<RectF> = None;
+        let player = player_shown(&cfg);
+        let mut player_rects: Option<(RectF, RectF)> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -952,6 +1014,11 @@ impl Bar {
                 );
                 overflow_rect = Some(r);
             }
+            if let Some(np) = &player {
+                let r = RectF::new(x - PLAYER_W - 6.0, pad, PLAYER_W, h - 2.0 * pad);
+                x = r.x;
+                player_rects = Some(draw_player(p, r, np, hover, &theme));
+            }
             let right_edge = x;
 
             // The task area sits in the middle of the bar, capped so buttons stay
@@ -1057,6 +1124,7 @@ impl Bar {
             task_more: None,
             pins: pin_rects,
             desktops: desk_rect,
+            player: player_rects,
             task_hidden: Vec::new(),
         };
         ok
@@ -1107,11 +1175,18 @@ impl Bar {
         };
         let desk = desktops_shown(&cfg);
         let desk_w = if desk.is_some() { cell + 4.0 } else { 0.0 };
+        let player = player_shown(&cfg);
+        let player_w = if player.is_some() {
+            PLAYER_W + 6.0
+        } else {
+            0.0
+        };
         let fixed = pad
             + cell
             + 4.0
             + pins_w
             + desk_w
+            + player_w
             + divider
             + right_cells as f32 * cell
             + 2.0
@@ -1241,6 +1316,11 @@ impl Bar {
                 layout.task_more = Some(r);
                 layout.task_hidden = tasks[shown_n..].iter().map(|t| t.hwnd.0 as isize).collect();
             }
+            if let Some(np) = &player {
+                let r = RectF::new(x + 6.0, pad, PLAYER_W, cell);
+                x += PLAYER_W + 6.0;
+                layout.player = Some(draw_player(p, r, np, hover, &theme));
+            }
 
             p.fill_round_rect(
                 RectF::new(x + 4.0, pad + cell * 0.2, 1.0, cell * 0.6),
@@ -1366,6 +1446,12 @@ impl Bar {
                 }
             }
             Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
+            Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
+            Hit::MediaInfo => {
+                if let Some(np) = crate::media::now() {
+                    crate::media::open_app(&np.app);
+                }
+            }
             Hit::Tray(id) => {
                 crate::trayui::hide_tip();
                 crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
@@ -1409,6 +1495,8 @@ impl Bar {
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
+            Hit::MediaInfo => self.layout.player.map(|(i, _)| i),
+            Hit::MediaPlay => self.layout.player.map(|(_, b)| b),
             Hit::Desktops => self.layout.desktops,
             Hit::Pin(i) => self
                 .layout

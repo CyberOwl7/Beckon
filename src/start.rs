@@ -85,7 +85,12 @@ enum Hit {
     Result(usize),
     User,
     Footer(crate::footer::Item),
+    /// The now-playing strip: open the player app, or a media button.
+    MediaApp,
+    Media(crate::media::Cmd),
 }
+
+const MEDIA_H: f32 = 56.0;
 
 #[derive(Default)]
 struct Rects {
@@ -152,6 +157,13 @@ fn with_start<R>(f: impl FnOnce(&mut Start) -> R) -> Option<R> {
 
 pub fn is_visible() -> bool {
     with_start(|m| m.visible).unwrap_or(false)
+}
+
+/// Repaints the now-playing strip.
+pub fn on_media() {
+    if is_visible() {
+        paint();
+    }
 }
 
 /// Called when the app list finished loading.
@@ -613,7 +625,9 @@ impl Start {
             }
 
             let body_top = PAD + SEARCH_H + 12.0;
-            let body_bottom = h - FOOTER_H;
+            let playing = crate::media::now().filter(|_| self.opts.show_media);
+            let media_h = if playing.is_some() { MEDIA_H } else { 0.0 };
+            let body_bottom = h - FOOTER_H - media_h;
 
             if !self.query.trim().is_empty() {
                 // Search results.
@@ -803,6 +817,41 @@ impl Start {
                 }
             }
 
+            // Now playing, above the footer.
+            if let Some(np) = &playing {
+                let mr = RectF::new(PAD, h - FOOTER_H - MEDIA_H + 4.0, w - 2.0 * PAD, MEDIA_H - 10.0);
+                let btn = 36.0;
+                let controls_w = 3.0 * btn + 8.0;
+                let info = RectF::new(mr.x, mr.y, mr.w - controls_w, mr.h);
+                state(Hit::MediaApp, info);
+                rects.items.push((info, Hit::MediaApp));
+                let art = RectF::new(mr.x + 6.0, mr.y + 5.0, mr.h - 10.0, mr.h - 10.0);
+                match crate::media::art() {
+                    Some(b) => p.bitmap(&b, art, 1.0),
+                    None => {
+                        p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
+                        p.glyph('\u{E8D6}', art, 16.0, theme.text_dim);
+                    }
+                }
+                let tx = art.x + art.w + 12.0;
+                let tw = info.x + info.w - tx - 4.0;
+                p.text(&np.title, RectF::new(tx, mr.y + 4.0, tw, 20.0), 13.0, 600, false, theme.text);
+                p.text(&np.artist, RectF::new(tx, mr.y + 23.0, tw, 18.0), 11.5, 400, false, theme.text_dim);
+                let mut bx = mr.x + mr.w - controls_w + 8.0;
+                let by = mr.y + (mr.h - btn) / 2.0;
+                for (cmd, g) in [
+                    (crate::media::Cmd::Previous, '\u{E892}'),
+                    (crate::media::Cmd::PlayPause, if np.playing { '\u{E769}' } else { '\u{E768}' }),
+                    (crate::media::Cmd::Next, '\u{E893}'),
+                ] {
+                    let r = RectF::new(bx, by, btn, btn);
+                    bx += btn;
+                    state(Hit::Media(cmd), r);
+                    p.glyph(g, r, 14.0, theme.text);
+                    rects.items.push((r, Hit::Media(cmd)));
+                }
+            }
+
             // Footer: account, settings, power.
             let fr = RectF::new(0.0, h - FOOTER_H, w, FOOTER_H);
             p.fill_round_rect(fr, 0.0, footer_bg);
@@ -932,6 +981,14 @@ fn activate(hit: Hit) {
         Hit::User => {
             hide();
             apps::open("ms-settings:accounts");
+        }
+        Hit::Media(c) => crate::media::command(c),
+        Hit::MediaApp => {
+            let app = crate::media::now().map(|m| m.app).unwrap_or_default();
+            if !app.is_empty() {
+                hide();
+                crate::media::open_app(&app);
+            }
         }
         Hit::Footer(it) => {
             let press = with_start(|m| m.confirm.press(crate::footer::key(it), it.risky()));
