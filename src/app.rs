@@ -33,6 +33,7 @@ const TIMER_REBUILD_DEBOUNCE: usize = 2;
 const TIMER_WINDOWS_DEBOUNCE: usize = 3;
 const TIMER_TRAY_DEBOUNCE: usize = 4;
 const TIMER_NOTES_POLL: usize = 5;
+const TIMER_UPDATE_CHECK: usize = 6;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +444,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::start::on_apps_ready();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
+            if with_app(|a| a.config.general.check_updates) == Some(true) {
+                crate::update::check(hwnd, false);
+            }
+            LRESULT(0)
+        }
+        crate::update::WM_BECKON_UPDATE => {
+            crate::bar::repaint_all();
+            crate::settings::on_config_changed();
+            LRESULT(0)
+        }
         crate::media::WM_BECKON_MEDIA => {
             crate::bar::repaint_all();
             crate::menu::on_media();
@@ -767,6 +779,13 @@ pub fn run() -> Result<(), String> {
     APP.with(|a| *a.borrow_mut() = Some(app));
     crate::winlist::start(hwnd);
     crate::media::start(hwnd);
+    if with_app(|a| a.config.general.check_updates) == Some(true) {
+        crate::update::check(hwnd, false);
+    }
+    unsafe {
+        // Re-check a few times a day; `check` skips it if the last one was under a day ago.
+        SetTimer(Some(hwnd), TIMER_UPDATE_CHECK, 6 * 60 * 60 * 1000, None);
+    }
     crate::bar::repaint_all();
 
     spawn_config_watcher(hwnd);

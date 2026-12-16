@@ -933,6 +933,9 @@ impl Bar {
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            if crate::update::available().is_some() {
+                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
+            }
             let mut pins_end = beckon.x + beckon.w;
             for (i, pin) in bar_pins.iter().enumerate() {
                 let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
@@ -1250,6 +1253,9 @@ impl Bar {
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
             p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            if crate::update::available().is_some() {
+                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
+            }
             layout.beckon = beckon;
             x += cell + 4.0;
             for (i, pin) in bar_pins.iter().enumerate() {
@@ -2006,7 +2012,7 @@ fn task_menu(bar: HWND, target: HWND) {
             }
             n if n >= CMD_DESK => {
                 if let Err(e) = crate::vdesk::move_window(target, n - CMD_DESK) {
-                    crate::install::show_error(&e);
+                    crate::install::show_message(&e);
                 }
             }
             _ => {}
@@ -2102,11 +2108,18 @@ fn beckon_menu(bar: HWND) {
     const PINS: usize = 3;
     const PIN_FOLDER: usize = 4;
     const NEW_GROUP: usize = 5;
+    const UPDATE: usize = 6;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, PIN_FOLDER, w!("Pin a folder to the bar…"));
         let _ = AppendMenuW(menu, MF_STRING, NEW_GROUP, w!("New group on the bar"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let update = crate::update::available();
+        if let Some(u) = &update {
+            let t = util::wide(&format!("Update Beckon to {}", u.version));
+            let _ = AppendMenuW(menu, MF_STRING, UPDATE, util::pcwstr(&t));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Beckon settings"));
         let _ = AppendMenuW(menu, MF_STRING, MENU, w!("Open the cursor menu"));
         let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins"));
@@ -2128,6 +2141,11 @@ fn beckon_menu(bar: HWND) {
         let _ = DestroyMenu(menu);
         match cmd.0 as usize {
             SETTINGS => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
+            UPDATE => {
+                if let Some(u) = update {
+                    crate::update::install(u);
+                }
+            }
             MENU => post_action(Action::Menu(MenuSection::Full)),
             PINS => crate::settings::open_pins(shared(|s| s.main).unwrap_or_default()),
             PIN_FOLDER => {

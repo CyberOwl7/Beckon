@@ -500,6 +500,11 @@ pub fn offer_on_first_run() -> bool {
     }
 }
 
+/// A plain message box with a warning icon.
+pub fn show_message(text: &str) {
+    message(text, MB_OK | MB_ICONWARNING);
+}
+
 pub fn show_error(text: &str) {
     message(
         &format!("Beckon could not be installed: {text}"),
