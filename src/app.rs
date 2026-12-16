@@ -118,8 +118,8 @@ thread_local! {
 }
 
 /// Opens Beckon's settings.
-pub fn open_settings(_main: HWND) {
-    crate::apps::open(&crate::paths::config_file().to_string_lossy());
+pub fn open_settings(main: HWND) {
+    crate::settings::open(main);
 }
 
 thread_local! {
@@ -263,6 +263,7 @@ impl App {
                 }
                 tracing::info!("config reloaded");
                 self.config = cfg;
+                crate::settings::on_config_changed();
                 self.register_inputs();
                 self.apply_all();
             }

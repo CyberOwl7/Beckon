@@ -24,6 +24,7 @@ mod paths;
 mod pins;
 mod render;
 mod search;
+mod settings;
 mod start;
 mod state;
 mod system;

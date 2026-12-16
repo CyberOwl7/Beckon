@@ -13,6 +13,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"
 windows-numerics = "0.101"
 windows-future = "0.101"
+toml_edit = "0.25.21"
 
 [dependencies.windows]
 version = "0.101"
