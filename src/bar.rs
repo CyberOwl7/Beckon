@@ -169,6 +169,82 @@ struct Bar {
     animating: bool,
     /// Whether the window is currently shown (auto-hide hides it when slid away).
     visible: bool,
+    /// A pin or task button being pressed or dragged.
+    drag: Option<Drag>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragItem {
+    Pin(usize),
+    Task(isize),
+}
+
+/// Where a drag would drop if released now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DropAt {
+    /// Into the pins, before this index.
+    Pins(usize),
+    /// Into the window buttons, before this index.
+    Tasks(usize),
+    /// Onto a group or folder pin.
+    Group(usize),
+    /// Off the bar: unpin.
+    Unpin,
+    Nowhere,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    item: DragItem,
+    start: (f32, f32),
+    /// Moved far enough to count as a drag rather than a click.
+    active: bool,
+    at: DropAt,
+    /// Where to draw the insertion line, in DIPs.
+    line_x: Option<f32>,
+}
+
+const DRAG_START: f32 = 6.0;
+
+thread_local! {
+    /// Window buttons in the order the user dragged them into (handles).
+    static TASK_ORDER: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sorts window buttons by the dragged order; others keep their place after them.
+fn apply_task_order(tasks: &mut [crate::winlist::WindowInfo]) {
+    TASK_ORDER.with(|o| {
+        let o = o.borrow();
+        if o.is_empty() {
+            return;
+        }
+        tasks.sort_by_key(|t| {
+            o.iter()
+                .position(|h| *h == t.hwnd.0 as isize)
+                .unwrap_or(usize::MAX)
+        });
+    });
+}
+
+/// Draws the insertion line or the group highlight for a drag in progress.
+fn draw_drag(
+    p: &crate::render::Painter,
+    drag: Option<Drag>,
+    pins: &[(RectF, usize)],
+    h: f32,
+    theme: &Theme,
+) {
+    let Some(d) = drag.filter(|d| d.active) else {
+        return;
+    };
+    if let Some(x) = d.line_x {
+        p.fill_round_rect(RectF::new(x - 1.5, 4.0, 3.0, h - 8.0), 1.5, theme.accent);
+    }
+    if let DropAt::Group(g) = d.at {
+        if let Some((r, _)) = pins.iter().find(|(_, i)| *i == g) {
+            p.stroke_round_rect(*r, 6.0, theme.accent, 2.0);
+        }
+    }
 }
 
 struct Shared {
@@ -409,6 +485,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         full_rect: RECT::default(),
         placed: false,
         animating: false,
+        drag: None,
         visible: true,
     };
     bar.position(cfg);
@@ -534,6 +611,46 @@ fn enable_accent_blur(hwnd: HWND) {
 }
 
 impl Bar {
+    /// Works out where the dragged item would land at (x, y) in DIPs.
+    fn drop_at(&self, item: DragItem, x: f32, y: f32) -> (DropAt, Option<f32>) {
+        let (_, bh) = self.size_dips();
+        let off_bar = y < -30.0 || y > bh + 30.0;
+        if off_bar {
+            return match item {
+                DragItem::Pin(_) => (DropAt::Unpin, None),
+                DragItem::Task(_) => (DropAt::Nowhere, None),
+            };
+        }
+        let pins = &self.layout.pins;
+        let groups = shared(|s| s.pins.clone()).unwrap_or_default();
+        // Onto a group or folder pin (its middle half).
+        for (r, i) in pins {
+            let is_group = groups.get(*i).is_some_and(|p| p.group || p.is_folder());
+            let own = item == DragItem::Pin(*i);
+            if is_group && !own && x >= r.x + r.w * 0.25 && x <= r.x + r.w * 0.75 {
+                return (DropAt::Group(*i), None);
+            }
+        }
+        let b = self.layout.beckon;
+        let pins_end = pins.last().map(|(r, _)| r.x + r.w).unwrap_or(b.x + b.w);
+        let in_pins = x >= b.x && x <= pins_end + 12.0;
+        if in_pins || matches!(item, DragItem::Pin(_)) {
+            let slot = pins.iter().filter(|(r, _)| r.x + r.w / 2.0 < x).count();
+            let line = pins.get(slot).map(|(r, _)| r.x).unwrap_or(pins_end + 1.0);
+            return (DropAt::Pins(slot), Some(line));
+        }
+        let tasks = &self.layout.tasks;
+        if tasks.is_empty() {
+            return (DropAt::Nowhere, None);
+        }
+        let slot = tasks.iter().filter(|(r, _)| r.x + r.w / 2.0 < x).count();
+        let line = tasks
+            .get(slot)
+            .map(|(r, _)| r.x)
+            .unwrap_or_else(|| tasks.last().map(|(r, _)| r.x + r.w).unwrap_or(x));
+        (DropAt::Tasks(slot), Some(line))
+    }
+
     fn scale(&self) -> f32 {
         self.monitor.scale()
     }
@@ -879,10 +996,11 @@ impl Bar {
         };
 
         // Center: task buttons for this monitor's windows.
-        let tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
+        let mut tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
             .into_iter()
             .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
             .collect();
+        apply_task_order(&mut tasks);
         let active = crate::winlist::active();
         let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
             || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
@@ -1123,6 +1241,7 @@ impl Bar {
             } else {
                 p.text(&clock_text, clock, time_size, 400, true, theme.text);
             }
+            draw_drag(p, self.drag, &pin_rects, h, &theme);
         });
         self.layout = Layout {
             beckon,
@@ -1151,10 +1270,11 @@ impl Bar {
         let pad = 4.0;
         let cell = (h - 2.0 * pad).clamp(20.0, 40.0);
 
-        let tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
+        let mut tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
             .into_iter()
             .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
             .collect();
+        apply_task_order(&mut tasks);
         let active = crate::winlist::active();
         let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
             || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
@@ -1395,6 +1515,7 @@ impl Bar {
             fill_state(Hit::Clock, clock);
             p.text(&time, clock, 12.5, 400, true, theme.text);
             layout.clock = clock;
+            draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
         self.layout = layout;
         ok
@@ -1630,6 +1751,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
+                let dragging = with_bar(hwnd, |b| {
+                    let mut d = b.drag?;
+                    if !d.active {
+                        let (sx, sy) = d.start;
+                        if (x - sx).abs() < DRAG_START && (y - sy).abs() < DRAG_START {
+                            return None;
+                        }
+                        d.active = true;
+                        b.pressed = None;
+                    }
+                    let (at, line) = b.drop_at(d.item, x, y);
+                    d.at = at;
+                    d.line_x = line;
+                    b.drag = Some(d);
+                    let anchor = b.anchor_for(match d.item {
+                        DragItem::Pin(i) => Hit::Pin(i),
+                        DragItem::Task(h) => Hit::Task(h),
+                    });
+                    Some((at, anchor, b.edge == Edge::Bottom))
+                })
+                .flatten();
+                if let Some((at, anchor, above)) = dragging {
+                    crate::preview::hide();
+                    match (at, shared(|s| s.theme)) {
+                        (DropAt::Unpin, Some(theme)) => {
+                            crate::trayui::show_tip("Release to unpin", anchor, above, theme)
+                        }
+                        (DropAt::Group(_), Some(theme)) => {
+                            crate::trayui::show_tip("Add to this group", anchor, above, theme)
+                        }
+                        _ => crate::trayui::hide_tip(),
+                    }
+                    paint(hwnd);
+                    return LRESULT(0);
+                }
                 let changed = with_bar(hwnd, |b| {
                     if !b.tracking {
                         let mut tme = TRACKMOUSEEVENT {
@@ -1751,12 +1907,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
-                with_bar(hwnd, |b| b.pressed = b.hit(x, y));
+                let capture = with_bar(hwnd, |b| {
+                    b.pressed = b.hit(x, y);
+                    let item = match b.pressed {
+                        Some(Hit::Pin(i)) => Some(DragItem::Pin(i)),
+                        Some(Hit::Task(h)) => Some(DragItem::Task(h)),
+                        _ => None,
+                    };
+                    b.drag = item.map(|item| Drag {
+                        item,
+                        start: (x, y),
+                        active: false,
+                        at: DropAt::Nowhere,
+                        line_x: None,
+                    });
+                    b.drag.is_some()
+                });
+                if capture == Some(true) {
+                    windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                }
+                paint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture lost mid-drag (Esc, another window): cancel the drag.
+            let had = with_bar(hwnd, |b| b.drag.take().is_some_and(|d| d.active));
+            if had == Some(true) {
+                crate::trayui::hide_tip();
                 paint(hwnd);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let drag = with_bar(hwnd, |b| b.drag.take()).flatten();
+            if drag.is_some() {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+            if let Some(d) = drag.filter(|d| d.active) {
+                crate::trayui::hide_tip();
+                finish_drag(d);
+                with_bar(hwnd, |b| b.pressed = None);
+                repaint_all();
+                return LRESULT(0);
+            }
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 let clicked = with_bar(hwnd, |b| {
                     let hit = b.hit(x, y);
@@ -1875,9 +2069,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     pins.save();
                 }
                 reload_pins();
-            } else {
+            } else if on == Some(Hit::Beckon) {
                 let added = crate::pins::pin_paths_to_start(&paths);
-                tracing::info!(added, "files dropped on the bar pinned to Start");
+                tracing::info!(added, "files dropped on the Beckon button pinned to Start");
+            } else {
+                // Anywhere else on the bar: pin them to the bar where they were dropped.
+                let slot = with_bar(hwnd, |b| {
+                    b.layout
+                        .pins
+                        .iter()
+                        .filter(|(r, _)| r.x + r.w / 2.0 < pt.x as f32 / s)
+                        .count()
+                })
+                .unwrap_or(usize::MAX);
+                let mut pins = crate::pins::Pins::load();
+                let mut at = slot.min(pins.bar.len());
+                for path in &paths {
+                    let pin = crate::pins::for_path(path);
+                    if pins.is_bar_pinned(&pin.target) {
+                        continue;
+                    }
+                    pins.bar.insert(at, pin);
+                    at += 1;
+                }
+                pins.save();
+                reload_pins();
+                tracing::info!(
+                    n = paths.len(),
+                    "files dropped on the bar pinned to the bar"
+                );
             }
             LRESULT(0)
         }
@@ -2065,6 +2285,85 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
             crate::winlist::activate(util::isize_to_hwnd(*h));
         }
     }
+}
+
+/// Applies a finished drag: reorder, pin, unpin or add to a group.
+fn finish_drag(d: Drag) {
+    let mut pins = crate::pins::Pins::load();
+    match (d.item, d.at) {
+        (DragItem::Pin(i), DropAt::Unpin) => {
+            if i < pins.bar.len() {
+                let p = pins.bar.remove(i);
+                tracing::info!(name = %p.name, "unpinned from the bar by dragging");
+            }
+        }
+        (DragItem::Pin(i), DropAt::Pins(slot)) => {
+            if i < pins.bar.len() {
+                let p = pins.bar.remove(i);
+                let slot = if slot > i { slot - 1 } else { slot };
+                pins.bar.insert(slot.min(pins.bar.len()), p);
+            }
+        }
+        (DragItem::Pin(i), DropAt::Group(g)) if i != g => {
+            if i < pins.bar.len() && g < pins.bar.len() && pins.bar[g].group {
+                let p = pins.bar.remove(i);
+                let g = if g > i { g - 1 } else { g };
+                pins.bar[g].items.push(p);
+            }
+        }
+        (DragItem::Task(h), DropAt::Pins(slot)) => {
+            if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
+                let pin = crate::pins::for_path(&exe);
+                if !pins.is_bar_pinned(&pin.target) {
+                    pins.bar.insert(slot.min(pins.bar.len()), pin);
+                }
+            }
+        }
+        (DragItem::Task(h), DropAt::Group(g)) => {
+            if let (Some(exe), Some(grp)) = (
+                crate::icons::exe_path(util::isize_to_hwnd(h)),
+                pins.bar.get_mut(g),
+            ) {
+                if grp.group {
+                    grp.items.push(crate::pins::for_path(&exe));
+                }
+            }
+        }
+        (DragItem::Task(h), DropAt::Tasks(slot)) => {
+            // Reorder window buttons: rebuild the order from what is shown now.
+            let mut order: Vec<isize> = {
+                let mut tasks = crate::winlist::windows();
+                apply_task_order(&mut tasks);
+                tasks.iter().map(|t| t.hwnd.0 as isize).collect()
+            };
+            if let Some(from) = order.iter().position(|x| *x == h) {
+                // `slot` counts buttons on this bar; map it into the full list.
+                let target = BARS.with(|b| {
+                    b.try_borrow().ok().and_then(|bars| {
+                        bars.iter()
+                            .find_map(|bar| {
+                                bar.layout
+                                    .tasks
+                                    .iter()
+                                    .any(|(_, t)| *t == h)
+                                    .then(|| bar.layout.tasks.get(slot).map(|(_, t)| *t))
+                            })
+                            .flatten()
+                    })
+                });
+                let item = order.remove(from);
+                let to = target
+                    .and_then(|t| order.iter().position(|x| *x == t))
+                    .unwrap_or(order.len());
+                order.insert(to, item);
+                TASK_ORDER.with(|o| *o.borrow_mut() = order);
+            }
+            return;
+        }
+        _ => return,
+    }
+    pins.save();
+    reload_pins();
 }
 
 /// Lists virtual desktops; picking one switches to it.
