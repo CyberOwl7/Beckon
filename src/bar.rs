@@ -123,10 +123,10 @@ pub fn reload_pins() {
 /// Draws a bar pin's icon in `r`.
 fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
     let ir = RectF::new(
-        r.x + (r.w - 16.0) / 2.0,
-        r.y + (r.h - 16.0) / 2.0,
-        16.0,
-        16.0,
+        r.x + (r.w - crate::render::bar_icon()) / 2.0,
+        r.y + (r.h - crate::render::bar_icon()) / 2.0,
+        crate::render::bar_icon(),
+        crate::render::bar_icon(),
     );
     let bmp = if pin.group || crate::pins::is_url(&pin.target) {
         None
@@ -888,10 +888,10 @@ impl Bar {
                 x -= cell;
                 fill_state(Hit::Tray(icon.id), r);
                 let ir = RectF::new(
-                    r.x + (r.w - 16.0) / 2.0,
-                    r.y + (r.h - 16.0) / 2.0,
-                    16.0,
-                    16.0,
+                    r.x + (r.w - crate::render::bar_icon()) / 2.0,
+                    r.y + (r.h - crate::render::bar_icon()) / 2.0,
+                    crate::render::bar_icon(),
+                    crate::render::bar_icon(),
                 );
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
                     p.bitmap(&b, ir, 1.0);
@@ -930,7 +930,11 @@ impl Bar {
             let area = region.min(cfg.task_area_max_width as f32);
             let n = tasks.len().max(1) as f32;
             let label_min = 96.0;
-            let icon_only_w = (h - 2.0 * pad).max(28.0) + 8.0;
+            let icon_only_w = if cfg.button_width > 0 {
+                cfg.button_width as f32
+            } else {
+                (h - 2.0 * pad).max(28.0) + 8.0
+            };
             let mut bw = (area / n).min(cfg.task_max_width as f32);
             let labels = cfg.task_labels && bw >= label_min;
             if !labels {
@@ -949,7 +953,7 @@ impl Bar {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 fill_state(hit, r);
-                let icon = 16.0;
+                let icon = crate::render::bar_icon();
                 let ix = if labels {
                     r.x + 8.0
                 } else {
@@ -1073,7 +1077,12 @@ impl Bar {
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
         let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
         let n = tasks.len();
-        let (full_task, min_task) = (cell + 8.0, cell);
+        let full_task = if cfg.button_width > 0 {
+            cfg.button_width as f32
+        } else {
+            cell + 8.0
+        };
+        let min_task = cell.min(full_task);
         let avail = (max_w - fixed).max(0.0);
         let (task_w, shown_n, more) = if n as f32 * full_task <= avail {
             (full_task, n, false)
@@ -1149,7 +1158,7 @@ impl Bar {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 fill_state(hit, r);
-                let icon = 16.0;
+                let icon = crate::render::bar_icon();
                 let ir = RectF::new(
                     r.x + (r.w - icon) / 2.0,
                     r.y + (r.h - icon) / 2.0,
@@ -1195,10 +1204,10 @@ impl Bar {
                 x += cell;
                 fill_state(Hit::Tray(icon.id), r);
                 let ir = RectF::new(
-                    r.x + (r.w - 16.0) / 2.0,
-                    r.y + (r.h - 16.0) / 2.0,
-                    16.0,
-                    16.0,
+                    r.x + (r.w - crate::render::bar_icon()) / 2.0,
+                    r.y + (r.h - crate::render::bar_icon()) / 2.0,
+                    crate::render::bar_icon(),
+                    crate::render::bar_icon(),
                 );
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
                     p.bitmap(&b, ir, 1.0);

@@ -37,6 +37,7 @@ enum Page {
     Start,
     Pins,
     Menu,
+    Look,
     Hotkeys,
     Zones,
     Tray,
@@ -44,11 +45,12 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, char); 9] = [
+const PAGES: [(Page, &str, char); 10] = [
     (Page::Bar, "Bar", '\u{E75B}'),
     (Page::Start, "Start menu", '\u{E8FC}'),
     (Page::Pins, "Pins", '\u{E718}'),
     (Page::Menu, "Cursor menu", '\u{E8A9}'),
+    (Page::Look, "Menus and sizes", '\u{E771}'),
     (Page::Hotkeys, "Hotkeys", '\u{E765}'),
     (Page::Zones, "Zones", '\u{E80A}'),
     (Page::Tray, "Tray", '\u{E9E9}'),
@@ -93,6 +95,8 @@ enum Act {
     GroupItem(usize, usize),
     GroupAdd(usize),
     MenuPinRemove(usize),
+    /// An entry of a string list in config: path, entry, whether it is shown.
+    ListItem(Vec<String>, String, bool),
     TrayPin(String),
     ZoneMonitor(usize),
     NotifyAccess,
@@ -396,6 +400,53 @@ fn write_value(path: &[String], value: Option<toml_edit::Value>) {
     if let Err(e) = std::fs::write(&file, doc.to_string()) {
         tracing::error!("could not save config.toml: {e}");
     }
+}
+
+/// One row per known entry of an ordered list setting: shown entries first,
+/// in order, with Up/Down/Hide, then the hidden ones with Show.
+fn list_rows(r: &mut Vec<Row>, p: &[&str], known: &[(&str, &str)], cur: &[String]) {
+    let label = |v: &str| {
+        known
+            .iter()
+            .find(|(k, _)| *k == v)
+            .map(|(_, l)| l.to_string())
+    };
+    for v in cur {
+        if let Some(l) = label(v) {
+            r.push(row(
+                &l,
+                "",
+                Ctl::Buttons(vec!["Up".into(), "Down".into(), "Hide".into()]),
+                Act::ListItem(path(p), v.clone(), true),
+            ));
+        }
+    }
+    for (k, l) in known {
+        if !cur.iter().any(|c| c == k) {
+            r.push(row(
+                l,
+                "Hidden",
+                Ctl::Buttons(vec!["Show".into()]),
+                Act::ListItem(path(p), k.to_string(), false),
+            ));
+        }
+    }
+}
+
+/// The current value of a list setting, read from the config file's model.
+fn list_value(cfg: &Config, p: &[String]) -> Vec<String> {
+    let v = toml::Value::try_from(cfg).ok();
+    let mut cur = v.as_ref();
+    for seg in p {
+        cur = cur.and_then(|c| c.get(seg));
+    }
+    cur.and_then(|c| c.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn str_array(list: &[String]) -> toml_edit::Value {
@@ -793,6 +844,145 @@ impl Settings {
                         Act::MenuPinRemove(i),
                     ));
                 }
+            }
+            Page::Look => {
+                r.push(header("Sizes"));
+                r.push(choice(
+                    "Spacing",
+                    "Row and tile heights in the menus",
+                    &[
+                        ("compact", "Compact"),
+                        ("normal", "Normal"),
+                        ("large", "Large"),
+                    ],
+                    &name_of(&c.general.density),
+                    &["general", "density"],
+                ));
+                r.push(number(
+                    "Text size",
+                    "In menus, the start menu and the bar",
+                    c.general.text_scale as i64,
+                    "%",
+                    &["general", "text_scale"],
+                    80,
+                    150,
+                    5,
+                ));
+                r.push(number(
+                    "Bar icon size",
+                    "",
+                    c.bar.icon_size as i64,
+                    "px",
+                    &["bar", "icon_size"],
+                    12,
+                    32,
+                    2,
+                ));
+                r.push(number(
+                    "Bar button width",
+                    "0 sizes buttons to the bar height",
+                    c.bar.button_width as i64,
+                    "px",
+                    &["bar", "button_width"],
+                    0,
+                    160,
+                    4,
+                ));
+                r.push(number(
+                    "Cursor menu width",
+                    "",
+                    c.menu.width as i64,
+                    "px",
+                    &["menu", "width"],
+                    320,
+                    800,
+                    20,
+                ));
+                r.push(number(
+                    "Start menu width",
+                    "",
+                    c.start.width as i64,
+                    "px",
+                    &["start", "width"],
+                    400,
+                    1200,
+                    20,
+                ));
+                r.push(number(
+                    "Start menu height",
+                    "",
+                    c.start.height as i64,
+                    "px",
+                    &["start", "height"],
+                    400,
+                    1200,
+                    20,
+                ));
+                r.push(header("Safety"));
+                r.push(number(
+                    "Presses to lock, sign out, restart, shut down or quit",
+                    "3 means two confirmations; presses closer than 0.3 s count once",
+                    c.general.confirm_presses as i64,
+                    "",
+                    &["general", "confirm_presses"],
+                    1,
+                    5,
+                    1,
+                ));
+                r.push(header("Icons at the bottom of the menus"));
+                list_rows(
+                    &mut r,
+                    &["footer", "items"],
+                    &[
+                        ("lock", "Lock"),
+                        ("sleep", "Sleep"),
+                        ("sign_out", "Sign out"),
+                        ("restart", "Restart"),
+                        ("shut_down", "Shut down"),
+                        ("settings", "Beckon settings"),
+                        ("windows_settings", "Windows Settings"),
+                        ("quit", "Quit Beckon"),
+                    ],
+                    &c.footer.items,
+                );
+                r.push(header("Cursor menu sections"));
+                list_rows(
+                    &mut r,
+                    &["menu", "sections"],
+                    &[
+                        ("windows", "Open windows"),
+                        ("quick", "Quick settings"),
+                        ("apps", "Apps"),
+                        ("commands", "Commands"),
+                    ],
+                    &c.menu.sections,
+                );
+                r.push(header("Quick settings tiles"));
+                list_rows(
+                    &mut r,
+                    &["menu", "quick_tiles"],
+                    &[
+                        ("dark_mode", "Dark mode"),
+                        ("night_light", "Night light"),
+                        ("wifi", "Wi-Fi"),
+                        ("bluetooth", "Bluetooth"),
+                        ("mute", "Mute"),
+                    ],
+                    &c.menu.quick_tiles,
+                );
+                r.push(header("Start menu"));
+                r.push(toggle(
+                    "Show your name and picture",
+                    "",
+                    c.start.show_user,
+                    &["start", "show_user"],
+                ));
+                list_rows(
+                    &mut r,
+                    &["start", "sections"],
+                    &[("pinned", "Pinned"), ("all_apps", "All apps")],
+                    &c.start.sections,
+                );
             }
             Page::Hotkeys => {
                 r.push(row(
@@ -1489,6 +1679,20 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 list.remove(*i);
                 write_value(&path(&["menu", "pinned"]), Some(str_array(&list)));
             }
+        }
+        (Act::ListItem(p, v, shown), _) => {
+            let mut list = list_value(cfg, p);
+            let i = list.iter().position(|x| x == v);
+            match (shown, part, i) {
+                (false, _, None) => list.push(v.clone()),
+                (true, 0, Some(i)) if i > 0 => list.swap(i, i - 1),
+                (true, 1, Some(i)) if i + 1 < list.len() => list.swap(i, i + 1),
+                (true, 2, Some(i)) => {
+                    list.remove(i);
+                }
+                _ => return,
+            }
+            write_value(p, Some(str_array(&list)));
         }
         (Act::TrayPin(exe), Ctl::Toggle(on)) => {
             let mut list = cfg.tray.pinned.clone();

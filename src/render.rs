@@ -95,7 +95,7 @@ impl Gfx {
         }
     }
 
-    /// A cached text format. `size` is in DIPs.
+    /// A cached text format. `size` is in DIPs (before the user's text scale).
     pub fn text_format(&self, size: f32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
         self.format_for(size, weight, center, false)
     }
@@ -108,6 +108,7 @@ impl Gfx {
         center: bool,
         icons: bool,
     ) -> Option<IDWriteTextFormat> {
+        let size = size * text_scale();
         let key = (
             (size * 10.0) as u32,
             weight | if icons { 1 << 16 } else { 0 },
@@ -352,6 +353,35 @@ impl RectF {
             bottom: self.y + self.h,
         }
     }
+}
+
+thread_local! {
+    static UI: std::cell::Cell<(f32, f32, f32)> = const { std::cell::Cell::new((1.0, 1.0, 16.0)) };
+}
+
+/// Sets the user's text scale (1.0 = 100%), row density factor and bar icon size.
+pub fn set_ui(text_scale: f32, density: f32, bar_icon: f32) {
+    UI.with(|u| {
+        u.set((
+            text_scale.clamp(0.85, 1.3),
+            density.clamp(0.8, 1.3),
+            bar_icon.clamp(16.0, 32.0),
+        ))
+    });
+}
+
+pub fn text_scale() -> f32 {
+    UI.with(|u| u.get().0)
+}
+
+/// Multiplier for row heights in menus and lists.
+pub fn density() -> f32 {
+    UI.with(|u| u.get().1)
+}
+
+/// Icon size on the bar, in DIPs.
+pub fn bar_icon() -> f32 {
+    UI.with(|u| u.get().2)
 }
 
 /// Drawing helpers over the device context, all in DIPs.

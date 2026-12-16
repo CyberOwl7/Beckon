@@ -6,7 +6,7 @@ Beckon is written in Rust on Microsoft's [`windows`](https://crates.io/crates/wi
 
 ## Status
 
-Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each lands as its own pull request.
+Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 13–17). Each lands as its own pull request.
 
 | Milestone | What it adds | Status |
 | --- | --- | --- |
@@ -21,7 +21,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12). Each land
 | 9. Start menu | Pinned shortcuts, all apps, search, account and power | Done |
 | 10. Settings app | Every setting in a window, applied live | Done |
 | 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | Done |
-| 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | This PR |
+| 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | Done |
+| 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -67,7 +68,7 @@ Click the Beckon button on the bar to open the start menu above it.
 - **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
 - **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
 - **Search:** just type. It finds pins, open windows, apps and a few commands (Settings, Beckon settings, Task Manager). Arrow keys pick a result and Enter opens it.
-- **Footer:** your account picture and name (opens account settings), Beckon settings, Windows Settings, and the power button with Lock, Sleep, Sign out, Restart and Shut down. Sign out, restart and shut down ask you to press a second time.
+- **Footer:** your account picture and name (opens account settings), then small icons for Lock, Sleep, Sign out, Restart, Shut down, Beckon settings and Quit Beckon. Hover one for its name. See [Confirming risky actions](#confirming-risky-actions).
 
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
 
@@ -110,9 +111,11 @@ The menu opens at the pointer, below it or above it depending on where there is 
 
 - **Sound:** volume slider, mute, and previous / play-pause / next for whatever is playing. The full menu also has the volume slider and media buttons.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
-- **System:** dark mode toggle, night light, Wi-Fi and Bluetooth (these open their Settings pages), lock, sleep, sign out, restart and shut down. Sign out, restart and shut down ask you to press a second time.
+- **System:** dark mode toggle, night light, Wi-Fi and Bluetooth (these open their Settings pages), plus mute. Pick and order the tiles on the Menus and sizes page in Settings.
 
 Sliders follow the mouse wheel when the pointer is over them.
+
+The menu has the same row of small icons at the bottom as the start menu (lock, restart, quit and so on).
 
 ### Layout (`Alt`+`Shift`+`L`)
 
@@ -179,9 +182,15 @@ gap = 8   # pixels between zones and around the edge
 
 For the wheel double-click, the first middle click still reaches the app under the cursor, so middle-click on links and tabs keeps working. Only the second click is used by Beckon.
 
+## Confirming risky actions
+
+Lock, sign out, restart, shut down and Quit Beckon take three presses: the first press arms the icon and shows "Press twice more to restart", the second shows "once more" in red, and the third runs it. Presses closer together than 0.3 seconds count as one, so a double-click can never get there by accident. If you stop, the icon disarms after 3 seconds. The Lock and Quit Beckon commands in the cursor menu count the same way. Sleep and the settings icons run on the first press. Change the number of presses with `confirm_presses`.
+
 ## Settings
 
-Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, cursor menu, hotkeys, zones, tray, notifications, and general options. Changes apply right away.
+Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away.
+
+**Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
 
 To change a hotkey, click it and press the new keys (Esc cancels, Backspace turns it off). Settings warns you if another app already uses that shortcut.
 
@@ -191,6 +200,24 @@ Everything Settings changes is written to `%APPDATA%\Beckon\config.toml`. Your c
 [general]
 replace_taskbar = true      # false keeps the Windows taskbar
 restart_after_crash = true
+confirm_presses = 3         # presses for lock, sign out, restart, shut down and quit
+density = "normal"          # "compact" or "large": row heights in the menus
+text_scale = 100            # percent, 80 to 150
+
+[footer]                    # small icons at the bottom of the menus, in order
+items = ["lock", "sleep", "sign_out", "restart", "shut_down", "settings", "quit"]
+                            # also "windows_settings"
+
+[start]
+win_key = false
+sections = ["pinned", "all_apps"]
+show_user = true
+width = 600
+height = 700
+
+[menu]
+sections = ["windows", "quick", "apps", "commands"]
+quick_tiles = ["dark_mode", "night_light", "wifi", "bluetooth"]   # also "mute"
 
 [hotkeys]                   # "" turns a hotkey off
 menu = "Alt+`"
@@ -223,6 +250,8 @@ auto_hide = true            # centered and floating bars slide away when not in 
 smart_hide = false          # with auto_hide: only hide while a window overlaps the bar
 hide_delay_ms = 1000        # how long after the pointer leaves before the bar hides
 centered_max_width_pct = 60 # widest a centered bar grows, as a share of the monitor
+icon_size = 16              # 12 to 32
+button_width = 0            # 0 sizes task buttons to the bar height
 ```
 
 A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
