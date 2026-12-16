@@ -225,6 +225,8 @@ Open **Beckon Settings** from the start menu (the gear at the bottom), by right-
 
 **Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
 
+While Settings is open, the bar on every monitor stays visible so you can see changes to its look as you make them. The **Show bar** switch at the bottom of the sidebar turns that off, for example to try auto-hide.
+
 To change a hotkey, click it and press the new keys (Esc cancels, Backspace turns it off). Settings warns you if another app already uses that shortcut.
 
 Everything Settings changes is written to `%APPDATA%\Beckon\config.toml`. Your comments and anything you typed by hand stay in the file, so you can keep editing it directly too. The file is created with defaults on first run, and saved changes apply right away.
