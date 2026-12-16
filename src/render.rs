@@ -97,7 +97,22 @@ impl Gfx {
 
     /// A cached text format. `size` is in DIPs.
     pub fn text_format(&self, size: f32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
-        let key = ((size * 10.0) as u32, weight, center);
+        self.format_for(size, weight, center, false)
+    }
+
+    /// Like `text_format`, but for the Windows 11 icon font when `icons` is set.
+    fn format_for(
+        &self,
+        size: f32,
+        weight: u32,
+        center: bool,
+        icons: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let key = (
+            (size * 10.0) as u32,
+            weight | if icons { 1 << 16 } else { 0 },
+            center,
+        );
         if let Some(f) = self.formats.borrow().get(&key) {
             return Some(f.clone());
         }
@@ -112,9 +127,12 @@ impl Gfx {
                 &HSTRING::from(""),
             )
         };
-        let f = make("Segoe UI Variable Text")
-            .or_else(|_| make("Segoe UI"))
-            .ok()?;
+        let f = if icons {
+            make("Segoe Fluent Icons").or_else(|_| make("Segoe MDL2 Assets"))
+        } else {
+            make("Segoe UI Variable Text").or_else(|_| make("Segoe UI"))
+        }
+        .ok()?;
         unsafe {
             let _ = f.SetTextAlignment(if center {
                 DWRITE_TEXT_ALIGNMENT_CENTER
@@ -128,7 +146,8 @@ impl Gfx {
                 delimiter: 0,
                 delimiterCount: 0,
             };
-            let _ = f.SetTrimming(&trim, None);
+            let sign = self.dwrite.CreateEllipsisTrimmingSign(&f).ok();
+            let _ = f.SetTrimming(&trim, sign.as_ref());
         }
         self.formats.borrow_mut().insert(key, f.clone());
         Some(f)
@@ -400,6 +419,26 @@ impl Painter<'_> {
         unsafe {
             self.gfx.dc.DrawText(
                 &w,
+                &fmt,
+                &r.d2d(),
+                &b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// One icon-font glyph centered in `r`.
+    pub fn glyph(&self, ch: char, r: RectF, size: f32, c: Rgba) {
+        let (Some(fmt), Some(b)) = (self.gfx.format_for(size, 400, true, true), self.brush(c))
+        else {
+            return;
+        };
+        let mut buf = [0u16; 2];
+        let w = ch.encode_utf16(&mut buf);
+        unsafe {
+            self.gfx.dc.DrawText(
+                w,
                 &fmt,
                 &r.d2d(),
                 &b,
