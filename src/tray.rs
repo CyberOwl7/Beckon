@@ -216,6 +216,31 @@ pub fn stop() {
     }
 }
 
+/// Sends an app-bar message straight to Explorer. Beckon's own bars and taskbar
+/// settings bypass the tray host: our window is moved behind Explorer's for the
+/// call, so SHAppBarMessage finds Explorer's tray, then it comes back in front.
+pub fn appbar(msg: u32, data: &mut windows::Win32::UI::Shell::APPBARDATA) -> usize {
+    let ours = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
+    if let Some(h) = ours {
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    let r = unsafe { windows::Win32::UI::Shell::SHAppBarMessage(msg, data) };
+    if ours.is_some() {
+        raise();
+    }
+    r
+}
+
 /// Keeps our window ahead of Explorer's, so apps find ours first.
 pub fn raise() {
     if let Some(h) = with(|t| t.hwnd) {
@@ -560,6 +585,24 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => on_copydata(wparam, lparam),
+        // Shell components (Win+N, the notification center and others) talk to
+        // "the" taskbar window with private messages; pass them to Explorer's.
+        m if m >= WM_USER || m == WM_COMMAND || m == WM_HOTKEY => match explorer() {
+            Some(target) => {
+                let mut result = 0usize;
+                let _ = SendMessageTimeoutW(
+                    target,
+                    m,
+                    wparam,
+                    lparam,
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    2000,
+                    Some(&mut result),
+                );
+                LRESULT(result as isize)
+            }
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
         WM_TIMER if wparam.0 == TIMER_RAISE => {
             // Explorer may have put its own tray window back in front.
             let first = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();

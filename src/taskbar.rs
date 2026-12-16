@@ -5,7 +5,7 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
+    ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -69,7 +69,7 @@ fn appbar_data() -> APPBARDATA {
 
 pub fn get_autohide() -> bool {
     let mut abd = appbar_data();
-    let s = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
+    let s = crate::tray::appbar(ABM_GETSTATE, &mut abd) as u32;
     s & ABS_AUTOHIDE != 0
 }
 
@@ -80,9 +80,7 @@ pub fn set_autohide(on: bool) {
     } else {
         ABS_ALWAYSONTOP as isize
     });
-    unsafe {
-        SHAppBarMessage(ABM_SETSTATE, &mut abd);
-    }
+    crate::tray::appbar(ABM_SETSTATE, &mut abd);
 }
 
 fn show_all(show: bool) {

@@ -26,6 +26,8 @@ const FLY_CLASS: &str = "Beckon.TrayFlyout";
 const CELL: f32 = 36.0;
 const COLS: usize = 6;
 const PAD: f32 = 8.0;
+/// Line under the icons naming the hovered one.
+const FOOTER: f32 = 26.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Popup {
@@ -258,8 +260,8 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
     let cols = overflow.len().min(COLS);
     let rows = overflow.len().div_ceil(COLS);
     let (wd, hd) = (
-        cols as f32 * CELL + 2.0 * PAD,
-        rows as f32 * CELL + 2.0 * PAD,
+        (cols as f32 * CELL + 2.0 * PAD).max(200.0),
+        rows as f32 * CELL + 2.0 * PAD + FOOTER,
     );
     let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
     let origin = place(hwnd, anchor, above, w, h, (10.0 * s) as i32, SWP_SHOWWINDOW);
@@ -318,6 +320,28 @@ fn paint_flyout() {
             let r = RectF::new(0.0, 0.0, wd, hd);
             p.fill_round_rect(r, 8.0, panel(&theme));
             p.stroke_round_rect(r, 8.0, theme.bar_border, 1.0);
+            let label = hover
+                .and_then(|i| icons.get(i))
+                .map(|i| i.tip.lines().next().unwrap_or("").to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Hidden icons".to_string());
+            p.text(
+                &label,
+                RectF::new(
+                    PAD + 4.0,
+                    hd - PAD - FOOTER + 2.0,
+                    wd - 2.0 * PAD - 8.0,
+                    FOOTER - 4.0,
+                ),
+                12.0,
+                400,
+                false,
+                if hover.is_some() {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+            );
             for (i, icon) in icons.iter().enumerate() {
                 let c = cell_rect(i);
                 if hover == Some(i) {
@@ -410,16 +434,10 @@ unsafe extern "system" fn fly_proc(
                 Some((changed, f.popup.theme))
             });
             if let Some((true, theme)) = idx {
-                match &hit {
-                    Some((id, center, tip)) => {
-                        tray::click(*id, Click::Hover, *center);
-                        if !tip.is_empty() {
-                            show_tip(tip, *center, true, theme);
-                        } else {
-                            hide_tip();
-                        }
-                    }
-                    None => hide_tip(),
+                // The hovered icon's tooltip is shown in the flyout's footer.
+                let _ = theme;
+                if let Some((id, center, _)) = &hit {
+                    tray::click(*id, Click::Hover, *center);
                 }
                 paint_flyout();
             }

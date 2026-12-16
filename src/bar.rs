@@ -17,8 +17,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
+    ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
+    ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -216,9 +216,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     // Every bar registers as an app bar so it hears about full-screen apps;
     // only docked bars reserve screen space.
     let mut abd = appbar_data(hwnd);
-    unsafe {
-        SHAppBarMessage(ABM_NEW, &mut abd);
-    }
+    crate::tray::appbar(ABM_NEW, &mut abd);
     let mut bar = Bar {
         hwnd,
         monitor,
@@ -255,9 +253,7 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
 
 fn unregister_appbar(hwnd: HWND) {
     let mut abd = appbar_data(hwnd);
-    unsafe {
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
+    crate::tray::appbar(ABM_REMOVE, &mut abd);
 }
 
 fn apply_dark_mode(hwnd: HWND) {
@@ -380,13 +376,9 @@ impl Bar {
                     }
                 };
                 fix(&mut abd.rc);
-                unsafe {
-                    SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                }
+                crate::tray::appbar(ABM_QUERYPOS, &mut abd);
                 fix(&mut abd.rc);
-                unsafe {
-                    SHAppBarMessage(ABM_SETPOS, &mut abd);
-                }
+                crate::tray::appbar(ABM_SETPOS, &mut abd);
                 abd.rc
             }
             BarMode::Floating => {
