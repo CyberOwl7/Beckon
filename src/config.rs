@@ -12,6 +12,15 @@ pub struct Config {
     pub menu: Menu,
     pub zones: Zones,
     pub tray: Tray,
+    pub start: Start,
+}
+
+/// Start menu settings. Pins themselves live in pins.toml.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Start {
+    /// The Windows key opens Beckon's start menu instead of Windows Start.
+    pub win_key: bool,
 }
 
 /// System tray settings.

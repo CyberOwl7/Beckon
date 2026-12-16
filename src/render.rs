@@ -461,6 +461,19 @@ impl Painter<'_> {
         }
     }
 
+    /// Clips drawing to `r` until the matching `pop_clip`.
+    pub fn push_clip(&self, r: RectF) {
+        unsafe {
+            self.gfx
+                .dc
+                .PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+        };
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe { self.gfx.dc.PopAxisAlignedClip() };
+    }
+
     pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
         self.gfx
             .text_format(size, weight, false)

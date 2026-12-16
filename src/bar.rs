@@ -112,7 +112,13 @@ thread_local! {
 
 /// Keeps auto-hiding bars shown while a popup opened from them is up.
 pub fn hold(on: bool) {
-    HOLD.with(|h| h.set(if on { h.get() + 1 } else { h.get().saturating_sub(1) }));
+    HOLD.with(|h| {
+        h.set(if on {
+            h.get() + 1
+        } else {
+            h.get().saturating_sub(1)
+        })
+    });
 }
 
 /// Slides auto-hidden bars back in (a menu hotkey was pressed).
@@ -231,7 +237,11 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     let class = util::wide(CLASS);
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_ACCEPTFILES,
             util::pcwstr(&class),
             w!("Beckon Bar"),
             WS_POPUP,
@@ -602,7 +612,6 @@ impl Bar {
 
     /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
     fn poll(&mut self, cfg: &config::Bar) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
         if !self.auto_hides(cfg) || self.hidden_for_fullscreen {
             return false;
         }
@@ -628,9 +637,8 @@ impl Bar {
             } else {
                 pt.y == m.top
             };
-        let dragging = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
         if self.show_target <= 0.0 {
-            let reveal = (at_edge && !dragging) || (cfg.smart_hide && !self.overlapped());
+            let reveal = at_edge || (cfg.smart_hide && !self.overlapped());
             if reveal {
                 self.last_inside = now;
                 return self.reveal();
@@ -995,8 +1003,7 @@ impl Bar {
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
         let right_cells = tray_shown.len() + has_overflow as usize + 1;
         let divider = 9.0;
-        let fixed =
-            pad + cell + 4.0 + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
+        let fixed = pad + cell + 4.0 + divider + right_cells as f32 * cell + 2.0 + clock_w + pad;
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
         let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
         let n = tasks.len();
@@ -1063,7 +1070,12 @@ impl Bar {
                 }
                 fill_state(hit, r);
                 let icon = 16.0;
-                let ir = RectF::new(r.x + (r.w - icon) / 2.0, r.y + (r.h - icon) / 2.0, icon, icon);
+                let ir = RectF::new(
+                    r.x + (r.w - icon) / 2.0,
+                    r.y + (r.h - icon) / 2.0,
+                    icon,
+                    icon,
+                );
                 let opacity = if t.minimized { 0.6 } else { 1.0 };
                 match crate::icons::for_window(t.hwnd) {
                     Some(b) => p.bitmap(&b, ir, opacity),
@@ -1074,7 +1086,11 @@ impl Bar {
                 } else {
                     (4.0, theme.text_dim)
                 };
-                let py = if edge_bottom { r.y + r.h - 2.5 } else { r.y - 0.5 };
+                let py = if edge_bottom {
+                    r.y + r.h - 2.5
+                } else {
+                    r.y - 0.5
+                };
                 p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
                 layout.tasks.push((r, t.hwnd.0 as isize));
             }
@@ -1098,7 +1114,12 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 fill_state(Hit::Tray(icon.id), r);
-                let ir = RectF::new(r.x + (r.w - 16.0) / 2.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+                let ir = RectF::new(
+                    r.x + (r.w - 16.0) / 2.0,
+                    r.y + (r.h - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                );
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
                     p.bitmap(&b, ir, 1.0);
                 }
@@ -1167,7 +1188,7 @@ impl Bar {
     }
 
     fn on_click(&self, hit: Hit) {
-        let action = match hit {
+        match hit {
             Hit::Task(h) => {
                 let hwnd = util::isize_to_hwnd(h);
                 let minimized = unsafe { IsIconic(hwnd).as_bool() };
@@ -1176,14 +1197,14 @@ impl Bar {
                 } else {
                     crate::winlist::activate(hwnd);
                 }
-                return;
             }
-            Hit::Beckon => Action::Menu(MenuSection::Full),
-            Hit::TaskMore => return, // handled by the caller, outside the bar borrow
+            Hit::Beckon => {
+                post_action_at(Action::Start, self.anchor_for(Hit::Beckon));
+            }
+            Hit::TaskMore => {} // handled by the caller, outside the bar borrow
             Hit::Tray(id) => {
                 crate::trayui::hide_tip();
                 crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
-                return;
             }
             Hit::Overflow => {
                 let theme = shared(|s| s.theme);
@@ -1194,7 +1215,6 @@ impl Bar {
                         theme,
                     );
                 }
-                return;
             }
             // Windows' own notification center and calendar don't open while its
             // taskbar is hidden, so the clock opens Beckon's panel like the bell.
@@ -1207,10 +1227,8 @@ impl Bar {
                         main,
                     );
                 }
-                return;
             }
-        };
-        post_action(action);
+        }
     }
 
     /// Screen point on the bar's inner edge, centered on `hit`; popups open from here.
@@ -1237,12 +1255,12 @@ impl Bar {
         .unwrap_or_default();
         let s = self.scale();
         let y = if self.edge == Edge::Bottom {
-            self.rect.top
+            self.full_rect.top
         } else {
-            self.rect.bottom
+            self.full_rect.bottom
         };
         POINT {
-            x: self.rect.left + ((r.x + r.w / 2.0) * s) as i32,
+            x: self.full_rect.left + ((r.x + r.w / 2.0) * s) as i32,
             y,
         }
     }
@@ -1277,15 +1295,20 @@ fn held() -> bool {
         || crate::trayui::flyout_open()
         || crate::notes::is_open()
         || crate::menu::is_visible()
+        || crate::start::is_visible()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
 fn post_action(action: Action) {
-    let main = shared(|s| s.main).unwrap_or_default();
     let mut p = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
     }
+    post_action_at(action, p);
+}
+
+fn post_action_at(action: Action, p: POINT) {
+    let main = shared(|s| s.main).unwrap_or_default();
     let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
     unsafe {
         let _ = PostMessageW(
@@ -1467,6 +1490,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 match hit {
                     Some((Some(Hit::Task(h)), _)) => task_menu(hwnd, util::isize_to_hwnd(h)),
+                    Some((Some(Hit::Beckon), _)) => beckon_menu(hwnd),
                     Some((Some(Hit::Tray(id)), Some(anchor))) => {
                         crate::trayui::hide_tip();
                         crate::tray::click(id, crate::tray::Click::Right, anchor);
@@ -1474,6 +1498,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     _ => {}
                 }
             }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            // Files dropped on the bar are pinned to the start menu.
+            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let mut paths = Vec::new();
+            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..n {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                paths.push(String::from_utf16_lossy(&buf[..len]));
+            }
+            DragFinish(hdrop);
+            let added = crate::pins::pin_paths_to_start(&paths);
+            tracing::info!(added, "files dropped on the bar pinned to Start");
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_ANIM => {
@@ -1539,6 +1580,11 @@ fn task_menu(bar: HWND, target: HWND) {
     const CMD_MAX: usize = 2;
     const CMD_MOVE: usize = 3;
     const CMD_CLOSE: usize = 4;
+    const CMD_PIN: usize = 5;
+    let exe = crate::icons::exe_path(target);
+    let pinned = exe
+        .as_deref()
+        .is_some_and(|e| crate::pins::Pins::load().is_start_pinned(e));
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let minimized = IsIconic(target).as_bool();
@@ -1558,6 +1604,9 @@ fn task_menu(bar: HWND, target: HWND) {
         );
         if crate::monitors::all().len() > 1 {
             item(CMD_MOVE, "Move to next monitor");
+        }
+        if exe.is_some() && !pinned {
+            item(CMD_PIN, "Pin to Start");
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         item(CMD_CLOSE, "Close window");
@@ -1584,6 +1633,11 @@ fn task_menu(bar: HWND, target: HWND) {
             CMD_MAX => crate::winlist::toggle_maximize(target),
             CMD_MOVE => crate::winlist::move_to_next_monitor(target),
             CMD_CLOSE => crate::winlist::close(target),
+            CMD_PIN => {
+                if let Some(e) = exe {
+                    crate::pins::pin_paths_to_start(&[e]);
+                }
+            }
             _ => {}
         }
     }
@@ -1626,4 +1680,70 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
             crate::winlist::activate(util::isize_to_hwnd(*h));
         }
     }
+}
+
+/// Right-click menu for the Beckon button.
+fn beckon_menu(bar: HWND) {
+    const SETTINGS: usize = 1;
+    const MENU: usize = 2;
+    const PINS: usize = 3;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Beckon settings"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU, w!("Open the cursor menu"));
+        let _ = AppendMenuW(menu, MF_STRING, PINS, w!("Edit pins.toml"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(bar);
+        hold(true);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            bar,
+            None,
+        );
+        hold(false);
+        let _ = PostMessageW(Some(bar), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            SETTINGS => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
+            MENU => post_action(Action::Menu(MenuSection::Full)),
+            PINS => crate::apps::open(
+                &crate::paths::config_dir()
+                    .join("pins.toml")
+                    .to_string_lossy(),
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Where the start menu opens for a Windows key press with the pointer at `pt`:
+/// above the Beckon button of the bar on that monitor (revealing it if hidden).
+pub fn start_anchor(pt: POINT) -> Option<POINT> {
+    BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let i = bars
+            .iter()
+            .position(|x| {
+                let m = x.monitor.rect;
+                pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+            })
+            .unwrap_or(0);
+        let bar = bars.get_mut(i)?;
+        bar.last_inside = std::time::Instant::now();
+        bar.reveal();
+        let r = bar.full_rect;
+        let s = bar.scale();
+        let x = r.left + ((bar.layout.beckon.x + bar.layout.beckon.w / 2.0) * s) as i32;
+        let y = if bar.edge == Edge::Bottom {
+            r.top
+        } else {
+            r.bottom
+        };
+        Some(POINT { x, y })
+    })
 }

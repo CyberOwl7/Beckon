@@ -110,27 +110,67 @@ pub fn for_app(id: &str) -> Option<ID2D1Bitmap> {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
             };
         }
-        let bmp = c.wic.as_ref().and_then(|wic| load_app(id, wic, &gfx));
+        let bmp = c
+            .wic
+            .as_ref()
+            .and_then(|wic| load_parsing(&format!("shell:AppsFolder\\{id}"), true, wic, &gfx));
         c.by_app.insert(id.to_string(), bmp.clone());
         bmp
     })
 }
 
-fn load_app(id: &str, wic: &IWICImagingFactory, gfx: &crate::render::Gfx) -> Option<ID2D1Bitmap> {
+/// Icon for anything the shell can parse: a file, folder, shortcut or shell: path.
+/// `icon_only` false gives a thumbnail instead (pictures). Cached by text.
+pub fn for_target(target: &str, icon_only: bool) -> Option<ID2D1Bitmap> {
+    let gfx = crate::render::gfx()?;
+    let gfx_id = std::rc::Rc::as_ptr(&gfx) as usize;
+    let key = format!("{}|{target}", if icon_only { "i" } else { "t" });
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.gfx_id != gfx_id {
+            c.gfx_id = gfx_id;
+            c.by_hwnd.clear();
+            c.by_app.clear();
+            c.by_key.clear();
+        }
+        if let Some(b) = c.by_app.get(&key) {
+            return b.clone();
+        }
+        if c.wic.is_none() {
+            c.wic = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            };
+        }
+        let bmp = c
+            .wic
+            .as_ref()
+            .and_then(|wic| load_parsing(target, icon_only, wic, &gfx));
+        c.by_app.insert(key, bmp.clone());
+        bmp
+    })
+}
+
+fn load_parsing(
+    name: &str,
+    icon_only: bool,
+    wic: &IWICImagingFactory,
+    gfx: &crate::render::Gfx,
+) -> Option<ID2D1Bitmap> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
     unsafe {
-        let path = windows::core::HSTRING::from(format!("shell:AppsFolder\\{id}"));
+        let path = windows::core::HSTRING::from(name);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
-        let hbmp = factory
-            .GetImage(
-                SIZE { cx: 32, cy: 32 },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
-            .ok()?;
+        let flags = if icon_only {
+            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
+        } else {
+            SIIGBF_BIGGERSIZEOK
+        };
+        let size = if icon_only { 32 } else { 96 };
+        let hbmp = factory.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let result = (|| {
             let src = wic
                 .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)

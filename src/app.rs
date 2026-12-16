@@ -52,6 +52,10 @@ pub enum Action {
     DragEnded,
     EscapeHatch,
     ZoneEditor,
+    /// The start menu; the point is the Beckon button's inner edge.
+    Start,
+    /// The start menu from the Windows key; the point is the cursor.
+    StartFromKey,
 }
 
 impl Action {
@@ -67,6 +71,8 @@ impl Action {
             Action::DragEnded => 7,
             Action::EscapeHatch => 8,
             Action::ZoneEditor => 9,
+            Action::Start => 10,
+            Action::StartFromKey => 11,
         }
     }
 
@@ -81,6 +87,8 @@ impl Action {
             7 => Action::DragEnded,
             8 => Action::EscapeHatch,
             9 => Action::ZoneEditor,
+            10 => Action::Start,
+            11 => Action::StartFromKey,
             _ => Action::None,
         }
     }
@@ -92,6 +100,7 @@ struct App {
     state: State,
     hotkeys: Hotkeys,
     mouse: Option<MouseHooks>,
+    winkey: Option<crate::winkey::WinKeyHook>,
     show_hook: HWINEVENTHOOK,
     paused: bool,
     /// Set when no bar could be created; the stock taskbar stays so the user is never left without one.
@@ -105,6 +114,12 @@ thread_local! {
     static PENDING_MENU: std::cell::Cell<Option<(MenuSection, POINT, HWND)>> = const { std::cell::Cell::new(None) };
     static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
+    static PENDING_START: std::cell::Cell<Option<(POINT, HWND)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opens Beckon's settings.
+pub fn open_settings(_main: HWND) {
+    crate::apps::open(&crate::paths::config_file().to_string_lossy());
 }
 
 thread_local! {
@@ -225,6 +240,16 @@ impl App {
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,
         );
+        let want_winkey = self.config.start.win_key && !self.paused;
+        if want_winkey != self.winkey.is_some() {
+            self.winkey = if want_winkey {
+                crate::winkey::WinKeyHook::install(self.hwnd)
+                    .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
+                    .ok()
+            } else {
+                None
+            };
+        }
     }
 
     fn reload_config(&mut self) {
@@ -276,12 +301,22 @@ impl App {
                     .with(|p| p.set(Some(Overlay::Editor(at, theme, self.config.zones.gap))));
             }
             Action::EscapeHatch => self.toggle_pause(),
+            Action::Start | Action::StartFromKey => {
+                let anchor = if action == Action::StartFromKey {
+                    crate::bar::start_anchor(at).unwrap_or(at)
+                } else {
+                    at
+                };
+                PENDING_CFG.with(|p| *p.borrow_mut() = Some(self.config.clone()));
+                PENDING_START.with(|p| p.set(Some((anchor, self.hwnd))));
+            }
         }
     }
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         tracing::info!(paused = self.paused, "pause toggled");
+        self.register_inputs();
         self.apply_all();
     }
 
@@ -292,6 +327,7 @@ impl App {
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
         self.mouse = None;
+        self.winkey = None;
         if !self.show_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(self.show_hook);
@@ -325,6 +361,11 @@ fn open_pending_menu() {
     if let Some((section, at, main)) = PENDING_MENU.with(|p| p.take()) {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
             crate::menu::toggle(section, at, &cfg, main);
+        }
+    }
+    if let Some((at, main)) = PENDING_START.with(|p| p.take()) {
+        if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
+            crate::start::toggle(at, &cfg, main);
         }
     }
 }
@@ -366,6 +407,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         crate::apps::WM_BECKON_APPS_READY => {
             crate::menu::on_apps_ready();
+            crate::start::on_apps_ready();
             LRESULT(0)
         }
         crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
@@ -675,6 +717,7 @@ pub fn run() -> Result<(), String> {
         state,
         hotkeys: Hotkeys::default(),
         mouse,
+        winkey: None,
         show_hook,
         paused: false,
         bars_broken: false,
