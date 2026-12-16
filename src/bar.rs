@@ -260,9 +260,47 @@ fn apply_dark_mode(hwnd: HWND) {
     }
 }
 
-/// Blur behind the window through SetWindowCompositionAttribute, which (unlike the
-/// Windows 11 backdrop API) keeps working on windows that never become active.
+/// Blur behind the bar. Two methods exist; which one renders correctly on a
+/// DirectComposition window depends on the Windows build, so it can be chosen with
+/// the BECKON_BLUR environment variable ("backdrop", the default, or "accent").
 fn enable_blur(hwnd: HWND) {
+    let method = std::env::var("BECKON_BLUR").unwrap_or_default();
+    if method == "accent" {
+        enable_accent_blur(hwnd);
+    } else {
+        enable_backdrop(hwnd);
+    }
+}
+
+/// Windows 11 system backdrop (acrylic) behind a frame extended over the whole window.
+fn enable_backdrop(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWM_SYSTEMBACKDROP_TYPE,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+    unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+        if let Err(e) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &kind as *const _ as *const _,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        ) {
+            tracing::warn!("system backdrop unavailable: {e}");
+        }
+    }
+}
+
+/// Blur through the undocumented SetWindowCompositionAttribute accent policy.
+fn enable_accent_blur(hwnd: HWND) {
     #[repr(C)]
     struct AccentPolicy {
         state: u32,
