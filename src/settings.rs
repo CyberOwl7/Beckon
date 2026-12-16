@@ -109,6 +109,8 @@ enum AboutAct {
     Pause,
     Install,
     Uninstall,
+    Update,
+    Backup,
 }
 
 #[derive(Debug, Clone)]
@@ -1242,12 +1244,44 @@ impl Settings {
                     ]),
                     Act::About(AboutAct::Folders),
                 ));
-                r.push(header("Beckon"));
                 r.push(row(
-                    &format!("Beckon {}", env!("CARGO_PKG_VERSION")),
-                    "A taskbar for Windows 11",
-                    Ctl::Note,
-                    Act::None,
+                    "Back up or move your settings",
+                    "Saves config, pins and zones to beckon-settings.zip; importing keeps the old files as .before-import",
+                    Ctl::Buttons(vec!["Export…".into(), "Import…".into()]),
+                    Act::About(AboutAct::Backup),
+                ));
+                r.push(header("Beckon"));
+                let (title, desc, buttons): (String, String, Vec<String>) =
+                    match crate::update::available() {
+                        Some(u) => (
+                            format!(
+                                "Beckon {} — {} is available",
+                                env!("CARGO_PKG_VERSION"),
+                                u.version
+                            ),
+                            "Update downloads it from GitHub and restarts Beckon".into(),
+                            vec!["Update".into(), "What's new".into()],
+                        ),
+                        None => (
+                            format!("Beckon {}", env!("CARGO_PKG_VERSION")),
+                            match crate::update::last_error() {
+                                Some(e) => format!("Couldn't check for updates: {e}"),
+                                None => "A taskbar for Windows 11".into(),
+                            },
+                            vec!["Check for updates".into()],
+                        ),
+                    };
+                r.push(row(
+                    &title,
+                    &desc,
+                    Ctl::Buttons(buttons),
+                    Act::About(AboutAct::Update),
+                ));
+                r.push(toggle(
+                    "Check for updates every day",
+                    "Only tells you; nothing installs until you click Update",
+                    c.general.check_updates,
+                    &["general", "check_updates"],
                 ));
                 r.push(row(
                     "Pause Beckon",
@@ -1566,6 +1600,69 @@ pub fn pick(owner: HWND, folder: bool) -> Option<String> {
     }
 }
 
+const ZIP_FILTER: [(&str, &str); 1] = [("Beckon settings", "*.zip")];
+
+fn zip_filter() -> (
+    Vec<windows::core::HSTRING>,
+    Vec<windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC>,
+) {
+    let strings: Vec<windows::core::HSTRING> = ZIP_FILTER
+        .iter()
+        .flat_map(|(n, p)| [util::wide(n), util::wide(p)])
+        .collect();
+    let specs = strings
+        .chunks(2)
+        .map(|c| windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
+            pszName: util::pcwstr(&c[0]),
+            pszSpec: util::pcwstr(&c[1]),
+        })
+        .collect();
+    (strings, specs)
+}
+
+/// Asks where to save beckon-settings.zip.
+fn save_zip(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dlg: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (_keep, specs) = zip_filter();
+        dlg.SetFileTypes(&specs).ok()?;
+        dlg.SetDefaultExtension(windows::core::w!("zip")).ok()?;
+        dlg.SetFileName(windows::core::w!("beckon-settings.zip"))
+            .ok()?;
+        let o = dlg.GetOptions().ok()? | FOS_OVERWRITEPROMPT;
+        dlg.SetOptions(o).ok()?;
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(Into::into)
+    }
+}
+
+/// Asks for a settings zip to import.
+fn open_zip(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (_keep, specs) = zip_filter();
+        dlg.SetFileTypes(&specs).ok()?;
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(Into::into)
+    }
+}
+
 /// Saves the name typed into the rename field.
 fn commit_edit() {
     let Some((target, text)) = with_settings(|s| s.editing.take()).flatten() else {
@@ -1795,6 +1892,42 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
         },
         (Act::About(AboutAct::Install), _) => crate::install::spawn_installer(),
+        (Act::About(AboutAct::Update), Ctl::Buttons(labels)) => {
+            match (
+                labels.get(part as usize).map(String::as_str),
+                crate::update::available(),
+            ) {
+                (Some("Update"), Some(u)) => crate::update::install(u),
+                (Some("What's new"), Some(u)) => crate::apps::open(&u.url),
+                _ => crate::update::check(main, true),
+            }
+        }
+        (Act::About(AboutAct::Backup), _) => {
+            let result = if part == 0 {
+                save_zip(hwnd)
+                    .map(|p| crate::backup::export(&p).map(|_| format!("Saved {}", p.display())))
+            } else {
+                open_zip(hwnd).map(|p| {
+                    crate::backup::import(&p).map(|names| {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(main),
+                                crate::app::WM_BECKON_CONFIG_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        crate::bar::reload_pins();
+                        format!("Imported {}.", names.join(", "))
+                    })
+                })
+            };
+            match result {
+                Some(Ok(text)) => tracing::info!("{text}"),
+                Some(Err(e)) => crate::install::show_message(&e),
+                None => {}
+            }
+        }
         (Act::About(AboutAct::Uninstall), _) => crate::install::spawn_uninstaller(),
         (Act::About(AboutAct::Pause), _) => {
             if part == 0 {

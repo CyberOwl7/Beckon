@@ -25,7 +25,8 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 | 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | Done |
 | 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | Done |
 | 15. Previews and desktops | Live window previews on hover, virtual desktop switcher, move windows between desktops | Done |
-| 16. Media | What's playing with cover art and controls in quick settings, the start menu and an optional bar player | This PR |
+| 16. Media | What's playing with cover art and controls in quick settings, the start menu and an optional bar player | Done |
+| 17. Backup and updates | Settings export/import, daily update check with one-click update | This PR |
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
@@ -65,6 +66,7 @@ Command line:
 | `beckon --restore` | Bring the Windows taskbar back and pause Beckon |
 | `beckon --quit` | Quit a running Beckon cleanly (the taskbar comes back) |
 | `beckon --install` | Install or update Beckon for your account and start it |
+| `beckon --update` | Same as `--install` without the confirmation box (used by Update) |
 | `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
 
 ## The start menu
@@ -234,6 +236,7 @@ restart_after_crash = true
 confirm_presses = 3         # presses for lock, sign out, restart, shut down and quit
 density = "normal"          # "compact" or "large": row heights in the menus
 text_scale = 100            # percent, 80 to 150
+check_updates = true        # look for a newer release once a day (never installs by itself)
 
 [footer]                    # small icons at the bottom of the menus, in order
 items = ["lock", "sleep", "sign_out", "restart", "shut_down", "settings", "quit"]
@@ -295,6 +298,12 @@ A centered bar (the default) is one compact pill in the middle of the bottom edg
 A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. All of them hide while a full-screen app covers their monitor.
 
 With `auto_hide`, centered and floating bars slide off the screen one second after the pointer leaves them. Touch the bottom edge of the monitor (or press a menu hotkey) to bring them back. They stay up while a menu, flyout or panel opened from them is open. With `smart_hide` the bar only hides while a window overlaps it, so it stays visible over an empty desktop.
+
+## Back up and update
+
+**Export and import:** Settings > General and about > Back up or move your settings. Export saves `beckon-settings.zip` with your config, pins and zones. Import on another PC (or after a reinstall) replaces them and keeps the old files next to them as `*.before-import`.
+
+**Updates:** once a day Beckon asks GitHub whether a newer release of [CyberOwl7/Beckon](https://github.com/CyberOwl7/Beckon/releases) is out. It never installs anything by itself. When there is one, the Beckon button shows a small dot, and both its right-click menu and the About page offer **Update**, which downloads the release's `.exe` and runs it with `--update` (replacing the installed copy and restarting Beckon). Turn the check off with `check_updates = false` under `[general]`.
 
 ## Crash safety
 

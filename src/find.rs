@@ -453,7 +453,13 @@ fn handle(job: Job, tabs: &mut TabCache) {
             if req.tabs {
                 tabs.refresh(&req.browsers);
                 for (hwnd, browser, titles) in &tabs.windows {
+                    let mut seen: Vec<&String> = Vec::new();
                     for t in titles {
+                        // The same tab can show up twice in the UI tree.
+                        if seen.contains(&t) {
+                            continue;
+                        }
+                        seen.push(t);
                         if let Some(s) = score(&req.query, t) {
                             out.push((
                                 s,
@@ -471,14 +477,22 @@ fn handle(job: Job, tabs: &mut TabCache) {
                 return;
             }
             if req.files {
-                index::ensure();
+                // Rebuild Beckon's own index first if it is over a minute old
+                // (about a second), so files made since then are found.
+                index::refresh_if_older(Duration::from_secs(60));
+                if stale(req.gen) {
+                    return;
+                }
                 let mut files = index::search(&req.query, 12);
-                if let Ok(more) = windows_search(&req.query, req.gen, 12) {
-                    for f in more {
-                        if !files.iter().any(|(_, x)| x == &f.1) {
-                            files.push(f);
+                match windows_search(&req.query, req.gen, 12) {
+                    Ok(more) => {
+                        for f in more {
+                            if !files.iter().any(|(_, x)| x == &f.1) {
+                                files.push(f);
+                            }
                         }
                     }
+                    Err(e) => tracing::debug!("Windows Search query failed: {e}"),
                 }
                 out.extend(files);
             }
@@ -585,6 +599,23 @@ mod index {
     static BUILT: Mutex<Option<Instant>> = Mutex::new(None);
     const MAX: usize = 150_000;
     const REFRESH: Duration = Duration::from_secs(15 * 60);
+
+    /// Rebuilds the index on this thread when it is older than `age`.
+    pub fn refresh_if_older(age: Duration) {
+        let due = match BUILT.lock() {
+            Ok(mut b) => {
+                let due = !b.is_some_and(|t| t.elapsed() < age);
+                if due {
+                    *b = Some(Instant::now());
+                }
+                due
+            }
+            Err(_) => false,
+        };
+        if due {
+            build();
+        }
+    }
 
     /// Builds or refreshes the index in the background when it is missing or old.
     pub fn ensure() {
