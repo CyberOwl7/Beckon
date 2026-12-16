@@ -742,15 +742,12 @@ impl Bar {
                 }
                 return;
             }
-            // Windows' own notification center with the calendar.
-            Hit::Clock => {
-                crate::system::open_notification_center();
-                return;
-            }
-            Hit::Bell => {
+            // Windows' own notification center and calendar don't open while its
+            // taskbar is hidden, so the clock opens Beckon's panel like the bell.
+            Hit::Clock | Hit::Bell => {
                 if let Some((theme, main)) = shared(|s| (s.theme, s.main)) {
                     crate::notes::toggle(
-                        self.anchor_for(Hit::Bell),
+                        self.anchor_for(hit),
                         self.edge == Edge::Bottom,
                         theme,
                         main,
