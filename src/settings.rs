@@ -103,6 +103,8 @@ enum Act {
 enum AboutAct {
     Folders,
     Pause,
+    Install,
+    Uninstall,
 }
 
 #[derive(Debug, Clone)]
@@ -938,6 +940,38 @@ impl Settings {
                 ));
             }
             Page::About => {
+                r.push(header("Install"));
+                if crate::install::running_installed() {
+                    r.push(row(
+                        "Installed",
+                        &crate::install::install_dir().display().to_string(),
+                        Ctl::Buttons(vec!["Uninstall…".into()]),
+                        Act::About(AboutAct::Uninstall),
+                    ));
+                } else {
+                    let (title, desc) = if crate::install::is_installed() {
+                        ("Update the installed Beckon", "Replaces the installed copy with this one; settings, pins and zones stay")
+                    } else {
+                        ("Install Beckon", "Copies Beckon to your account, adds it to Apps & features and starts it when you sign in")
+                    };
+                    r.push(row(
+                        title,
+                        desc,
+                        Ctl::Buttons(vec!["Install".into()]),
+                        Act::About(AboutAct::Install),
+                    ));
+                }
+                r.push(toggle(
+                    "Start Beckon when you sign in",
+                    if crate::install::running_installed() {
+                        ""
+                    } else {
+                        "Takes effect for the installed copy"
+                    },
+                    c.general.start_with_windows,
+                    &["general", "start_with_windows"],
+                ));
+                r.push(header("Taskbar"));
                 r.push(toggle(
                     "Replace the Windows taskbar",
                     "Off: the Windows taskbar stays and Beckon's bar sits beside it",
@@ -1499,6 +1533,8 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             1 => crate::apps::open(&crate::paths::config_dir().to_string_lossy()),
             _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
         },
+        (Act::About(AboutAct::Install), _) => crate::install::spawn_installer(),
+        (Act::About(AboutAct::Uninstall), _) => crate::install::spawn_uninstaller(),
         (Act::About(AboutAct::Pause), _) => {
             if part == 0 {
                 post_action(main, crate::app::Action::EscapeHatch, POINT::default());

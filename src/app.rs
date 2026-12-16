@@ -264,6 +264,7 @@ impl App {
                 }
                 tracing::info!("config reloaded");
                 self.config = cfg;
+                crate::install::apply_autostart(self.config.general.start_with_windows);
                 crate::settings::on_config_changed();
                 self.register_inputs();
                 self.apply_all();
@@ -679,6 +680,7 @@ pub fn run() -> Result<(), String> {
         Config::default()
     });
 
+    crate::install::apply_autostart(config.general.start_with_windows);
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
 
@@ -778,6 +780,14 @@ pub fn request_restore() {
 }
 
 /// `beckon --quit`: ask a running Beckon to shut down cleanly.
+/// Asks a running Beckon to quit. Returns false if none is running.
+pub fn request_quit_quiet() -> bool {
+    match find_running() {
+        Some(h) => unsafe { PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(0), LPARAM(0)).is_ok() },
+        None => false,
+    }
+}
+
 pub fn request_quit() {
     match find_running() {
         Some(h) => unsafe {

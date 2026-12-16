@@ -13,6 +13,7 @@ mod folders;
 mod guard;
 mod hotkey;
 mod icons;
+mod install;
 mod layout;
 mod logging;
 mod menu;
@@ -46,6 +47,8 @@ enum Mode {
     Guard { pid: u32, hwnd: isize },
     Restore,
     Quit,
+    Install,
+    Uninstall,
     Help,
 }
 
@@ -66,6 +69,8 @@ fn parse_args() -> Result<Mode, String> {
         }
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
+        Some("--install") => Ok(Mode::Install),
+        Some("--uninstall") => Ok(Mode::Uninstall),
         Some("--help") | Some("-h") | Some("/?") => Ok(Mode::Help),
         Some(other) => Err(format!("unknown argument: {other}")),
     }
@@ -77,6 +82,8 @@ USAGE:
   beckon             Start Beckon (replaces the taskbar)
   beckon --restore   Bring the Windows taskbar back and pause Beckon
   beckon --quit      Quit a running Beckon cleanly
+  beckon --install   Install (or update) Beckon for this account and start it
+  beckon --uninstall Remove Beckon, bring the Windows taskbar back
 ";
 
 fn main() -> ExitCode {
@@ -110,8 +117,27 @@ fn main() -> ExitCode {
             guard::run(pid, hwnd);
             ExitCode::SUCCESS
         }
+        Mode::Install => {
+            let _log = logging::init("install");
+            match install::install(false) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!("install failed: {e}");
+                    install::show_error(&e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Mode::Uninstall => {
+            let _log = logging::init("install");
+            install::uninstall();
+            ExitCode::SUCCESS
+        }
         Mode::Normal => {
             let _log = logging::init("beckon");
+            if install::offer_on_first_run() {
+                return ExitCode::SUCCESS;
+            }
             match app::run() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
