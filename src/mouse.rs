@@ -1,0 +1,169 @@
+//! Low-level mouse hook for the two mouse triggers:
+//! - double-click the wheel: opens the menu at the cursor
+//! - hold left while dragging a window, then click right: toggles zones
+//!
+//! The hook only reads button state and posts a message; nothing slow runs here.
+
+use std::cell::Cell;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::{Action, WM_BECKON_ACTION};
+
+thread_local! {
+    static TARGET: Cell<isize> = const { Cell::new(0) };
+    static WHEEL_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static ZONES_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static LAST_MDOWN_TIME: Cell<u32> = const { Cell::new(0) };
+    static LAST_MDOWN_PT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static SWALLOW_MUP: Cell<bool> = const { Cell::new(false) };
+    static SWALLOW_RUP: Cell<bool> = const { Cell::new(false) };
+    static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
+    /// Window currently being moved or resized by the user (0 if none).
+    static MOVING: Cell<isize> = const { Cell::new(0) };
+}
+
+pub struct MouseHooks {
+    ll: HHOOK,
+    movesize: HWINEVENTHOOK,
+}
+
+pub fn set_options(wheel: bool, zones: bool) {
+    WHEEL_ENABLED.with(|c| c.set(wheel));
+    ZONES_ENABLED.with(|c| c.set(zones));
+}
+
+/// Window the user is dragging right now, if any.
+pub fn moving_window() -> Option<HWND> {
+    let v = MOVING.with(|c| c.get());
+    (v != 0).then(|| crate::util::isize_to_hwnd(v))
+}
+
+fn post(action: Action, pt: POINT) {
+    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
+    let packed = ((pt.y as u32 as u64) << 32) | (pt.x as u32 as u64);
+    unsafe {
+        let _ = PostMessageW(
+            Some(target),
+            WM_BECKON_ACTION,
+            WPARAM(action.to_wparam()),
+            LPARAM(packed as isize),
+        );
+    }
+}
+
+unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        // Ignore clicks synthesized by software (including our own).
+        if info.flags & LLMHF_INJECTED == 0 {
+            if let Some(eat) = handle(wparam.0 as u32, info) {
+                if eat {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// Returns Some(true) when the event must be swallowed.
+fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
+    match msg {
+        WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
+        WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
+        WM_MBUTTONDOWN if WHEEL_ENABLED.with(|c| c.get()) => {
+            let last_t = LAST_MDOWN_TIME.with(|c| c.get());
+            let (lx, ly) = LAST_MDOWN_PT.with(|c| c.get());
+            let (dt, dx, dy) = unsafe {
+                (
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(),
+                    GetSystemMetrics(SM_CXDOUBLECLK) / 2,
+                    GetSystemMetrics(SM_CYDOUBLECLK) / 2,
+                )
+            };
+            let close = (info.pt.x - lx).abs() <= dx && (info.pt.y - ly).abs() <= dy;
+            if last_t != 0 && info.time.wrapping_sub(last_t) <= dt && close {
+                // Second click of a double-click: swallow it and its release.
+                LAST_MDOWN_TIME.with(|c| c.set(0));
+                SWALLOW_MUP.with(|c| c.set(true));
+                post(Action::Menu(crate::app::MenuSection::Full), info.pt);
+                return Some(true);
+            }
+            LAST_MDOWN_TIME.with(|c| c.set(info.time.max(1)));
+            LAST_MDOWN_PT.with(|c| c.set((info.pt.x, info.pt.y)));
+        }
+        WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
+        WM_RBUTTONDOWN if ZONES_ENABLED.with(|c| c.get()) => {
+            if LEFT_DOWN.with(|c| c.get()) && MOVING.with(|c| c.get()) != 0 {
+                SWALLOW_RUP.with(|c| c.set(true));
+                post(Action::ZonesToggle, info.pt);
+                return Some(true);
+            }
+        }
+        WM_RBUTTONUP if SWALLOW_RUP.with(|c| c.replace(false)) => return Some(true),
+        _ => {}
+    }
+    None
+}
+
+unsafe extern "system" fn movesize_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 {
+        return;
+    }
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART => MOVING.with(|c| c.set(hwnd.0 as isize)),
+        EVENT_SYSTEM_MOVESIZEEND => {
+            MOVING.with(|c| c.set(0));
+            let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
+            let _ = PostMessageW(
+                Some(target),
+                WM_BECKON_ACTION,
+                WPARAM(Action::DragEnded.to_wparam()),
+                LPARAM(0),
+            );
+        }
+        _ => {}
+    }
+}
+
+impl MouseHooks {
+    /// Installs both hooks on the calling (UI) thread, which must pump messages.
+    pub fn install(target: HWND) -> windows::core::Result<MouseHooks> {
+        TARGET.with(|c| c.set(target.0 as isize));
+        unsafe {
+            let ll = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_proc), None, 0)?;
+            let movesize = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MOVESIZEEND,
+                None,
+                Some(movesize_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            Ok(MouseHooks { ll, movesize })
+        }
+    }
+}
+
+impl Drop for MouseHooks {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.ll);
+            if !self.movesize.is_invalid() {
+                let _ = UnhookWinEvent(self.movesize);
+            }
+        }
+    }
+}
