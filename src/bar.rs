@@ -294,6 +294,8 @@ thread_local! {
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// Open popups (context menus) that keep auto-hiding bars on screen.
     static HOLD: Cell<u32> = const { Cell::new(0) };
+    /// Win+T: the window button picked so far, and the bar it is on.
+    static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
 }
 
 /// Keeps auto-hiding bars shown while a popup opened from them is up.
@@ -1692,6 +1694,7 @@ fn held() -> bool {
         || crate::folders::is_open()
         || crate::preview::is_visible()
         || crate::settings::keeps_bar()
+        || STEP.with(|c| c.get()).is_some()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
@@ -2501,6 +2504,105 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         };
         Some(POINT { x, y })
     })
+}
+
+/// Runs a Windows key shortcut (Win+N, Win+1..9, Win+B, Win+T, Win+Alt+D) on
+/// the bar of the monitor under `pt`. `n` is the item number for Win+1..9, from 0.
+pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
+    use crate::winkey::Shortcut;
+    let hwnd = BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let on_monitor = |x: &Bar| {
+            let m = x.monitor.rect;
+            pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+        };
+        let i = match sc {
+            // The tray may only be on the main monitor's bar.
+            Shortcut::Tray => bars
+                .iter()
+                .position(|x| on_monitor(x) && x.layout.overflow.is_some())
+                .or_else(|| bars.iter().position(|x| x.layout.overflow.is_some())),
+            Shortcut::TaskCommit => {
+                let (_, bar) = STEP.with(|c| c.get())?;
+                bars.iter().position(|x| x.hwnd.0 as isize == bar)
+            }
+            _ => bars.iter().position(on_monitor),
+        }
+        .or((!bars.is_empty()).then_some(0))?;
+        let bar = bars.get_mut(i)?;
+        bar.last_inside = std::time::Instant::now();
+        bar.reveal();
+        Some(bar.hwnd)
+    });
+    let Some(hwnd) = hwnd else {
+        return;
+    };
+    match sc {
+        Shortcut::Notifications => {
+            with_bar(hwnd, |b| b.on_click(Hit::Bell));
+        }
+        Shortcut::Calendar => {
+            with_bar(hwnd, |b| b.on_click(Hit::Clock));
+        }
+        Shortcut::Tray => {
+            with_bar(hwnd, |b| {
+                if b.layout.overflow.is_some() {
+                    b.on_click(Hit::Overflow);
+                }
+            });
+        }
+        Shortcut::Number => {
+            with_bar(hwnd, |b| {
+                let mut items: Vec<(f32, Hit)> = b
+                    .layout
+                    .pins
+                    .iter()
+                    .map(|(r, i)| (r.x, Hit::Pin(*i)))
+                    .chain(b.layout.tasks.iter().map(|(r, h)| (r.x, Hit::Task(*h))))
+                    .collect();
+                items.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, hit)) = items.get(n) {
+                    b.on_click(*hit);
+                }
+            });
+        }
+        Shortcut::TaskStep => {
+            let prev = STEP.with(|c| c.get()).map(|(h, _)| h);
+            let picked = with_bar(hwnd, |b| {
+                let mut tasks: Vec<(f32, isize)> =
+                    b.layout.tasks.iter().map(|(r, h)| (r.x, *h)).collect();
+                tasks.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if tasks.is_empty() {
+                    return None;
+                }
+                let next = prev
+                    .and_then(|p| tasks.iter().position(|(_, h)| *h == p))
+                    .map(|i| (i + 1) % tasks.len())
+                    .unwrap_or(0);
+                let h = tasks[next].1;
+                b.hover = Some(Hit::Task(h));
+                Some((h, b.anchor_for(Hit::Task(h)), b.edge == Edge::Bottom))
+            })
+            .flatten();
+            if let Some((h, anchor, above)) = picked {
+                STEP.with(|c| c.set(Some((h, hwnd.0 as isize))));
+                if shared(|s| s.cfg.previews).unwrap_or(false) {
+                    if let Some(theme) = shared(|s| s.theme) {
+                        crate::preview::hover(util::isize_to_hwnd(h), anchor, above, theme);
+                    }
+                }
+            }
+        }
+        Shortcut::TaskCommit => {
+            if let Some((h, _)) = STEP.with(|c| c.take()) {
+                crate::preview::hide();
+                with_bar(hwnd, |b| b.hover = None);
+                crate::winlist::activate(util::isize_to_hwnd(h));
+            }
+        }
+        Shortcut::QuickSettings | Shortcut::Search => {}
+    }
+    paint(hwnd);
 }
 
 /// Right-click menu for a pin on the bar.
