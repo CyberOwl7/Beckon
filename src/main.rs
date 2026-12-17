@@ -60,6 +60,7 @@ mod taskbar;
 mod textbox;
 mod textfield;
 mod theme;
+mod thumbbar;
 mod toggles;
 mod tray;
 mod trayui;

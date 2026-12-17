@@ -36,7 +36,7 @@ const TIMER_SPIN: usize = 2;
 const TBL_FIRST: u32 = WM_USER + 50;
 const TBL_LAST: u32 = WM_USER + 90;
 /// Thumbnail toolbar messages: add buttons, update buttons, set image list,
-/// tooltip, clip (undocumented; their data layout is being learned).
+/// tooltip, clip (undocumented; see thumbbar.rs).
 const TBL_THUMB_FIRST: u32 = WM_USER + 76;
 const TBL_THUMB_LAST: u32 = WM_USER + 81;
 /// Our own: repaint the bars once after a burst of changes.
@@ -479,65 +479,6 @@ fn check() {
     }
 }
 
-/// Logs what apps send for their thumbnail toolbar, so the next on-PC test
-/// shows the data layout Beckon needs to draw those buttons. Logs at most 30
-/// messages per run, each with up to 256 bytes of the shared block (if any).
-fn probe_thumbbar(msg: u32, wparam: WPARAM, lparam: LPARAM) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static SEEN: AtomicU32 = AtomicU32::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) >= 30 {
-        return;
-    }
-    let hwnd = HWND(wparam.0 as *mut _);
-    let mut pid = 0u32;
-    let exe = unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        crate::winlist::windows()
-            .into_iter()
-            .find(|w| w.hwnd == hwnd)
-            .map(|w| w.exe)
-            .unwrap_or_default()
-    };
-    let mut dump = String::new();
-    let mut size = 0usize;
-    if lparam.0 != 0 && pid != 0 {
-        unsafe {
-            let p = windows::Win32::UI::Shell::SHLockShared(HANDLE(lparam.0 as *mut _), pid);
-            if !p.is_null() {
-                let mut mbi = windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION::default();
-                if windows::Win32::System::Memory::VirtualQuery(
-                    Some(p),
-                    &mut mbi,
-                    std::mem::size_of_val(&mbi),
-                ) != 0
-                {
-                    size = mbi.RegionSize - (p as usize - mbi.BaseAddress as usize);
-                }
-                let bytes = std::slice::from_raw_parts(p as *const u8, size.min(256));
-                for (i, b) in bytes.iter().enumerate() {
-                    if i % 32 == 0 {
-                        dump.push_str("\n  ");
-                    }
-                    dump.push_str(&format!("{b:02x}"));
-                }
-                let _ = windows::Win32::UI::Shell::SHUnlockShared(p);
-            }
-        }
-    }
-    tracing::info!(
-        "thumbbar probe: msg WM_USER+{} hwnd {:#x} ({exe}) lparam {:#x} shared {}{}",
-        msg - WM_USER,
-        wparam.0,
-        lparam.0,
-        if size > 0 {
-            format!("{size} bytes:")
-        } else {
-            "no".into()
-        },
-        dump
-    );
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let shell_msg = with(|s| s.shell_msg);
     match msg {
@@ -558,7 +499,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         m if (TBL_THUMB_FIRST..=TBL_THUMB_LAST).contains(&m) => {
-            probe_thumbbar(m, wparam, lparam);
+            crate::thumbbar::handle(m, wparam, lparam);
             LRESULT(0)
         }
         m if (TBL_FIRST..=TBL_LAST).contains(&m) => LRESULT(0),
@@ -599,6 +540,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             });
             if code == HSHELL_WINDOWDESTROYED_ {
+                crate::thumbbar::forget(target);
                 if let Some(b) = with(|s| s.badges.remove(&target)) {
                     let _ = DestroyIcon(b.icon);
                     request_repaint();
