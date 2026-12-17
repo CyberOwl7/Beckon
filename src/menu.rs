@@ -141,6 +141,8 @@ enum TileId {
     Dnd,
     /// HDR on a display, by index into `toggles::hdr_displays()`.
     Hdr(usize),
+    /// Switch to a profile, by index into `profiles::list()`.
+    Profile(usize),
 }
 
 impl TileId {
@@ -165,6 +167,7 @@ impl TileId {
             TileId::NewDesktop => '\u{E710}',
             TileId::Mixer => '\u{E9E9}',
             TileId::Dnd => '\u{E708}',
+            TileId::Profile(_) => '\u{E77B}',
             TileId::Hdr(_) => '\u{E7F4}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
@@ -873,6 +876,23 @@ impl Menu {
                             _ => return None,
                         })
                     })
+                    .chain(
+                        // Profiles: one tile each, the active one lit.
+                        {
+                            let active = crate::profiles::active();
+                            self.quick_tiles
+                                .iter()
+                                .any(|t| t == "profiles")
+                                .then(crate::profiles::list)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .enumerate()
+                                .map(move |(i, p)| {
+                                    let on = active.as_deref() == Some(p.name.as_str());
+                                    tile(TileId::Profile(i), &p.name, on)
+                                })
+                        },
+                    )
                     .chain(
                         // HDR: one tile per display that supports it.
                         self.quick_tiles
@@ -1978,6 +1998,12 @@ fn run_tile(id: TileId) {
                 hide();
                 apps::open("ms-settings:notifications");
             }
+        }
+        TileId::Profile(i) => {
+            if let Some(p) = crate::profiles::list().get(i) {
+                crate::profiles::apply(&p.name);
+            }
+            refresh();
         }
         TileId::Hdr(i) => {
             let d = crate::toggles::hdr_displays().into_iter().nth(i);

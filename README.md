@@ -303,6 +303,17 @@ device = "{0.0.0.00000000}.{…}"            # an output device id
 device_name = "Headphones"
 ```
 
+## Profiles
+
+A profile (say "Gaming" or "Work") keeps the bar's settings, game mode, the
+master volume, the default output and input devices, and the app sound rules,
+and switches all of them at once. Right-click the Beckon button > **Profiles**
+> **Save current as new profile**, then rename it and give it a hotkey on the
+**Profiles** page in Settings (**Update** saves the current setup into it
+again). Switch from that same submenu, from the profile tiles in quick
+settings (`"profiles"` in `quick_tiles`) or with its hotkey. Profiles are files
+in `%APPDATA%\Beckon\profiles\`.
+
 ## Games and full-screen apps
 
 While a game or another full-screen app has the focus on a monitor, Beckon

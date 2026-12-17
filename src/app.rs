@@ -63,6 +63,8 @@ pub enum Action {
     StartFromKey,
     /// The volume mixer.
     Mixer,
+    /// Switch to the profile at this index of `profiles::list()`.
+    Profile(usize),
 }
 
 impl Action {
@@ -82,6 +84,7 @@ impl Action {
             Action::StartFromKey => 11,
             Action::Mixer => 12,
             Action::Menu(MenuSection::Clipboard) => 13,
+            Action::Profile(i) => 100 + i,
         }
     }
 
@@ -100,6 +103,7 @@ impl Action {
             11 => Action::StartFromKey,
             12 => Action::Mixer,
             13 => Action::Menu(MenuSection::Clipboard),
+            n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
         }
     }
@@ -129,6 +133,14 @@ thread_local! {
     static PENDING_MIXER: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
     /// A character typed on the desktop, to put in the start menu's search box.
     static PENDING_TYPED: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
+}
+
+/// Re-reads config.toml and re-applies everything shortly (after a profile
+/// was switched or its hotkey changed).
+pub fn reapply_soon() {
+    unsafe {
+        let _ = SetTimer(Some(main_hwnd()), TIMER_CONFIG_DEBOUNCE, 60, None);
+    }
 }
 
 /// Beckon's main (hidden) window.
@@ -270,6 +282,14 @@ impl App {
             (Action::Mixer, h.mixer.as_str()),
             (Action::Menu(MenuSection::Clipboard), h.clipboard.as_str()),
         ];
+        let profile_keys: Vec<(Action, String)> = crate::profiles::list()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, p)| !p.hotkey.trim().is_empty())
+            .map(|(i, p)| (Action::Profile(i), p.hotkey))
+            .collect();
+        let mut list = list.to_vec();
+        list.extend(profile_keys.iter().map(|(a, k)| (*a, k.as_str())));
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
         crate::gamemode::set_options(
@@ -320,6 +340,11 @@ impl App {
         let at = at.unwrap_or_else(cursor_pos);
         match action {
             Action::None => {}
+            Action::Profile(i) => {
+                if let Some(p) = crate::profiles::list().get(i) {
+                    crate::profiles::apply(&p.name);
+                }
+            }
             Action::Menu(section) => {
                 tracing::debug!(?section, x = at.x, y = at.y, "menu");
                 // The bar comes up on the pointer's monitor, where the menu opens.
