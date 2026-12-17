@@ -110,6 +110,7 @@ pub fn on_notes() -> bool {
     let before = count();
     if let Some(n) = &fresh {
         COUNT.with(|c| c.set(n.len()));
+        crate::toasts::on_list(n);
     }
     let open = with(|p| {
         p.access = notify::access();

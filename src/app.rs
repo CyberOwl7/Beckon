@@ -40,6 +40,8 @@ const TIMER_APP_RULES: usize = 7;
 const TIMER_STATS: usize = 8;
 /// Shell mode: app-bar full-screen notices.
 const TIMER_SHELL: usize = 9;
+/// Shell mode: look for new notifications to pop up (fallback toasts).
+const TIMER_TOASTS: usize = 10;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,6 +642,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::appbars::update_work_area();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_TOASTS => {
+            crate::toasts::tick(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_SHELL => {
             crate::appbars::tick();
             LRESULT(0)
@@ -1067,6 +1073,7 @@ pub fn run() -> Result<(), String> {
         crate::shell::setup(hwnd);
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_SHELL, 1000, None);
+            let _ = SetTimer(Some(hwnd), TIMER_TOASTS, crate::toasts::POLL_MS, None);
         }
     }
 
