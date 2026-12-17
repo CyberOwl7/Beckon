@@ -70,6 +70,46 @@ enum Hit {
     MediaPlay,
     /// The performance widget (CPU, GPU, RAM).
     Perf,
+    /// The microphone/camera in-use indicator.
+    Privacy,
+}
+
+/// Apps using the microphone or camera, when the indicator is on.
+fn privacy_shown(cfg: &crate::config::Bar) -> Option<crate::privacy::InUse> {
+    if !cfg.privacy_dot {
+        return None;
+    }
+    let u = crate::privacy::current();
+    u.any().then_some(u)
+}
+
+/// The in-use indicator: a camera or microphone (crossed out when muted) with
+/// an orange dot.
+fn draw_privacy(
+    p: &crate::render::Painter,
+    r: RectF,
+    u: &crate::privacy::InUse,
+    hover: Option<Hit>,
+    theme: &Theme,
+) {
+    if hover == Some(Hit::Privacy) {
+        p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    let g = if !u.mic.is_empty() {
+        if crate::audio::mic_muted() == Some(true) {
+            '\u{EC54}'
+        } else {
+            '\u{E720}'
+        }
+    } else {
+        '\u{E714}'
+    };
+    p.glyph(g, r, 13.0 * ui_k(), theme.text);
+    let orange = crate::render::Rgba::hex(0xF78C1E, 1.0);
+    p.fill_circle(r.x + r.w / 2.0 + 7.0, r.y + r.h / 2.0 - 6.0, 3.5, orange);
+    if !u.mic.is_empty() && !u.camera.is_empty() {
+        p.fill_circle(r.x + r.w / 2.0 + 7.0, r.y + r.h / 2.0 + 6.0, 3.5, orange);
+    }
 }
 
 /// Font size of the performance widget.
@@ -169,6 +209,7 @@ struct Layout {
     /// Compact player: (info, play button).
     player: Option<(RectF, RectF)>,
     perf: Option<RectF>,
+    privacy: Option<RectF>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
     /// Each task button's windows (most recent first), by its window handle.
@@ -1500,6 +1541,9 @@ impl Bar {
         if self.layout.volume.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Volume);
         }
+        if self.layout.privacy.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Privacy);
+        }
         if self.layout.beckon.contains(x, y) {
             Some(Hit::Beckon)
         } else if self.layout.clock.contains(x, y) {
@@ -1560,6 +1604,8 @@ impl Bar {
         let mut overflow_rect: Option<RectF> = None;
         let mut bell = RectF::default();
         let mut volume_rect = None;
+        let mut privacy_rect = None;
+        let privacy = privacy_shown(&cfg);
         let mut vol_slider_rect = None;
         let vol_open = self.vol_open;
         let bar_pins = if cfg.hide_pins {
@@ -1679,6 +1725,12 @@ impl Bar {
                 fill_state(Hit::Volume, r);
                 draw_volume(p, r, &theme);
                 volume_rect = Some(r);
+            }
+            if let Some(u) = &privacy {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                draw_privacy(p, r, u, hover, &theme);
+                privacy_rect = Some(r);
             }
             for icon in tray_shown.iter().rev() {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
@@ -1835,6 +1887,7 @@ impl Bar {
             desktops: desk_rect,
             player: player_rects,
             perf: perf_rect,
+            privacy: privacy_rect,
             task_hidden: Vec::new(),
             members,
             pin_windows,
@@ -1877,7 +1930,12 @@ impl Bar {
         };
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
-        let right_cells = tray_shown.len() + has_overflow as usize + 1 + cfg.volume_icon as usize;
+        let privacy = privacy_shown(&cfg);
+        let right_cells = tray_shown.len()
+            + has_overflow as usize
+            + 1
+            + cfg.volume_icon as usize
+            + privacy.is_some() as usize;
         let divider = 9.0;
         let bar_pins = if cfg.hide_pins {
             Vec::new()
@@ -2080,6 +2138,12 @@ impl Bar {
             );
             x += divider;
 
+            if let Some(u) = &privacy {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                draw_privacy(p, r, u, hover, &theme);
+                layout.privacy = Some(r);
+            }
             for icon in &tray_shown {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
@@ -2167,6 +2231,24 @@ impl Bar {
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
             Hit::Perf => Some(crate::perf::tip(&crate::perf::latest())),
+            Hit::Privacy => {
+                let u = crate::privacy::current();
+                let mut lines = Vec::new();
+                if !u.mic.is_empty() {
+                    lines.push(format!("Microphone in use: {}", u.mic.join(", ")));
+                }
+                if !u.camera.is_empty() {
+                    lines.push(format!("Camera in use: {}", u.camera.join(", ")));
+                }
+                lines.push(if u.mic.is_empty() {
+                    "Click for camera privacy settings".into()
+                } else if crate::audio::mic_muted() == Some(true) {
+                    "Click to unmute the microphone".into()
+                } else {
+                    "Click to mute the microphone".into()
+                });
+                Some(lines.join("\n"))
+            }
             Hit::Volume => Some(match crate::audio::master() {
                 Some((_, true)) => "Muted. Click for the volume mixer".into(),
                 Some((v, false)) => format!("Volume {v}%. Click for the mixer"),
@@ -2236,6 +2318,15 @@ impl Bar {
             Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
             Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
             Hit::Perf => crate::apps::open("taskmgr.exe"),
+            Hit::Privacy => {
+                if crate::privacy::current().mic.is_empty() {
+                    crate::apps::open("ms-settings:privacy-webcam");
+                } else {
+                    let muted = crate::audio::mic_muted() == Some(true);
+                    crate::audio::set_mic_muted(!muted);
+                    repaint_all();
+                }
+            }
             Hit::MediaInfo => {
                 if let Some(np) = crate::media::now() {
                     crate::media::open_app(&np.app);
@@ -2300,6 +2391,7 @@ impl Bar {
             Hit::MediaInfo => self.layout.player.map(|(i, _)| i),
             Hit::MediaPlay => self.layout.player.map(|(_, b)| b),
             Hit::Perf => self.layout.perf,
+            Hit::Privacy => self.layout.privacy,
             Hit::Desktops => self.layout.desktops,
             Hit::Pin(i) => self
                 .layout
@@ -2929,7 +3021,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
                     paint(hwnd);
-                } else if (cfg.volume_icon && volume_changed()) || crate::audio::muted_changed() {
+                } else if (cfg.volume_icon && volume_changed())
+                    || crate::audio::muted_changed()
+                    || crate::privacy::take_changed()
+                {
                     repaint_all();
                 }
             }

@@ -42,6 +42,7 @@ mod perf;
 mod pins;
 mod popup;
 mod preview;
+mod privacy;
 mod profiles;
 mod render;
 mod search;
