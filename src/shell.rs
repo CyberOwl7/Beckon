@@ -255,9 +255,36 @@ pub fn setup(main: HWND) {
     crate::appbars::update_work_area();
 }
 
+/// At sign-in as the shell: if the last two sign-ins never got Beckon ready,
+/// start Explorer instead this time. Returns false when Explorer took over.
+pub fn sign_in_check() -> bool {
+    let mut st = crate::state::State::load();
+    if st.shell_unready_starts >= 2 {
+        tracing::error!(
+            starts = st.shell_unready_starts,
+            "Beckon did not get ready as the shell twice in a row; starting Explorer"
+        );
+        st.shell_unready_starts = 0;
+        st.save();
+        start_explorer();
+        crate::install::show_message(
+            "Beckon could not start as your shell the last two times you signed in, so Explorer is your shell for this sign-in.\n\nBeckon will try again next time. To stop that, turn off Sign in to Beckon in Beckon's Settings > About > Shell.",
+        );
+        return false;
+    }
+    st.shell_unready_starts += 1;
+    st.save();
+    true
+}
+
 /// Tells Windows the shell is up, so the sign-in screen gives way and apps
 /// that wait for the shell carry on.
 pub fn signal_ready() {
+    let mut st = crate::state::State::load();
+    if st.shell_unready_starts != 0 {
+        st.shell_unready_starts = 0;
+        st.save();
+    }
     for name in [
         w!("Global\\msgina: ShellReadyEvent"),
         w!("msgina: ShellReadyEvent"),

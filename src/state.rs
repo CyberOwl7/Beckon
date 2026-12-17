@@ -23,6 +23,8 @@ pub struct State {
     pub package_dir: Option<String>,
     /// Hash of the package manifest last registered (a new one re-registers).
     pub package_manifest: Option<String>,
+    /// Sign-ins in a row where Beckon, started as the shell, never got ready.
+    pub shell_unready_starts: u32,
 }
 
 impl State {
