@@ -1459,7 +1459,7 @@ impl Settings {
                     p.fill_round_rect(r, 6.0, theme.hover);
                     p.fill_round_rect(RectF::new(r.x, r.y + 11.0, 3.0, 16.0), 1.5, theme.accent);
                 } else if hover == Some(Hit::Nav(i)) {
-                    p.fill_round_rect(r, 6.0, theme.hover.with_alpha(0.6));
+                    p.fill_round_rect(r, 6.0, theme.hover.fade(0.6));
                 }
                 p.glyph(*g, RectF::new(r.x + 10.0, r.y, 24.0, r.h), 14.0, theme.text);
                 p.text(label, RectF::new(r.x + 44.0, r.y, r.w - 50.0, r.h), 13.5, 400, false, theme.text);
@@ -1470,7 +1470,7 @@ impl Settings {
             let show = SHOW_BAR.with(|c| c.get());
             let sr = RectF::new(12.0, h - 56.0, NAV_W - 24.0, 40.0);
             if hover == Some(Hit::ShowBar) {
-                p.fill_round_rect(sr, 6.0, theme.hover.with_alpha(0.6));
+                p.fill_round_rect(sr, 6.0, theme.hover.fade(0.6));
             }
             p.text("Show bar", RectF::new(sr.x + 10.0, sr.y, sr.w - 70.0, sr.h), 13.0, 400, false, theme.text);
             let tr = RectF::new(sr.x + sr.w - 54.0, sr.y + 10.0, 44.0, 20.0);

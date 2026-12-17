@@ -666,3 +666,71 @@ thread_local! {
     static MUTED: RefCell<Option<(std::time::Instant, Vec<String>)>> = const { RefCell::new(None) };
     static LAST_MUTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
+
+// ---------- Output and input endpoints, for the volume icon's menu ----------
+
+/// An active sound device: id, name and whether it is the default.
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// Active playback (`input` false) or recording (`input` true) devices.
+pub fn endpoints(input: bool) -> Vec<Endpoint> {
+    use windows::Win32::Media::Audio::eCapture;
+    let flow = if input { eCapture } else { eRender };
+    let Some(e) = enumerator() else {
+        return Vec::new();
+    };
+    unsafe {
+        let default_id = e
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
+            .ok()
+            .and_then(|d| device_id(&d));
+        let Ok(coll) = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for i in 0..coll.GetCount().unwrap_or(0) {
+            let Ok(dev) = coll.Item(i) else { continue };
+            let Some(id) = device_id(&dev) else { continue };
+            out.push(Endpoint {
+                default: default_id.as_deref() == Some(id.as_str()),
+                name: device_name(&dev),
+                id,
+            });
+        }
+        out
+    }
+}
+
+fn default_mic() -> Option<IAudioEndpointVolume> {
+    use windows::Win32::Media::Audio::eCapture;
+    unsafe {
+        enumerator()?
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .ok()?
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .ok()
+    }
+}
+
+/// Whether the default microphone is muted; None without a microphone.
+pub fn mic_muted() -> Option<bool> {
+    unsafe { default_mic()?.GetMute().ok().map(|b| b.as_bool()) }
+}
+
+pub fn set_mic_muted(m: bool) {
+    if let Some(v) = default_mic() {
+        unsafe {
+            let _ = v.SetMute(m, std::ptr::null());
+        }
+    }
+}
+
+/// The default output's volume as 0..=100, and sets it directly.
+pub fn set_master(v: u32) {
+    crate::system::set_volume(v.min(100));
+    invalidate();
+}

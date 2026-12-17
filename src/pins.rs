@@ -192,6 +192,9 @@ pub fn for_path(path: &str) -> Pin {
 
 /// Opens a pin's target.
 pub fn launch(pin: &Pin) {
+    if pin.group || pin.target.is_empty() {
+        return; // a group opens as a list, not as a program
+    }
     crate::apps::open(&pin.target);
 }
 

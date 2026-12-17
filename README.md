@@ -120,6 +120,10 @@ Every Beckon text box (the start menu and cursor menu search, renaming a pin, an
 
 In the cursor menu, while the search box is empty, Left and Right still move between tiles and adjust sliders, and Delete still closes the selected window.
 
+The start menu always opens centered on its monitor, just above (or below) the bar.
+
+**Folders of pins.** Drag a pin to move it. Drag it onto the middle of another pin to put both in a new folder, or onto a folder to add it. Click a folder to open it over the menu; drag a shortcut out of the open folder (or right-click, Take out of the folder) to move it back to the grid. Right-click a folder to rename, ungroup or unpin it. Its icon shows up to four of its shortcuts.
+
 ## Search
 
 The start menu and the cursor menu search the same things:
@@ -146,7 +150,7 @@ type_on_desktop = true
 You can pin shortcuts, folders and groups to the bar. They sit right after the Beckon button.
 
 - **A folder** shows as one icon. Click it to open a list of its shortcuts and files right above the bar; subfolders open as a second list beside it. Click the list's title to open the folder in File Explorer. The list is read fresh each time it opens, so it always matches the folder.
-- **A group** is a list you fill yourself. Drop files or shortcuts on its icon to add them.
+- **A group** is a list you fill yourself. Drop files or shortcuts on its icon to add them, or drag one pin (or a window button) onto the middle of another pin to make a new group of the two.
 - **Pin one** by right-clicking the Beckon button (Pin a folder to the bar, New group on the bar), from the start menu (right-click, Pin to the bar), or on the Pins page in Beckon Settings, where you can also rename, reorder and remove them.
 - Right-click a pin on the bar for Open folder, Edit, Move left/right and Unpin.
 - Set "Open folder lists on hover" on the Pins page if you'd rather not click.
@@ -242,6 +246,8 @@ Quick per-app volume:
   Alt+middle-click mutes it. A muted app's buttons show a small crossed
   speaker.
 - Settings > Bar > "App volumes in quick settings" turns the Apps section off.
+
+**On the bar.** Hover the volume icon and a small slider slides out beside it: drag it or scroll over it. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
 
 ## Games and full-screen apps
 
