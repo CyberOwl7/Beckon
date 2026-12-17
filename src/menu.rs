@@ -30,6 +30,26 @@ const TIMER_CARET: usize = 1;
 const TIMER_LAPSE: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MENU_REACTIVATE: u32 = WM_APP + 30;
+/// The radio states (Wi-Fi, Bluetooth) were read in the background.
+const WM_MENU_RADIOS: u32 = WM_APP + 31;
+
+/// The menu window, for the radio worker thread to post to.
+static MENU_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Runs on the radio worker thread: asks the menu to show the new states.
+fn post_radios_changed() {
+    let h = MENU_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(util::isize_to_hwnd(h)),
+                WM_MENU_RADIOS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 const PAD: f32 = 8.0;
 const SEARCH_H: f32 = 40.0;
@@ -117,6 +137,10 @@ enum TileId {
     Desktop(usize),
     NewDesktop,
     Mixer,
+    /// Do not disturb (Focus).
+    Dnd,
+    /// HDR on a display, by index into `toggles::hdr_displays()`.
+    Hdr(usize),
 }
 
 impl TileId {
@@ -140,6 +164,8 @@ impl TileId {
             TileId::Desktop(_) => '\u{E7C4}',
             TileId::NewDesktop => '\u{E710}',
             TileId::Mixer => '\u{E9E9}',
+            TileId::Dnd => '\u{E708}',
+            TileId::Hdr(_) => '\u{E7F4}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
@@ -379,6 +405,10 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();
+        MENU_HWND.store(m.hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        if section == MenuSection::QuickSettings {
+            crate::toggles::refresh_radios(post_radios_changed);
+        }
         m.bar_pins = crate::pins::Pins::load().bar;
         m.pin_scroll = 0;
         m.pin_hover = None;
@@ -813,13 +843,46 @@ impl Menu {
                                 "Dark mode",
                                 crate::theme::system_is_dark(),
                             ),
-                            "night_light" => tile(TileId::NightLight, "Night light", false),
-                            "wifi" => tile(TileId::WiFi, "Wi-Fi", false),
-                            "bluetooth" => tile(TileId::Bluetooth, "Bluetooth", false),
+                            "night_light" => tile(
+                                TileId::NightLight,
+                                "Night light",
+                                crate::toggles::night_light().unwrap_or(false),
+                            ),
+                            "wifi" => tile(
+                                TileId::WiFi,
+                                "Wi-Fi",
+                                crate::toggles::radio(crate::toggles::RadioId::WiFi)
+                                    .unwrap_or(false),
+                            ),
+                            "bluetooth" => tile(
+                                TileId::Bluetooth,
+                                "Bluetooth",
+                                crate::toggles::radio(crate::toggles::RadioId::Bluetooth)
+                                    .unwrap_or(false),
+                            ),
+                            "dnd" => tile(
+                                TileId::Dnd,
+                                "Do not disturb",
+                                crate::toggles::dnd().unwrap_or(false),
+                            ),
                             "mute" => tile(TileId::Mute, "Mute", system::muted()),
                             _ => return None,
                         })
                     })
+                    .chain(
+                        // HDR: one tile per display that supports it.
+                        self.quick_tiles
+                            .iter()
+                            .any(|t| t == "hdr")
+                            .then(crate::toggles::hdr_displays)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, d)| {
+                                let short: String = d.name.chars().take(14).collect();
+                                tile(TileId::Hdr(i), &format!("HDR {short}"), d.on)
+                            }),
+                    )
                     .collect();
                 if !tiles.is_empty() {
                     let rows_: Vec<Row> = tiles.chunks(4).map(|c| Row::tiles(c.to_vec())).collect();
@@ -1812,13 +1875,51 @@ fn run_tile(id: TileId) {
             }
             refresh();
         }
-        TileId::WiFi | TileId::Bluetooth | TileId::NightLight => {
-            hide();
-            apps::open(match id {
-                TileId::WiFi => "ms-settings:network-wifi",
-                TileId::Bluetooth => "ms-settings:bluetooth",
-                _ => "ms-settings:nightlight",
-            });
+        TileId::WiFi | TileId::Bluetooth => {
+            let rid = if id == TileId::WiFi {
+                crate::toggles::RadioId::WiFi
+            } else {
+                crate::toggles::RadioId::Bluetooth
+            };
+            if crate::toggles::radio(rid).is_some() {
+                crate::toggles::toggle_radio(rid, post_radios_changed);
+                refresh();
+            } else {
+                // No radio of that kind, or not readable: open its Settings page.
+                hide();
+                apps::open(if id == TileId::WiFi {
+                    "ms-settings:network-wifi"
+                } else {
+                    "ms-settings:bluetooth"
+                });
+            }
+        }
+        TileId::NightLight => {
+            if crate::toggles::toggle_night_light() {
+                refresh();
+            } else {
+                hide();
+                apps::open("ms-settings:nightlight");
+            }
+        }
+        TileId::Dnd => {
+            if crate::toggles::toggle_dnd() {
+                refresh();
+            } else {
+                hide();
+                apps::open("ms-settings:notifications");
+            }
+        }
+        TileId::Hdr(i) => {
+            let d = crate::toggles::hdr_displays().into_iter().nth(i);
+            if d.as_ref()
+                .is_some_and(|d| crate::toggles::set_hdr(d, !d.on))
+            {
+                refresh();
+            } else {
+                hide();
+                apps::open("ms-settings:display-advancedcolor");
+            }
         }
         TileId::Zone(i) => {
             let target = with_menu(|m| m.layout_target().map(|h| (h, m.gap))).flatten();
@@ -1947,6 +2048,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = PostMessageW(Some(hwnd), WM_MENU_REACTIVATE, WPARAM(0), LPARAM(0));
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
                 hide();
+            }
+            LRESULT(0)
+        }
+        WM_MENU_RADIOS => {
+            let shown = with_menu(|m| {
+                if m.visible && m.section == MenuSection::QuickSettings {
+                    m.rebuild_keep_selection();
+                    true
+                } else {
+                    false
+                }
+            });
+            if shown == Some(true) {
+                layout_and_paint();
             }
             LRESULT(0)
         }
