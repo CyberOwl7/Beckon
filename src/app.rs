@@ -63,6 +63,8 @@ pub enum Action {
     StartFromKey,
     /// The volume mixer.
     Mixer,
+    /// Quick notes at the pointer.
+    Notes,
     /// Switch to the profile at this index of `profiles::list()`.
     Profile(usize),
 }
@@ -84,6 +86,7 @@ impl Action {
             Action::StartFromKey => 11,
             Action::Mixer => 12,
             Action::Menu(MenuSection::Clipboard) => 13,
+            Action::Notes => 14,
             Action::Profile(i) => 100 + i,
         }
     }
@@ -103,6 +106,7 @@ impl Action {
             11 => Action::StartFromKey,
             12 => Action::Mixer,
             13 => Action::Menu(MenuSection::Clipboard),
+            14 => Action::Notes,
             n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
         }
@@ -133,6 +137,7 @@ thread_local! {
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
     static PENDING_START: std::cell::Cell<Option<(POINT, HWND)>> = const { std::cell::Cell::new(None) };
     static PENDING_MIXER: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+    static PENDING_NOTES: std::cell::Cell<Option<crate::theme::Theme>> = const { std::cell::Cell::new(None) };
     /// A character typed on the desktop, to put in the start menu's search box.
     static PENDING_TYPED: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
 }
@@ -306,6 +311,7 @@ impl App {
             (Action::EscapeHatch, h.escape_hatch.as_str()),
             (Action::Mixer, h.mixer.as_str()),
             (Action::Menu(MenuSection::Clipboard), h.clipboard.as_str()),
+            (Action::Notes, h.notes.as_str()),
         ];
         let profiles = crate::profiles::list();
         let profile_keys: Vec<(Action, String)> = profiles
@@ -409,6 +415,10 @@ impl App {
                     .with(|p| p.set(Some(Overlay::Editor(at, theme, self.config.zones.gap))));
             }
             Action::EscapeHatch => self.toggle_pause(),
+            Action::Notes => {
+                let theme = crate::theme::Theme::current(self.config.bar.theme, false);
+                PENDING_NOTES.with(|p| p.set(Some(theme)));
+            }
             Action::Mixer => {
                 // Opened later, outside this borrow (it creates a window).
                 PENDING_MIXER.with(|p| p.set(Some(at)));
@@ -564,6 +574,9 @@ fn open_pending_menu() {
     }
     if let Some(at) = PENDING_MIXER.with(|p| p.take()) {
         crate::bar::open_mixer(at);
+    }
+    if let Some(theme) = PENDING_NOTES.with(|p| p.take()) {
+        crate::qnotes::toggle(theme);
     }
     if let Some((at, main)) = PENDING_START.with(|p| p.take()) {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
@@ -1054,6 +1067,9 @@ pub fn run() -> Result<(), String> {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if crate::qnotes::pre_translate(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
