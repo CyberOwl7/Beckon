@@ -476,6 +476,8 @@ pub struct Bar {
     /// Show the badges apps put on their taskbar button (Discord's unread dot
     /// or ping count) while Beckon replaces the taskbar.
     pub app_badges: bool,
+    /// Progress apps report (downloads, copies) shown on their buttons.
+    pub app_progress: bool,
     /// Tint windows that flash for attention until they are switched to.
     pub attention: bool,
     /// One button per app: windows of the same app share it (with a count),
@@ -534,6 +536,7 @@ impl Default for Bar {
             snapshots: true,
             preview_audio: true,
             app_badges: true,
+            app_progress: true,
             attention: true,
             group_windows: true,
             show_desktops: true,
