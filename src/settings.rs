@@ -836,6 +836,12 @@ impl Settings {
                 ));
                 r.push(header("Tasks"));
                 r.push(toggle(
+                    "Performance widget",
+                    "CPU, graphics and memory use on the bar, updated every 2 seconds. Click for Task Manager",
+                    c.bar.perf_widget,
+                    &["bar", "perf_widget"],
+                ));
+                r.push(toggle(
                     "Group windows of the same app",
                     "One button per app with a window count; a pinned app's windows show on its pin. Click steps through them, middle-click opens a new one",
                     c.bar.group_windows,

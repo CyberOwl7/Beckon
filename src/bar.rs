@@ -41,6 +41,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_VOL: usize = 4;
 /// Width of the inline volume slider that slides out beside the volume icon.
 const VOL_W: f32 = 108.0;
+/// Samples the performance widget (when it's on).
+const TIMER_PERF: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -66,6 +68,25 @@ enum Hit {
     /// The compact player: song (opens the app) and its play/pause button.
     MediaInfo,
     MediaPlay,
+    /// The performance widget (CPU, GPU, RAM).
+    Perf,
+}
+
+/// Font size of the performance widget.
+const PERF_SIZE: f32 = 11.5;
+
+/// The widget's text, if it is on.
+fn perf_shown(cfg: &crate::config::Bar) -> Option<String> {
+    cfg.perf_widget
+        .then(|| crate::perf::label(&crate::perf::latest()))
+}
+
+/// Draws the performance widget text in `r`.
+fn draw_perf(p: &crate::render::Painter, r: RectF, text: &str, hover: Option<Hit>, theme: &Theme) {
+    if hover == Some(Hit::Perf) {
+        p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    p.text(text, r, PERF_SIZE, 400, true, theme.text_dim);
 }
 
 const PLAYER_W: f32 = 200.0;
@@ -147,6 +168,7 @@ struct Layout {
     desktops: Option<RectF>,
     /// Compact player: (info, play button).
     player: Option<(RectF, RectF)>,
+    perf: Option<RectF>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
     /// Each task button's windows (most recent first), by its window handle.
@@ -818,6 +840,9 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     );
     bar.surface = Some(Surface::new(hwnd, w as u32, h as u32)?);
     bar.update_clock();
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_PERF, 2000, None);
+    }
     Ok(bar)
 }
 
@@ -1402,6 +1427,9 @@ impl Bar {
         if self.layout.desktops.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Desktops);
         }
+        if self.layout.perf.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Perf);
+        }
         if let Some((info, btn)) = self.layout.player {
             if btn.contains(x, y) {
                 return Some(Hit::MediaPlay);
@@ -1498,6 +1526,8 @@ impl Bar {
         let mut desk_rect: Option<RectF> = None;
         let player = player_shown(&cfg);
         let mut player_rects: Option<(RectF, RectF)> = None;
+        let perf = perf_shown(&cfg);
+        let mut perf_rect: Option<RectF> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
@@ -1636,6 +1666,13 @@ impl Bar {
                 x = r.x;
                 player_rects = Some(draw_player(p, r, np, hover, &theme));
             }
+            if let Some(t) = &perf {
+                let pw = p.measure(t, PERF_SIZE, 400).ceil() + 16.0;
+                let r = RectF::new(x - pw - 6.0, pad, pw, h - 2.0 * pad);
+                x = r.x;
+                draw_perf(p, r, t, hover, &theme);
+                perf_rect = Some(r);
+            }
             let right_edge = x;
 
             // The task area sits in the middle of the bar, capped so buttons stay
@@ -1748,6 +1785,7 @@ impl Bar {
             pins: pin_rects,
             desktops: desk_rect,
             player: player_rects,
+            perf: perf_rect,
             task_hidden: Vec::new(),
             members,
             pin_windows,
@@ -1804,12 +1842,22 @@ impl Bar {
         } else {
             0.0
         };
+        let perf = perf_shown(&cfg);
+        let perf_w = perf
+            .as_ref()
+            .and_then(|t| {
+                let g = crate::render::gfx()?;
+                let f = g.text_format(PERF_SIZE, 400, true)?;
+                Some(g.measure(t, &f).ceil() + 16.0 + 6.0)
+            })
+            .unwrap_or(0.0);
         let fixed = pad
             + cell
             + 4.0
             + pins_w
             + desk_w
             + player_w
+            + perf_w
             + divider
             + right_cells as f32 * cell
             + if cfg.volume_icon && self.vol_open {
@@ -1965,6 +2013,12 @@ impl Bar {
                 x += PLAYER_W + 6.0;
                 layout.player = Some(draw_player(p, r, np, hover, &theme));
             }
+            if let Some(t) = &perf {
+                let r = RectF::new(x + 6.0, pad, perf_w - 6.0, cell);
+                x += perf_w;
+                draw_perf(p, r, t, hover, &theme);
+                layout.perf = Some(r);
+            }
 
             p.fill_round_rect(
                 RectF::new(x + 4.0, pad + cell * 0.2, 1.0, cell * 0.6),
@@ -2057,6 +2111,7 @@ impl Bar {
             Hit::Beckon => Some("Beckon".into()),
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
+            Hit::Perf => Some(crate::perf::tip(&crate::perf::latest())),
             Hit::Volume => Some(match crate::audio::master() {
                 Some((_, true)) => "Muted. Click for the volume mixer".into(),
                 Some((v, false)) => format!("Volume {v}%. Click for the mixer"),
@@ -2125,6 +2180,7 @@ impl Bar {
             Hit::VolumeSlider => {} // pressing it sets the volume (WM_LBUTTONDOWN)
             Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
             Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
+            Hit::Perf => crate::apps::open("taskmgr.exe"),
             Hit::MediaInfo => {
                 if let Some(np) = crate::media::now() {
                     crate::media::open_app(&np.app);
@@ -2188,6 +2244,7 @@ impl Bar {
             Hit::TaskMore => self.layout.task_more,
             Hit::MediaInfo => self.layout.player.map(|(i, _)| i),
             Hit::MediaPlay => self.layout.player.map(|(_, b)| b),
+            Hit::Perf => self.layout.perf,
             Hit::Desktops => self.layout.desktops,
             Hit::Pin(i) => self
                 .layout
@@ -2817,6 +2874,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 } else if (cfg.volume_icon && volume_changed()) || crate::audio::muted_changed() {
                     repaint_all();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_PERF => {
+            if shared(|s| s.cfg.perf_widget).unwrap_or(false) {
+                crate::perf::sample();
+                paint(hwnd);
             }
             LRESULT(0)
         }
