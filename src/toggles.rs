@@ -219,6 +219,14 @@ pub fn toggle_night_light() -> bool {
         tracing::warn!("night light: no saved state (turn it on once in Settings first)");
         return false;
     };
+    if blob.len() < 20 {
+        // Windows keeps only a stub until night light has been switched on once.
+        tracing::warn!(
+            len = blob.len(),
+            "night light: never used on this PC yet; turn it on once in Settings, then the tile works"
+        );
+        return false;
+    }
     let Some(new) = flip_night_blob(&blob) else {
         let head: String = blob.iter().take(40).map(|b| format!("{b:02x} ")).collect();
         tracing::warn!(len = blob.len(), %head, "night light: state format not understood");
