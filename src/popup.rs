@@ -178,6 +178,7 @@ pub mod icons {
     pub const NEW_GROUP: char = '\u{E8F4}';
     pub const MENU: char = '\u{E700}';
     pub const UPDATE: char = '\u{E896}';
+    pub const WINDOW: char = '\u{E737}';
 }
 
 struct Level {

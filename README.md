@@ -30,7 +30,7 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
-Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for a menu with the app's name and icon at the top (click it for a new window), minimize, maximize, move to the next monitor, move to another desktop, pin to the bar or Start, close, and close all of the app's windows.
+Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for a menu with the app's name and icon at the top (click it for a new window), minimize, maximize, move to the next monitor, move to another desktop, a Window submenu (Always on top, Show on all desktops, and see-through at 90, 75 or 50%; see-through is left out for Store apps and windows that draw their own transparency), pin to the bar or Start, close, and close all of the app's windows.
 
 Right-click menus throughout Beckon (window buttons, pins, the Beckon button, the start menu) are drawn by Beckon in its own style, following your theme, density and text size. Use the mouse or the keyboard: Up/Down to move, Right or Enter to open a submenu or pick, Left or Esc to go back, and a letter to jump to the next item that starts with it. Tray icon menus belong to their apps and keep their own look.
 
