@@ -35,6 +35,7 @@ mod notes;
 mod notify;
 mod overlay;
 mod paths;
+mod perf;
 mod pins;
 mod popup;
 mod preview;

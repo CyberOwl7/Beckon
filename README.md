@@ -159,6 +159,13 @@ settings = true
 type_on_desktop = true
 ```
 
+## Performance widget
+
+Turn on **Performance widget** on the Bar page (`[bar] perf_widget = true`, off
+by default) to show CPU, graphics and memory use on the bar, updated every two
+seconds. Graphics is the busiest GPU engine, the way Task Manager counts it.
+Hover for details (memory in GB), click to open Task Manager.
+
 ## One button per app
 
 Windows of the same app share one button on the bar (matched by the app's

@@ -440,6 +440,8 @@ pub struct Bar {
     /// A volume icon next to the tray: click for the mixer, scroll for volume,
     /// middle-click to mute.
     pub volume_icon: bool,
+    /// CPU, GPU and memory use on the bar, refreshed every 2 seconds.
+    pub perf_widget: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +482,7 @@ impl Default for Bar {
             all_desktops: false,
             media_player: false,
             volume_icon: true,
+            perf_widget: false,
         }
     }
 }
