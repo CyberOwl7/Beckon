@@ -168,7 +168,8 @@ impl Default for Zones {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Menu {
-    /// Apps shown before you type, by name as in the Start menu, e.g. ["Firefox", "Terminal"].
+    /// No longer used: the menu shows the bar's pins (pins.toml) instead. Kept so
+    /// older config files still load.
     pub pinned: Vec<String>,
     /// Menu width in DIPs.
     pub width: u32,
