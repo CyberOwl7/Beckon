@@ -387,7 +387,23 @@ pub fn move_to_next_monitor(hwnd: HWND) {
     }
     let current = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let idx = mons.iter().position(|m| m.handle == current).unwrap_or(0);
-    let (from, to) = (&mons[idx], &mons[(idx + 1) % mons.len()]);
+    move_to_monitor(hwnd, mons[(idx + 1) % mons.len()].handle);
+}
+
+/// Moves `hwnd` to monitor `to`, keeping its relative place and size (a
+/// maximized window stays maximized).
+pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) {
+    let mons = crate::monitors::all();
+    let current = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (Some(from), Some(to)) = (
+        mons.iter().find(|m| m.handle == current),
+        mons.iter().find(|m| m.handle == to),
+    ) else {
+        return;
+    };
+    if from.handle == to.handle {
+        return;
+    }
     unsafe {
         let maximized = IsZoomed(hwnd).as_bool();
         if maximized {
