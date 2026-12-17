@@ -61,7 +61,8 @@ struct Options {
 thread_local! {
     static OPTIONS: std::cell::RefCell<Options> = std::cell::RefCell::new(Options::default());
     /// Wallpaper accent, by wallpaper path and modified time.
-    static WALL: std::cell::RefCell<Option<(String, u64, Rgba)>> = const { std::cell::RefCell::new(None) };
+    /// Wallpaper path, its mtime and the picked color (None: no usable color).
+    static WALL: std::cell::RefCell<Option<(String, u64, Option<Rgba>)>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn set_options(c: &crate::config::ThemeCfg) {
@@ -158,11 +159,13 @@ fn wallpaper_accent() -> Option<Rgba> {
             .filter(|(p, t, _)| *p == path && *t == mtime)
             .map(|(_, _, c)| *c)
     }) {
-        return Some(c);
+        return c;
     }
-    let c = sample_image(&path)?;
+    // Failures are cached too (a grey or unreadable picture), so menus don't
+    // decode the wallpaper again every time they open.
+    let c = sample_image(&path);
     WALL.with(|w| *w.borrow_mut() = Some((path, mtime, c)));
-    Some(c)
+    c
 }
 
 /// Decodes an image small and picks its most colorful common hue, then makes

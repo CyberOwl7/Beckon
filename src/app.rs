@@ -295,7 +295,8 @@ impl App {
         let profile_keys: Vec<(Action, String)> = profiles
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.hotkey.trim().is_empty())
+            // Hotkey ids 100..200 belong to profiles.
+            .filter(|(i, p)| *i < 100 && !p.hotkey.trim().is_empty())
             .map(|(i, p)| (Action::Profile(i), p.hotkey.clone()))
             .collect();
         self.profile_names = profiles.into_iter().map(|p| p.name).collect();
@@ -317,7 +318,12 @@ impl App {
         let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
         let type_desktop = self.config.search.type_on_desktop;
         let want_winkey = (overrides.any() || type_desktop) && !self.paused;
-        // Re-install so the hook picks up which shortcuts are on.
+        // Re-install so the hook picks up which shortcuts are on. An open Alt+Tab
+        // switcher would miss its Alt release meanwhile: close it.
+        if crate::alttab::is_active() {
+            crate::winkey::end_alt_tab();
+            crate::alttab::handle(crate::alttab::Op::Cancel, 0);
+        }
         self.winkey = None;
         if want_winkey {
             self.winkey = crate::winkey::WinKeyHook::install(self.hwnd, overrides, type_desktop)
@@ -711,7 +717,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_SETTINGCHANGE => {
             // SPI_SETDESKWALLPAPER: a new wallpaper can mean a new accent colour.
             if wparam.0 == 0x0014
-                && with_app(|a| a.config.theme.accent == "wallpaper").unwrap_or(false)
+                && with_app(|a| a.config.theme.accent.eq_ignore_ascii_case("wallpaper"))
+                    .unwrap_or(false)
             {
                 let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 500, None);
             }

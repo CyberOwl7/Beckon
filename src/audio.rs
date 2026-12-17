@@ -374,19 +374,22 @@ pub fn set_default(id: &str) -> bool {
         match cfg {
             Ok(cfg) => {
                 let w = HSTRING::from(id);
-                [eConsole, eMultimedia, eCommunications]
+                let ok = [eConsole, eMultimedia, eCommunications]
                     .iter()
-                    .all(|r| cfg.SetDefaultEndpoint(PCWSTR(w.as_ptr()), *r).is_ok())
+                    .all(|r| cfg.SetDefaultEndpoint(PCWSTR(w.as_ptr()), *r).is_ok());
+                if !ok {
+                    // E.g. an unplugged device: switching itself still works.
+                    tracing::warn!(id, "could not make this device the default");
+                }
+                ok
             }
             Err(e) => {
                 tracing::warn!("default device switching unavailable: {e}");
+                DEFAULT_BROKEN.with(|b| b.set(true));
                 false
             }
         }
     };
-    if !ok {
-        DEFAULT_BROKEN.with(|b| b.set(true));
-    }
     invalidate();
     ok
 }
