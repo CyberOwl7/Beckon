@@ -37,8 +37,6 @@ const TBL_FIRST: u32 = WM_USER + 50;
 const TBL_LAST: u32 = WM_USER + 90;
 /// Thumbnail toolbar messages: add buttons, update buttons, set image list,
 /// tooltip, clip (undocumented; see thumbbar.rs).
-const TBL_THUMB_FIRST: u32 = WM_USER + 76;
-const TBL_THUMB_LAST: u32 = WM_USER + 81;
 /// Our own: repaint the bars once after a burst of changes.
 const WM_REPAINT: u32 = WM_APP + 1;
 const TIMER_CHECK: usize = 1;
@@ -326,6 +324,7 @@ fn clear_badges() {
     for b in old {
         unsafe {
             let _ = DestroyIcon(b.icon);
+            crate::icons::forget_key(b.key);
         }
     }
 }
@@ -459,6 +458,7 @@ fn set_overlay(target: isize, icon: HICON) {
     if let Some(b) = old {
         unsafe {
             let _ = DestroyIcon(b.icon);
+            crate::icons::forget_key(b.key);
         }
     }
     request_repaint();
@@ -485,6 +485,7 @@ fn check() {
     for b in gone {
         unsafe {
             let _ = DestroyIcon(b.icon);
+            crate::icons::forget_key(b.key);
         }
     }
     if let (true, Some(ours)) = with(|s| (s.taken, s.hwnd)) {
@@ -520,10 +521,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             set_overlay(wparam.0 as isize, HICON(lparam.0 as *mut _));
             LRESULT(0)
         }
-        m if (TBL_THUMB_FIRST..=TBL_THUMB_LAST).contains(&m) => {
-            crate::thumbbar::handle(m, wparam, lparam);
-            LRESULT(0)
-        }
+        m if crate::thumbbar::handle(m, wparam, lparam) => LRESULT(0),
         m if (TBL_FIRST..=TBL_LAST).contains(&m) => LRESULT(0),
         WM_REPAINT => {
             with(|s| s.repaint_posted = false);
@@ -569,6 +567,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(b) = with(|s| s.badges.remove(&target)) {
                     let _ = DestroyIcon(b.icon);
+                    crate::icons::forget_key(b.key);
                     request_repaint();
                 }
             }

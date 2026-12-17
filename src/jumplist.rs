@@ -70,6 +70,9 @@ pub fn for_app(aumid: &str, exe: &str) -> JumpList {
         if out.recent.is_empty() {
             out.recent = recent(id);
         }
+        if !out.tasks.is_empty() && !out.recent.is_empty() {
+            break;
+        }
     }
     out
 }

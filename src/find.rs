@@ -1534,6 +1534,7 @@ mod index {
             ms = started.elapsed().as_millis() as u64,
             "file index built"
         );
+        entries.shrink_to_fit();
         if let Ok(mut w) = ENTRIES.write() {
             *w = entries;
         }
