@@ -176,7 +176,7 @@ The menu opens at the pointer, below it or above it depending on where there is 
 - **Sound:** volume slider, mute, and previous / play-pause / next for whatever is playing. The full menu also has the volume slider and media buttons.
 - **Now playing:** the song or video playing in any app that reports it to Windows (Spotify, browsers, media players), with its cover art. Previous, play/pause and next control that app directly.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
-- **System:** dark mode toggle, night light, Wi-Fi and Bluetooth (these open their Settings pages), plus mute. Pick and order the tiles on the Menus and sizes page in Settings.
+- **System:** dark mode, night light, Wi-Fi, Bluetooth, Do not disturb and HDR (one tile per HDR display) switch directly; mute too. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
 
 Sliders follow the mouse wheel when the pointer is over them.
 

@@ -176,7 +176,8 @@ pub struct Menu {
     /// What the full menu shows, in order: "windows", "desktops", "quick", "apps", "search"
     /// (files, tabs and Settings pages while you type), "commands".
     pub sections: Vec<String>,
-    /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth, mute.
+    /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth,
+    /// dnd (Do not disturb), hdr (one per HDR display), mute.
     pub quick_tiles: Vec<String>,
 }
 
@@ -189,10 +190,17 @@ impl Default for Menu {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            quick_tiles: ["dark_mode", "night_light", "wifi", "bluetooth"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            quick_tiles: [
+                "dark_mode",
+                "night_light",
+                "wifi",
+                "bluetooth",
+                "dnd",
+                "hdr",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         }
     }
 }

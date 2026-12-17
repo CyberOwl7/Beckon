@@ -43,6 +43,7 @@ mod taskbar;
 mod textbox;
 mod textfield;
 mod theme;
+mod toggles;
 mod tray;
 mod trayui;
 mod update;

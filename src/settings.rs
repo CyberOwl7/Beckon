@@ -1053,6 +1053,8 @@ impl Settings {
                         ("night_light", "Night light"),
                         ("wifi", "Wi-Fi"),
                         ("bluetooth", "Bluetooth"),
+                        ("dnd", "Do not disturb"),
+                        ("hdr", "HDR (one tile per display)"),
                         ("mute", "Mute"),
                     ],
                     &c.menu.quick_tiles,
