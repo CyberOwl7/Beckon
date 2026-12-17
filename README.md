@@ -36,6 +36,8 @@ Right-click menus throughout Beckon (window buttons, pins, the Beckon button, th
 
 **Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows. Click the preview to switch to the window, or middle-click it (or its ✕) to close it. Turn previews off with `previews = false` under `[bar]`.
 
+**App buttons:** apps that put buttons under their taskbar preview (play/pause and skip in music players, mute in call apps) get them under Beckon's preview too. Hover one to see its name in the title; click to use it.
+
 **Peek:** rest on a preview for about a second and Windows shows that window alone, turning the others into glass outlines, like the Windows taskbar does. Move to another preview to peek at it right away; move off the previews to end it. Turn it off with "Peek at windows" on the Bar page (`peek = false` under `[bar]`).
 
 **Audio on previews:** when a window's app is playing sound (or is muted), its preview gets a row with a mute button, a volume slider with a live level meter, and the volume in percent; scroll over the row to change it. The window that is playing gets a speaker next to its title. When its title matches the song Windows reports as playing, the row has play/pause and next instead of the percent. The controls act on the whole app: browsers play every tab and window through one audio process, so Windows can't tell their windows apart. Turn it off with "Audio controls on previews" on the Bar page (`preview_audio = false` under `[bar]`).
