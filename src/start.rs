@@ -88,6 +88,10 @@ enum Hit {
     /// The now-playing strip: open the player app, or a media button.
     MediaApp,
     Media(crate::media::Cmd),
+    /// A shortcut inside the open pin folder, by index.
+    FolderItem(usize),
+    /// The open pin folder's panel (absorbs clicks between its items).
+    FolderPanel,
 }
 
 const MEDIA_H: f32 = 56.0;
@@ -107,6 +111,16 @@ struct Press {
     dragging: bool,
     /// Slot the pin would land in.
     to: usize,
+    /// The pin it is held over, to make a folder with (or add to that folder).
+    onto: Option<usize>,
+}
+
+/// A press on a shortcut inside the open folder; dragged out, it leaves it.
+struct FolderPress {
+    item: usize,
+    x: f32,
+    y: f32,
+    dragging: bool,
 }
 
 struct Start {
@@ -144,6 +158,10 @@ struct Start {
     selecting: bool,
     hover: Option<Hit>,
     press: Option<Press>,
+    /// The pin folder open over the grid, by index into `pins.start`.
+    folder: Option<usize>,
+    folder_press: Option<FolderPress>,
+    folder_rect: Option<RectF>,
     rects: Rects,
     user_name: String,
     user_pic: Option<String>,
@@ -238,6 +256,8 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.rename = None;
         m.hover = None;
         m.press = None;
+        m.folder = None;
+        m.folder_press = None;
         m.caret_on = true;
         m.place(at);
         m.hwnd
@@ -357,6 +377,9 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             selecting: false,
             hover: None,
             press: None,
+            folder: None,
+            folder_press: None,
+            folder_rect: None,
             rects: Rects::default(),
             user_name,
             user_pic,
@@ -471,6 +494,9 @@ impl Start {
         }
         let mut scored: Vec<(u32, Res, String, &'static str)> = Vec::new();
         for (i, p) in self.pins.start.iter().enumerate() {
+            if p.group {
+                continue; // a folder opens on click; its apps are found as apps
+            }
             if let Some(sc) = search::score(&q, &p.name) {
                 scored.push((sc + 60, Res::Pin(i), p.name.clone(), "Pinned"));
             }
@@ -565,6 +591,84 @@ impl Start {
         (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
     }
 
+    /// The pin whose tile's middle is under the point (for making folders).
+    fn pin_center_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.rects.items.iter().find_map(|(r, h)| match h {
+            Hit::Pin(i)
+                if x >= r.x + r.w * 0.25
+                    && x <= r.x + r.w * 0.75
+                    && y >= r.y + r.h * 0.15
+                    && y <= r.y + r.h * 0.7 =>
+            {
+                Some(*i)
+            }
+            _ => None,
+        })
+    }
+
+    /// Drops pin `from` onto pin `onto`: into it if it is a folder, else both
+    /// become a new folder where `onto` was.
+    fn merge_pins(&mut self, from: usize, onto: usize) {
+        let n = self.pins.start.len();
+        if from >= n || onto >= n || from == onto {
+            return;
+        }
+        let dragged = self.pins.start.remove(from);
+        let t = if onto > from { onto - 1 } else { onto };
+        let target = &mut self.pins.start[t];
+        if target.group {
+            target.items.push(dragged);
+        } else {
+            let first = std::mem::take(target);
+            *target = Pin {
+                name: "Folder".into(),
+                target: String::new(),
+                group: true,
+                items: vec![first, dragged],
+            };
+        }
+        self.pins.save();
+        self.rebuild_results();
+    }
+
+    /// Takes shortcut `item` out of the open folder, right after the folder.
+    /// A folder left with one shortcut turns back into that shortcut.
+    fn take_out_of_folder(&mut self, item: usize) {
+        let Some(f) = self.folder else { return };
+        let Some(folder) = self.pins.start.get_mut(f) else {
+            return;
+        };
+        if item >= folder.items.len() {
+            return;
+        }
+        let pin = folder.items.remove(item);
+        let left = folder.items.len();
+        self.pins.start.insert(f + 1, pin);
+        if left <= 1 {
+            let rest = std::mem::take(&mut self.pins.start[f].items);
+            self.pins.start.remove(f);
+            for (k, p) in rest.into_iter().enumerate() {
+                self.pins.start.insert(f + k, p);
+            }
+            self.folder = None;
+        }
+        self.pins.save();
+        self.rebuild_results();
+    }
+
+    /// Replaces folder `f` with its shortcuts.
+    fn ungroup(&mut self, f: usize) {
+        if self.pins.start.get(f).is_some_and(|p| p.group) {
+            let g = self.pins.start.remove(f);
+            for (k, p) in g.items.into_iter().enumerate() {
+                self.pins.start.insert(f + k, p);
+            }
+            self.folder = None;
+            self.pins.save();
+            self.rebuild_results();
+        }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.rects
             .items
@@ -614,6 +718,16 @@ impl Start {
         let mut content_h = 0.0;
         let hover = self.hover;
         let press = self.press.as_ref().map(|p| (p.pin, p.dragging, p.to));
+        let onto = self.press.as_ref().and_then(|p| p.onto);
+        let folder = self
+            .folder
+            .and_then(|i| self.pins.start.get(i).filter(|p| p.group).cloned());
+        let folder_drag = self
+            .folder_press
+            .as_ref()
+            .filter(|f| f.dragging)
+            .map(|f| f.item);
+        let mut folder_rect = None;
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
@@ -771,8 +885,16 @@ impl Start {
                     } else {
                         state(Hit::Pin(i), r);
                     }
+                    if onto == Some(i) {
+                        // Dropping here makes a folder (or adds to this one).
+                        p.fill_round_rect(r, 6.0, theme.accent.fade(0.18));
+                        p.stroke_round_rect(r.inset(0.5, 0.5), 6.0, theme.accent, 1.5);
+                    }
                     let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
-                    match pin_icon(pin) {
+                    if pin.group {
+                        draw_folder_icon(p, ir, pin, &theme);
+                    } else {
+                        match pin_icon(pin) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph(
                             if pins::is_url(&pin.target) { '\u{E774}' } else { '\u{E8A5}' },
@@ -780,6 +902,7 @@ impl Start {
                             24.0,
                             theme.text,
                         ),
+                        }
                     }
                     p.text(
                         &pin.name,
@@ -920,12 +1043,90 @@ impl Start {
             for (r, it) in crate::footer::draw(p, area, &self.footer, footer_hover, &self.confirm, &theme, PAD + 4.0) {
                 rects.items.push((r, Hit::Footer(it)));
             }
+
+            // An open pin folder: a panel over the menu with its shortcuts.
+            if let Some(f) = &folder {
+                // Everything underneath is out of reach while it is open.
+                rects.items.clear();
+                p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, Rgba::hex(0x000000, 0.35));
+                let cols = COLS.min(f.items.len().max(1)).max(3);
+                let tw = ((w - 2.0 * PAD - 48.0) / COLS as f32).min(110.0);
+                let rows = f.items.len().div_ceil(cols).max(1);
+                let pw = cols as f32 * tw + 24.0;
+                let ph = 48.0 + rows as f32 * tile_h() + 16.0;
+                let pr = RectF::new((w - pw) / 2.0, (h - ph) / 2.0 - 20.0, pw, ph);
+                let bg = if theme.dark { Rgba::hex(0x2B2B2B, 1.0) } else { Rgba::hex(0xF3F3F3, 1.0) };
+                p.fill_round_rect(pr, 10.0, bg);
+                p.stroke_round_rect(pr, 10.0, theme.bar_border, 1.0);
+                p.text(&f.name, RectF::new(pr.x + 16.0, pr.y + 8.0, pr.w - 32.0, 32.0), 14.0, 600, false, theme.text);
+                rects.items.push((pr, Hit::FolderPanel));
+                for (j, it) in f.items.iter().enumerate() {
+                    let r = RectF::new(
+                        pr.x + 12.0 + (j % cols) as f32 * tw + 2.0,
+                        pr.y + 48.0 + (j / cols) as f32 * tile_h() + 2.0,
+                        tw - 4.0,
+                        tile_h() - 4.0,
+                    );
+                    if folder_drag == Some(j) {
+                        p.fill_round_rect(r, 6.0, theme.pressed);
+                    } else {
+                        state(Hit::FolderItem(j), r);
+                    }
+                    let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
+                    match pin_icon(it) {
+                        Some(b) => p.bitmap(&b, ir, 1.0),
+                        None => p.glyph('\u{E8A5}', ir, 24.0, theme.text),
+                    }
+                    p.text(&it.name, RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0), 12.0, 400, true, theme.text);
+                    rects.items.push((r, Hit::FolderItem(j)));
+                }
+                if folder_drag.is_some() {
+                    p.text(
+                        "Drop outside the folder to take it out",
+                        RectF::new(pr.x, pr.y + pr.h + 6.0, pr.w, 20.0),
+                        11.5,
+                        400,
+                        true,
+                        theme.text_dim,
+                    );
+                }
+                folder_rect = Some(pr);
+            }
         });
+        self.folder_rect = folder_rect;
         if self.query.trim().is_empty() && !self.jump {
             self.content_h = content_h;
         }
         self.rects = rects;
         ok
+    }
+}
+
+/// A folder's icon: up to four of its shortcuts' icons in a 2x2 grid.
+fn draw_folder_icon(p: &crate::render::Painter, ir: RectF, pin: &Pin, theme: &Theme) {
+    let bg = if theme.dark {
+        Rgba::hex(0xFFFFFF, 0.10)
+    } else {
+        Rgba::hex(0x000000, 0.08)
+    };
+    let box_r = RectF::new(ir.x - 4.0, ir.y - 4.0, ir.w + 8.0, ir.h + 8.0);
+    p.fill_round_rect(box_r, 8.0, bg);
+    if pin.items.is_empty() {
+        p.glyph('\u{E8B7}', ir, 22.0, theme.text);
+        return;
+    }
+    let half = (ir.w - 2.0) / 2.0;
+    for (k, it) in pin.items.iter().take(4).enumerate() {
+        let r = RectF::new(
+            ir.x + (k % 2) as f32 * (half + 2.0),
+            ir.y + (k / 2) as f32 * (half + 2.0),
+            half,
+            half,
+        );
+        match pin_icon(it) {
+            Some(b) => p.bitmap(&b, r, 1.0),
+            None => p.fill_round_rect(r, 3.0, theme.text_dim.fade(0.4)),
+        }
     }
 }
 
@@ -971,11 +1172,31 @@ fn activate(hit: Hit) {
     match hit {
         Hit::Pin(i) => {
             let pin = with_start(|m| m.pins.start.get(i).cloned()).flatten();
+            match pin {
+                Some(pin) if pin.group => {
+                    with_start(|m| m.folder = Some(i));
+                    paint();
+                }
+                Some(pin) => {
+                    hide();
+                    pins::launch(&pin);
+                }
+                None => {}
+            }
+        }
+        Hit::FolderItem(j) => {
+            let pin = with_start(|m| {
+                m.folder
+                    .and_then(|f| m.pins.start.get(f))
+                    .and_then(|f| f.items.get(j).cloned())
+            })
+            .flatten();
             if let Some(pin) = pin {
                 hide();
                 pins::launch(&pin);
             }
         }
+        Hit::FolderPanel => {}
         Hit::App(i) => {
             let app = with_start(|m| m.apps.get(i).cloned()).flatten();
             if let Some(a) = app {
@@ -1054,6 +1275,11 @@ fn activate(hit: Hit) {
 
 /// Context menu for a pin, an app or a search result.
 fn context_menu(hwnd: HWND, hit: Hit) {
+    if let Hit::FolderItem(j) = hit {
+        folder_item_menu(hwnd, j);
+        return;
+    }
+    const UNGROUP: usize = 10;
     const OPEN: usize = 1;
     const PIN: usize = 2;
     const UNPIN: usize = 3;
@@ -1105,7 +1331,9 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     use crate::popup::{icons, Image, Item};
     let mut items = Vec::new();
     let open = Item::header(OPEN, &pin.name);
-    items.push(if pins::is_url(&pin.target) {
+    items.push(if pin.group {
+        open.icon(icons::FOLDER)
+    } else if pins::is_url(&pin.target) {
         open.icon(icons::OPEN)
     } else {
         open.image(Image::Target(pin.target.clone()))
@@ -1126,12 +1354,14 @@ fn context_menu(hwnd: HWND, hit: Hit) {
         }
         None => items.push(Item::new(PIN, "Pin to Start").icon(icons::PIN)),
     }
-    if Pins::load().is_bar_pinned(&pin.target) {
+    if pin.group {
+        items.push(Item::new(UNGROUP, "Ungroup").icon(icons::NEW_GROUP));
+    } else if Pins::load().is_bar_pinned(&pin.target) {
         items.push(Item::new(UNPIN_BAR, "Unpin from the bar").icon(icons::UNPIN));
     } else {
         items.push(Item::new(PIN_BAR, "Pin to the bar").icon(icons::PIN));
     }
-    if is_file {
+    if is_file && !pin.group {
         items.push(Item::new(LOCATION, "Open file location").icon(icons::FOLDER_OPEN));
     }
     let Some(theme) = with_start(|m| m.theme) else {
@@ -1151,9 +1381,33 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     let cmd = cmd.unwrap_or(0);
     unsafe {
         match cmd {
+            OPEN if pin.group => {
+                if let Some(i) = pinned_at {
+                    with_start(|m| m.folder = Some(i));
+                    paint();
+                }
+            }
             OPEN => {
                 hide();
                 pins::launch(&pin);
+            }
+            UNGROUP => {
+                if let Some(i) = pinned_at {
+                    with_start(|m| m.ungroup(i));
+                    paint();
+                }
+            }
+            UNPIN if pin.group => {
+                if let Some(i) = pinned_at {
+                    with_start(|m| {
+                        if m.pins.start.get(i).is_some_and(|p| p.group) {
+                            m.pins.start.remove(i);
+                            m.pins.save();
+                            m.rebuild_results();
+                        }
+                    });
+                    paint();
+                }
             }
             PIN => {
                 with_start(|m| {
@@ -1222,6 +1476,57 @@ fn context_menu(hwnd: HWND, hit: Hit) {
             }
             _ => {}
         }
+    }
+}
+
+/// Right-click on a shortcut inside the open folder.
+fn folder_item_menu(hwnd: HWND, j: usize) {
+    use crate::popup::{icons, Image, Item};
+    const OPEN: usize = 1;
+    const OUT: usize = 2;
+    const REMOVE: usize = 3;
+    let Some((pin, theme)) = with_start(|m| {
+        let f = m.folder?;
+        Some((m.pins.start.get(f)?.items.get(j)?.clone(), m.theme))
+    })
+    .flatten() else {
+        return;
+    };
+    let items = vec![
+        Item::header(OPEN, &pin.name).image(Image::Target(pin.target.clone())),
+        Item::sep(),
+        Item::new(OUT, "Take out of the folder").icon(icons::LEFT),
+        Item::new(REMOVE, "Unpin").icon(icons::UNPIN),
+    ];
+    let cmd = crate::popup::show(items, theme);
+    if crate::popup::lost_focus() {
+        hide();
+        return;
+    }
+    unsafe {
+        crate::winlist::activate(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    match cmd {
+        Some(OPEN) => activate(Hit::FolderItem(j)),
+        Some(OUT) => {
+            with_start(|m| m.take_out_of_folder(j));
+            paint();
+        }
+        Some(REMOVE) => {
+            with_start(|m| {
+                let Some(f) = m.folder else { return };
+                if let Some(g) = m.pins.start.get_mut(f) {
+                    if j < g.items.len() {
+                        g.items.remove(j);
+                    }
+                }
+                m.pins.save();
+                m.rebuild_results();
+            });
+            paint();
+        }
+        _ => {}
     }
 }
 
@@ -1313,7 +1618,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match vk {
                 VK_ESCAPE => {
                     let close = with_start(|m| {
-                        if m.rename.take().is_some() || m.jump {
+                        if m.folder.take().is_some() {
+                            false
+                        } else if m.rename.take().is_some() || m.jump {
                             m.jump = false;
                             m.confirm.clear();
                             false
@@ -1417,16 +1724,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     paint();
                     return LRESULT(0);
                 }
-                with_start(|m| {
-                    if let Some(Hit::Pin(i)) = m.hit(x, y) {
+                with_start(|m| match m.hit(x, y) {
+                    Some(Hit::Pin(i)) => {
                         m.press = Some(Press {
                             pin: i,
                             x,
                             y,
                             dragging: false,
                             to: i,
+                            onto: None,
                         });
                     }
+                    Some(Hit::FolderItem(j)) => {
+                        m.folder_press = Some(FolderPress {
+                            item: j,
+                            x,
+                            y,
+                            dragging: false,
+                        });
+                    }
+                    _ => {}
                 });
                 SetCapture(hwnd);
             }
@@ -1448,14 +1765,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         crate::textbox::mouse_drag(m.field_mut(), x);
                         return true;
                     }
+                    if let Some(f) = m.folder_press.as_mut() {
+                        if !f.dragging && ((x - f.x).abs() > 6.0 || (y - f.y).abs() > 6.0) {
+                            f.dragging = true;
+                            return true;
+                        }
+                    }
                     let to = m.slot_at(x, y);
+                    let over = m.pin_center_at(x, y);
                     if let Some(p) = m.press.as_mut() {
                         if !p.dragging && ((x - p.x).abs() > 6.0 || (y - p.y).abs() > 6.0) {
                             p.dragging = true;
                         }
                         if p.dragging {
-                            let moved = p.to != to;
+                            // Over the middle of another pin: make a folder there
+                            // instead of moving into its slot.
+                            let onto = over.filter(|o| *o != p.pin);
+                            let to = if onto.is_some() { p.pin } else { to };
+                            let moved = p.to != to || p.onto != onto;
                             p.to = to;
+                            p.onto = onto;
                             return moved;
                         }
                     }
@@ -1484,7 +1813,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some((x, y)) = dip_point(lparam) else {
                 return LRESULT(0);
             };
+            // A shortcut dragged out of the open folder leaves it.
+            let fpress = with_start(|m| m.folder_press.take()).flatten();
+            if let Some(f) = fpress.as_ref().filter(|f| f.dragging) {
+                let outside = with_start(|m| m.folder_rect.is_some_and(|r| !r.contains(x, y)))
+                    .unwrap_or(false);
+                if outside {
+                    with_start(|m| m.take_out_of_folder(f.item));
+                }
+                paint();
+                return LRESULT(0);
+            }
+            // With a folder open, a click outside it closes the folder.
+            let folder_open = with_start(|m| m.folder.is_some()).unwrap_or(false);
+            if folder_open {
+                match with_start(|m| m.hit(x, y)).flatten() {
+                    Some(h @ Hit::FolderItem(_)) => activate(h),
+                    Some(Hit::FolderPanel) => {}
+                    _ => {
+                        with_start(|m| m.folder = None);
+                        paint();
+                    }
+                }
+                return LRESULT(0);
+            }
             let press = with_start(|m| m.press.take()).flatten();
+            if let Some((p, onto)) = press
+                .as_ref()
+                .filter(|p| p.dragging)
+                .and_then(|p| p.onto.map(|o| (p, o)))
+            {
+                with_start(|m| m.merge_pins(p.pin, onto));
+                paint();
+                return LRESULT(0);
+            }
             if let Some(p) = press.as_ref().filter(|p| p.dragging) {
                 with_start(|m| {
                     if p.pin < m.pins.start.len() {

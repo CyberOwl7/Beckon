@@ -207,6 +207,8 @@ enum DropAt {
     Tasks(usize),
     /// Onto a group or folder pin.
     Group(usize),
+    /// Onto a plain pin: both become a new group there.
+    Merge(usize),
     /// Off the bar: unpin.
     Unpin,
     Nowhere,
@@ -859,6 +861,10 @@ impl Bar {
             let own = item == DragItem::Pin(*i);
             if is_group && !own && x >= r.x + r.w * 0.25 && x <= r.x + r.w * 0.75 {
                 return (DropAt::Group(*i), None);
+            }
+            // Onto the middle of a plain pin: the two become a group.
+            if !is_group && !own && x >= r.x + r.w * 0.3 && x <= r.x + r.w * 0.7 {
+                return (DropAt::Merge(*i), None);
             }
         }
         let b = self.layout.beckon;
@@ -2211,6 +2217,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         (DropAt::Group(_), Some(theme)) => {
                             crate::trayui::show_tip("Add to this group", anchor, above, theme)
                         }
+                        (DropAt::Merge(_), Some(theme)) => {
+                            crate::trayui::show_tip("Make a group", anchor, above, theme)
+                        }
                         _ => crate::trayui::hide_tip(),
                     }
                     paint(hwnd);
@@ -2866,6 +2875,33 @@ fn finish_drag(d: Drag) {
                 let p = pins.bar.remove(i);
                 let g = if g > i { g - 1 } else { g };
                 pins.bar[g].items.push(p);
+            }
+        }
+        (DragItem::Pin(i), DropAt::Merge(t)) if i != t => {
+            if i < pins.bar.len() && t < pins.bar.len() {
+                let p = pins.bar.remove(i);
+                let t = if t > i { t - 1 } else { t };
+                let first = std::mem::take(&mut pins.bar[t]);
+                pins.bar[t] = crate::pins::Pin {
+                    name: "Group".into(),
+                    target: String::new(),
+                    group: true,
+                    items: vec![first, p],
+                };
+            }
+        }
+        (DragItem::Task(h), DropAt::Merge(t)) => {
+            if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
+                let p = crate::pins::for_path(&exe);
+                if t < pins.bar.len() && pins.bar[t].target != p.target {
+                    let first = std::mem::take(&mut pins.bar[t]);
+                    pins.bar[t] = crate::pins::Pin {
+                        name: "Group".into(),
+                        target: String::new(),
+                        group: true,
+                        items: vec![first, p],
+                    };
+                }
             }
         }
         (DragItem::Task(h), DropAt::Pins(slot)) => {
