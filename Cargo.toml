@@ -21,6 +21,7 @@ serde_json = "1"
 version = "0.101"
 features = [
     "ApplicationModel",
+    "ApplicationModel_Appointments",
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",

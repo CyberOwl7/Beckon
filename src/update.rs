@@ -115,7 +115,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 fn latest() -> Result<Release, String> {
-    let body = get(&format!("/repos/{REPO}/releases/latest"), "api.github.com")?;
+    let body = https_get(&format!("/repos/{REPO}/releases/latest"), "api.github.com")?;
     let v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("bad reply from GitHub: {e}"))?;
     let version = v["tag_name"].as_str().unwrap_or_default().to_string();
@@ -153,7 +153,7 @@ impl Drop for Handle {
 }
 
 /// HTTPS GET of `path` on `host`, following redirects. Returns the body.
-fn get(path: &str, host: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn https_get(path: &str, host: &str) -> Result<Vec<u8>, String> {
     unsafe {
         let session = Handle(WinHttpOpen(
             &HSTRING::from(concat!("Beckon/", env!("CARGO_PKG_VERSION"))),
@@ -221,8 +221,8 @@ fn get(path: &str, host: &str) -> Result<Vec<u8>, String> {
         }
         match status {
             200 => Ok(body),
-            404 => Err("no releases yet".into()),
-            s => Err(format!("GitHub answered {s}")),
+            404 if host == "api.github.com" => Err("no releases yet".into()),
+            s => Err(format!("{host} answered {s}")),
         }
     }
 }
@@ -246,7 +246,7 @@ pub fn install(r: Release) {
                     return Ok(());
                 };
                 let (host, path) = split_url(&url).ok_or("bad download link")?;
-                let bytes = get(&path, &host)?;
+                let bytes = https_get(&path, &host)?;
                 if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
                     return Err("the download isn't a Windows program".into());
                 }
