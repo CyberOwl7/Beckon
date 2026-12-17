@@ -13,6 +13,7 @@ mod audio;
 mod backup;
 mod badges;
 mod bar;
+mod calc;
 mod calendar;
 mod clipboard;
 mod config;
