@@ -1,0 +1,127 @@
+//! Do not disturb on a schedule and during full-screen apps (`[dnd]`).
+//!
+//! Beckon only acts when the schedule starts or ends (or a full-screen app
+//! comes or goes), so turning Do not disturb on or off by hand in between is
+//! respected. At the end it turns Do not disturb off only if Beckon turned it on.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+use crate::config::DndCfg;
+
+static CFG: Mutex<Option<DndCfg>> = Mutex::new(None);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Applies the settings; starts the watcher when anything is on.
+pub fn apply(cfg: &DndCfg) {
+    let on = cfg.schedule || cfg.fullscreen;
+    if let Ok(mut c) = CFG.lock() {
+        *c = on.then(|| cfg.clone());
+    }
+    if on && !RUNNING.swap(true, Ordering::SeqCst) {
+        let _ = std::thread::Builder::new().name("dnd".into()).spawn(watch);
+    }
+}
+
+fn watch() {
+    let mut wanted = false;
+    let mut ours = false;
+    loop {
+        let Some(cfg) = CFG.lock().ok().and_then(|c| c.clone()) else {
+            // Turned off: undo our own change, then stop.
+            if ours && crate::toggles::dnd() == Some(true) {
+                crate::toggles::toggle_dnd();
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            // Turned back on meanwhile: keep going.
+            if CFG.lock().ok().is_some_and(|c| c.is_some()) && !RUNNING.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            return;
+        };
+        let want = (cfg.schedule && in_schedule(&cfg))
+            || (cfg.fullscreen && crate::gamemode::fullscreen_now());
+        if want != wanted {
+            let now = crate::toggles::dnd();
+            if want && now == Some(false) {
+                ours = crate::toggles::toggle_dnd();
+                tracing::info!("do not disturb on (schedule or full screen): {ours}");
+            } else if !want && ours {
+                if now == Some(true) {
+                    crate::toggles::toggle_dnd();
+                    tracing::info!("do not disturb off (schedule or full screen ended)");
+                }
+                ours = false;
+            }
+            wanted = want;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// "22:30" -> minutes after midnight.
+fn minutes(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+fn day_ok(days: &str, weekday: u16) -> bool {
+    match days {
+        "weekdays" => (1..=5).contains(&weekday),
+        "weekends" => weekday == 0 || weekday == 6,
+        _ => true,
+    }
+}
+
+fn in_schedule(cfg: &DndCfg) -> bool {
+    let (Some(start), Some(end)) = (minutes(&cfg.start), minutes(&cfg.end)) else {
+        return false;
+    };
+    let t = unsafe { GetLocalTime() };
+    in_window(
+        start,
+        end,
+        t.wHour as u32 * 60 + t.wMinute as u32,
+        t.wDayOfWeek,
+        &cfg.days,
+    )
+}
+
+/// Whether `now` (minutes, on weekday `wd`, 0 = Sunday) is inside start..end;
+/// an overnight span belongs to the day it starts on.
+fn in_window(start: u32, end: u32, now: u32, wd: u16, days: &str) -> bool {
+    if start == end {
+        return false;
+    }
+    if start < end {
+        return (start..end).contains(&now) && day_ok(days, wd);
+    }
+    if now >= start {
+        day_ok(days, wd)
+    } else if now < end {
+        day_ok(days, (wd + 6) % 7)
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows() {
+        // 22:00-07:00, Friday night counts as a weekday night.
+        assert!(in_window(1320, 420, 1400, 5, "weekdays"));
+        assert!(in_window(1320, 420, 60, 6, "weekdays"));
+        assert!(!in_window(1320, 420, 60, 0, "weekdays"));
+        assert!(!in_window(1320, 420, 600, 2, "every"));
+        assert!(in_window(540, 1020, 600, 2, "weekdays"));
+        assert_eq!(minutes("7:05"), Some(425));
+    }
+}
