@@ -122,6 +122,7 @@ pub enum Shortcut {
     TaskStep = 6,
     TaskCommit = 7,
     Calendar = 8,
+    Clipboard = 9,
 }
 
 impl Shortcut {
@@ -135,6 +136,7 @@ impl Shortcut {
             6 => Shortcut::TaskStep,
             7 => Shortcut::TaskCommit,
             8 => Shortcut::Calendar,
+            9 => Shortcut::Clipboard,
             _ => return None,
         })
     }
@@ -153,6 +155,7 @@ pub struct Overrides {
     pub tray: bool,
     pub tasks: bool,
     pub calendar: bool,
+    pub clipboard: bool,
 }
 
 impl Overrides {
@@ -166,6 +169,7 @@ impl Overrides {
             tray: c.tray,
             tasks: c.tasks,
             calendar: c.calendar,
+            clipboard: c.clipboard,
         }
     }
 
@@ -178,13 +182,14 @@ impl Overrides {
             || self.tray
             || self.tasks
             || self.calendar
+            || self.clipboard
     }
 }
 
 thread_local! {
     static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
         start: false, notifications: false, quick_settings: false, search: false,
-        numbers: false, tray: false, tasks: false, calendar: false,
+        numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
     }) };
     /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
     static SWALLOWED: Cell<u16> = const { Cell::new(0) };
@@ -211,6 +216,7 @@ fn shortcut_for(vk: VIRTUAL_KEY, o: &Overrides) -> Option<(Shortcut, isize)> {
         0x31..=0x39 if o.numbers => Some((Shortcut::Number, (vk.0 - 0x31) as isize)),
         0x42 if o.tray => Some((Shortcut::Tray, 0)), // B
         0x54 if o.tasks => Some((Shortcut::TaskStep, 0)), // T
+        0x56 if o.clipboard => Some((Shortcut::Clipboard, 0)), // V
         _ => None,
     }
 }

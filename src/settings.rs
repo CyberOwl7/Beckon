@@ -535,7 +535,7 @@ fn down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-const HOTKEYS: [(&str, &str, &str); 8] = [
+const HOTKEYS: [(&str, &str, &str); 9] = [
     (
         "menu",
         "Cursor menu",
@@ -560,6 +560,11 @@ const HOTKEYS: [(&str, &str, &str); 8] = [
         "Every device and app, with its own volume",
     ),
     (
+        "clipboard",
+        "Clipboard history",
+        "Recent copies and pinned snippets, at the pointer",
+    ),
+    (
         "escape_hatch",
         "Escape hatch",
         "Brings back the Windows taskbar and pauses Beckon; press again to resume",
@@ -576,6 +581,7 @@ fn hotkey_value(cfg: &Config, key: &str) -> String {
         "layout" => &h.layout,
         "zone_editor" => &h.zone_editor,
         "mixer" => &h.mixer,
+        "clipboard" => &h.clipboard,
         _ => &h.escape_hatch,
     }
     .clone()
@@ -1098,10 +1104,17 @@ impl Settings {
                         Act::Hotkey(key.to_string()),
                     ));
                 }
+                r.push(header("Clipboard"));
+                r.push(toggle(
+                    "Clipboard history",
+                    "Keep the last 50 copies (in memory only, cleared when Beckon quits). Copies that apps mark as private are skipped",
+                    c.clipboard.history,
+                    &["clipboard", "history"],
+                ));
                 r.push(header("Windows shortcuts"));
                 r.push(row(
                     "Beckon answers these instead of Windows",
-                    "Turn one off to give it back. Win+L, Win+D, Win+E, Win+V, Win+X and Win+Tab always stay with Windows",
+                    "Turn one off to give it back. Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows",
                     Ctl::Note,
                     Act::None,
                 ));
@@ -1144,6 +1157,12 @@ impl Settings {
                         "Win+Alt+D",
                         "Calendar and notifications panel",
                         "calendar",
+                    ),
+                    (
+                        w.clipboard,
+                        "Win+V",
+                        "Beckon's clipboard history instead of Windows'",
+                        "clipboard",
                     ),
                 ] {
                     r.push(toggle(title, desc, on, &["windows_shortcuts", key]));
