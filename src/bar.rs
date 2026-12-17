@@ -149,6 +149,10 @@ struct Layout {
     player: Option<(RectF, RectF)>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
+    /// Each task button's windows (most recent first), by its window handle.
+    members: Vec<(isize, Vec<isize>)>,
+    /// The running windows of each bar pin, by pin index.
+    pin_windows: Vec<Vec<isize>>,
 }
 
 struct Bar {
@@ -287,6 +291,77 @@ pub fn reload_pins() {
         }
     });
     repaint_all();
+}
+
+/// The windows of the task button standing for `rep`.
+fn group_of(members: &[(isize, Vec<isize>)], rep: HWND) -> &[isize] {
+    members
+        .iter()
+        .find(|(h, _)| *h == rep.0 as isize)
+        .map(|(_, m)| m.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Whether the window in front is one of `windows` (and not minimized).
+fn group_active(windows: &[isize], active: Option<HWND>) -> bool {
+    active.is_some_and(|a| windows.contains(&(a.0 as isize)) && !unsafe { IsIconic(a).as_bool() })
+}
+
+/// A small window count in the icon's top-right corner, for 2 or more windows.
+fn draw_count(p: &crate::render::Painter, ir: RectF, n: usize, theme: &Theme) {
+    if n < 2 {
+        return;
+    }
+    let text = if n > 9 {
+        "9+".to_string()
+    } else {
+        n.to_string()
+    };
+    let d = (ir.w * 0.62).max(12.0);
+    let w = if n > 9 { d * 1.35 } else { d };
+    let br = RectF::new(ir.x + ir.w - w * 0.55, ir.y - d * 0.4, w, d);
+    p.fill_round_rect(
+        br.inset(-1.0, -1.0),
+        d / 2.0 + 1.0,
+        theme.bar_bg.with_alpha(1.0),
+    );
+    p.fill_round_rect(br, d / 2.0, theme.accent);
+    p.text(&text, br, d * 0.68, 600, true, Rgba::hex(0xFFFFFF, 1.0));
+}
+
+/// Running state of a pinned app: the indicator line under it (accent when in
+/// front) and the window count.
+fn draw_pin_running(
+    p: &crate::render::Painter,
+    r: RectF,
+    windows: &[isize],
+    active: Option<HWND>,
+    edge_bottom: bool,
+    active_w: f32,
+    theme: &Theme,
+) {
+    if windows.is_empty() {
+        return;
+    }
+    let icon = crate::render::bar_icon();
+    let ir = RectF::new(
+        r.x + (r.w - icon) / 2.0,
+        r.y + (r.h - icon) / 2.0,
+        icon,
+        icon,
+    );
+    draw_count(p, ir, windows.len(), theme);
+    let (pw, pc) = if group_active(windows, active) {
+        (active_w, theme.accent)
+    } else {
+        (active_w * 0.35, theme.text_dim)
+    };
+    let py = if edge_bottom {
+        r.y + r.h - 2.5
+    } else {
+        r.y - 0.5
+    };
+    p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
 }
 
 /// Draws a bar pin's icon in `r`.
@@ -887,6 +962,38 @@ impl Bar {
         (DropAt::Tasks(slot), Some(line))
     }
 
+    /// This bar's task buttons (one per app, or per window with grouping off),
+    /// each button's windows, and the running windows of each pin.
+    #[allow(clippy::type_complexity)]
+    fn grouped(
+        &self,
+        cfg: &crate::config::Bar,
+    ) -> (
+        Vec<crate::winlist::WindowInfo>,
+        Vec<(isize, Vec<isize>)>,
+        Vec<Vec<isize>>,
+    ) {
+        let all = crate::winlist::windows();
+        let mut tasks: Vec<crate::winlist::WindowInfo> = all
+            .iter()
+            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
+            .cloned()
+            .collect();
+        apply_task_order(&mut tasks);
+        let pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let g = crate::appgroup::build(&tasks, &all, &pins, cfg.group_windows);
+        let members = g
+            .tasks
+            .iter()
+            .map(|t| (t.rep.hwnd.0 as isize, t.members.clone()))
+            .collect();
+        (
+            g.tasks.into_iter().map(|t| t.rep).collect(),
+            members,
+            g.pinned,
+        )
+    }
+
     fn scale(&self) -> f32 {
         self.monitor.scale()
     }
@@ -1346,11 +1453,7 @@ impl Bar {
         };
 
         // Center: task buttons for this monitor's windows.
-        let mut tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
-            .into_iter()
-            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
-            .collect();
-        apply_task_order(&mut tasks);
+        let (tasks, members, pin_windows) = self.grouped(&cfg);
         let active = crate::winlist::active();
         let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
             || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
@@ -1423,7 +1526,20 @@ impl Bar {
                 } else {
                     fill_state(Hit::Pin(i), r);
                 }
+                let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                if group_active(running, active) && hover != Some(Hit::Pin(i)) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
                 draw_pin(p, pin, r, &theme);
+                draw_pin_running(
+                    p,
+                    r,
+                    running,
+                    active,
+                    self.edge == Edge::Bottom,
+                    16.0,
+                    &theme,
+                );
                 pin_rects.push((r, i));
             }
             if let Some((_, cur)) = desk {
@@ -1541,7 +1657,8 @@ impl Bar {
                     break; // out of room
                 }
                 let hit = Hit::Task(t.hwnd.0 as isize);
-                let is_active = active == Some(t.hwnd) && !t.minimized;
+                let grp = group_of(&members, t.hwnd);
+                let is_active = group_active(grp, active);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
@@ -1563,6 +1680,7 @@ impl Bar {
                     ),
                 }
                 draw_mute_badge(p, RectF::new(ix, iy, icon, icon), t.hwnd, &theme);
+                draw_count(p, RectF::new(ix, iy, icon, icon), grp.len(), &theme);
                 if labels {
                     let tx = ix + icon + 8.0;
                     let tr = RectF::new(tx, r.y, (r.x + r.w - 8.0) - tx, r.h);
@@ -1624,6 +1742,8 @@ impl Bar {
             desktops: desk_rect,
             player: player_rects,
             task_hidden: Vec::new(),
+            members,
+            pin_windows,
         };
         ok
     }
@@ -1639,11 +1759,7 @@ impl Bar {
         let pad = 4.0;
         let cell = (h - 2.0 * pad).clamp(20.0, 40.0);
 
-        let mut tasks: Vec<crate::winlist::WindowInfo> = crate::winlist::windows()
-            .into_iter()
-            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
-            .collect();
-        apply_task_order(&mut tasks);
+        let (tasks, members, pin_windows) = self.grouped(&cfg);
         let active = crate::winlist::active();
         let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
             || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
@@ -1768,7 +1884,12 @@ impl Bar {
                 } else {
                     fill_state(Hit::Pin(i), r);
                 }
+                let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                if group_active(running, active) && hover != Some(Hit::Pin(i)) {
+                    p.fill_round_rect(r, 6.0, theme.hover);
+                }
                 draw_pin(p, pin, r, &theme);
+                draw_pin_running(p, r, running, active, edge_bottom, 12.0, &theme);
                 layout.pins.push((r, i));
             }
             if !bar_pins.is_empty() {
@@ -1786,7 +1907,8 @@ impl Bar {
                 let r = RectF::new(x + 1.0, pad, task_w - 2.0, cell);
                 x += task_w;
                 let hit = Hit::Task(t.hwnd.0 as isize);
-                let is_active = active == Some(t.hwnd) && !t.minimized;
+                let grp = group_of(&members, t.hwnd);
+                let is_active = group_active(grp, active);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
@@ -1804,6 +1926,7 @@ impl Bar {
                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
                 }
                 draw_mute_badge(p, ir, t.hwnd, &theme);
+                draw_count(p, ir, grp.len(), &theme);
                 let (pw, pc) = if is_active {
                     (12.0, theme.accent)
                 } else {
@@ -1823,7 +1946,10 @@ impl Bar {
                 fill_state(Hit::TaskMore, r);
                 p.glyph('\u{E712}', r, 12.0, theme.text);
                 layout.task_more = Some(r);
-                layout.task_hidden = tasks[shown_n..].iter().map(|t| t.hwnd.0 as isize).collect();
+                layout.task_hidden = tasks[shown_n..]
+                    .iter()
+                    .flat_map(|t| group_of(&members, t.hwnd).to_vec())
+                    .collect();
             }
             if let Some(np) = &player {
                 let r = RectF::new(x + 6.0, pad, PLAYER_W, cell);
@@ -1906,6 +2032,8 @@ impl Bar {
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
+        layout.members = members;
+        layout.pin_windows = pin_windows;
         self.layout = layout;
         ok
     }
@@ -1940,16 +2068,27 @@ impl Bar {
         .filter(|t| !t.is_empty())
     }
 
+    /// The windows behind a task button or a running pin, most recent first.
+    fn windows_of(&self, hit: Hit) -> Vec<HWND> {
+        let list: Vec<isize> = match hit {
+            Hit::Task(h) => self
+                .layout
+                .members
+                .iter()
+                .find(|(r, _)| *r == h)
+                .map(|(_, m)| m.clone())
+                .unwrap_or_else(|| vec![h]),
+            Hit::Pin(i) => self.layout.pin_windows.get(i).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        list.into_iter().map(util::isize_to_hwnd).collect()
+    }
+
     fn on_click(&self, hit: Hit) {
         match hit {
-            Hit::Task(h) => {
-                let hwnd = util::isize_to_hwnd(h);
-                let minimized = unsafe { IsIconic(hwnd).as_bool() };
-                if crate::winlist::active() == Some(hwnd) && !minimized {
-                    crate::winlist::minimize(hwnd);
-                } else {
-                    crate::winlist::activate(hwnd);
-                }
+            Hit::Task(_) => {
+                let wins: Vec<isize> = self.windows_of(hit).iter().map(|h| h.0 as isize).collect();
+                crate::appgroup::click(&wins);
             }
             Hit::Beckon => {
                 post_action_at(Action::Start, self.anchor_for(Hit::Beckon));
@@ -1961,7 +2100,12 @@ impl Bar {
                     return;
                 };
                 crate::trayui::hide_tip();
-                if pin.is_folder() {
+                let running: Vec<isize> =
+                    self.windows_of(hit).iter().map(|h| h.0 as isize).collect();
+                if !running.is_empty() {
+                    crate::preview::hide();
+                    crate::appgroup::click(&running);
+                } else if pin.is_folder() {
                     crate::folders::toggle(
                         i,
                         &pin,
@@ -2273,12 +2417,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 if let Some((changed, tip)) = changed {
                     let previews = shared(|s| s.cfg.previews).unwrap_or(false);
-                    let on_task = matches!(tip, Some((Hit::Task(_), ..)));
+                    let on_task = matches!(tip, Some((Hit::Task(_), ..)))
+                        || matches!(tip, Some((Hit::Pin(i), ..))
+                            if with_bar(hwnd, |b| !b.windows_of(Hit::Pin(i)).is_empty()).unwrap_or(false));
                     match tip {
                         Some((Hit::Task(h), anchor, above, _)) if previews => {
                             crate::trayui::hide_tip();
+                            let wins =
+                                with_bar(hwnd, |b| b.windows_of(Hit::Task(h))).unwrap_or_default();
                             if let Some(theme) = shared(|s| s.theme) {
-                                crate::preview::hover(util::isize_to_hwnd(h), anchor, above, theme);
+                                crate::preview::hover(wins, anchor, above, theme);
+                            }
+                        }
+                        Some((Hit::Pin(i), anchor, above, _))
+                            if previews
+                                && with_bar(hwnd, |b| !b.windows_of(Hit::Pin(i)).is_empty())
+                                    .unwrap_or(false) =>
+                        {
+                            crate::trayui::hide_tip();
+                            let wins =
+                                with_bar(hwnd, |b| b.windows_of(Hit::Pin(i))).unwrap_or_default();
+                            if let Some(theme) = shared(|s| s.theme) {
+                                crate::preview::hover(wins, anchor, above, theme);
                             }
                         }
                         Some((Hit::Tray(id), anchor, above, _)) => {
@@ -2502,7 +2662,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 match with_bar(hwnd, |b| b.hit(x, y)) {
                     Some(Some(Hit::Task(h))) if alt_down() => app_volume(hwnd, h, None),
-                    Some(Some(Hit::Task(h))) => crate::winlist::close(util::isize_to_hwnd(h)),
+                    // Middle click: another window of that app.
+                    Some(Some(Hit::Task(h))) => crate::appgroup::new_window(util::isize_to_hwnd(h)),
+                    Some(Some(Hit::Pin(i))) => {
+                        if let Some(pin) = shared(|s| s.pins.get(i).cloned()).flatten() {
+                            if !pin.is_folder() {
+                                crate::pins::launch(&pin);
+                            }
+                        }
+                    }
                     Some(Some(Hit::Volume | Hit::VolumeSlider)) => {
                         crate::audio::toggle_master_mute();
                         repaint_all();
@@ -2522,7 +2690,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Some((Some(Hit::Task(h)), _)) => {
                         crate::preview::hide();
-                        task_menu(hwnd, util::isize_to_hwnd(h))
+                        let group =
+                            with_bar(hwnd, |b| b.windows_of(Hit::Task(h))).unwrap_or_default();
+                        task_menu(hwnd, util::isize_to_hwnd(h), group)
                     }
                     Some((Some(Hit::Desktops), _)) => desktops_menu(hwnd),
                     Some((Some(Hit::Volume | Hit::VolumeSlider), _)) => {
@@ -2532,7 +2702,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Some((Some(Hit::Beckon), _)) => beckon_menu(hwnd),
                     Some((Some(Hit::Pin(i)), _)) => {
                         crate::trayui::hide_tip();
-                        pin_menu(hwnd, i);
+                        crate::preview::hide();
+                        let running =
+                            with_bar(hwnd, |b| b.windows_of(Hit::Pin(i))).unwrap_or_default();
+                        pin_menu(hwnd, i, running);
                     }
                     Some((Some(Hit::Tray(id)), Some(anchor))) => {
                         crate::trayui::hide_tip();
@@ -2686,7 +2859,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// Right-click menu for a task button.
-fn task_menu(bar: HWND, target: HWND) {
+/// Menu items listing an app's windows (when it has several), ids from `base`.
+fn window_items(group: &[HWND], base: usize) -> Vec<crate::popup::Item> {
+    use crate::popup::{Image, Item};
+    if group.len() < 2 {
+        return Vec::new();
+    }
+    let active = crate::winlist::active();
+    let mut items: Vec<Item> = group
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetWindowTextW(*h, &mut buf) } as usize;
+            let title = String::from_utf16_lossy(&buf[..n]);
+            Item::new(base + i, if title.is_empty() { "Window" } else { &title })
+                .image(Image::Window(h.0 as isize))
+                .checked(active == Some(*h))
+        })
+        .collect();
+    items.push(Item::sep());
+    items
+}
+
+fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     use crate::popup::{icons, Image, Item};
     const CMD_MIN: usize = 1;
     const CMD_MAX: usize = 2;
@@ -2697,6 +2893,7 @@ fn task_menu(bar: HWND, target: HWND) {
     const CMD_PIN_BAR: usize = 7;
     const CMD_CLOSE_ALL: usize = 8;
     const CMD_DESK: usize = 100;
+    const CMD_WIN: usize = 200;
     let exe = crate::icons::exe_path(target);
     let pins = crate::pins::Pins::load();
     let start_pinned = exe.as_deref().is_some_and(|e| pins.is_start_pinned(e));
@@ -2707,6 +2904,7 @@ fn task_menu(bar: HWND, target: HWND) {
         .find(|w| w.hwnd == target)
         .map(|w| w.exe);
     let siblings: Vec<HWND> = match &exe_name {
+        _ if group.len() > 1 => group.clone(),
         Some(name) if !name.is_empty() => crate::winlist::windows()
             .into_iter()
             .filter(|w| w.exe.eq_ignore_ascii_case(name))
@@ -2722,6 +2920,7 @@ fn task_menu(bar: HWND, target: HWND) {
         items.push(Item::header(CMD_NEW, &name).image(Image::Window(target.0 as isize)));
         items.push(Item::sep());
     }
+    items.extend(window_items(&group, CMD_WIN));
     items.push(if minimized {
         Item::new(CMD_MIN, "Restore").icon(icons::RESTORE)
     } else {
@@ -2797,6 +2996,11 @@ fn task_menu(bar: HWND, target: HWND) {
                     pins.save();
                 }
                 reload_pins();
+            }
+        }
+        Some(n) if n >= CMD_WIN => {
+            if let Some(h) = group.get(n - CMD_WIN) {
+                crate::winlist::activate(*h);
             }
         }
         Some(n) if n >= CMD_DESK => {
@@ -2929,26 +3133,40 @@ fn finish_drag(d: Drag) {
                 apply_task_order(&mut tasks);
                 tasks.iter().map(|t| t.hwnd.0 as isize).collect()
             };
-            if let Some(from) = order.iter().position(|x| *x == h) {
+            if order.contains(&h) {
                 // `slot` counts buttons on this bar; map it into the full list.
-                let target = BARS.with(|b| {
+                // Buttons stand for all their app's windows: move them together.
+                let found = BARS.with(|b| {
                     b.try_borrow().ok().and_then(|bars| {
-                        bars.iter()
-                            .find_map(|bar| {
-                                bar.layout
-                                    .tasks
-                                    .iter()
-                                    .any(|(_, t)| *t == h)
-                                    .then(|| bar.layout.tasks.get(slot).map(|(_, t)| *t))
+                        bars.iter().find_map(|bar| {
+                            bar.layout.tasks.iter().any(|(_, t)| *t == h).then(|| {
+                                let members = |r: isize| {
+                                    bar.layout
+                                        .members
+                                        .iter()
+                                        .find(|(x, _)| *x == r)
+                                        .map(|(_, m)| m.clone())
+                                        .unwrap_or_else(|| vec![r])
+                                };
+                                let target = bar.layout.tasks.get(slot).map(|(_, t)| members(*t));
+                                (members(h), target)
                             })
-                            .flatten()
+                        })
                     })
                 });
-                let item = order.remove(from);
+                let (moving, target) = found.unwrap_or((vec![h], None));
+                let items: Vec<isize> = order
+                    .iter()
+                    .copied()
+                    .filter(|x| moving.contains(x))
+                    .collect();
+                order.retain(|x| !moving.contains(x));
                 let to = target
-                    .and_then(|t| order.iter().position(|x| *x == t))
+                    .and_then(|t| order.iter().position(|x| t.contains(x)))
                     .unwrap_or(order.len());
-                order.insert(to, item);
+                for (k, item) in items.into_iter().enumerate() {
+                    order.insert(to + k, item);
+                }
                 TASK_ORDER.with(|o| *o.borrow_mut() = order);
             }
             return;
@@ -3233,14 +3451,19 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
                     .unwrap_or(0);
                 let h = tasks[next].1;
                 b.hover = Some(Hit::Task(h));
-                Some((h, b.anchor_for(Hit::Task(h)), b.edge == Edge::Bottom))
+                Some((
+                    h,
+                    b.anchor_for(Hit::Task(h)),
+                    b.edge == Edge::Bottom,
+                    b.windows_of(Hit::Task(h)),
+                ))
             })
             .flatten();
-            if let Some((h, anchor, above)) = picked {
+            if let Some((h, anchor, above, wins)) = picked {
                 STEP.with(|c| c.set(Some((h, hwnd.0 as isize))));
                 if shared(|s| s.cfg.previews).unwrap_or(false) {
                     if let Some(theme) = shared(|s| s.theme) {
-                        crate::preview::hover(util::isize_to_hwnd(h), anchor, above, theme);
+                        crate::preview::hover(wins, anchor, above, theme);
                     }
                 }
             }
@@ -3258,8 +3481,11 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
 }
 
 /// Right-click menu for a pin on the bar.
-fn pin_menu(bar: HWND, index: usize) {
+fn pin_menu(bar: HWND, index: usize, running: Vec<HWND>) {
     use crate::popup::{icons, Image, Item};
+    const CLOSE: usize = 6;
+    const CLOSE_ALL: usize = 7;
+    const WIN: usize = 200;
     const OPEN: usize = 1;
     const EDIT: usize = 2;
     const UNPIN: usize = 3;
@@ -3275,7 +3501,7 @@ fn pin_menu(bar: HWND, index: usize) {
         return;
     };
     let real_folder = !pin.group && std::path::Path::new(&pin.target).is_dir();
-    let mut items = Vec::new();
+    let mut items = window_items(&running, WIN);
     if real_folder {
         items.push(Item::new(OPEN, "Open folder").icon(icons::FOLDER_OPEN));
     } else if !pin.group {
@@ -3295,9 +3521,28 @@ fn pin_menu(bar: HWND, index: usize) {
     }
     items.push(Item::sep());
     items.push(Item::new(UNPIN, "Unpin from the bar").icon(icons::UNPIN));
+    match running.len() {
+        0 => {}
+        1 => items.push(Item::new(CLOSE, "Close window").icon(icons::CLOSE).danger()),
+        n => items.push(
+            Item::new(CLOSE_ALL, &format!("Close all {n} windows"))
+                .icon(icons::CLOSE_ALL)
+                .danger(),
+        ),
+    }
     let cmd = run_popup(bar, items);
     match cmd {
         Some(OPEN) => crate::pins::launch(&pin),
+        Some(CLOSE | CLOSE_ALL) => {
+            for h in &running {
+                crate::winlist::close(*h);
+            }
+        }
+        Some(n) if n >= WIN => {
+            if let Some(h) = running.get(n - WIN) {
+                crate::winlist::activate(*h);
+            }
+        }
         Some(EDIT) => crate::settings::open_pins(main),
         Some(c @ (UNPIN | LEFT | RIGHT)) => {
             let mut pins = crate::pins::Pins::load();

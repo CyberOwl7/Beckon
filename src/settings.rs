@@ -709,8 +709,14 @@ impl Settings {
                 ));
                 r.push(header("Tasks"));
                 r.push(toggle(
+                    "Group windows of the same app",
+                    "One button per app with a window count; a pinned app's windows show on its pin. Click steps through them, middle-click opens a new one",
+                    c.bar.group_windows,
+                    &["bar", "group_windows"],
+                ));
+                r.push(toggle(
                     "Live previews",
-                    "Hover a window's button to see it",
+                    "Hover a window's button to see it (all its windows when grouped)",
                     c.bar.previews,
                     &["bar", "previews"],
                 ));
