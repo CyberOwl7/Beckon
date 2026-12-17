@@ -20,6 +20,8 @@ pub struct Sample {
     pub ram: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    /// Download and upload speed in bytes per second, while network speed is on.
+    pub net: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -28,6 +30,71 @@ struct State {
     sample: Sample,
     query: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
     gpu_failed: bool,
+    /// Last (time, bytes in, bytes out) for network speed.
+    net: Option<(std::time::Instant, u64, u64)>,
+}
+
+static NET_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adds network speed to the widget (`[bar] perf_network`).
+pub fn set_network(on: bool) {
+    NET_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total bytes received and sent by the physical network adapters that are up.
+fn net_octets() -> Option<(u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table).is_err() || table.is_null() {
+            return None;
+        }
+        let n = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
+        let (mut rx, mut tx) = (0u64, 0u64);
+        for r in rows {
+            let flags = r.InterfaceAndOperStatusFlags._bitfield;
+            let hardware = flags & 1 != 0;
+            let filter = flags & 2 != 0;
+            if hardware && !filter && r.OperStatus.0 == 1 && r.Type != IF_TYPE_SOFTWARE_LOOPBACK {
+                rx += r.InOctets;
+                tx += r.OutOctets;
+            }
+        }
+        FreeMibTable(table as *const _);
+        Some((rx, tx))
+    }
+}
+
+fn net(state: &mut State) -> Option<(f64, f64)> {
+    if !NET_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        state.net = None;
+        return None;
+    }
+    let (rx, tx) = net_octets()?;
+    let now = std::time::Instant::now();
+    let out = state.net.and_then(|(t, r0, t0)| {
+        let secs = now.duration_since(t).as_secs_f64();
+        (secs > 0.2).then(|| {
+            (
+                rx.saturating_sub(r0) as f64 / secs,
+                tx.saturating_sub(t0) as f64 / secs,
+            )
+        })
+    });
+    state.net = Some((now, rx, tx));
+    out.or(Some((0.0, 0.0)))
+}
+
+/// "1.2 MB/s", "340 KB/s", "0 KB/s".
+pub fn rate(bps: f64) -> String {
+    if bps >= 1e9 {
+        format!("{:.1} GB/s", bps / 1e9)
+    } else if bps >= 1e6 {
+        format!("{:.1} MB/s", bps / 1e6)
+    } else {
+        format!("{:.0} KB/s", bps / 1e3)
+    }
 }
 
 thread_local! {
@@ -163,6 +230,7 @@ fn take_sample(s: &mut State) -> Sample {
         ram,
         ram_used_gb: used,
         ram_total_gb: total,
+        net: net(s),
     };
     s.sample
 }
@@ -217,6 +285,9 @@ pub fn label(s: &Sample) -> String {
         t.push_str(&format!("   GPU {g:.0}%"));
     }
     t.push_str(&format!("   RAM {:.0}%", s.ram));
+    if let Some((down, up)) = s.net {
+        t.push_str(&format!("   ↓ {}  ↑ {}", rate(down), rate(up)));
+    }
     t
 }
 
@@ -228,8 +299,12 @@ pub fn tip(s: &Sample) -> String {
         None => t.push_str("\nGraphics: not available"),
     }
     t.push_str(&format!(
-        "\nMemory: {:.0}% ({:.1} of {:.1} GB)\nClick for Task Manager",
+        "\nMemory: {:.0}% ({:.1} of {:.1} GB)",
         s.ram, s.ram_used_gb, s.ram_total_gb
     ));
+    if let Some((down, up)) = s.net {
+        t.push_str(&format!("\nNetwork: {} down, {} up", rate(down), rate(up)));
+    }
+    t.push_str("\nClick for Task Manager");
     t
 }
