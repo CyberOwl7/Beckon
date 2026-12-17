@@ -201,7 +201,7 @@ and draws them in the top-right corner of the app's icon, on the bar and in the
 cursor menu. When Beckon quits or the Windows taskbar is shown again, Windows'
 taskbar gets its badges back. A badge an app set before Beckon started shows once
 the app sends it again; Beckon asks every app to resend on start, and most do.
-Windows that flash for attention get an orange tint until you switch to them.
+Windows that flash for attention get an orange tint until you switch to them. Progress that apps report (downloads, file copies, installers) shows on their button: a green bar and tint, yellow when paused, red on error, and a moving stripe when the length is unknown (**Show progress on buttons**, `[bar] app_progress`).
 Turn these off with **Show unread badges from apps** and **Highlight windows
 asking for attention** on the Bar page (`[bar] app_badges`, `[bar] attention`).
 
