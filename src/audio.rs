@@ -760,6 +760,64 @@ pub fn endpoints(input: bool) -> Vec<Endpoint> {
     }
 }
 
+/// Programs recording from any microphone right now (active capture
+/// sessions), as file names without ".exe". Leaves out audio-routing apps
+/// that always record (Elgato Wave Link, VoiceMeeter) and Beckon itself.
+pub fn recording_apps() -> Vec<String> {
+    use windows::Win32::Media::Audio::eCapture;
+    const ALWAYS_ON: [&str; 4] = ["wavelink", "wave link", "voicemeeter", "elgato"];
+    let mut out: Vec<String> = Vec::new();
+    let Some(e) = enumerator() else {
+        return out;
+    };
+    let me = std::process::id();
+    unsafe {
+        let Ok(coll) = e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        for i in 0..coll.GetCount().unwrap_or(0) {
+            let Ok(dev) = coll.Item(i) else { continue };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(list) = mgr.GetSessionEnumerator() else {
+                continue;
+            };
+            for j in 0..list.GetCount().unwrap_or(0) {
+                let Ok(ctl) = list.GetSession(j) else {
+                    continue;
+                };
+                if ctl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if ctl2.IsSystemSoundsSession() == HRESULT(0) {
+                    continue;
+                }
+                let pid = ctl2.GetProcessId().unwrap_or(0);
+                if pid == 0 || pid == me {
+                    continue;
+                }
+                let Some(exe) = exe_of_pid(pid) else { continue };
+                let name = std::path::Path::new(&exe)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let lower = exe.to_lowercase();
+                if name.is_empty() || ALWAYS_ON.iter().any(|a| lower.contains(a)) {
+                    continue;
+                }
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn default_mic() -> Option<IAudioEndpointVolume> {
     use windows::Win32::Media::Audio::eCapture;
     unsafe {
