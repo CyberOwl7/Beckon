@@ -28,6 +28,7 @@ mod guard;
 mod hotkey;
 mod icons;
 mod install;
+mod jumplist;
 mod layout;
 mod logging;
 mod media;

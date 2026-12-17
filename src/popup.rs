@@ -179,6 +179,7 @@ pub mod icons {
     pub const MENU: char = '\u{E700}';
     pub const UPDATE: char = '\u{E896}';
     pub const WINDOW: char = '\u{E737}';
+    pub const RECENT: char = '\u{E81C}';
 }
 
 struct Level {
