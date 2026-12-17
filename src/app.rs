@@ -625,6 +625,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::shell::leave(hwnd, wparam.0 != 0);
             LRESULT(0)
         }
+        crate::shellkeys::WM_BECKON_SHELLKEY => {
+            match crate::shellkeys::ShellKey::from_wparam(wparam.0) {
+                Some(crate::shellkeys::ShellKey::PowerMenu) => {
+                    let pt = cursor_pos();
+                    with_app(|a| a.perform(Action::Menu(MenuSection::Full), Some(pt)));
+                }
+                Some(k) => crate::shellkeys::perform(k),
+                None => {}
+            }
+            LRESULT(0)
+        }
         crate::appbars::WM_BECKON_WORK_AREA => {
             crate::appbars::update_work_area();
             LRESULT(0)
@@ -865,6 +876,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         _ => {
+            let shell_hook = crate::shell::shell_hook_msg();
+            if shell_hook != 0 && msg == shell_hook {
+                let handled =
+                    crate::shellkeys::on_shell_hook((wparam.0 & 0xFFFF_FFFF) as u32, lparam);
+                return LRESULT(handled as isize);
+            }
             let created = TASKBAR_CREATED_MSG.with(|c| c.get());
             if created != 0 && msg == created {
                 if recent_self_broadcast() {
