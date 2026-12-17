@@ -128,6 +128,10 @@ pub struct WindowsShortcuts {
     pub alt_tab: bool,
     /// Beckon's Alt+Tab lists windows from every virtual desktop by default.
     pub alt_tab_all_desktops: bool,
+    /// Where the Windows key opens the start menu (and brings up the bar):
+    /// "focused" (the focused window's monitor), "pointer_monitor" (the
+    /// pointer's monitor, centered) or "pointer" (right at the pointer).
+    pub start_position: String,
 }
 
 impl Default for WindowsShortcuts {
@@ -144,6 +148,7 @@ impl Default for WindowsShortcuts {
             clipboard: false,
             alt_tab: true,
             alt_tab_all_desktops: false,
+            start_position: "focused".into(),
         }
     }
 }
