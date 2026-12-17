@@ -156,6 +156,7 @@ pub struct Overrides {
     pub tasks: bool,
     pub calendar: bool,
     pub clipboard: bool,
+    pub alt_tab: bool,
 }
 
 impl Overrides {
@@ -170,6 +171,7 @@ impl Overrides {
             tasks: c.tasks,
             calendar: c.calendar,
             clipboard: c.clipboard,
+            alt_tab: c.alt_tab,
         }
     }
 
@@ -183,6 +185,7 @@ impl Overrides {
             || self.tasks
             || self.calendar
             || self.clipboard
+            || self.alt_tab
     }
 }
 
@@ -190,7 +193,12 @@ thread_local! {
     static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
         start: false, notifications: false, quick_settings: false, search: false,
         numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
+        alt_tab: false,
     }) };
+    /// Beckon's Alt+Tab switcher is up (Alt still held).
+    static ALT_TABBING: Cell<bool> = const { Cell::new(false) };
+    /// Shift was pressed during Alt+Tab and kept from apps (its release is kept too).
+    static TAB_SHIFT: Cell<bool> = const { Cell::new(false) };
     /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
     static SWALLOWED: Cell<u16> = const { Cell::new(0) };
     /// Win+T was pressed during this Windows key press; releasing Win switches.
@@ -219,6 +227,97 @@ fn shortcut_for(vk: VIRTUAL_KEY, o: &Overrides) -> Option<(Shortcut, isize)> {
         0x56 if o.clipboard => Some((Shortcut::Clipboard, 0)), // V
         _ => None,
     }
+}
+
+/// The switcher closed by itself (mouse click, nothing to show): stop
+/// treating keys as Alt+Tab keys.
+pub fn end_alt_tab() {
+    ALT_TABBING.with(|c| c.set(false));
+}
+
+fn is_alt(vk: VIRTUAL_KEY) -> bool {
+    vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
+}
+
+/// Alt+Tab handling. Returns Some to keep the key from Windows and apps.
+fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
+    use crate::alttab::{Op, WM_BECKON_ALTTAB};
+    let tabbing = ALT_TABBING.with(|c| c.get());
+    let shift = key_held(VK_SHIFT) || TAB_SHIFT.with(|c| c.get());
+    if vk == VK_TAB {
+        if down
+            && key_held(VK_MENU)
+            && !key_held(VK_CONTROL)
+            && !key_held(VK_LWIN)
+            && !key_held(VK_RWIN)
+            && !WIN_DOWN.with(|c| c.get())
+        {
+            if !tabbing {
+                // A full-screen game keeps Windows' own Alt+Tab when game mode is on.
+                let fg = unsafe { GetForegroundWindow() };
+                let mon = unsafe {
+                    windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                        fg,
+                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    )
+                };
+                if !fg.is_invalid() && crate::gamemode::active_on(mon) {
+                    return None;
+                }
+                ALT_TABBING.with(|c| c.set(true));
+                TAB_SHIFT.with(|c| c.set(false));
+                // Keeps the app from entering its menu bar mode when Alt is released.
+                send_mask();
+            }
+            post(WM_BECKON_ALTTAB, Op::Step as usize, shift as isize);
+            return Some(LRESULT(1));
+        }
+        return tabbing.then_some(LRESULT(1));
+    }
+    if !tabbing {
+        return None;
+    }
+    if is_alt(vk) {
+        if !down {
+            ALT_TABBING.with(|c| c.set(false));
+            post(WM_BECKON_ALTTAB, Op::Commit as usize, 0);
+        }
+        return None;
+    }
+    if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
+        if down {
+            if !key_held(VK_SHIFT) {
+                TAB_SHIFT.with(|c| c.set(true));
+                return Some(LRESULT(1));
+            }
+            return None;
+        }
+        if TAB_SHIFT.with(|c| c.replace(false)) {
+            return Some(LRESULT(1));
+        }
+        return None;
+    }
+    let op = match vk {
+        VK_ESCAPE => Some((Op::Cancel, 0)),
+        VK_LEFT => Some((Op::Move, 0)),
+        VK_RIGHT => Some((Op::Move, 1)),
+        VK_UP => Some((Op::Move, 2)),
+        VK_DOWN => Some((Op::Move, 3)),
+        VK_DELETE => Some((Op::CloseSelected, 0)),
+        VK_RETURN => Some((Op::Commit, 0)),
+        VIRTUAL_KEY(0x44) => Some((Op::ToggleDesktops, 0)), // D
+        _ => None,
+    };
+    let (op, arg) = op?;
+    if down {
+        if matches!(op, Op::Cancel | Op::Commit) {
+            ALT_TABBING.with(|c| c.set(false));
+            // Its release comes after tabbing ended: keep that from apps too.
+            SWALLOWED.with(|c| c.set(vk.0));
+        }
+        post(WM_BECKON_ALTTAB, op as usize, arg);
+    }
+    Some(LRESULT(1))
 }
 
 fn post(msg: u32, w: usize, l: isize) {
@@ -256,6 +355,11 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             }
         }
         let o = OVERRIDES.with(|c| c.get());
+        if !injected_by_us && o.alt_tab {
+            if let Some(r) = alt_tab_key(vk, down) {
+                return r;
+            }
+        }
         if !injected_by_us && o.any() {
             if is_win && down {
                 if !WIN_DOWN.with(|c| c.get()) {
@@ -316,6 +420,8 @@ impl WinKeyHook {
         WIN_DOWN.with(|c| c.set(false));
         SWALLOWED.with(|c| c.set(0));
         STEPPING.with(|c| c.set(false));
+        ALT_TABBING.with(|c| c.set(false));
+        TAB_SHIFT.with(|c| c.set(false));
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), None, 0).map(WinKeyHook) }
     }
 }

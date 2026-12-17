@@ -4,6 +4,7 @@
 #[cfg(not(windows))]
 compile_error!("Beckon only builds for Windows targets.");
 
+mod alttab;
 mod app;
 mod apps;
 mod audio;
