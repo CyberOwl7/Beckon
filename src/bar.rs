@@ -851,6 +851,16 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
             &corner as *const _ as *const _,
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
+        // No window border either: Windows 11 draws a 1 px outline on rounded
+        // windows, which stays put while the bar's content slides (it lagged
+        // behind the bar). DWMWA_BORDER_COLOR (34) = DWMWA_COLOR_NONE.
+        let none: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34),
+            &none as *const _ as *const _,
+            4,
+        );
     }
     apply_dark_mode(hwnd);
     if crate::theme::wants_blur(cfg.blur) {
@@ -1624,17 +1634,8 @@ impl Bar {
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
+            // No outline: Yae doesn't want one.
             p.fill_round_rect(bg, radius, theme.bar_bg);
-            if floating {
-                p.stroke_round_rect(bg, radius, theme.bar_border, 1.0);
-            } else {
-                let line_y = if self.edge == Edge::Bottom {
-                    0.0
-                } else {
-                    h - 1.0
-                };
-                p.fill_round_rect(RectF::new(0.0, line_y, w, 1.0), 0.0, theme.bar_border);
-            }
 
             let fill_state = |hit: Hit, r: RectF| {
                 if pressed == Some(hit) {
@@ -2027,7 +2028,6 @@ impl Bar {
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             p.fill_round_rect(bg, 8.0, theme.bar_bg);
-            p.stroke_round_rect(bg, 8.0, theme.bar_border, 1.0);
             let fill_state = |hit: Hit, r: RectF| {
                 if pressed == Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
