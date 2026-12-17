@@ -411,7 +411,8 @@ impl Start {
         let hp = ((self.opts.height.clamp(400, 1200) as f32 * s).round() as i32).min(avail);
         let mid = (self.work.top + self.work.bottom) / 2;
         let above = at.y > mid;
-        let x = (at.x - wp / 2).clamp(
+        // Always centered on the monitor, whichever button or key opened it.
+        let x = (self.work.left + ((self.work.right - self.work.left) - wp) / 2).clamp(
             self.work.left + gap,
             (self.work.right - gap - wp).max(self.work.left),
         );
