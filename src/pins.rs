@@ -190,6 +190,57 @@ pub fn for_path(path: &str) -> Pin {
     }
 }
 
+/// A program's display name: its version info's description ("Brave
+/// Browser"), else its file name with a capital first letter.
+pub fn app_name(exe: &str) -> String {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide = windows::core::HSTRING::from(exe);
+    let described = unsafe {
+        let size = GetFileVersionInfoSizeW(&wide, None);
+        let mut buf = vec![0u8; size as usize];
+        let mut out = None;
+        if size > 0 && GetFileVersionInfoW(&wide, None, size, buf.as_mut_ptr().cast()).is_ok() {
+            let mut p = std::ptr::null_mut();
+            let mut n = 0u32;
+            // First language/code page pair.
+            let lang = if VerQueryValueW(
+                buf.as_ptr().cast(),
+                windows::core::w!("\\VarFileInfo\\Translation"),
+                &mut p,
+                &mut n,
+            )
+            .as_bool()
+                && n >= 4
+            {
+                let t = p as *const u16;
+                format!("{:04x}{:04x}", *t, *t.add(1))
+            } else {
+                "040904b0".to_string()
+            };
+            let key =
+                windows::core::HSTRING::from(format!("\\StringFileInfo\\{lang}\\FileDescription"));
+            if VerQueryValueW(buf.as_ptr().cast(), &key, &mut p, &mut n).as_bool() && n > 1 {
+                let s = std::slice::from_raw_parts(p as *const u16, n as usize);
+                let s = String::from_utf16_lossy(s);
+                let s = s.trim_end_matches('\0').trim();
+                if !s.is_empty() {
+                    out = Some(s.to_string());
+                }
+            }
+        }
+        out
+    };
+    described.unwrap_or_else(|| {
+        let stem = for_path(exe).name;
+        let mut c = stem.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or(stem)
+    })
+}
+
 /// Opens a pin's target.
 pub fn launch(pin: &Pin) {
     if pin.group || pin.target.is_empty() {
