@@ -3252,7 +3252,7 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
                 crate::winlist::activate(util::isize_to_hwnd(h));
             }
         }
-        Shortcut::QuickSettings | Shortcut::Search => {}
+        Shortcut::QuickSettings | Shortcut::Search | Shortcut::Clipboard => {}
     }
     paint(hwnd);
 }

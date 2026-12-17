@@ -43,6 +43,8 @@ pub enum MenuSection {
     QuickSettings,
     Apps,
     Layout,
+    /// Clipboard history and pinned snippets.
+    Clipboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +79,7 @@ impl Action {
             Action::Start => 10,
             Action::StartFromKey => 11,
             Action::Mixer => 12,
+            Action::Menu(MenuSection::Clipboard) => 13,
         }
     }
 
@@ -94,6 +97,7 @@ impl Action {
             10 => Action::Start,
             11 => Action::StartFromKey,
             12 => Action::Mixer,
+            13 => Action::Menu(MenuSection::Clipboard),
             _ => Action::None,
         }
     }
@@ -217,6 +221,7 @@ impl App {
         );
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
+        crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);
         crate::winlist::refresh();
         if self.config.search.files {
@@ -255,6 +260,7 @@ impl App {
             (Action::ZoneEditor, h.zone_editor.as_str()),
             (Action::EscapeHatch, h.escape_hatch.as_str()),
             (Action::Mixer, h.mixer.as_str()),
+            (Action::Menu(MenuSection::Clipboard), h.clipboard.as_str()),
         ];
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
@@ -520,6 +526,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         crate::bar::retract_all();
                     }
                 }
+                Shortcut::Clipboard => {
+                    with_app(|a| a.perform(Action::Menu(MenuSection::Clipboard), Some(pt)));
+                }
                 Shortcut::Search => {
                     if !crate::start::is_visible() {
                         with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
@@ -602,6 +611,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::icons::retain(&alive);
                 crate::bar::repaint_all();
             }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            crate::clipboard::on_update(hwnd);
             LRESULT(0)
         }
         crate::notify::WM_BECKON_NOTES => {
@@ -874,6 +887,7 @@ pub fn run() -> Result<(), String> {
         let _ = ChangeWindowMessageFilterEx(hwnd, msg_taskbar_created, MSGFLT_ALLOW, None);
     }
 
+    crate::clipboard::listen(hwnd);
     let mouse = MouseHooks::install(hwnd)
         .map_err(|e| tracing::error!("mouse hook failed: {e}"))
         .ok();
