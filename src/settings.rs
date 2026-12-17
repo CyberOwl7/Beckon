@@ -536,7 +536,7 @@ fn down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-const HOTKEYS: [(&str, &str, &str); 7] = [
+const HOTKEYS: [(&str, &str, &str); 8] = [
     (
         "menu",
         "Cursor menu",
@@ -556,6 +556,11 @@ const HOTKEYS: [(&str, &str, &str); 7] = [
         "Edit the zones of the monitor under the pointer",
     ),
     (
+        "mixer",
+        "Volume mixer",
+        "Every device and app, with its own volume",
+    ),
+    (
         "escape_hatch",
         "Escape hatch",
         "Brings back the Windows taskbar and pauses Beckon; press again to resume",
@@ -571,6 +576,7 @@ fn hotkey_value(cfg: &Config, key: &str) -> String {
         "apps" => &h.apps,
         "layout" => &h.layout,
         "zone_editor" => &h.zone_editor,
+        "mixer" => &h.mixer,
         _ => &h.escape_hatch,
     }
     .clone()
@@ -739,6 +745,24 @@ impl Settings {
                     "Off: only on the main monitor",
                     c.bar.tray_on_all_monitors,
                     &["bar", "tray_on_all_monitors"],
+                ));
+                r.push(toggle(
+                    "Volume icon",
+                    "Click for the volume mixer, scroll to change the volume, middle-click to mute",
+                    c.bar.volume_icon,
+                    &["bar", "volume_icon"],
+                ));
+                r.push(toggle(
+                    "Mixer shows every output device",
+                    "Off: only the default device and its apps",
+                    c.mixer.all_devices,
+                    &["mixer", "all_devices"],
+                ));
+                r.push(toggle(
+                    "App volumes in quick settings",
+                    "A slider for each app that can play sound, playing ones first. Alt+wheel over a window button changes its app's volume",
+                    c.mixer.quick_apps,
+                    &["mixer", "quick_apps"],
                 ));
             }
             Page::Start => {
@@ -1297,6 +1321,19 @@ impl Settings {
                     "At most 3 times in 5 minutes",
                     c.general.restart_after_crash,
                     &["general", "restart_after_crash"],
+                ));
+                r.push(header("Games"));
+                r.push(toggle(
+                    "Stay hidden in full-screen apps and games",
+                    "The bar stays down and the middle mouse button goes to the game. The Windows key still opens Beckon",
+                    c.general.hide_in_fullscreen,
+                    &["general", "hide_in_fullscreen"],
+                ));
+                r.push(toggle(
+                    "Double middle-click works in games",
+                    "Off: the game gets every middle click",
+                    c.general.middle_click_in_games,
+                    &["general", "middle_click_in_games"],
                 ));
                 r.push(header("Files"));
                 r.push(row(
