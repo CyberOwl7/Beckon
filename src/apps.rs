@@ -157,17 +157,27 @@ pub fn launch(app: &App) {
 
 /// Opens a file, folder or URI with its default handler.
 pub fn open(target: &str) {
+    run(target, "");
+}
+
+/// Starts `file` with command-line `args` (e.g. "control.exe", "mmsys.cpl,,1").
+pub fn run(file: &str, args: &str) {
+    let params = HSTRING::from(args);
     let r = unsafe {
         ShellExecuteW(
             None,
             &HSTRING::from("open"),
-            &HSTRING::from(target),
-            None,
+            &HSTRING::from(file),
+            if args.is_empty() {
+                windows::core::PCWSTR::null()
+            } else {
+                windows::core::PCWSTR(params.as_ptr())
+            },
             None,
             SW_SHOWNORMAL,
         )
     };
     if (r.0 as isize) <= 32 {
-        tracing::error!(target, code = r.0 as isize, "open failed");
+        tracing::error!(file, args, code = r.0 as isize, "open failed");
     }
 }

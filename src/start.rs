@@ -616,15 +616,24 @@ impl Start {
         let dragged = self.pins.start.remove(from);
         let t = if onto > from { onto - 1 } else { onto };
         let target = &mut self.pins.start[t];
+        // Folders don't nest (a folder inside one couldn't be opened): a dragged
+        // folder brings its shortcuts instead.
+        let (name, moved) = if dragged.group {
+            (dragged.name.clone(), dragged.items)
+        } else {
+            ("Folder".to_string(), vec![dragged])
+        };
         if target.group {
-            target.items.push(dragged);
+            target.items.extend(moved);
         } else {
             let first = std::mem::take(target);
+            let mut items = vec![first];
+            items.extend(moved);
             *target = Pin {
-                name: "Folder".into(),
+                name,
                 target: String::new(),
                 group: true,
-                items: vec![first, dragged],
+                items,
             };
         }
         self.pins.save();

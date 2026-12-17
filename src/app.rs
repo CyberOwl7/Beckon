@@ -114,6 +114,8 @@ struct App {
     config: Config,
     state: State,
     hotkeys: Hotkeys,
+    /// Profile names by the index their hotkey was registered with.
+    profile_names: Vec<String>,
     mouse: Option<MouseHooks>,
     winkey: Option<crate::winkey::WinKeyHook>,
     show_hook: HWINEVENTHOOK,
@@ -268,6 +270,11 @@ impl App {
     }
 
     fn register_inputs(&mut self) {
+        self.register_hotkeys();
+        self.register_hooks();
+    }
+
+    fn register_hotkeys(&mut self) {
         self.hotkeys.unregister(self.hwnd);
         let h = &self.config.hotkeys;
         let list = [
@@ -284,16 +291,21 @@ impl App {
             (Action::Mixer, h.mixer.as_str()),
             (Action::Menu(MenuSection::Clipboard), h.clipboard.as_str()),
         ];
-        let profile_keys: Vec<(Action, String)> = crate::profiles::list()
-            .into_iter()
+        let profiles = crate::profiles::list();
+        let profile_keys: Vec<(Action, String)> = profiles
+            .iter()
             .enumerate()
             .filter(|(_, p)| !p.hotkey.trim().is_empty())
-            .map(|(i, p)| (Action::Profile(i), p.hotkey))
+            .map(|(i, p)| (Action::Profile(i), p.hotkey.clone()))
             .collect();
+        self.profile_names = profiles.into_iter().map(|p| p.name).collect();
         let mut list = list.to_vec();
         list.extend(profile_keys.iter().map(|(a, k)| (*a, k.as_str())));
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
+    }
+
+    fn register_hooks(&mut self) {
         crate::gamemode::set_options(
             self.config.general.hide_in_fullscreen,
             self.config.general.middle_click_in_games,
@@ -322,6 +334,8 @@ impl App {
             Ok(cfg) => {
                 let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
                 if same {
+                    // Profile hotkeys live in profile files, not config.toml.
+                    self.register_hotkeys();
                     return;
                 }
                 tracing::info!("config reloaded");
@@ -343,8 +357,9 @@ impl App {
         match action {
             Action::None => {}
             Action::Profile(i) => {
-                if let Some(p) = crate::profiles::list().get(i) {
-                    crate::profiles::apply(&p.name);
+                // By the name registered with the hotkey: the list may have changed since.
+                if let Some(name) = self.profile_names.get(i).cloned() {
+                    crate::profiles::apply(&name);
                 }
             }
             Action::Menu(section) => {
@@ -968,6 +983,7 @@ pub fn run() -> Result<(), String> {
         show_hook,
         paused: false,
         bars_broken: false,
+        profile_names: Vec::new(),
     };
     app.register_inputs();
     app.apply_all();

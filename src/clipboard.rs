@@ -29,13 +29,16 @@ const CF_DIB: u32 = 8;
 const MAX: usize = 50;
 /// Images bigger than this aren't kept (a full-screen 4K capture is ~33 MB).
 const MAX_IMAGE: usize = 48 * 1024 * 1024;
+/// All kept images together stay under this; the oldest go first.
+const MAX_IMAGE_TOTAL: usize = 200 * 1024 * 1024;
 
 #[derive(Clone, PartialEq)]
 pub enum Clip {
     Text(String),
     /// A device-independent bitmap (CF_DIB), with its size for the label.
     Image {
-        dib: Vec<u8>,
+        /// Shared, so copying the history (menu rows, paints) stays cheap.
+        dib: std::rc::Rc<Vec<u8>>,
         w: i32,
         h: i32,
     },
@@ -128,6 +131,11 @@ pub fn unpin_snippet(i: usize) {
 /// The history, newest first.
 pub fn history() -> Vec<Clip> {
     HISTORY.with(|h| h.borrow().clone())
+}
+
+/// Whether history entry `i` is an image (without copying the history).
+pub fn is_image(i: usize) -> bool {
+    HISTORY.with(|h| matches!(h.borrow().get(i), Some(Clip::Image { .. })))
 }
 
 pub fn remove(i: usize) {
@@ -234,21 +242,39 @@ pub fn on_update(owner: HWND) {
                     if b.len() >= 12 {
                         let w = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                         let h = i32::from_le_bytes([b[8], b[9], b[10], b[11]]).abs();
-                        clip = Some(Clip::Image { dib: b, w, h });
+                        clip = Some(Clip::Image {
+                            dib: std::rc::Rc::new(b),
+                            w,
+                            h,
+                        });
                     }
                 }
             }
         }
         let _ = CloseClipboard();
         if let Some(c) = clip {
-            HISTORY.with(|h| {
-                let mut h = h.borrow_mut();
-                h.retain(|x| *x != c);
-                h.insert(0, c);
-                h.truncate(MAX);
-            });
+            remember(c);
         }
     }
+}
+
+/// Puts `c` first in the history (moving it if it is already there) and keeps
+/// the history within its count and image-size limits.
+fn remember(c: Clip) {
+    HISTORY.with(|h| {
+        let mut h = h.borrow_mut();
+        h.retain(|x| *x != c);
+        h.insert(0, c);
+        h.truncate(MAX);
+        let mut total = 0usize;
+        h.retain(|x| match x {
+            Clip::Image { dib, .. } => {
+                total += dib.len();
+                total <= MAX_IMAGE_TOTAL
+            }
+            Clip::Text(_) => true,
+        });
+    });
 }
 
 /// Puts a clip back on the clipboard.
@@ -259,7 +285,7 @@ pub fn set(owner: HWND, clip: &Clip) -> bool {
             v.extend_from_slice(&[0, 0]);
             (CF_UNICODETEXT, v)
         }
-        Clip::Image { dib, .. } => (CF_DIB, dib.clone()),
+        Clip::Image { dib, .. } => (CF_DIB, dib.as_ref().clone()),
     };
     if !open(owner) {
         return false;
@@ -286,6 +312,11 @@ pub fn set(owner: HWND, clip: &Clip) -> bool {
             Err(_) => false,
         };
         let _ = CloseClipboard();
+        // Move it to the front now, so menu rows built right after this match the
+        // history (the clipboard-update message comes later).
+        if ok && enabled() {
+            remember(clip.clone());
+        }
         ok
     }
 }

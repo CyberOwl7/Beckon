@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
+};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -160,10 +162,23 @@ fn resolve_target(target: &str) -> AppId {
         if let Ok(p) = item.GetString(&PKEY_AppUserModel_ID) {
             id.aumid = take_pwstr(p).to_lowercase();
         }
-        if let Ok(p) = item.GetString(&PKEY_Link_TargetParsingPath) {
-            let path = take_pwstr(p).to_lowercase();
-            if path.ends_with(".exe") {
-                id.exe = path;
+        // A shortcut with arguments (explorer.exe C:\Projects, cmd /k ...) opens
+        // something specific: it doesn't stand for every window of that program.
+        // Plain --flags (browsers' --profile-directory=...) don't count.
+        let has_args = item
+            .GetString(&PKEY_Link_Arguments)
+            .map(|p| {
+                take_pwstr(p)
+                    .split_whitespace()
+                    .any(|a| !a.starts_with("--"))
+            })
+            .unwrap_or(false);
+        if !has_args {
+            if let Ok(p) = item.GetString(&PKEY_Link_TargetParsingPath) {
+                let path = take_pwstr(p).to_lowercase();
+                if path.ends_with(".exe") {
+                    id.exe = path;
+                }
             }
         }
     }

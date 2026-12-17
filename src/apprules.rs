@@ -158,10 +158,13 @@ pub fn for_app(key: &str) -> Option<Rule> {
 /// Called every two seconds: applies rules to apps that opened their sound since.
 pub fn tick() {
     let list = rules();
-    let first = !PRIMED.with(|p| p.replace(true));
-    if list.is_empty() && !first {
+    if list.is_empty() {
+        // Nothing to apply. When the first rule appears, the apps running at
+        // that moment are only recorded, so the rule hits new processes only.
+        PRIMED.with(|p| p.set(false));
         return;
     }
+    let first = !PRIMED.with(|p| p.replace(true));
     for dev in crate::audio::devices(true) {
         for app in &dev.apps {
             if app.system {
