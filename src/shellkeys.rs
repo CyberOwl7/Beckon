@@ -101,7 +101,9 @@ pub fn perform(k: ShellKey) {
         ShellKey::Settings => crate::apps::open("ms-settings:"),
         ShellKey::Desktop => toggle_desktop(),
         ShellKey::MinimizeAll => {
-            minimize_all();
+            // Kept so Win+Shift+M (or Win+D) can bring them back.
+            let list = minimize_all();
+            SHOWN_DESKTOP.with(|s| *s.borrow_mut() = list);
         }
         ShellKey::RestoreAll => restore_all(),
         ShellKey::Project => crate::apps::open("ms-settings-displays-topology:projection"),

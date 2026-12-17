@@ -1,14 +1,14 @@
-//! Notification pop-ups while Beckon is the shell, only as a fallback.
+//! Notification pop-ups while Beckon is the shell.
 //!
-//! Windows draws toasts in ShellExperienceHost, which ShellAppRuntime starts
-//! when Explorer is gone. If it is not running, nobody would show them, so
-//! Beckon checks for new notifications every few seconds and shows the newest
-//! in a small card above the bar for a few seconds. Clicking it opens Beckon's
-//! notification panel; the notifications stay there either way.
+//! Without Explorer, ShellExperienceHost runs but may not draw Windows' own
+//! banners. Beckon checks for new notifications every few seconds; for a new
+//! one it waits a moment, looks for a visible banner window of
+//! ShellExperienceHost, and only if there is none shows the newest in a small
+//! card above the bar. Clicking it opens Beckon's notification panel; the
+//! notifications stay there either way.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -20,26 +20,27 @@ use crate::trayui::{self, Popup};
 
 const CLASS: &str = "Beckon.Toast";
 const TIMER_HIDE: usize = 1;
+const TIMER_CHECK: usize = 2;
+/// How long Windows gets to draw its own banner before Beckon shows its card.
+const CHECK_MS: u32 = 1200;
 const STAY_MS: u32 = 6000;
 const W: f32 = 360.0;
 const H: f32 = 84.0;
 /// How often to look for new notifications while the fallback is needed.
 pub const POLL_MS: u32 = 3000;
-/// How often to check whether ShellExperienceHost is running.
-const HOST_CHECK: Duration = Duration::from_secs(30);
 
 struct Toast {
     popup: Popup,
     note: Option<Note>,
     more: usize,
+    /// A new notification waiting for the banner check.
+    pending: Option<(Note, usize)>,
 }
 
 #[derive(Default)]
 struct Seen {
     ids: HashSet<u32>,
     primed: bool,
-    host_checked: Option<Instant>,
-    host_running: bool,
 }
 
 thread_local! {
@@ -47,25 +48,53 @@ thread_local! {
     static SEEN: RefCell<Seen> = RefCell::new(Seen::default());
 }
 
-/// True when Beckon should show pop-ups itself: it is the shell, it can read
-/// notifications, and Windows' own pop-up host is not running.
+/// True when Beckon watches for notifications to pop up: it is the shell and
+/// it can read notifications.
 fn needed() -> bool {
-    if !crate::shell::active() || crate::notify::access() != Access::Allowed {
+    crate::shell::active() && crate::notify::access() == Access::Allowed
+}
+
+/// True while ShellExperienceHost shows a window (its notification banner):
+/// a visible, uncloaked CoreWindow of that process.
+fn windows_banner_visible() -> bool {
+    let pids = crate::shell::pids_named("ShellExperienceHost.exe");
+    if pids.is_empty() {
         return false;
     }
-    SEEN.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.host_checked.is_none_or(|t| t.elapsed() > HOST_CHECK) {
-            s.host_running = crate::shell::is_running("ShellExperienceHost.exe");
-            s.host_checked = Some(Instant::now());
-            if !s.host_running {
-                tracing::info!(
-                    "ShellExperienceHost not running; Beckon shows notification pop-ups"
-                );
-            }
+    struct Ctx {
+        pids: Vec<u32>,
+        found: bool,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let ctx = &mut *(l.0 as *mut Ctx);
+        if !IsWindowVisible(h).as_bool() {
+            return true.into();
         }
-        !s.host_running
-    })
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if !ctx.pids.contains(&pid) || crate::winlist::class_of(h) != "Windows.UI.Core.CoreWindow" {
+            return true.into();
+        }
+        let mut cloaked = 0u32;
+        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            h,
+            windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            4,
+        );
+        let mut r = windows::Win32::Foundation::RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        if cloaked == 0 && r.right > r.left && r.bottom > r.top {
+            ctx.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = Ctx { pids, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
 }
 
 /// Called every POLL_MS in shell mode: asks for the current notifications.
@@ -98,7 +127,14 @@ pub fn on_list(notes: &[Note]) {
     });
     if let Some(newest) = fresh.iter().max_by_key(|n| n.time).cloned() {
         if !crate::gamemode::fullscreen_now() && crate::toggles::dnd() != Some(true) {
-            show(newest, fresh.len() - 1);
+            // Give Windows a moment to draw its own banner first.
+            let more = fresh.len() - 1;
+            if let Some(h) = ensure() {
+                with(|t| t.pending = Some((newest, more)));
+                unsafe {
+                    SetTimer(Some(h), TIMER_CHECK, CHECK_MS, None);
+                }
+            }
         }
     }
 }
@@ -124,6 +160,7 @@ fn ensure() -> Option<HWND> {
             },
             note: None,
             more: 0,
+            pending: None,
         })
     });
     Some(hwnd)
@@ -218,6 +255,17 @@ fn paint() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wparam.0 == TIMER_CHECK => {
+            let _ = KillTimer(Some(hwnd), TIMER_CHECK);
+            if let Some((note, more)) = with(|t| t.pending.take()).flatten() {
+                if windows_banner_visible() {
+                    tracing::info!("Windows showed its own banner");
+                } else {
+                    show(note, more);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_HIDE => {
             hide();
             LRESULT(0)
