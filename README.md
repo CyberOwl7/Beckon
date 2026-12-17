@@ -173,15 +173,35 @@ Hover for details (memory in GB), click to open Task Manager.
 ## One button per app
 
 Windows of the same app share one button on the bar (matched by the app's
-AppUserModelID, or its program when it has none), with a small count when there
-are two or more. A pinned app's windows show on its pin instead of a second
-button: the pin gets the running line and the count. Hover for previews of all
+AppUserModelID, or its program when it has none). The running mark under the
+button shows how many: a short line for one window, a dot per window for two to
+four, and four dots and a dash for more (symbols, not a number, so it can't be
+mistaken for unread messages). A pinned app's windows show on its pin instead of
+a second button: the pin gets the running mark. Hover for previews of all
 its windows (click one to switch, X or middle-click to close it). Click switches
 to the app's last-used window, and clicking again steps through the others;
 with a single window, clicking it while it's in front minimizes it.
 Middle-click opens a new window. Right-click lists the windows, plus Close all
 windows. Dragging a button moves all its windows together. Turn it off with
 **Group windows of the same app** on the Bar page (`[bar] group_windows`).
+
+The pins at the bottom of the cursor menu work the same way: a running app shows
+its dots and badge, a click switches to it (stepping through its windows),
+middle-click opens a new window, hovering shows previews, and right-click lists
+its windows.
+
+## Unread badges and attention
+
+Apps mark their taskbar button with a small badge: Discord shows a red dot for
+unread messages and a red number for pings. While Beckon replaces the taskbar it
+receives these badges itself (Windows normally sends them to the hidden taskbar)
+and draws them in the top-right corner of the app's icon, on the bar and in the
+cursor menu. When Beckon quits or the Windows taskbar is shown again, Windows'
+taskbar gets its badges back. A badge an app set before Beckon started shows once
+the app sends it again; Beckon asks every app to resend on start, and most do.
+Windows that flash for attention get an orange tint until you switch to them.
+Turn these off with **Show unread badges from apps** and **Highlight windows
+asking for attention** on the Bar page (`[bar] app_badges`, `[bar] attention`).
 
 ## Pins on the bar
 
@@ -498,6 +518,8 @@ icon_size = 16              # 12 to 48, used when auto_icon_size = false
 button_width = 0            # 0 sizes task buttons to the bar height
 previews = true             # live window previews on hover
 snapshots = true            # keep small in-memory window pictures for previews
+app_badges = true           # apps' unread badges (Discord's dot / ping count)
+attention = true            # orange tint on windows flashing for attention
 show_desktops = true        # desktop button when there are 2+ virtual desktops
 all_desktops = false        # list windows from every virtual desktop
 media_player = false        # compact player (cover, song, play/pause) on the bar

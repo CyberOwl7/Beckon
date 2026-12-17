@@ -461,6 +461,7 @@ pub fn history_changed() {
 pub fn hide() {
     // Re-read installed apps next time, to pick up installs and uninstalls.
     apps::invalidate();
+    crate::preview::hide();
     let hwnd = with_menu(|m| {
         m.visible = false;
         m.hwnd
@@ -1160,6 +1161,12 @@ impl Menu {
         moved
     }
 
+    /// Open windows of each mirrored pin's app (most recent first).
+    fn pin_running(&self) -> Vec<Vec<isize>> {
+        let all = crate::winlist::windows();
+        crate::appgroup::build(&all, &all, &self.bar_pins, true).pinned
+    }
+
     fn pin_at(&self, x: f32, y: f32) -> Option<usize> {
         self.pin_rects
             .iter()
@@ -1253,6 +1260,12 @@ impl Menu {
             self.cmd_hover,
         );
         let pin_total_rows = self.pin_rows_total();
+        let pin_running = if pins_shown {
+            self.pin_running()
+        } else {
+            Vec::new()
+        };
+        let active = crate::winlist::active();
         let mut frects = Vec::new();
         let mut prects = Vec::new();
         let mut cmd_rect = None;
@@ -1479,9 +1492,14 @@ impl Menu {
                         PIN_CELL - 4.0,
                         PIN_CELL - 4.0,
                     );
+                    let running = pin_running.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    let in_front = active.is_some_and(|a| running.contains(&(a.0 as isize)));
                     if pin_hover == Some(i) {
                         p.fill_round_rect(r, 6.0, theme.hover);
+                    } else if in_front {
+                        p.fill_round_rect(r, 6.0, theme.hover.fade(0.6));
                     }
+                    crate::badges::draw_attention(p, r, running);
                     let ir = RectF::new(
                         r.x + (r.w - 24.0) / 2.0,
                         r.y + (r.h - 24.0) / 2.0,
@@ -1494,6 +1512,45 @@ impl Menu {
                         match crate::icons::for_target(&pin.target, true) {
                             Some(b) => p.bitmap(&b, ir, 1.0),
                             None => p.glyph('\u{E8A7}', ir, 18.0, theme.text),
+                        }
+                    }
+                    if !running.is_empty() {
+                        crate::badges::draw(p, ir, running, panel);
+                        // Window dots under the icon, as on the bar.
+                        let n = running.len();
+                        let color = if in_front {
+                            theme.accent
+                        } else {
+                            theme.text_dim
+                        };
+                        let (dot, gap) = (3.0f32, 2.5f32);
+                        if n == 1 {
+                            let pw = if in_front { 12.0 } else { 6.0 };
+                            p.fill_round_rect(
+                                RectF::new(r.x + (r.w - pw) / 2.0, r.y + r.h - 4.0, pw, 3.0),
+                                1.5,
+                                color,
+                            );
+                        } else {
+                            let dots = n.min(4);
+                            let extra = if n > 4 { gap + 6.0 } else { 0.0 };
+                            let total = dots as f32 * dot + (dots - 1) as f32 * gap + extra;
+                            let mut x = r.x + (r.w - total) / 2.0;
+                            for _ in 0..dots {
+                                p.fill_round_rect(
+                                    RectF::new(x, r.y + r.h - 4.0, dot, dot),
+                                    dot / 2.0,
+                                    color,
+                                );
+                                x += dot + gap;
+                            }
+                            if n > 4 {
+                                p.fill_round_rect(
+                                    RectF::new(x, r.y + r.h - 4.0, 6.0, dot),
+                                    dot / 2.0,
+                                    color,
+                                );
+                            }
                         }
                     }
                     prects.push((r, i));
@@ -1883,6 +1940,13 @@ fn layout_and_paint() {
     if ok == Some(false) {
         crate::render::reset_gfx();
         with_menu(|m| m.surface = None);
+    }
+}
+
+/// Repaints the menu if it is open (badges or windows changed).
+pub fn repaint_if_visible() {
+    if with_menu(|m| m.visible) == Some(true) {
+        paint();
     }
 }
 
@@ -2462,7 +2526,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let f = m.footer_at(x, y);
                     let mut fc = std::mem::replace(&mut m.footer_hover, f) != f;
                     let ph = m.pin_at(x, y);
-                    fc |= std::mem::replace(&mut m.pin_hover, ph) != ph;
+                    let pin_moved = std::mem::replace(&mut m.pin_hover, ph) != ph;
+                    if pin_moved {
+                        PIN_PREVIEW.with(|c| c.set(Some(ph)));
+                    }
+                    fc |= pin_moved;
                     let ch = m.on_cmd(x, y);
                     fc |= std::mem::replace(&mut m.cmd_hover, ch) != ch;
                     let h = m.hit(x, y);
@@ -2471,10 +2539,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if changed == Some(true) {
                     paint();
                 }
+                if let Some(ph) = PIN_PREVIEW.with(|c| c.take()) {
+                    pin_preview(ph);
+                }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            crate::preview::leave();
             with_menu(|m| {
                 m.tracking = false;
                 m.hover = None;
@@ -2545,6 +2617,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MBUTTONUP => {
             // Middle click on a window row closes that window.
             if let Some((x, y)) = dip_point(lparam) {
+                // On a pin: a new window of that app.
+                if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
+                    let pin = with_menu(|m| m.bar_pins.get(i).cloned()).flatten();
+                    if let Some(pin) = pin.filter(|p| !p.is_folder()) {
+                        crate::preview::hide();
+                        hide();
+                        crate::pins::launch(&pin);
+                    }
+                    return LRESULT(0);
+                }
                 let target = with_menu(|m| {
                     m.hit_row(x, y).and_then(|i| match m.rows[i].kind {
                         Kind::Window(h) => Some(h),
@@ -2565,6 +2647,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+thread_local! {
+    /// A pin hover change waiting for its preview (set inside the menu borrow).
+    static PIN_PREVIEW: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hovering a running pin shows its windows' previews above it, as on the bar.
+fn pin_preview(pin: Option<usize>) {
+    let Some(i) = pin else {
+        crate::preview::leave();
+        return;
+    };
+    let running = with_menu(|m| m.pin_running().get(i).cloned().unwrap_or_default());
+    let (Some(running), Some(anchor), Some(theme)) =
+        (running, pin_anchor(i), with_menu(|m| m.theme))
+    else {
+        return;
+    };
+    if running.is_empty() {
+        crate::preview::leave();
+        return;
+    }
+    let wins = running.into_iter().map(util::isize_to_hwnd).collect();
+    crate::preview::hover(wins, anchor, true, theme);
 }
 
 thread_local! {
@@ -2714,13 +2821,27 @@ fn pin_anchor(i: usize) -> Option<POINT> {
 
 /// Opens a mirrored bar pin: launches it, or opens a folder or group's list.
 fn open_bar_pin(_hwnd: HWND, i: usize) {
-    let Some(pin) = with_menu(|m| m.bar_pins.get(i).cloned()).flatten() else {
+    let Some((pin, running)) = with_menu(|m| {
+        m.bar_pins
+            .get(i)
+            .cloned()
+            .map(|p| (p, m.pin_running().get(i).cloned().unwrap_or_default()))
+    })
+    .flatten() else {
         return;
     };
     let anchor = pin_anchor(i);
     let theme = with_menu(|m| m.theme);
+    crate::preview::hide();
     hide();
-    if pin.is_folder() {
+    if !running.is_empty() {
+        // The app is open: switch to it (stepping through its windows) rather
+        // than starting another copy. Middle-click starts a new one.
+        match running.as_slice() {
+            [one] => winlist::activate(util::isize_to_hwnd(*one)),
+            many => crate::appgroup::click(many),
+        }
+    } else if pin.is_folder() {
         if let (Some(a), Some(t)) = (anchor, theme) {
             crate::folders::toggle(i, &pin, a, true, t);
         }
@@ -2805,6 +2926,10 @@ fn pin_menu(hwnd: HWND, i: usize) {
     const UNPIN: usize = 2;
     const LEFT: usize = 3;
     const RIGHT: usize = 4;
+    const NEW: usize = 5;
+    const CLOSE_ALL: usize = 6;
+    /// Window entries are numbered from here.
+    const WIN: usize = 100;
     let Some((pin, count, theme)) = with_menu(|m| {
         m.bar_pins
             .get(i)
@@ -2824,6 +2949,27 @@ fn pin_menu(hwnd: HWND, i: usize) {
         open.image(Image::Target(pin.target.clone()))
     });
     items.push(Item::sep());
+    let running =
+        with_menu(|m| m.pin_running().get(i).cloned().unwrap_or_default()).unwrap_or_default();
+    if !running.is_empty() && !pin.is_folder() {
+        let all = winlist::windows();
+        for (n, h) in running.iter().enumerate() {
+            let title: String = all
+                .iter()
+                .find(|w| w.hwnd.0 as isize == *h)
+                .map(|w| w.title.chars().take(60).collect())
+                .unwrap_or_default();
+            items.push(Item::new(WIN + n, &title).image(Image::Window(*h)));
+        }
+        items.push(Item::new(NEW, "New window").icon(icons::ADD));
+        let label = if running.len() == 1 {
+            "Close window".to_string()
+        } else {
+            format!("Close all {} windows", running.len())
+        };
+        items.push(Item::new(CLOSE_ALL, &label).icon(icons::CLOSE_ALL));
+        items.push(Item::sep());
+    }
     if i > 0 {
         items.push(Item::new(LEFT, "Move left").icon(icons::LEFT));
     }
@@ -2845,6 +2991,19 @@ fn pin_menu(hwnd: HWND, i: usize) {
     };
     match picked {
         Some(OPEN) => open_bar_pin(hwnd, i),
+        Some(NEW) => {
+            hide();
+            crate::pins::launch(&pin);
+        }
+        Some(CLOSE_ALL) => {
+            for h in &running {
+                winlist::close(util::isize_to_hwnd(*h));
+            }
+        }
+        Some(n) if n >= WIN && n - WIN < running.len() => {
+            hide();
+            winlist::activate(util::isize_to_hwnd(running[n - WIN]));
+        }
         Some(UNPIN) => edit(&|b| {
             if let Some(at) = b
                 .iter()
