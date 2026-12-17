@@ -297,7 +297,8 @@ impl App {
             Action::None => {}
             Action::Menu(section) => {
                 tracing::debug!(?section, x = at.x, y = at.y, "menu");
-                crate::bar::reveal_all();
+                // The bar comes up on the pointer's monitor, where the menu opens.
+                crate::bar::reveal_at(at);
                 // Opening creates windows, which must not happen inside this borrow.
                 let cfg = self.config.clone();
                 let main = self.hwnd;
@@ -321,7 +322,9 @@ impl App {
             Action::EscapeHatch => self.toggle_pause(),
             Action::Start | Action::StartFromKey => {
                 let anchor = if action == Action::StartFromKey {
-                    crate::bar::start_anchor(at).unwrap_or(at)
+                    // From the keyboard: the monitor of the window you're working in.
+                    let on = focused_monitor_point().unwrap_or(at);
+                    crate::bar::start_anchor(on).unwrap_or(on)
                 } else {
                     at
                 };
@@ -355,6 +358,46 @@ impl App {
         self.state.clean_exit = true;
         self.state.save();
         tracing::info!("clean shutdown");
+    }
+}
+
+/// The center of the monitor that holds the focused window (None for the
+/// desktop or no window, where the pointer's monitor is used instead).
+fn focused_monitor_point() -> Option<POINT> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+    };
+    unsafe {
+        let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let class = crate::winlist::class_of(fg);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+            return None;
+        }
+        // Beckon's own windows (an open menu, Settings) don't count.
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let m = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if m.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+            return None;
+        }
+        let r = mi.rcMonitor;
+        Some(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })
     }
 }
 

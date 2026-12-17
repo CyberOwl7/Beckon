@@ -153,6 +153,8 @@ struct Bar {
     pressed: Option<Hit>,
     tracking: bool,
     hidden_for_fullscreen: bool,
+    /// Shown over a fullscreen app for a menu; hidden again once the menu closes.
+    forced: bool,
     time: String,
     date: String,
     /// Centered bar: current (animated) and wanted window width, in DIPs.
@@ -294,6 +296,8 @@ thread_local! {
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// Open popups (context menus) that keep auto-hiding bars on screen.
     static HOLD: Cell<u32> = const { Cell::new(0) };
+    /// A point whose monitor's bar should come up once the bar list is free.
+    static PENDING_REVEAL: Cell<Option<POINT>> = const { Cell::new(None) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
 }
@@ -307,6 +311,21 @@ pub fn hold(on: bool) {
             h.get().saturating_sub(1)
         })
     });
+}
+
+/// Brings up the bar on the monitor that contains `pt` (screen pixels), even
+/// over a fullscreen app; it stays up while a Beckon menu is open.
+pub fn reveal_at(pt: POINT) {
+    let hwnd = BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let bar = bars.iter_mut().find(|x| x.on_monitor(pt))?;
+        bar.force_reveal();
+        Some(bar.hwnd)
+    });
+    match hwnd {
+        Some(h) => paint(h),
+        None => PENDING_REVEAL.with(|c| c.set(Some(pt))),
+    }
 }
 
 /// Slides auto-hidden bars back in (a menu hotkey was pressed).
@@ -477,6 +496,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         pressed: None,
         tracking: false,
         hidden_for_fullscreen: false,
+        forced: false,
         time: String::new(),
         date: String::new(),
         cur_w: 300.0,
@@ -803,6 +823,29 @@ impl Bar {
         true
     }
 
+    /// Brings the bar up for a menu opened by key or gesture, even over a
+    /// fullscreen app, and keeps it on top while the menu is open.
+    fn force_reveal(&mut self) {
+        self.last_inside = std::time::Instant::now();
+        if self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = false;
+            self.forced = true;
+            self.visible = false;
+        }
+        self.reveal();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
     /// One animation frame. Returns false once everything has settled.
     fn anim_step(&mut self, cfg: &config::Bar) -> bool {
         let mut busy = false;
@@ -842,6 +885,25 @@ impl Bar {
 
     /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
     fn poll(&mut self, cfg: &config::Bar) -> bool {
+        // A reveal asked for while the bar list was busy.
+        if let Some(pt) = PENDING_REVEAL.with(|c| c.get()) {
+            if self.on_monitor(pt) {
+                PENDING_REVEAL.with(|c| c.set(None));
+                self.force_reveal();
+                return true;
+            }
+        }
+        if self.forced && !held() {
+            // The menu that brought the bar over a fullscreen app has closed.
+            self.forced = false;
+            if self.covered_by_fullscreen() {
+                self.hidden_for_fullscreen = true;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return false;
+            }
+        }
         if !self.auto_hides(cfg) || self.hidden_for_fullscreen {
             return false;
         }
@@ -1660,6 +1722,11 @@ impl Bar {
         }
     }
 
+    fn on_monitor(&self, pt: POINT) -> bool {
+        let m = self.monitor.rect;
+        pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+    }
+
     fn covered_by_fullscreen(&self) -> bool {
         unsafe {
             let fg = GetForegroundWindow();
@@ -1673,6 +1740,11 @@ impl Bar {
             let name = String::from_utf16_lossy(&class[..n]);
             if name == "Progman" || name == "WorkerW" {
                 return false; // the desktop is screen-sized but not full screen
+            }
+            // With nothing reserving screen space (an auto-hiding bar), a maximized
+            // window fills the monitor too, but it isn't full screen.
+            if IsZoomed(fg).as_bool() {
+                return false;
             }
             let mut r = RECT::default();
             GetWindowRect(fg, &mut r).is_ok()
@@ -2485,18 +2557,11 @@ fn beckon_menu(bar: HWND) {
 /// Where the start menu opens for a Windows key press with the pointer at `pt`:
 /// above the Beckon button of the bar on that monitor (revealing it if hidden).
 pub fn start_anchor(pt: POINT) -> Option<POINT> {
-    BARS.with(|b| {
+    let found = BARS.with(|b| {
         let mut bars = b.try_borrow_mut().ok()?;
-        let i = bars
-            .iter()
-            .position(|x| {
-                let m = x.monitor.rect;
-                pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
-            })
-            .unwrap_or(0);
+        let i = bars.iter().position(|x| x.on_monitor(pt)).unwrap_or(0);
         let bar = bars.get_mut(i)?;
-        bar.last_inside = std::time::Instant::now();
-        bar.reveal();
+        bar.force_reveal();
         let r = bar.full_rect;
         let s = bar.scale();
         let x = r.left + ((bar.layout.beckon.x + bar.layout.beckon.w / 2.0) * s) as i32;
@@ -2505,8 +2570,18 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         } else {
             r.bottom
         };
-        Some(POINT { x, y })
-    })
+        Some((POINT { x, y }, bar.hwnd))
+    });
+    match found {
+        Some((p, hwnd)) => {
+            paint(hwnd);
+            Some(p)
+        }
+        None => {
+            PENDING_REVEAL.with(|c| c.set(Some(pt)));
+            None
+        }
+    }
 }
 
 /// Runs a Windows key shortcut (Win+N, Win+1..9, Win+B, Win+T, Win+Alt+D) on
