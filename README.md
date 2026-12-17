@@ -30,7 +30,9 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
 
-Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for minimize, maximize, move to the next monitor, move to another desktop and close.
+Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for a menu with the app's name and icon at the top (click it for a new window), minimize, maximize, move to the next monitor, move to another desktop, pin to the bar or Start, close, and close all of the app's windows.
+
+Right-click menus throughout Beckon (window buttons, pins, the Beckon button, the start menu) are drawn by Beckon in its own style, following your theme, density and text size. Use the mouse or the keyboard: Up/Down to move, Right or Enter to open a submenu or pick, Left or Esc to go back, and a letter to jump to the next item that starts with it. Tray icon menus belong to their apps and keep their own look.
 
 **Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows. Click the preview to switch to the window, or middle-click it (or its ✕) to close it. Turn previews off with `previews = false` under `[bar]`.
 
@@ -84,6 +86,8 @@ Click the Beckon button on the bar to open the start menu above it.
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
 
 The Windows key opens Beckon's start menu. See [Windows shortcuts](#windows-shortcuts) to give it back to Windows.
+
+When the bar auto-hides, the Windows key brings it up on the monitor of the window you're working in, together with the start menu, and the cursor menu's gestures and hotkeys bring it up on the pointer's monitor. It stays up (even over a full-screen app) while the menu is open. A maximized window doesn't count as full screen, so pushing the pointer to the edge still reveals the bar over it.
 
 ### Windows shortcuts
 
