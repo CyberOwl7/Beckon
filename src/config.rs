@@ -20,6 +20,33 @@ pub struct Config {
     pub clipboard: ClipboardCfg,
     pub clock: ClockCfg,
     pub theme: ThemeCfg,
+    pub dnd: DndCfg,
+}
+
+/// Do not disturb on a schedule and during full-screen apps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DndCfg {
+    /// Turn Do not disturb on from `start` to `end` (local time, "HH:MM").
+    pub schedule: bool,
+    pub start: String,
+    pub end: String,
+    /// "every", "weekdays" or "weekends" (an overnight span counts for the day it starts).
+    pub days: String,
+    /// Turn it on while a full-screen app or game has the focus.
+    pub fullscreen: bool,
+}
+
+impl Default for DndCfg {
+    fn default() -> Self {
+        DndCfg {
+            schedule: false,
+            start: "22:00".into(),
+            end: "07:00".into(),
+            days: "every".into(),
+            fullscreen: false,
+        }
+    }
 }
 
 /// Beckon's colors and see-through look.

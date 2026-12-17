@@ -43,6 +43,12 @@ pub fn active_on(monitor: HMONITOR) -> bool {
     ENABLED.load(Ordering::Relaxed) && game_monitor().is_some_and(|m| m == monitor.0 as isize)
 }
 
+/// True when a game or full-screen app has the focus on any monitor, whether
+/// or not "stay hidden in full-screen apps" is on.
+pub fn fullscreen_now() -> bool {
+    game_monitor().is_some()
+}
+
 /// True when a game or full-screen app has the focus on the monitor under `pt`.
 pub fn active_at(pt: POINT) -> bool {
     let m = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) };

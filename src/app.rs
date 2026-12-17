@@ -255,6 +255,7 @@ impl App {
             self.config.bar.theme,
         );
         crate::calendar::set_options(&self.config.clock);
+        crate::dnd::apply(&self.config.dnd);
         crate::theme::set_options(&self.config.theme);
         crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);

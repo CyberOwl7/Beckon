@@ -1734,6 +1734,50 @@ impl Settings {
                     c.clock.fahrenheit,
                     &["clock", "fahrenheit"],
                 ));
+                r.push(header("Do not disturb"));
+                let times: Vec<(String, String)> = (0..48)
+                    .map(|i| {
+                        let t = format!("{:02}:{:02}", i / 2, (i % 2) * 30);
+                        (t.clone(), t)
+                    })
+                    .collect();
+                let time_opts: Vec<(&str, &str)> = times
+                    .iter()
+                    .map(|(a, b)| (a.as_str(), b.as_str()))
+                    .collect();
+                r.push(toggle(
+                    "On a schedule",
+                    "Turns Windows' Do not disturb on and off at set times. Changing it by hand in between is kept",
+                    c.dnd.schedule,
+                    &["dnd", "schedule"],
+                ));
+                if c.dnd.schedule {
+                    r.push(choice(
+                        "From",
+                        "",
+                        &time_opts,
+                        &c.dnd.start,
+                        &["dnd", "start"],
+                    ));
+                    r.push(choice("Until", "", &time_opts, &c.dnd.end, &["dnd", "end"]));
+                    r.push(choice(
+                        "Days",
+                        "A span past midnight counts for the day it starts",
+                        &[
+                            ("every", "Every day"),
+                            ("weekdays", "Weekdays"),
+                            ("weekends", "Weekends"),
+                        ],
+                        &c.dnd.days,
+                        &["dnd", "days"],
+                    ));
+                }
+                r.push(toggle(
+                    "During full-screen apps and games",
+                    "Do not disturb while a full-screen app has the focus",
+                    c.dnd.fullscreen,
+                    &["dnd", "fullscreen"],
+                ));
                 r.push(header("Notifications"));
                 let identity = crate::notify::has_identity();
                 r.push(row(

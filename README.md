@@ -204,6 +204,16 @@ its dots and badge, a click switches to it (stepping through its windows),
 middle-click opens a new window, hovering shows previews, and right-click lists
 its windows.
 
+## Do not disturb schedule
+
+On the Notifications page in Settings, **On a schedule** turns Windows' Do
+not disturb on at a set time and off again later (for example 22:00 to 07:00,
+every day, weekdays or weekends; a span past midnight counts for the day it
+starts). **During full-screen apps and games** does the same while a
+full-screen app has the focus. Beckon only switches when a span starts or
+ends, so changing Do not disturb by hand in between sticks, and it only turns
+off what it turned on. Both are off until you set them (`[dnd]` in config.toml).
+
 ## Unread badges and attention
 
 Apps mark their taskbar button with a small badge: Discord shows a red dot for
