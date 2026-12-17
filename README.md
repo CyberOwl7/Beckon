@@ -36,6 +36,8 @@ Right-click menus throughout Beckon (window buttons, pins, the Beckon button, th
 
 **Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows. Click the preview to switch to the window, or middle-click it (or its ✕) to close it. Turn previews off with `previews = false` under `[bar]`.
 
+**Audio on previews:** when a window's app is playing sound (or is muted), its preview gets a row with a mute button, a volume slider with a live level meter, and the volume in percent; scroll over the row to change it. The window that is playing gets a speaker next to its title. When its title matches the song Windows reports as playing, the row has play/pause and next instead of the percent. The controls act on the whole app: browsers play every tab and window through one audio process, so Windows can't tell their windows apart. Turn it off with "Audio controls on previews" on the Bar page (`preview_audio = false` under `[bar]`).
+
 **Window snapshots:** Windows can't draw live previews of minimized windows or windows on another virtual desktop, so Beckon keeps a small picture of each window (taken when it loses the focus, and every few seconds while it has it, never during full-screen games). Previews and Alt+Tab show that picture, marked "Minimized" or "Other desktop", and also draw it under live previews so apps that leave their live preview blank still show something. Pictures stay in memory only (at most 48, each at most 480×320) and are never written to disk. Turn this off with "Keep window snapshots for previews" on the Bar page, or `snapshots = false` under `[bar]`.
 
 **Virtual desktops:** with two or more desktops, the bar shows a small button with the current desktop's number after your pins. Click it for a list of desktops (and New desktop), or scroll over it to step through them. The cursor menu has a Desktops row too. Each bar lists only the current desktop's windows; set `all_desktops = true` to list them all. Moving another app's window to a different desktop relies on Explorer internals that Microsoft changes between Windows versions; Beckon supports Windows 11 24H2 and later and tells you if your build isn't supported.
@@ -518,6 +520,7 @@ icon_size = 16              # 12 to 48, used when auto_icon_size = false
 button_width = 0            # 0 sizes task buttons to the bar height
 previews = true             # live window previews on hover
 snapshots = true            # keep small in-memory window pictures for previews
+preview_audio = true        # mute/volume/meter on previews of windows playing sound
 app_badges = true           # apps' unread badges (Discord's dot / ping count)
 attention = true            # orange tint on windows flashing for attention
 show_desktops = true        # desktop button when there are 2+ virtual desktops
