@@ -45,6 +45,11 @@ pub fn spawn(hwnd: isize) {
             "--guard",
             &std::process::id().to_string(),
             &hwnd.to_string(),
+            if crate::shell::active() {
+                "shell"
+            } else {
+                "taskbar"
+            },
         ])
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()
@@ -158,6 +163,10 @@ pub fn run(pid: u32, hwnd: isize) {
 
 /// Puts the stock taskbar back, then restarts Beckon unless it keeps crashing.
 fn recover(may_restart: bool) {
+    if crate::shell::active() {
+        recover_shell(may_restart);
+        return;
+    }
     let mut st = State::load();
     let was_hidden = st.taskbar_hidden;
     crate::taskbar::restore(&mut st);
@@ -196,5 +205,48 @@ fn recover(may_restart: bool) {
     match std::env::current_exe().map(|exe| std::process::Command::new(exe).spawn()) {
         Ok(Ok(_)) => tracing::info!("Beckon restarted"),
         Ok(Err(e)) | Err(e) => tracing::error!("could not restart Beckon: {e}"),
+    }
+}
+
+/// Beckon was the shell and crashed: restart it as the shell, or after too many
+/// crashes give the shell back to Explorer so the PC stays usable.
+fn recover_shell(may_restart: bool) {
+    let mut st = State::load();
+    let allow_restart = may_restart
+        && crate::config::Config::load()
+            .map(|c| c.general.restart_after_crash)
+            .unwrap_or(true);
+    let count = if may_restart {
+        let n = st.record_crash(util::now_secs(), CRASH_WINDOW_SECS);
+        st.save();
+        n
+    } else {
+        0
+    };
+    if allow_restart && count < MAX_CRASHES {
+        tracing::warn!(count, "Beckon (shell) crashed; restarting it as the shell");
+        if crate::shell::spawn_self(&["--shell", "--session"]) {
+            return;
+        }
+    }
+    if crate::taskbar::primary().is_some() {
+        return; // Explorer is already back
+    }
+    tracing::warn!(count, "bringing Explorer back as the shell");
+    crate::shell::start_explorer();
+    if count >= MAX_CRASHES {
+        let log = crate::paths::log_dir();
+        let text = util::wide(&format!(
+            "Beckon crashed {count} times in 5 minutes, so Explorer is your shell again.\n\nLogs: {}",
+            log.display()
+        ));
+        unsafe {
+            MessageBoxW(
+                None,
+                util::pcwstr(&text),
+                w!("Beckon"),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
     }
 }

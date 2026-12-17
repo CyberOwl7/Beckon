@@ -132,6 +132,7 @@ enum AboutAct {
     Update,
     Backup,
     Report,
+    Shell,
 }
 
 #[derive(Debug, Clone)]
@@ -1872,6 +1873,22 @@ impl Settings {
                     c.general.restart_after_crash,
                     &["general", "restart_after_crash"],
                 ));
+                r.push(header("Shell"));
+                if crate::shell::active() {
+                    r.push(row(
+                        "Beckon is your shell",
+                        "Explorer is closed. Bring it back here or with Ctrl+Win+Alt+E",
+                        Ctl::Buttons(vec!["Bring back Explorer".into()]),
+                        Act::About(AboutAct::Shell),
+                    ));
+                } else {
+                    r.push(row(
+                        "Try Beckon as your shell",
+                        "Closes Explorer until you sign out to save its memory and CPU. Desktop icons and wallpaper go away; Ctrl+Win+Alt+E brings Explorer back",
+                        Ctl::Buttons(vec!["Try now…".into()]),
+                        Act::About(AboutAct::Shell),
+                    ));
+                }
                 r.push(header("Games"));
                 r.push(toggle(
                     "Stay hidden in full-screen apps and games",
@@ -2830,6 +2847,20 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         (Act::About(AboutAct::Uninstall), _) => crate::install::spawn_uninstaller(),
+        (Act::About(AboutAct::Shell), _) => {
+            if crate::shell::active() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(main),
+                        crate::shell::WM_BECKON_SHELL_EXIT,
+                        WPARAM(1),
+                        LPARAM(0),
+                    );
+                }
+            } else {
+                crate::shell::spawn_self(&["--shell-now"]);
+            }
+        }
         (Act::About(AboutAct::Pause), _) => {
             if part == 0 {
                 post_action(main, crate::app::Action::EscapeHatch, POINT::default());

@@ -38,6 +38,8 @@ const TIMER_UPDATE_CHECK: usize = 6;
 const TIMER_APP_RULES: usize = 7;
 /// Logs memory use: a minute after start, then every 30 minutes.
 const TIMER_STATS: usize = 8;
+/// Shell mode: app-bar full-screen notices.
+const TIMER_SHELL: usize = 9;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +216,9 @@ impl App {
     }
 
     fn apply_taskbar(&mut self) {
+        if crate::shell::active() {
+            return;
+        }
         if self.wants_taskbar_hidden() {
             taskbar::hide(&mut self.state);
         } else if self.state.taskbar_hidden {
@@ -276,7 +281,11 @@ impl App {
     /// Hosts the tray while Beckon's bars replace the taskbar.
     fn apply_tray(&mut self) {
         let t = &self.config.tray;
-        if t.enabled && self.wants_taskbar_hidden() && crate::bar::count() > 0 {
+        // As the shell, the tray window is where apps (tray icons, app bars)
+        // find "the taskbar", so it always runs.
+        if crate::shell::active()
+            || (t.enabled && self.wants_taskbar_hidden() && crate::bar::count() > 0)
+        {
             crate::tray::start(self.hwnd, &t.pinned, t.show_all);
             crate::tray::set_options(&t.pinned, t.show_all);
         } else {
@@ -457,6 +466,11 @@ impl App {
     }
 
     fn toggle_pause(&mut self) {
+        if crate::shell::active() {
+            // There is no Windows taskbar to fall back to: bring Explorer back.
+            crate::shell::leave(self.hwnd, true);
+            return;
+        }
         self.paused = !self.paused;
         tracing::info!(paused = self.paused, "pause toggled");
         self.register_inputs();
@@ -481,6 +495,7 @@ impl App {
             }
         }
         taskbar::restore(&mut self.state);
+        crate::shell::teardown();
         self.state.clean_exit = true;
         self.state.save();
         tracing::info!("clean shutdown");
@@ -602,6 +617,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if wparam.0 as i32 == crate::shell::HOTKEY_EXPLORER => {
+            crate::shell::leave(hwnd, true);
+            LRESULT(0)
+        }
+        crate::shell::WM_BECKON_SHELL_EXIT => {
+            crate::shell::leave(hwnd, wparam.0 != 0);
+            LRESULT(0)
+        }
+        crate::appbars::WM_BECKON_WORK_AREA => {
+            crate::appbars::update_work_area();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SHELL => {
+            crate::appbars::tick();
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             let action =
                 with_app(|a| a.hotkeys.action_for(wparam.0 as i32)).unwrap_or(Action::None);
@@ -816,6 +847,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(1)
         }
         WM_BECKON_QUIT | WM_CLOSE => {
+            if crate::shell::active() && !crate::shell::leaving() {
+                // Quitting the shell hands it back to Explorer.
+                crate::shell::leave(hwnd, false);
+                return LRESULT(0);
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1010,6 +1046,12 @@ pub fn run() -> Result<(), String> {
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
     crate::stats::mark("main window");
+    if crate::shell::active() {
+        crate::shell::setup(hwnd);
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_SHELL, 1000, None);
+        }
+    }
 
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, 2000, None);
@@ -1036,16 +1078,23 @@ pub fn run() -> Result<(), String> {
     let mouse = MouseHooks::install(hwnd)
         .map_err(|e| tracing::error!("mouse hook failed: {e}"))
         .ok();
-    let show_hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(show_proc),
-            explorer_pid(),
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
+    // Watches Explorer's taskbar windows; without Explorer (shell mode) there is
+    // nothing to watch, and pid 0 would mean every process.
+    let explorer = explorer_pid();
+    let show_hook = if explorer == 0 {
+        HWINEVENTHOOK::default()
+    } else {
+        unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(show_proc),
+                explorer,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        }
     };
 
     let mut app = App {
@@ -1082,6 +1131,9 @@ pub fn run() -> Result<(), String> {
     unsafe {
         let mut msg = MSG::default();
         crate::stats::mark("ready");
+        if crate::shell::active() {
+            crate::shell::signal_ready();
+        }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if crate::qnotes::pre_translate(&msg) {
                 continue;
@@ -1094,7 +1146,7 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn find_running() -> Option<HWND> {
+pub fn find_running() -> Option<HWND> {
     let class = util::wide(util::MAIN_CLASS);
     unsafe {
         FindWindowW(util::pcwstr(&class), PCWSTR::null())

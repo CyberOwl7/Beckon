@@ -220,6 +220,10 @@ pub fn stop() {
 /// settings bypass the tray host: our window is moved behind Explorer's for the
 /// call, so SHAppBarMessage finds Explorer's tray, then it comes back in front.
 pub fn appbar(msg: u32, data: &mut windows::Win32::UI::Shell::APPBARDATA) -> usize {
+    if crate::shell::active() {
+        // No Explorer: Beckon answers its own bars.
+        return crate::appbars::handle(msg, data);
+    }
     let ours = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
     if let Some(h) = ours {
         unsafe {
@@ -577,7 +581,12 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 None => LRESULT(forward(wparam, lparam).unwrap_or(0)),
             }
         }
-        COPYDATA_APPBAR => LRESULT(forward(wparam, lparam).unwrap_or(0)),
+        COPYDATA_APPBAR => match forward(wparam, lparam) {
+            Some(r) => LRESULT(r),
+            // No Explorer (Beckon is the shell): answer here.
+            None if crate::shell::active() => LRESULT(crate::appbars::on_copydata(cds)),
+            None => LRESULT(0),
+        },
         _ => LRESULT(forward(wparam, lparam).unwrap_or(0)),
     }
 }

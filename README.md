@@ -86,6 +86,16 @@ Command line:
 | `beckon --install` | Install or update Beckon for your account and start it |
 | `beckon --update` | Same as `--install` without the confirmation box (used by Update) |
 | `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
+| `beckon --shell-now` | Close Explorer and run Beckon as your shell until you sign out |
+| `beckon --explorer` | Bring Explorer back as your shell |
+
+## Beckon as your shell
+
+Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. Desktop icons and the wallpaper go away (the desktop is plain black); tray icons, app bars, Settings and Store apps keep working.
+
+- **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back.
+- **If Beckon crashes** it restarts as the shell, at most 3 times in 5 minutes; after that Explorer comes back on its own.
+- **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
 
 ## The start menu
 

@@ -1,0 +1,527 @@
+//! Beckon as the Windows shell: Explorer is not running and Beckon does its jobs.
+//!
+//! Two ways in:
+//! - `beckon --shell-now` ("Try for this sign-in"): closes Explorer and starts
+//!   Beckon with `--shell --session`. The next sign-in is normal Explorer.
+//! - `beckon --shell` started by Windows at sign-in (the per-user Shell value).
+//!
+//! Way back: Ctrl+Win+Alt+E, Settings, `beckon --explorer`, quitting Beckon,
+//! or the guard after repeated crashes. All of them end in `start_explorer`.
+//!
+//! Windows' Store-style apps (Settings, Store, Calculator) only start when the
+//! shell infrastructure Explorer normally runs is there. ShellAppRuntime.exe
+//! provides it on Windows 11, so it starts before Beckon's own windows.
+
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::core::{s, w};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject,
+    EVENT_MODIFY_STATE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_WIN,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::util;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LEAVING: AtomicBool = AtomicBool::new(false);
+static DESKTOP: AtomicIsize = AtomicIsize::new(0);
+
+/// Hotkey id for Ctrl+Win+Alt+E (Bring back Explorer), on the main window.
+pub const HOTKEY_EXPLORER: i32 = 0xBEC5;
+/// Sent to Beckon's main window by `beckon --explorer`: hand the shell back to Explorer.
+pub const WM_BECKON_SHELL_EXIT: u32 = WM_APP + 60;
+/// Explorer's own "Exit Explorer" command (Ctrl+Shift+right-click on the taskbar).
+const WM_EXIT_EXPLORER: u32 = WM_USER + 436;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// True while Beckon is the shell.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_active() {
+    ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// True once Beckon has started handing the shell back to Explorer.
+pub fn leaving() -> bool {
+    LEAVING.load(Ordering::Relaxed)
+}
+
+fn windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn shell_app_runtime() -> PathBuf {
+    windows_dir().join("System32").join("ShellAppRuntime.exe")
+}
+
+fn shell_window() -> Option<HWND> {
+    let h = unsafe { GetShellWindow() };
+    (!h.is_invalid()).then_some(h)
+}
+
+/// Process ids of every running `exe_name` (case-insensitive file name) in this session.
+fn pids_named(exe_name: &str) -> Vec<u32> {
+    let mut pids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes,
+        )
+    };
+    if ok.is_err() {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / std::mem::size_of::<u32>());
+    let mut my_session = 0u32;
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session);
+    }
+    pids.into_iter()
+        .filter(|&pid| {
+            let mut s = u32::MAX;
+            unsafe { ProcessIdToSessionId(pid, &mut s) }.is_ok() && s == my_session
+        })
+        .filter(|&pid| {
+            crate::audio::exe_of_pid(pid).is_some_and(|p| {
+                std::path::Path::new(&p)
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(exe_name))
+            })
+        })
+        .collect()
+}
+
+/// Ends a process and waits up to `ms` for it to go.
+fn end_process(pid: u32, ms: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = TerminateProcess(h, 0);
+            let _ = WaitForSingleObject(h, ms);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    done()
+}
+
+// ---------- Becoming the shell ----------
+
+/// Starts ShellAppRuntime (Store-style app support) if nothing owns the shell
+/// window yet, and waits up to 5 s for it. Runs before Beckon creates windows.
+pub fn prepare() {
+    if shell_window().is_some() {
+        tracing::info!("a shell window already exists; not starting ShellAppRuntime");
+        return;
+    }
+    let exe = shell_app_runtime();
+    if !exe.exists() {
+        tracing::warn!("ShellAppRuntime.exe not found; Store-style apps may not start");
+        return;
+    }
+    if pids_named("ShellAppRuntime.exe").is_empty() {
+        match std::process::Command::new(&exe).spawn() {
+            Ok(c) => tracing::info!(pid = c.id(), "ShellAppRuntime started"),
+            Err(e) => {
+                tracing::error!("could not start ShellAppRuntime: {e}");
+                return;
+            }
+        }
+    }
+    if wait_until(Duration::from_secs(5), || shell_window().is_some()) {
+        tracing::info!("ShellAppRuntime owns the shell window");
+    } else {
+        tracing::warn!("ShellAppRuntime did not create a shell window within 5 s");
+    }
+}
+
+type SetWindowFn = unsafe extern "system" fn(HWND) -> i32;
+
+fn user32_fn(name: windows::core::PCSTR) -> Option<SetWindowFn> {
+    unsafe {
+        let m = GetModuleHandleW(w!("user32.dll")).ok()?;
+        GetProcAddress(m, name).map(|f| std::mem::transmute::<_, SetWindowFn>(f))
+    }
+}
+
+/// Takes the shell's place once the main window exists: a plain black desktop
+/// (unless ShellAppRuntime already made one), the task-manager window, hidden
+/// minimized windows, the work area and the Bring back Explorer hotkey.
+pub fn setup(main: HWND) {
+    if shell_window().is_none() {
+        match create_desktop() {
+            Ok(h) => {
+                DESKTOP.store(util::hwnd_to_isize(h), Ordering::Relaxed);
+                let ok = user32_fn(s!("SetShellWindow")).is_some_and(|f| unsafe { f(h) } != 0);
+                tracing::info!(ok, "Beckon's desktop is the shell window");
+            }
+            Err(e) => tracing::error!("could not create the desktop window: {e}"),
+        }
+    }
+    if let Some(f) = user32_fn(s!("SetTaskmanWindow")) {
+        unsafe {
+            f(main);
+        }
+    }
+    // Minimized windows go nowhere instead of piling up as title bars in a corner.
+    unsafe {
+        let mut mm = MINIMIZEDMETRICS {
+            cbSize: std::mem::size_of::<MINIMIZEDMETRICS>() as u32,
+            ..Default::default()
+        };
+        let _ = SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            mm.cbSize,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        mm.iArrange = MINIMIZEDMETRICS_ARRANGE(ARW_HIDE);
+        let _ = SystemParametersInfoW(
+            SPI_SETMINIMIZEDMETRICS,
+            mm.cbSize,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if RegisterHotKey(
+            Some(main),
+            HOTKEY_EXPLORER,
+            MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT,
+            'E' as u32,
+        )
+        .is_err()
+        {
+            tracing::warn!("Ctrl+Win+Alt+E is taken; use Settings or `beckon --explorer`");
+        }
+    }
+    crate::appbars::update_work_area();
+}
+
+/// Tells Windows the shell is up, so the sign-in screen gives way and apps
+/// that wait for the shell carry on.
+pub fn signal_ready() {
+    for name in [
+        w!("Global\\msgina: ShellReadyEvent"),
+        w!("msgina: ShellReadyEvent"),
+        w!("Global\\ShellDesktopSwitchEvent"),
+        w!("ShellDesktopSwitchEvent"),
+    ] {
+        unsafe {
+            if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, name) {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+                tracing::info!("signalled {}", name.display());
+            }
+        }
+    }
+}
+
+/// Removes Beckon's desktop so another shell can take the shell window.
+pub fn teardown() {
+    let h = DESKTOP.swap(0, Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = DestroyWindow(util::isize_to_hwnd(h));
+        }
+    }
+}
+
+fn virtual_screen() -> RECT {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RECT {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+fn fit_desktop(h: HWND) {
+    let r = virtual_screen();
+    unsafe {
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_BOTTOM),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn create_desktop() -> windows::core::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(desktop_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("Progman"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: CreateSolidBrush(COLORREF(0)),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let r = virtual_screen();
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("Progman"),
+            w!("Program Manager"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        let _ = ShowWindow(h, SW_SHOWNA);
+        fit_desktop(h);
+        Ok(h)
+    }
+}
+
+unsafe extern "system" fn desktop_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_WINDOWPOSCHANGING => {
+            // The desktop stays behind every window.
+            let pos = &mut *(l.0 as *mut WINDOWPOS);
+            pos.hwndInsertAfter = HWND_BOTTOM;
+            pos.flags &= !SWP_NOZORDER;
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            fit_desktop(h);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            FillRect(
+                dc,
+                &ps.rcPaint,
+                HBRUSH(
+                    windows::Win32::Graphics::Gdi::GetStockObject(
+                        windows::Win32::Graphics::Gdi::BLACK_BRUSH,
+                    )
+                    .0,
+                ),
+            );
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        // Alt+F4 on the desktop does nothing.
+        WM_CLOSE => LRESULT(0),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+// ---------- Handing back to Explorer ----------
+
+/// Starts Explorer as the full shell. Ends ShellAppRuntime first, which would
+/// otherwise own the shell window and make Explorer open only a folder.
+/// Beckon's own desktop must be gone (other process, or after `teardown`).
+pub fn start_explorer() -> bool {
+    for pid in pids_named("ShellAppRuntime.exe") {
+        tracing::info!(pid, "ending ShellAppRuntime so Explorer can be the shell");
+        end_process(pid, 3000);
+    }
+    let exe = windows_dir().join("explorer.exe");
+    match std::process::Command::new(&exe).spawn() {
+        Ok(_) => {
+            tracing::info!("Explorer started");
+            true
+        }
+        Err(e) => {
+            tracing::error!("could not start Explorer: {e}");
+            false
+        }
+    }
+}
+
+pub fn spawn_self(args: &[&str]) -> bool {
+    match std::env::current_exe().map(|exe| {
+        std::process::Command::new(exe)
+            .args(args)
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+    }) {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) | Err(e) => {
+            tracing::error!("could not start Beckon {args:?}: {e}");
+            false
+        }
+    }
+}
+
+/// Inside the running shell Beckon: start the helper that brings Explorer
+/// back once this process is gone, then close. `restart` starts a normal
+/// Beckon (taskbar replacement) next to Explorer afterwards.
+pub fn leave(main: HWND, restart: bool) {
+    if LEAVING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(restart, "handing the shell back to Explorer");
+    let pid = std::process::id().to_string();
+    if !spawn_self(&["--explorer-helper", &pid, if restart { "1" } else { "0" }]) {
+        // No helper: bring Explorer back from here and keep running as a taskbar.
+        LEAVING.store(false, Ordering::Relaxed);
+        teardown();
+        start_explorer();
+        return;
+    }
+    unsafe {
+        let _ = DestroyWindow(main);
+    }
+}
+
+/// `beckon --explorer-helper <pid> <restart>`: waits for the shell Beckon to
+/// exit, starts Explorer, waits for its taskbar, then optionally starts Beckon.
+pub fn explorer_helper(pid: u32, restart: bool) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            if WaitForSingleObject(h, 15_000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                tracing::warn!("Beckon did not exit in 15 s; ending it");
+                let _ = CloseHandle(h);
+                end_process(pid, 3000);
+            } else {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    if !start_explorer() {
+        crate::install::show_message(
+            "Beckon could not start Explorer. Press Ctrl+Shift+Esc, choose Run new task and type explorer.",
+        );
+        return;
+    }
+    let up = wait_until(Duration::from_secs(20), || {
+        crate::taskbar::primary().is_some()
+    });
+    tracing::info!(up, "Explorer's taskbar is back");
+    if restart {
+        // Let Explorer settle before Beckon hides its taskbar again.
+        std::thread::sleep(Duration::from_secs(2));
+        spawn_self(&[]);
+    }
+}
+
+/// `beckon --explorer`: asks a running shell Beckon to hand back to Explorer,
+/// or starts Explorer straight away if no Beckon is running.
+pub fn request_explorer() {
+    match crate::app::find_running() {
+        Some(h) => unsafe {
+            let _ = PostMessageW(Some(h), WM_BECKON_SHELL_EXIT, WPARAM(1), LPARAM(0));
+        },
+        None => {
+            if crate::taskbar::primary().is_none() {
+                start_explorer();
+            }
+        }
+    }
+}
+
+/// `beckon --shell-now`: closes Explorer and runs Beckon as the shell until sign-out.
+pub fn try_now() {
+    if crate::taskbar::primary().is_none() {
+        if crate::app::find_running().is_none() {
+            spawn_self(&["--shell", "--session"]);
+        }
+        return;
+    }
+    let text = util::wide(
+        "Beckon will close Explorer and be your shell until you sign out.\n\n\
+         Settings, Store apps, tray icons and notifications keep working. Desktop icons and the wallpaper go away.\n\n\
+         To get Explorer back: Ctrl+Win+Alt+E, Beckon's Settings (About), or sign out.\n\n\
+         Close Explorer now?",
+    );
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            util::pcwstr(&text),
+            w!("Beckon as shell"),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_DEFBUTTON2,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    // 1. Stop the taskbar Beckon (it puts Explorer's taskbar back on the way out).
+    if crate::app::request_quit_quiet() {
+        let gone = wait_until(Duration::from_secs(15), || {
+            crate::app::find_running().is_none()
+        });
+        if !gone {
+            crate::install::show_message("Beckon did not quit, so Explorer stays.");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // 2. Close Explorer the way its own "Exit Explorer" command does.
+    let Some(tray) = crate::taskbar::primary() else {
+        spawn_self(&["--shell", "--session"]);
+        return;
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(tray, Some(&mut pid));
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) };
+    unsafe {
+        let _ = PostMessageW(Some(tray), WM_EXIT_EXPLORER, WPARAM(0), LPARAM(0));
+    }
+    if let Ok(h) = handle {
+        unsafe {
+            if WaitForSingleObject(h, 8000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                tracing::warn!("Explorer did not exit in 8 s; ending it");
+                let _ = TerminateProcess(h, 0);
+                let _ = WaitForSingleObject(h, 3000);
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+    if crate::taskbar::primary().is_some() {
+        crate::install::show_message("Explorer did not close, so it stays your shell.");
+        spawn_self(&[]);
+        return;
+    }
+    tracing::info!("Explorer closed; starting Beckon as the shell");
+    // 3. Beckon as the shell. The startup apps already ran this sign-in.
+    spawn_self(&["--shell", "--session"]);
+}
