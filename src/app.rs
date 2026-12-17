@@ -57,6 +57,8 @@ pub enum Action {
     Start,
     /// The start menu from the Windows key; the point is the cursor.
     StartFromKey,
+    /// The volume mixer.
+    Mixer,
 }
 
 impl Action {
@@ -74,6 +76,7 @@ impl Action {
             Action::ZoneEditor => 9,
             Action::Start => 10,
             Action::StartFromKey => 11,
+            Action::Mixer => 12,
         }
     }
 
@@ -90,6 +93,7 @@ impl Action {
             9 => Action::ZoneEditor,
             10 => Action::Start,
             11 => Action::StartFromKey,
+            12 => Action::Mixer,
             _ => Action::None,
         }
     }
@@ -116,6 +120,7 @@ thread_local! {
     static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
     static PENDING_START: std::cell::Cell<Option<(POINT, HWND)>> = const { std::cell::Cell::new(None) };
+    static PENDING_MIXER: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
     /// A character typed on the desktop, to put in the start menu's search box.
     static PENDING_TYPED: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
 }
@@ -211,6 +216,7 @@ impl App {
             self.config.bar.icon_size as f32,
         );
         crate::footer::set_presses(g.confirm_presses);
+        crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);
         crate::winlist::refresh();
         if self.config.search.files {
@@ -248,9 +254,14 @@ impl App {
             (Action::Menu(MenuSection::Layout), h.layout.as_str()),
             (Action::ZoneEditor, h.zone_editor.as_str()),
             (Action::EscapeHatch, h.escape_hatch.as_str()),
+            (Action::Mixer, h.mixer.as_str()),
         ];
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
+        crate::gamemode::set_options(
+            self.config.general.hide_in_fullscreen,
+            self.config.general.middle_click_in_games,
+        );
         crate::mouse::set_options(
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,
@@ -320,6 +331,10 @@ impl App {
                     .with(|p| p.set(Some(Overlay::Editor(at, theme, self.config.zones.gap))));
             }
             Action::EscapeHatch => self.toggle_pause(),
+            Action::Mixer => {
+                // Opened later, outside this borrow (it creates a window).
+                PENDING_MIXER.with(|p| p.set(Some(at)));
+            }
             Action::Start | Action::StartFromKey => {
                 let anchor = if action == Action::StartFromKey {
                     // From the keyboard: the monitor of the window you're working in.
@@ -423,6 +438,9 @@ fn open_pending_menu() {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
             crate::menu::toggle(section, at, &cfg, main);
         }
+    }
+    if let Some(at) = PENDING_MIXER.with(|p| p.take()) {
+        crate::bar::open_mixer(at);
     }
     if let Some((at, main)) = PENDING_START.with(|p| p.take()) {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {

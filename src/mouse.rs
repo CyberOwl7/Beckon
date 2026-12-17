@@ -62,7 +62,14 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Input from remapping tools (and test automation) counts; only input
         // Beckon itself injects, tagged with BECKON_INPUT_TAG, is ignored.
-        let ours = info.flags & LLMHF_INJECTED != 0 && info.dwExtraInfo == BECKON_INPUT_TAG;
+        let injected = info.flags & LLMHF_INJECTED != 0;
+        let ours = injected && info.dwExtraInfo == BECKON_INPUT_TAG;
+        if matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        ) {
+            crate::system::note_press(injected);
+        }
         if !ours {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
@@ -79,7 +86,10 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
     match msg {
         WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
         WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
-        WM_MBUTTONDOWN if WHEEL_ENABLED.with(|c| c.get()) => {
+        WM_MBUTTONDOWN
+            if WHEEL_ENABLED.with(|c| c.get())
+                && !crate::gamemode::blocks_middle_click(info.pt) =>
+        {
             let last_t = LAST_MDOWN_TIME.with(|c| c.get());
             let (lx, ly) = LAST_MDOWN_PT.with(|c| c.get());
             let (dt, dx, dy) = unsafe {

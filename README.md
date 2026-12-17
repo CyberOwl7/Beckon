@@ -213,6 +213,46 @@ show_all = false                # true puts every icon on the bar
 
 How it works: Beckon registers its own tray window, which apps find first, and passes a copy of every message on to Explorer. Explorer's tray stays complete, so if Beckon quits or crashes nothing is lost.
 
+## Volume mixer
+
+A detailed mixer in Beckon's style: every output device and every app playing sound on it, each with its own volume slider, mute button and live level meter.
+
+- **Open it** with the volume icon on the bar (next to the tray), the **Mixer** tile in quick settings, "Volume mixer" in the cursor menu, or `Alt`+`Shift`+`V`.
+- **The volume icon** shows the current level. Scroll over it to change the volume, middle-click it to mute.
+- **In the mixer:** drag or scroll a slider, click the speaker to mute. Click a device's name to make it the default output. Right-click an app for **Play on**, which sends just that app to another device (or back to the default). Right-click anything for Sound settings.
+- **Keys:** Up/Down pick a row, Left/Right change its volume (`Ctrl` for steps of 10), `M` or `Space` mutes, `Enter` makes a device the default, `Esc` closes.
+- It updates live as apps start and stop sound and devices come and go.
+- Settings > Bar: turn the volume icon off, or show only the default device in the mixer (`[mixer] all_devices = false`).
+
+Making a device the default and Play on use the same undocumented Windows features other mixers rely on. If Windows ever refuses them, the mixer hides those actions.
+
+Every app that can play sound is listed, also when it is quiet right now;
+apps that are playing come first and carry a small dot.
+
+Quick per-app volume:
+- Quick settings (the cursor menu and Win+A) has an "Apps" section with a
+  slider for up to 5 apps, playing ones first, and "All apps…" for the mixer.
+  Click an app's icon to mute it.
+- Alt+wheel over a window button on the bar changes that app's volume, and
+  Alt+middle-click mutes it. A muted app's buttons show a small crossed
+  speaker.
+- Settings > Bar > "App volumes in quick settings" turns the Apps section off.
+
+## Games and full-screen apps
+
+While a game or another full-screen app has the focus on a monitor, Beckon
+stays out of its way there: the bar doesn't slide up when the pointer touches
+the edge, a docked bar steps aside, and the double middle-click goes to the
+game instead of opening the cursor menu. Beckon counts a window as full screen
+when Windows reports exclusive Direct3D full screen or presentation mode, or
+when the focused window covers the whole monitor without being maximized
+(borderless games).
+
+The Windows key and Beckon's keyboard shortcuts still work over a game, and
+the bar hides again when you close what they opened. Settings > General >
+Games has "Stay hidden in full-screen apps and games" (on) and "Double
+middle-click works in games" (off).
+
 ## Zones
 
 Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.
@@ -244,6 +284,12 @@ For the wheel double-click, the first middle click still reaches the app under t
 ## Confirming risky actions
 
 Lock, sign out, restart, shut down and Quit Beckon take three presses: the first press arms the icon and shows "Press twice more to restart", the second shows "once more" in red, and the third runs it. Presses closer together than 0.3 seconds count as one, so a double-click can never get there by accident. If you stop, the icon disarms after 3 seconds. The Lock and Quit Beckon commands in the cursor menu count the same way. Sleep and the settings icons run on the first press. Change the number of presses with `confirm_presses`.
+
+Lock, sleep, sign out, restart and shut down also run only for a real person:
+Beckon ignores the confirming press when it came from synthetic input (test
+automation, remote-control tools), and turns all of them off while the file
+`%APPDATA%\Beckon\no-power-actions` exists. Each blocked or allowed request
+is written to the log.
 
 ## Settings
 

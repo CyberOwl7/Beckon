@@ -52,6 +52,7 @@ fn footer_h(n: usize) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Settings,
+    Mixer,
     TaskManager,
     Explorer,
     ShowDesktop,
@@ -60,8 +61,13 @@ enum Command {
     Quit,
 }
 
-const COMMANDS: [(Command, &str, &str); 7] = [
+const COMMANDS: [(Command, &str, &str); 8] = [
     (Command::Settings, "Settings", "Windows settings"),
+    (
+        Command::Mixer,
+        "Volume mixer",
+        "Volume of every device and app",
+    ),
     (Command::TaskManager, "Task Manager", "See what is running"),
     (Command::Explorer, "File Explorer", "Browse files"),
     (
@@ -85,6 +91,8 @@ const COMMANDS: [(Command, &str, &str); 7] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderId {
     Volume,
+    /// An app's volume: index into QUICK_APPS.
+    App(usize),
     /// Brightness of the monitor with this HMONITOR.
     Brightness(isize),
 }
@@ -106,6 +114,7 @@ enum TileId {
     /// Switch to the virtual desktop with this index.
     Desktop(usize),
     NewDesktop,
+    Mixer,
 }
 
 impl TileId {
@@ -128,6 +137,7 @@ impl TileId {
             TileId::EditZones => '\u{E70F}',
             TileId::Desktop(_) => '\u{E7C4}',
             TileId::NewDesktop => '\u{E710}',
+            TileId::Mixer => '\u{E9E9}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
@@ -240,6 +250,8 @@ struct Menu {
     /// Full menu sections in order, and the Quick settings tiles.
     sections: Vec<String>,
     quick_tiles: Vec<String>,
+    /// Show app volume sliders in quick settings.
+    quick_apps: bool,
     /// Files and tabs from the search worker, the request they answer, and its query.
     found_extra: Vec<(u32, crate::find::Found)>,
     found_gen: u64,
@@ -357,6 +369,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();
+        m.quick_apps = cfg.mixer.quick_apps;
         m.search = cfg.search.clone();
         m.found_extra.clear();
         m.found_query.clear();
@@ -474,6 +487,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             footer_rects: Vec::new(),
             sections: Vec::new(),
             quick_tiles: Vec::new(),
+            quick_apps: true,
             found_extra: Vec::new(),
             found_gen: 0,
             found_query: String::new(),
@@ -707,7 +721,11 @@ impl Menu {
                 tile(TileId::Previous, "Previous", false),
                 tile(TileId::PlayPause, "Play / pause", false),
                 tile(TileId::Next, "Next", false),
+                tile(TileId::Mixer, "Mixer", false),
             ]));
+            if self.quick_apps {
+                quick.extend(app_sliders());
+            }
             quick.retain(|r| !matches!(r.kind, Kind::Note));
             // The windows group stays first; quick controls go after it.
             let at = rows
@@ -731,8 +749,15 @@ impl Menu {
                     tile(TileId::Previous, "Previous", false),
                     tile(TileId::PlayPause, "Play / pause", false),
                     tile(TileId::Next, "Next", false),
+                    tile(TileId::Mixer, "Mixer", false),
                 ]));
                 push_group(&mut rows, "Sound", group);
+                if self.quick_apps {
+                    let apps = app_sliders();
+                    if !apps.is_empty() {
+                        push_group(&mut rows, "Apps", apps);
+                    }
+                }
 
                 let known = system::brightness();
                 let mons = crate::monitors::all();
@@ -1239,6 +1264,11 @@ impl Menu {
         *v = value;
         match *id {
             SliderId::Volume => system::set_volume(value),
+            SliderId::App(i) => QUICK_APPS.with(|q| {
+                if let Some(a) = q.borrow().get(i) {
+                    a.set_volume(value as f32 / 100.0);
+                }
+            }),
             SliderId::Brightness(mon) => system::set_brightness(self.main, mon, value),
         }
     }
@@ -1360,14 +1390,45 @@ fn draw_slider(
     let glyph = match id {
         SliderId::Volume if system::muted() => '\u{E74F}',
         SliderId::Volume => '\u{E767}',
+        SliderId::App(_) => '\u{E767}',
         SliderId::Brightness(_) => '\u{E706}',
     };
-    p.glyph(
-        glyph,
-        RectF::new(r.x + 10.0, r.y, 24.0, r.h),
-        16.0,
-        theme.text,
-    );
+    let gr = RectF::new(r.x + 10.0, r.y, 24.0, r.h);
+    let app = match id {
+        SliderId::App(i) => QUICK_APPS.with(|q| {
+            q.borrow()
+                .get(i)
+                .map(|a| (a.exe.clone(), a.muted(), a.playing))
+        }),
+        _ => None,
+    };
+    match app {
+        Some((exe, muted, playing)) => {
+            let ir = RectF::new(gr.x + 2.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0);
+            match exe.and_then(|e| crate::icons::for_target(&e, true)) {
+                Some(b) => p.bitmap(&b, ir, if muted { 0.45 } else { 1.0 }),
+                None => p.glyph('\u{E7F3}', ir, 15.0, theme.text),
+            }
+            if muted {
+                // Muted: a small crossed speaker over the icon's corner.
+                let br = RectF::new(ir.x + 9.0, ir.y + 9.0, 14.0, 14.0);
+                p.fill_circle(
+                    br.x + 7.0,
+                    br.y + 7.0,
+                    7.5,
+                    if theme.dark {
+                        Rgba::hex(0x2B2B2B, 1.0)
+                    } else {
+                        Rgba::hex(0xF3F3F3, 1.0)
+                    },
+                );
+                p.glyph('\u{E74F}', br, 10.0, theme.text);
+            } else if playing {
+                p.fill_circle(ir.x + ir.w, ir.y + ir.h, 3.0, theme.accent);
+            }
+        }
+        None => p.glyph(glyph, gr, 16.0, theme.text),
+    }
     p.text(
         label,
         RectF::new(r.x + 42.0, r.y, 100.0, r.h),
@@ -1379,7 +1440,13 @@ fn draw_slider(
     let t = slider_track(r);
     let fill = t.w * value as f32 / 100.0;
     p.fill_round_rect(t, 2.0, theme.text_dim.with_alpha(0.35));
-    p.fill_round_rect(RectF::new(t.x, t.y, fill, t.h), 2.0, theme.accent);
+    let muted = match id {
+        SliderId::App(i) => QUICK_APPS.with(|q| q.borrow().get(i).is_some_and(|a| a.muted())),
+        SliderId::Volume => system::muted(),
+        SliderId::Brightness(_) => false,
+    };
+    let tint = if muted { theme.text_dim } else { theme.accent };
+    p.fill_round_rect(RectF::new(t.x, t.y, fill, t.h), 2.0, tint);
     let cx = t.x + fill;
     let cy = t.y + t.h / 2.0;
     p.fill_circle(
@@ -1392,7 +1459,7 @@ fn draw_slider(
             Rgba::hex(0xFFFFFF, 1.0)
         },
     );
-    p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, theme.accent);
+    p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, tint);
     p.text(
         &value.to_string(),
         RectF::new(r.x + r.w - 44.0, r.y, 36.0, r.h),
@@ -1566,6 +1633,13 @@ fn run_tile(id: TileId) {
             system::toggle_mute();
             refresh();
         }
+        TileId::Mixer => {
+            let main = with_menu(|m| m.main);
+            hide();
+            if let Some(main) = main {
+                open_mixer(main);
+            }
+        }
         TileId::Previous => crate::media::command(crate::media::Cmd::Previous),
         TileId::PlayPause => crate::media::command(crate::media::Cmd::PlayPause),
         TileId::Next => crate::media::command(crate::media::Cmd::Next),
@@ -1639,6 +1713,7 @@ fn run_command(c: Command, main: HWND) {
     match c {
         Command::Settings => apps::open("ms-settings:"),
         Command::TaskManager => apps::open("taskmgr.exe"),
+        Command::Mixer => open_mixer(main),
         Command::Explorer => apps::open("explorer.exe"),
         Command::ShowDesktop => {
             // The classic "minimize all" command of the (hidden) Explorer taskbar.
@@ -1648,13 +1723,26 @@ fn run_command(c: Command, main: HWND) {
                 }
             }
         }
-        Command::Lock => unsafe {
-            let _ = windows::Win32::System::Shutdown::LockWorkStation();
-        },
+        Command::Lock => crate::system::lock(),
         Command::EditConfig => crate::app::open_settings(main),
         Command::Quit => unsafe {
             let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
         },
+    }
+}
+
+/// Asks the main window to open the volume mixer at the pointer.
+fn open_mixer(main: HWND) {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+        let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
+        let _ = PostMessageW(
+            Some(main),
+            crate::app::WM_BECKON_ACTION,
+            WPARAM(crate::app::Action::Mixer.to_wparam()),
+            LPARAM(packed as isize),
+        );
     }
 }
 
@@ -1857,6 +1945,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     paint();
                     return LRESULT(0);
                 }
+                // The icon of a sound slider mutes it.
+                let muted = with_menu(|m| {
+                    let i = m.hit_row(x, y)?;
+                    let r = *m.row_rects.get(i)?;
+                    if x >= r.x + 38.0 {
+                        return None;
+                    }
+                    match m.rows[i].kind {
+                        Kind::Slider(SliderId::App(a), _) => toggle_app_slider(a),
+                        Kind::Slider(SliderId::Volume, _) => system::toggle_mute(),
+                        _ => return None,
+                    }
+                    m.selected = i;
+                    Some(())
+                })
+                .flatten();
+                if muted.is_some() {
+                    paint();
+                    return LRESULT(0);
+                }
                 let drag = with_menu(|m| {
                     let i = m.hit_row(x, y)?;
                     if !matches!(m.rows[i].kind, Kind::Slider(..)) {
@@ -2012,4 +2120,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+thread_local! {
+    /// The apps behind the quick settings app sliders, refreshed with the rows.
+    static QUICK_APPS: RefCell<Vec<crate::audio::App>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One slider per app that can play sound (playing first, at most 5), and
+/// "All apps…" for the mixer when there are more.
+fn app_sliders() -> Vec<Row> {
+    const MAX: usize = 5;
+    let mut apps = crate::audio::quick_apps(MAX + 1);
+    let more = apps.len() > MAX;
+    apps.truncate(MAX);
+    let rows: Vec<Row> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Row {
+            kind: Kind::Slider(SliderId::App(i), (a.volume() * 100.0).round() as u32),
+            title: a.name.clone(),
+            subtitle: String::new(),
+            header: None,
+        })
+        .collect();
+    QUICK_APPS.with(|q| *q.borrow_mut() = apps);
+    let mut rows = rows;
+    if more {
+        rows.push(Row {
+            kind: Kind::Command(Command::Mixer),
+            title: "All apps…".into(),
+            subtitle: "Open the volume mixer".into(),
+            header: None,
+        });
+    }
+    rows
+}
+
+/// Mutes or unmutes the app behind a quick settings slider.
+fn toggle_app_slider(i: usize) {
+    QUICK_APPS.with(|q| {
+        if let Some(a) = q.borrow().get(i) {
+            a.set_muted(!a.muted());
+        }
+    });
 }

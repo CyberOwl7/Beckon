@@ -85,7 +85,7 @@ pub struct WinKeyHook(HHOOK);
 /// VK 0xE8 is unassigned; pressing it cancels the Start menu like any other key.
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
-fn send_mask() {
+pub fn send_mask() {
     let make = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -228,6 +228,9 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;
         let vk = VIRTUAL_KEY(k.vkCode as u16);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if down {
+            crate::system::note_press(k.flags.0 & LLKHF_INJECTED.0 != 0);
+        }
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
         if !injected_by_us
             && down

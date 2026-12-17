@@ -167,22 +167,70 @@ pub fn toggle_dark_mode() {
 
 // ---------- Power ----------
 
+/// Whether the last mouse button or key press came from injected (synthetic)
+/// input, as test automation and remote-control tools send. The input hooks
+/// keep it current.
+static LAST_PRESS_INJECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called by the mouse and keyboard hooks on every button or key press.
+pub fn note_press(injected: bool) {
+    LAST_PRESS_INJECTED.store(injected, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The file that turns every power action off while it exists:
+/// `%APPDATA%\Beckon\no-power-actions`. Test runs create it first.
+pub fn power_lock_file() -> std::path::PathBuf {
+    crate::paths::config_dir().join("no-power-actions")
+}
+
+/// Lock, sleep, sign out, restart and shut down run only for a real person:
+/// never from synthetic input, and never while the lock file exists.
+fn power_allowed(what: &str) -> bool {
+    if power_lock_file().exists() {
+        tracing::warn!("{what} blocked: power actions are locked (no-power-actions file)");
+        return false;
+    }
+    if LAST_PRESS_INJECTED.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!("{what} blocked: the confirming press was synthetic input");
+        return false;
+    }
+    tracing::info!("{what} requested by the user");
+    true
+}
+
+pub fn lock() {
+    if power_allowed("lock") {
+        unsafe {
+            let _ = windows::Win32::System::Shutdown::LockWorkStation();
+        }
+    }
+}
+
 pub fn sleep() {
-    unsafe {
-        let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+    if power_allowed("sleep") {
+        unsafe {
+            let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+        }
     }
 }
 
 pub fn restart() {
-    run_shutdown(&["/r", "/t", "0"]);
+    if power_allowed("restart") {
+        run_shutdown(&["/r", "/t", "0"]);
+    }
 }
 
 pub fn shut_down() {
-    run_shutdown(&["/s", "/t", "0"]);
+    if power_allowed("shut down") {
+        run_shutdown(&["/s", "/t", "0"]);
+    }
 }
 
 pub fn sign_out() {
-    run_shutdown(&["/l"]);
+    if power_allowed("sign out") {
+        run_shutdown(&["/l"]);
+    }
 }
 
 fn run_shutdown(args: &[&str]) {

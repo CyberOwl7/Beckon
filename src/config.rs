@@ -16,6 +16,26 @@ pub struct Config {
     pub footer: Footer,
     pub search: Search,
     pub windows_shortcuts: WindowsShortcuts,
+    pub mixer: Mixer,
+}
+
+/// The volume mixer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Mixer {
+    /// Every output device with its apps; false shows only the default device.
+    pub all_devices: bool,
+    /// Volume sliders for apps in quick settings (cursor menu and Win+A).
+    pub quick_apps: bool,
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Mixer {
+            all_devices: true,
+            quick_apps: true,
+        }
+    }
 }
 
 /// Windows key shortcuts that Beckon takes over. Each one on its own switch;
@@ -193,6 +213,11 @@ pub struct General {
     pub density: Density,
     /// Text size in percent (85 to 130).
     pub text_scale: u32,
+    /// Keep the bar down and leave the middle mouse button to the app while a
+    /// game or other full-screen app has the focus on that monitor.
+    pub hide_in_fullscreen: bool,
+    /// Let the double middle-click open the menu even in a full-screen game.
+    pub middle_click_in_games: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +279,8 @@ pub struct Hotkeys {
     pub zone_editor: String,
     /// Brings the Windows taskbar back and pauses Beckon. Press again to resume.
     pub escape_hatch: String,
+    /// Opens the volume mixer.
+    pub mixer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +371,9 @@ pub struct Bar {
     pub all_desktops: bool,
     /// A compact player (cover, song, play/pause) on the bar while something plays.
     pub media_player: bool,
+    /// A volume icon next to the tray: click for the mixer, scroll for volume,
+    /// middle-click to mute.
+    pub volume_icon: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +411,7 @@ impl Default for Bar {
             show_desktops: true,
             all_desktops: false,
             media_player: false,
+            volume_icon: true,
         }
     }
 }
@@ -408,6 +439,8 @@ impl Default for General {
             confirm_presses: 3,
             density: Density::Normal,
             text_scale: 100,
+            hide_in_fullscreen: true,
+            middle_click_in_games: false,
         }
     }
 }
@@ -422,6 +455,7 @@ impl Default for Hotkeys {
             layout: "Alt+Shift+L".into(),
             zone_editor: "Alt+Shift+Z".into(),
             escape_hatch: "Ctrl+Alt+Shift+B".into(),
+            mixer: "Alt+Shift+V".into(),
         }
     }
 }

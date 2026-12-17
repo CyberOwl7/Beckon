@@ -81,9 +81,7 @@ impl Item {
     /// Runs the item. Call after the popup it came from has closed.
     pub fn run(self, main: HWND) {
         match self {
-            Item::Lock => unsafe {
-                let _ = windows::Win32::System::Shutdown::LockWorkStation();
-            },
+            Item::Lock => crate::system::lock(),
             Item::Sleep => crate::system::sleep(),
             Item::SignOut => crate::system::sign_out(),
             Item::Restart => crate::system::restart(),
