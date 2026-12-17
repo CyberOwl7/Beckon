@@ -364,6 +364,17 @@ fn draw_pin_running(
     p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
 }
 
+/// How much bigger than the 16 px default the bar's icons are (1 to 2),
+/// for glyphs and text that should grow with them.
+fn ui_k() -> f32 {
+    (crate::render::bar_icon() / 16.0).clamp(1.0, 2.0)
+}
+
+/// Tray icons are small bitmaps: they grow with the bar only so far.
+fn tray_icon() -> f32 {
+    crate::render::bar_icon().min(24.0)
+}
+
 /// Draws a bar pin's icon in `r`.
 fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
     let ir = RectF::new(
@@ -379,8 +390,8 @@ fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme:
     };
     match bmp {
         Some(b) => p.bitmap(&b, ir, 1.0),
-        None if pin.group => p.glyph('\u{E8B7}', r, 15.0, theme.accent),
-        None => p.glyph('\u{E8A5}', r, 14.0, theme.text),
+        None if pin.group => p.glyph('\u{E8B7}', r, 15.0 * ui_k(), theme.accent),
+        None => p.glyph('\u{E8A5}', r, 14.0 * ui_k(), theme.text),
     }
 }
 
@@ -528,7 +539,7 @@ fn draw_volume(p: &crate::render::Painter, r: RectF, theme: &Theme) {
         Some((v, m)) => crate::audio::glyph(v, m),
         None => '\u{E74F}',
     };
-    p.glyph(g, r, 14.0, theme.text);
+    p.glyph(g, r, 14.0 * ui_k(), theme.text);
 }
 
 /// Repaints bars when the volume was changed elsewhere (keyboard keys, apps).
@@ -1561,10 +1572,10 @@ impl Bar {
             fill_state(Hit::Clock, clock);
 
             // Right group, right to left: bell, tray icons, overflow chevron.
-            let cell = (h - 2.0 * pad).clamp(24.0, 30.0);
+            let cell = (h - 2.0 * pad).clamp(24.0, (tray_icon() + 14.0).max(30.0));
             bell = RectF::new(clock.x - 2.0 - cell, pad, cell, h - 2.0 * pad);
             fill_state(Hit::Bell, bell);
-            p.glyph('\u{E7E7}', bell, 14.0, theme.text);
+            p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text);
             if crate::notes::count() > 0 {
                 p.fill_circle(
                     bell.x + bell.w / 2.0 + 6.0,
@@ -1591,12 +1602,8 @@ impl Bar {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
                 fill_state(Hit::Tray(icon.id), r);
-                let ir = RectF::new(
-                    r.x + (r.w - crate::render::bar_icon()) / 2.0,
-                    r.y + (r.h - crate::render::bar_icon()) / 2.0,
-                    crate::render::bar_icon(),
-                    crate::render::bar_icon(),
-                );
+                let ti = tray_icon();
+                let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
                     p.bitmap(&b, ir, 1.0);
                 }
@@ -1757,7 +1764,8 @@ impl Bar {
         let s = self.scale();
         let h = cfg.clamped_height() as f32;
         let pad = 4.0;
-        let cell = (h - 2.0 * pad).clamp(20.0, 40.0);
+        let cell = (h - 2.0 * pad).clamp(20.0, 56.0);
+        let clock_size = 12.5 * ui_k().min(1.4);
 
         let (tasks, members, pin_windows) = self.grouped(&cfg);
         let active = crate::winlist::active();
@@ -1771,7 +1779,7 @@ impl Bar {
         let has_overflow = crate::tray::is_running() && !tray_hidden.is_empty();
         let clock_w = crate::render::gfx()
             .and_then(|g| {
-                let f = g.text_format(12.5, 400, true)?;
+                let f = g.text_format(clock_size, 400, true)?;
                 Some(g.measure(&self.time, &f))
             })
             .unwrap_or(40.0)
@@ -1815,10 +1823,11 @@ impl Bar {
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
         let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
         let n = tasks.len();
+        // Buttons hug their icon so the bar doesn't spread out with empty space.
         let full_task = if cfg.button_width > 0 {
             cfg.button_width as f32
         } else {
-            cell + 8.0
+            cell.min(crate::render::bar_icon() + 16.0) + 4.0
         };
         let min_task = cell.min(full_task);
         let avail = (max_w - fixed).max(0.0);
@@ -1968,12 +1977,8 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 fill_state(Hit::Tray(icon.id), r);
-                let ir = RectF::new(
-                    r.x + (r.w - crate::render::bar_icon()) / 2.0,
-                    r.y + (r.h - crate::render::bar_icon()) / 2.0,
-                    crate::render::bar_icon(),
-                    crate::render::bar_icon(),
-                );
+                let ti = tray_icon();
+                let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
                     p.bitmap(&b, ir, 1.0);
                 }
@@ -2016,7 +2021,7 @@ impl Bar {
             let bell = RectF::new(x, pad, cell, cell);
             x += cell + 2.0;
             fill_state(Hit::Bell, bell);
-            p.glyph('\u{E7E7}', bell, 14.0, theme.text);
+            p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text);
             if crate::notes::count() > 0 {
                 p.fill_circle(
                     bell.x + bell.w / 2.0 + 6.0,
@@ -2028,7 +2033,7 @@ impl Bar {
             layout.bell = bell;
             let clock = RectF::new(x, pad, clock_w, cell);
             fill_state(Hit::Clock, clock);
-            p.text(&time, clock, 12.5, 400, true, theme.text);
+            p.text(&time, clock, clock_size, 400, true, theme.text);
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
