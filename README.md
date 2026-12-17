@@ -88,11 +88,14 @@ Command line:
 | `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
 | `beckon --shell-now` | Close Explorer and run Beckon as your shell until you sign out |
 | `beckon --explorer` | Bring Explorer back as your shell |
+| `beckon --shell-on` | Start Beckon instead of Explorer every time you sign in |
+| `beckon --shell-off` | Go back to Explorer at sign-in |
 
 ## Beckon as your shell
 
 Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. Desktop icons and the wallpaper go away (the desktop is plain black); tray icons, app bars, Settings and Store apps keep working.
 
+- **Every sign-in:** Settings > About > Shell > **Sign in to Beckon** (or `beckon --shell-on`) makes Windows start the installed Beckon instead of Explorer for your account only. Turn it off the same way or with `beckon --shell-off`. If Beckon fails to get ready on two sign-ins in a row, Explorer starts instead. `restore-explorer-shell.cmd` in your user folder undoes it from Task Manager (Ctrl+Shift+Esc, Run new task).
 - **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back.
 - **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings.
 - **Keys Explorer used to answer** work as before: Win+R (Run), Win+E (your file manager, at your user folder), Win+I (Settings), Win+D (show desktop, again to bring windows back), Win+M / Win+Shift+M, Win+P, Win+K, Win+X (Beckon's menu), Win+Shift+S (snip), Win+PrtScn (screenshot to Pictures\\Screenshots), and the volume and media keys.
