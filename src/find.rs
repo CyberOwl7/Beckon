@@ -50,6 +50,14 @@ pub enum Found {
         /// "Settings", "Control Panel" or "Tool".
         kind: &'static str,
     },
+    /// A calculator or unit-conversion answer; opening it copies `value`.
+    Answer { expr: String, value: String },
+}
+
+/// The calculator answer for `q`, if it is a sum or a conversion. It ranks
+/// above everything else.
+pub fn answer(q: &str) -> Option<(u32, Found)> {
+    crate::calc::answer(q).map(|(expr, value)| (10_000, Found::Answer { expr, value }))
 }
 
 impl Found {
@@ -58,6 +66,7 @@ impl Found {
             Found::File { name, .. } => name,
             Found::Tab { title, .. } => title,
             Found::Setting { name, .. } => name,
+            Found::Answer { value, .. } => value,
         }
     }
 
@@ -70,6 +79,7 @@ impl Found {
                 .unwrap_or_default(),
             Found::Tab { browser, .. } => format!("{browser} tab"),
             Found::Setting { kind, .. } => (*kind).into(),
+            Found::Answer { expr, .. } => expr.clone(),
         }
     }
 
@@ -85,12 +95,14 @@ impl Found {
                 ..
             } => '\u{E80F}',
             Found::Setting { .. } => '\u{E713}',
+            Found::Answer { .. } => '\u{E8EF}',
         }
     }
 
     /// Opens a file, switches to a tab or opens a Settings page. Call on the UI thread.
     pub fn open(&self) {
         match self {
+            Found::Answer { value, .. } => crate::textbox::set_clipboard(value),
             Found::File { path, .. } => crate::apps::open(path),
             Found::Setting { uri, .. } => open_setting(uri),
             Found::Tab { hwnd, title, .. } => {

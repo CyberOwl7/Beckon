@@ -741,6 +741,9 @@ impl Menu {
                 kind: Kind::Found(f),
                 header: None,
             };
+            if let Some((_, f)) = crate::find::answer(&q) {
+                push_group(&mut rows, "Answer (Enter copies)", vec![row_of(f)]);
+            }
             if self.search.settings {
                 let group: Vec<Row> = crate::find::settings(&q)
                     .into_iter()

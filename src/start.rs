@@ -550,6 +550,7 @@ impl Start {
         } else {
             Vec::new()
         };
+        found.extend(crate::find::answer(&q));
         found.extend(self.found_extra.iter().cloned());
         for (sc, f) in found {
             let kind = match &f {
@@ -557,9 +558,11 @@ impl Start {
                 crate::find::Found::File { .. } => "File",
                 crate::find::Found::Tab { .. } => "Tab",
                 crate::find::Found::Setting { kind, .. } => kind,
+                crate::find::Found::Answer { .. } => "Enter copies",
             };
             let title = match &f {
                 crate::find::Found::File { .. } => format!("{}   {}", f.title(), f.subtitle()),
+                crate::find::Found::Answer { expr, value } => format!("{expr} {value}"),
                 _ => f.title().to_string(),
             };
             self.found.push(f);
