@@ -241,6 +241,7 @@ impl App {
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::clipboard::set_enabled(self.config.clipboard.history);
+        crate::calendar::set_options(&self.config.clock);
         crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);
         crate::winlist::refresh();

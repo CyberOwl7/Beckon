@@ -259,6 +259,18 @@ show_all = false                # true puts every icon on the bar
 
 How it works: Beckon registers its own tray window, which apps find first, and passes a copy of every message on to Explorer. Explorer's tray stays complete, so if Beckon quits or crashes nothing is lost.
 
+### Calendar and weather
+
+Clicking the clock (or the bell) opens the notifications with a month calendar
+below them: arrows switch months, the dot marks days with events, and clicking
+a day lists its events from Windows' calendar (Windows asks once for access;
+needs the package registration to include the new `appointments` capability,
+so re-run `packaging\register.ps1` once after updating). Type a city under
+Settings > Notifications > **Weather city** to see the current weather and the
+next five days from [Open-Meteo](https://open-meteo.com) (no account needed;
+"Portland, US" picks the right Portland). `[clock]` in `config.toml`:
+`calendar`, `events`, `weather_city`, `fahrenheit`.
+
 ## Volume mixer
 
 A detailed mixer in Beckon's style: every output device and every app playing sound on it, each with its own volume slider, mute button and live level meter.
