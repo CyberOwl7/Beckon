@@ -175,12 +175,29 @@ fn main() -> ExitCode {
             if install::offer_on_first_run() {
                 return ExitCode::SUCCESS;
             }
-            match app::run() {
-                Ok(()) => ExitCode::SUCCESS,
+            let code = match app::run() {
+                Ok(()) => 0,
                 Err(e) => {
                     tracing::error!("Beckon stopped with an error: {e:#}");
-                    ExitCode::FAILURE
+                    1
                 }
+            };
+            // Everything is saved and the taskbar is back. End the process now
+            // rather than through the normal exit, which releases COM objects
+            // (audio sessions, shell interfaces) held by thread-locals while
+            // Windows tears the process down and can hang there for good.
+            tracing::info!("exiting");
+            drop(_log);
+            unsafe {
+                let _ = windows::Win32::System::Threading::TerminateProcess(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    code,
+                );
+            }
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
     }

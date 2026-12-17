@@ -158,6 +158,9 @@ fn cloaked(hwnd: HWND) -> bool {
 }
 
 fn capture(h: isize, own_pid: u32) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     let hwnd = HWND(h as *mut _);
     unsafe {
         if hwnd.is_invalid()
@@ -191,6 +194,11 @@ fn capture(h: isize, own_pid: u32) {
         return;
     }
     if let Ok(mut s) = store().lock() {
+        // Turned off while this picture was taken: keep nothing.
+        if !ENABLED.load(Ordering::Relaxed) {
+            s.clear();
+            return;
+        }
         s.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
         s.insert(
             h,
