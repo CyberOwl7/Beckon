@@ -468,6 +468,11 @@ pub struct Bar {
     /// Keep a small picture of each window (in memory only) so previews of
     /// minimized and other-desktop windows aren't blank.
     pub snapshots: bool,
+    /// Show the badges apps put on their taskbar button (Discord's unread dot
+    /// or ping count) while Beckon replaces the taskbar.
+    pub app_badges: bool,
+    /// Tint windows that flash for attention until they are switched to.
+    pub attention: bool,
     /// One button per app: windows of the same app share it (with a count),
     /// and a pinned app's windows show on its pin.
     pub group_windows: bool,
@@ -522,6 +527,8 @@ impl Default for Bar {
             button_width: 0,
             previews: true,
             snapshots: true,
+            app_badges: true,
+            attention: true,
             group_windows: true,
             show_desktops: true,
             all_desktops: false,

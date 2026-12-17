@@ -11,6 +11,7 @@ mod apprules;
 mod apps;
 mod audio;
 mod backup;
+mod badges;
 mod bar;
 mod calendar;
 mod clipboard;

@@ -1,0 +1,428 @@
+//! App badges and attention requests.
+//!
+//! Apps mark their taskbar button with a small "overlay icon" through
+//! ITaskbarList3::SetOverlayIcon: Discord shows a red dot for unread messages
+//! and a red number for pings. Windows sends these to the window named by the
+//! "TaskbandHWND" property of the taskbar window (class Shell_TrayWnd), which is
+//! normally Explorer's task band. While Beckon replaces the taskbar it points
+//! that property at its own window, keeps the icons, and draws them on the bar;
+//! when it stops, Explorer's task band gets the property back.
+//!
+//! Windows that flash for attention (FlashWindowEx) arrive through the shell
+//! hook as HSHELL_FLASH and stay marked until they are switched to.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::render::{RectF, Rgba};
+
+/// ITaskbarList messages (as RetroBar/ManagedShell document them).
+const TBL_SET_OVERLAY_ICON: u32 = WM_USER + 79;
+const TBL_FIRST: u32 = WM_USER + 50;
+const TBL_LAST: u32 = WM_USER + 90;
+/// Our own: repaint the bars once after a burst of changes.
+const WM_REPAINT: u32 = WM_APP + 1;
+const TIMER_CHECK: usize = 1;
+const HSHELL_FLASH: u32 = 0x8006;
+const HSHELL_WINDOWACTIVATED_: u32 = 4;
+const HSHELL_RUDEAPPACTIVATED_: u32 = 0x8004;
+const HSHELL_WINDOWDESTROYED_: u32 = 2;
+
+struct Badge {
+    icon: HICON,
+    /// Icon cache key; also orders badges (newest wins).
+    key: u64,
+}
+
+#[derive(Default)]
+struct State {
+    hwnd: Option<HWND>,
+    shell_msg: u32,
+    /// Whether the task band property points at us.
+    taken: bool,
+    badges_on: bool,
+    attention_on: bool,
+    badges: HashMap<isize, Badge>,
+    flashing: Vec<isize>,
+    seq: u64,
+    repaint_posted: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// Applies the settings. `replacing` is true while Beckon's bars stand in for
+/// the taskbar; badges are only taken from Explorer then.
+pub fn apply(badges: bool, attention: bool, replacing: bool) {
+    let take = badges && replacing;
+    let want_window = take || attention;
+    if want_window && ensure_window().is_none() {
+        return;
+    }
+    let was_taken = with(|s| {
+        s.badges_on = take;
+        s.attention_on = attention;
+        if !attention {
+            s.flashing.clear();
+        }
+        s.taken
+    });
+    if take && !was_taken {
+        take_band();
+        // Ask every app to send its taskbar state again (Explorer had it).
+        ask_apps_to_resend();
+    } else if !take && was_taken {
+        give_back_band();
+        clear_badges();
+    }
+    if !want_window {
+        destroy_window();
+    }
+    request_repaint();
+}
+
+/// Gives the task band back to Explorer (Beckon is quitting).
+pub fn stop() {
+    if with(|s| s.taken) {
+        give_back_band();
+    }
+    clear_badges();
+    destroy_window();
+}
+
+/// The app badge to draw for an entry with these windows: the newest one set.
+pub fn overlay(windows: &[isize]) -> Option<(u64, HICON)> {
+    with(|s| {
+        if !s.badges_on {
+            return None;
+        }
+        windows
+            .iter()
+            .filter_map(|h| s.badges.get(h))
+            .max_by_key(|b| b.key)
+            .map(|b| (b.key, b.icon))
+    })
+}
+
+/// True when one of these windows is asking for attention.
+pub fn attention(windows: &[isize]) -> bool {
+    with(|s| s.attention_on && windows.iter().any(|h| s.flashing.contains(h)))
+}
+
+/// Draws the app's badge in the top-right corner of icon rect `ir`, ringed in
+/// the bar's color so it stands out from the icon.
+pub fn draw(p: &crate::render::Painter, ir: RectF, windows: &[isize], ring: Rgba) {
+    let Some((key, icon)) = overlay(windows) else {
+        return;
+    };
+    let Some(b) = crate::icons::for_hicon(key, icon) else {
+        return;
+    };
+    let d = (ir.w * 0.62).max(10.0);
+    let br = RectF::new(ir.x + ir.w - d * 0.7, ir.y - d * 0.3, d, d);
+    p.fill_round_rect(br.inset(-1.5, -1.5), d / 2.0 + 1.5, ring.with_alpha(1.0));
+    p.bitmap(&b, br, 1.0);
+}
+
+/// An orange wash behind an entry that asks for attention (as Windows does).
+pub fn draw_attention(p: &crate::render::Painter, r: RectF, windows: &[isize]) {
+    if attention(windows) {
+        p.fill_round_rect(r, 6.0, Rgba::hex(0xF7630C, 0.45));
+    }
+}
+
+fn ensure_window() -> Option<HWND> {
+    if let Some(h) = with(|s| s.hwnd) {
+        return Some(h);
+    }
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let class = w!("BeckonTaskBand");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!("Beckon task band"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        // Elevated apps must reach us too.
+        for m in TBL_FIRST..=TBL_LAST {
+            let _ = ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, None);
+        }
+        let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+        let _ = ChangeWindowMessageFilterEx(h, shell_msg, MSGFLT_ALLOW, None);
+        let _ = RegisterShellHookWindow(h);
+        SetTimer(Some(h), TIMER_CHECK, 5000, None);
+        with(|s| s.shell_msg = shell_msg);
+        h
+    };
+    with(|s| s.hwnd = Some(hwnd));
+    Some(hwnd)
+}
+
+fn destroy_window() {
+    if let Some(h) = with(|s| s.hwnd.take()) {
+        unsafe {
+            let _ = DeregisterShellHookWindow(h);
+            let _ = KillTimer(Some(h), TIMER_CHECK);
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+fn clear_badges() {
+    let old: Vec<Badge> = with(|s| s.badges.drain().map(|(_, b)| b).collect());
+    for b in old {
+        unsafe {
+            let _ = DestroyIcon(b.icon);
+        }
+    }
+}
+
+/// Every taskbar window (Explorer's and Beckon's tray host).
+fn tray_windows() -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            out.push(h);
+            after = Some(h);
+        }
+    }
+    out
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Explorer's own task band window inside its taskbar.
+fn explorer_band(tray: HWND) -> Option<HWND> {
+    unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        if class_of(h) == "MSTaskSwWClass" {
+            *(lp.0 as *mut isize) = h.0 as isize;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(tray),
+            Some(find),
+            LPARAM(&mut found as *mut isize as isize),
+        );
+    }
+    (found != 0).then(|| crate::util::isize_to_hwnd(found))
+}
+
+/// Points every taskbar window's task band property at our window.
+fn take_band() {
+    let Some(ours) = with(|s| s.hwnd) else { return };
+    for t in tray_windows() {
+        unsafe {
+            if GetPropW(t, w!("TaskbandHWND")).0 != ours.0 {
+                let _ = SetPropW(t, w!("TaskbandHWND"), Some(HANDLE(ours.0)));
+            }
+        }
+    }
+    with(|s| s.taken = true);
+    tracing::info!("app badges: task band taken over");
+}
+
+/// Gives Explorer's taskbar its own task band back.
+fn give_back_band() {
+    let me = std::process::id();
+    for t in tray_windows() {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(t, Some(&mut pid));
+            if pid != me {
+                if let Some(band) = explorer_band(t) {
+                    let _ = SetPropW(t, w!("TaskbandHWND"), Some(HANDLE(band.0)));
+                    continue;
+                }
+            }
+            let _ = RemovePropW(t, w!("TaskbandHWND"));
+        }
+    }
+    with(|s| s.taken = false);
+    tracing::info!("app badges: task band given back");
+}
+
+fn ask_apps_to_resend() {
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        if msg == 0 {
+            return;
+        }
+        for w in crate::winlist::windows() {
+            let _ = SendNotifyMessageW(w.hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn request_repaint() {
+    let post = with(|s| {
+        let p = !s.repaint_posted && s.hwnd.is_some();
+        if p {
+            s.repaint_posted = true;
+        }
+        s.hwnd.filter(|_| p)
+    });
+    if let Some(h) = post {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_REPAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn set_overlay(target: isize, icon: HICON) {
+    let copy = if icon.is_invalid() {
+        None
+    } else {
+        unsafe { CopyIcon(icon).ok() }
+    };
+    let old = with(|s| {
+        if !s.badges_on {
+            return None;
+        }
+        match copy {
+            Some(c) => {
+                s.seq += 1;
+                let key = 0xBAD6_0000_0000_0000 | s.seq;
+                s.badges.insert(target, Badge { icon: c, key })
+            }
+            None => s.badges.remove(&target),
+        }
+    });
+    if let Some(b) = old {
+        unsafe {
+            let _ = DestroyIcon(b.icon);
+        }
+    }
+    request_repaint();
+}
+
+/// Drops state of closed windows and re-takes the band if Explorer reset it.
+fn check() {
+    let gone: Vec<Badge> = with(|s| {
+        s.flashing
+            .retain(|h| unsafe { IsWindow(Some(crate::util::isize_to_hwnd(*h))).as_bool() });
+        let dead: Vec<isize> = s
+            .badges
+            .keys()
+            .copied()
+            .filter(|h| !unsafe { IsWindow(Some(crate::util::isize_to_hwnd(*h))).as_bool() })
+            .collect();
+        dead.iter().filter_map(|h| s.badges.remove(h)).collect()
+    });
+    let changed = !gone.is_empty();
+    for b in gone {
+        unsafe {
+            let _ = DestroyIcon(b.icon);
+        }
+    }
+    if let (true, Some(ours)) = with(|s| (s.taken, s.hwnd)) {
+        let lost = tray_windows()
+            .into_iter()
+            .any(|t| unsafe { GetPropW(t, w!("TaskbandHWND")).0 != ours.0 });
+        if lost {
+            take_band();
+            ask_apps_to_resend();
+        }
+    }
+    if changed {
+        request_repaint();
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let shell_msg = with(|s| s.shell_msg);
+    match msg {
+        TBL_SET_OVERLAY_ICON => {
+            set_overlay(wparam.0 as isize, HICON(lparam.0 as *mut _));
+            LRESULT(0)
+        }
+        m if (TBL_FIRST..=TBL_LAST).contains(&m) => LRESULT(0),
+        WM_REPAINT => {
+            with(|s| s.repaint_posted = false);
+            crate::bar::repaint_all();
+            crate::menu::repaint_if_visible();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CHECK => {
+            check();
+            LRESULT(0)
+        }
+        m if m != 0 && m == shell_msg => {
+            let code = (wparam.0 & 0xFFFF_FFFF) as u32;
+            let target = lparam.0;
+            let changed = with(|s| {
+                if !s.attention_on {
+                    return false;
+                }
+                match code {
+                    HSHELL_FLASH => {
+                        let fg = GetForegroundWindow().0 as isize;
+                        if target != fg && !s.flashing.contains(&target) {
+                            s.flashing.push(target);
+                            return true;
+                        }
+                        false
+                    }
+                    HSHELL_WINDOWACTIVATED_
+                    | HSHELL_RUDEAPPACTIVATED_
+                    | HSHELL_WINDOWDESTROYED_ => {
+                        let before = s.flashing.len();
+                        s.flashing.retain(|h| *h != target);
+                        before != s.flashing.len()
+                    }
+                    _ => false,
+                }
+            });
+            if code == HSHELL_WINDOWDESTROYED_ {
+                if let Some(b) = with(|s| s.badges.remove(&target)) {
+                    let _ = DestroyIcon(b.icon);
+                    request_repaint();
+                }
+            }
+            if changed {
+                request_repaint();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

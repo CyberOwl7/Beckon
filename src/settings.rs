@@ -953,6 +953,18 @@ impl Settings {
                     &["bar", "snapshots"],
                 ));
                 r.push(toggle(
+                    "Show unread badges from apps",
+                    "The marker apps put on their taskbar button, like Discord's red dot or ping count",
+                    c.bar.app_badges,
+                    &["bar", "app_badges"],
+                ));
+                r.push(toggle(
+                    "Highlight windows asking for attention",
+                    "An orange tint on a window that flashes for attention until you switch to it",
+                    c.bar.attention,
+                    &["bar", "attention"],
+                ));
+                r.push(toggle(
                     "Compact player on the bar",
                     "Cover, song and play/pause while something plays",
                     c.bar.media_player,

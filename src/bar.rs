@@ -329,26 +329,42 @@ fn group_active(windows: &[isize], active: Option<HWND>) -> bool {
     active.is_some_and(|a| windows.contains(&(a.0 as isize)) && !unsafe { IsIconic(a).as_bool() })
 }
 
-/// A small window count in the icon's top-right corner, for 2 or more windows.
-fn draw_count(p: &crate::render::Painter, ir: RectF, n: usize, theme: &Theme) {
-    if n < 2 {
+/// The running indicator on the screen-edge side of an entry with `n` windows:
+/// a short line for one window, a dot per window for 2 to 4, and four dots and a
+/// dash for more. Accent-colored and wider when the app is in front. Symbols
+/// rather than a number, so the count can't be mistaken for unread messages.
+#[allow(clippy::too_many_arguments)]
+fn draw_running(
+    p: &crate::render::Painter,
+    r: RectF,
+    py: f32,
+    n: usize,
+    active: bool,
+    active_w: f32,
+    idle_w: f32,
+    theme: &Theme,
+) {
+    let color = if active { theme.accent } else { theme.text_dim };
+    if n == 0 {
         return;
     }
-    let text = if n > 9 {
-        "9+".to_string()
-    } else {
-        n.to_string()
-    };
-    let d = (ir.w * 0.62).max(12.0);
-    let w = if n > 9 { d * 1.35 } else { d };
-    let br = RectF::new(ir.x + ir.w - w * 0.55, ir.y - d * 0.4, w, d);
-    p.fill_round_rect(
-        br.inset(-1.0, -1.0),
-        d / 2.0 + 1.0,
-        theme.bar_bg.with_alpha(1.0),
-    );
-    p.fill_round_rect(br, d / 2.0, theme.accent);
-    p.text(&text, br, d * 0.68, 600, true, Rgba::hex(0xFFFFFF, 1.0));
+    if n == 1 {
+        let pw = if active { active_w } else { idle_w };
+        p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, color);
+        return;
+    }
+    let (dot, gap, dash) = (3.0f32, 2.5f32, 6.0f32);
+    let dots = n.min(4);
+    let extra = if n > 4 { gap + dash } else { 0.0 };
+    let total = dots as f32 * dot + (dots - 1) as f32 * gap + extra;
+    let mut x = r.x + (r.w - total) / 2.0;
+    for _ in 0..dots {
+        p.fill_round_rect(RectF::new(x, py, dot, dot), dot / 2.0, color);
+        x += dot + gap;
+    }
+    if n > 4 {
+        p.fill_round_rect(RectF::new(x, py, dash, dot), dot / 2.0, color);
+    }
 }
 
 /// Running state of a pinned app: the indicator line under it (accent when in
@@ -372,18 +388,22 @@ fn draw_pin_running(
         icon,
         icon,
     );
-    draw_count(p, ir, windows.len(), theme);
-    let (pw, pc) = if group_active(windows, active) {
-        (active_w, theme.accent)
-    } else {
-        (active_w * 0.35, theme.text_dim)
-    };
+    crate::badges::draw(p, ir, windows, theme.bar_bg);
     let py = if edge_bottom {
         r.y + r.h - 2.5
     } else {
         r.y - 0.5
     };
-    p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
+    draw_running(
+        p,
+        r,
+        py,
+        windows.len(),
+        group_active(windows, active),
+        active_w,
+        active_w * 0.35,
+        theme,
+    );
 }
 
 /// How much bigger than the 16 px default the bar's icons are (1 to 2),
@@ -1584,6 +1604,7 @@ impl Bar {
                 if group_active(running, active) && hover != Some(Hit::Pin(i)) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
+                crate::badges::draw_attention(p, r, running);
                 draw_pin(p, pin, r, &theme);
                 draw_pin_running(
                     p,
@@ -1724,6 +1745,7 @@ impl Bar {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 fill_state(hit, r);
+                crate::badges::draw_attention(p, r, grp);
                 let icon = crate::render::bar_icon();
                 let ix = if labels {
                     r.x + 8.0
@@ -1741,7 +1763,7 @@ impl Bar {
                     ),
                 }
                 draw_mute_badge(p, RectF::new(ix, iy, icon, icon), t.hwnd, &theme);
-                draw_count(p, RectF::new(ix, iy, icon, icon), grp.len(), &theme);
+                crate::badges::draw(p, RectF::new(ix, iy, icon, icon), grp, theme.bar_bg);
                 if labels {
                     let tx = ix + icon + 8.0;
                     let tr = RectF::new(tx, r.y, (r.x + r.w - 8.0) - tx, r.h);
@@ -1753,17 +1775,12 @@ impl Bar {
                     p.text(&t.title, tr, 12.0, 400, false, color);
                 }
                 // Running indicator on the screen-edge side: wider and accent-colored when active.
-                let (pw, pc) = if is_active {
-                    (16.0, theme.accent)
-                } else {
-                    (6.0, theme.text_dim)
-                };
                 let py = if self.edge == Edge::Bottom {
                     r.y + r.h - 3.0
                 } else {
                     r.y
                 };
-                p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
+                draw_running(p, r, py, grp.len(), is_active, 16.0, 6.0, &theme);
                 task_rects.push((r, t.hwnd.0 as isize));
             }
             if cfg.hide_clock {
@@ -1970,6 +1987,7 @@ impl Bar {
                 if group_active(running, active) && hover != Some(Hit::Pin(i)) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
+                crate::badges::draw_attention(p, r, running);
                 draw_pin(p, pin, r, &theme);
                 draw_pin_running(p, r, running, active, edge_bottom, 12.0, &theme);
                 layout.pins.push((r, i));
@@ -1995,6 +2013,7 @@ impl Bar {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 fill_state(hit, r);
+                crate::badges::draw_attention(p, r, grp);
                 let icon = crate::render::bar_icon();
                 let ir = RectF::new(
                     r.x + (r.w - icon) / 2.0,
@@ -2008,18 +2027,13 @@ impl Bar {
                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
                 }
                 draw_mute_badge(p, ir, t.hwnd, &theme);
-                draw_count(p, ir, grp.len(), &theme);
-                let (pw, pc) = if is_active {
-                    (12.0, theme.accent)
-                } else {
-                    (4.0, theme.text_dim)
-                };
+                crate::badges::draw(p, ir, grp, theme.bar_bg);
                 let py = if edge_bottom {
                     r.y + r.h - 2.5
                 } else {
                     r.y - 0.5
                 };
-                p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
+                draw_running(p, r, py, grp.len(), is_active, 12.0, 4.0, &theme);
                 layout.tasks.push((r, t.hwnd.0 as isize));
             }
             if more {

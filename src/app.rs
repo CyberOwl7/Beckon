@@ -268,6 +268,11 @@ impl App {
             crate::trayui::close_flyout();
             crate::tray::stop();
         }
+        crate::badges::apply(
+            self.config.bar.app_badges,
+            self.config.bar.attention,
+            self.wants_taskbar_hidden() && crate::bar::count() > 0,
+        );
     }
 
     fn register_inputs(&mut self) {
@@ -436,6 +441,7 @@ impl App {
     fn shutdown(&mut self) {
         crate::trayui::close_flyout();
         crate::tray::stop();
+        crate::badges::stop();
         crate::winlist::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
