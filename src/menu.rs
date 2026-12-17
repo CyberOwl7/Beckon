@@ -223,7 +223,9 @@ struct Menu {
     /// Zone gap in pixels.
     gap: u32,
     section: MenuSection,
-    query: String,
+    query: crate::textbox::TextField,
+    /// The left button went down in the search box; moving selects.
+    selecting: bool,
     rows: Vec<Row>,
     selected: usize,
     /// Selected tile within a tiles row.
@@ -460,7 +462,8 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             pinned: Vec::new(),
             gap: 8,
             section: MenuSection::Full,
-            query: String::new(),
+            query: Default::default(),
+            selecting: false,
             rows: Vec::new(),
             selected: 0,
             col: 0,
@@ -1007,25 +1010,19 @@ impl Menu {
                     _ => "Search windows, apps and commands",
                 };
                 p.text(hint, text_r, 14.0, 400, false, theme.text_dim);
-                if caret_on {
-                    p.fill_round_rect(
-                        RectF::new(text_r.x, sb.y + 11.0, 1.5, sb.h - 22.0),
-                        0.0,
-                        theme.text,
-                    );
-                }
-            } else {
-                p.text(query, text_r, 14.0, 400, false, theme.text);
-                if caret_on {
-                    let cx =
-                        (text_r.x + p.measure(query, 14.0, 400) + 1.0).min(text_r.x + text_r.w);
-                    p.fill_round_rect(
-                        RectF::new(cx, sb.y + 11.0, 1.5, sb.h - 22.0),
-                        0.0,
-                        theme.text,
-                    );
-                }
             }
+            crate::textbox::draw(
+                p,
+                query,
+                text_r,
+                &crate::textbox::Style {
+                    size: 14.0,
+                    weight: 400,
+                    text: theme.text,
+                    selection: crate::textbox::selection_color(theme.accent),
+                    caret: caret_on.then_some(theme.text),
+                },
+            );
 
             let mut y = PAD + SEARCH_H + PAD;
             p.push_clip(RectF::new(0.0, y, w, (h - fh - y).max(0.0)));
@@ -1713,6 +1710,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
+            // Editing keys for the search box first. While it is empty, Left,
+            // Right, Home, End and Delete keep their menu meanings (tiles,
+            // sliders, closing the selected window).
+            let edited = with_menu(|m| {
+                let typed = !m.query.is_empty();
+                if !typed && vk == VK_DELETE {
+                    return None;
+                }
+                let changed = crate::textbox::key(&mut m.query, vk, typed)?;
+                m.caret_on = true;
+                if changed {
+                    m.rebuild_rows();
+                }
+                Some(changed)
+            })
+            .flatten();
+            if let Some(changed) = edited {
+                if changed {
+                    layout_and_paint();
+                } else {
+                    paint();
+                }
+                return LRESULT(0);
+            }
             match vk {
                 VK_ESCAPE => hide(),
                 VK_DOWN | VK_TAB if vk == VK_DOWN || GetKeyState(VK_SHIFT.0 as i32) >= 0 => {
@@ -1788,32 +1809,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CHAR => {
             let ch = wparam.0 as u32;
             let changed = with_menu(|m| {
-                match ch {
-                    0x08 => {
-                        m.query.pop();
-                    }
-                    0x7F => {
-                        // Ctrl+Backspace deletes the last word.
-                        let trimmed = m.query.trim_end().len();
-                        m.query.truncate(trimmed);
-                        let cut = m.query.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                        m.query.truncate(cut);
-                    }
-                    // Space on a tile row pressed the tile (see WM_KEYDOWN).
-                    0x20 if m.query.is_empty()
-                        && matches!(
-                            m.rows.get(m.selected).map(|r| &r.kind),
-                            Some(Kind::Tiles(_))
-                        ) =>
-                    {
-                        return false;
-                    }
-                    c if c >= 0x20 => {
-                        if let Some(c) = char::from_u32(c) {
-                            m.query.push(c);
-                        }
-                    }
-                    _ => return false,
+                // Space on a tile row pressed the tile (see WM_KEYDOWN).
+                if ch == 0x20
+                    && m.query.is_empty()
+                    && matches!(
+                        m.rows.get(m.selected).map(|r| &r.kind),
+                        Some(Kind::Tiles(_))
+                    )
+                {
+                    return false;
+                }
+                if !crate::textbox::char_in(&mut m.query, ch) {
+                    return false;
                 }
                 m.caret_on = true;
                 m.rebuild_rows();
@@ -1836,6 +1843,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(lparam) {
+                let in_box = with_menu(|m| {
+                    if !crate::textbox::contains(&m.query, x, y) {
+                        return false;
+                    }
+                    crate::textbox::mouse_down(&mut m.query, x);
+                    m.selecting = true;
+                    m.caret_on = true;
+                    true
+                });
+                if in_box == Some(true) {
+                    SetCapture(hwnd);
+                    paint();
+                    return LRESULT(0);
+                }
                 let drag = with_menu(|m| {
                     let i = m.hit_row(x, y)?;
                     if !matches!(m.rows[i].kind, Kind::Slider(..)) {
@@ -1876,11 +1897,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            with_menu(|m| m.dragging = None);
+            with_menu(|m| {
+                m.dragging = None;
+                m.selecting = false;
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(lparam) {
+                let selected = with_menu(|m| {
+                    m.selecting
+                        .then(|| crate::textbox::mouse_drag(&mut m.query, x))
+                })
+                .flatten();
+                if selected.is_some() {
+                    paint();
+                    return LRESULT(0);
+                }
                 let dragged = with_menu(|m| {
                     let i = m.dragging?;
                     let v = m.slider_value_at(i, x)?;
@@ -1923,6 +1956,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with_menu(|m| std::mem::take(&mut m.selecting)) == Some(true) {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             if with_menu(|m| m.dragging.is_some()) == Some(true) {
                 let _ = ReleaseCapture();
                 with_menu(|m| m.dragging = None);

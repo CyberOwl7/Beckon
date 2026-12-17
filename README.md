@@ -102,6 +102,18 @@ Beckon answers these Windows key shortcuts instead of Windows, so they open Beck
 
 All are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+V, Win+X and Win+Tab always stay with Windows.
 
+### Editing text
+
+Every Beckon text box (the start menu and cursor menu search, renaming a pin, and the fields in Settings) edits like a normal Windows box:
+
+- Ctrl+A selects all. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste (also Ctrl+Insert, Shift+Delete and Shift+Insert). Pasted line breaks become spaces.
+- Ctrl+Z undoes, a word at a time; Ctrl+Y or Ctrl+Shift+Z redoes.
+- Left, Right, Home and End move the caret; add Ctrl to jump by word and Shift to select.
+- Backspace and Delete remove a character, or a word with Ctrl.
+- Click to place the caret, drag to select, double-click to select a word.
+
+In the cursor menu, while the search box is empty, Left and Right still move between tiles and adjust sliders, and Delete still closes the selected window.
+
 ## Search
 
 The start menu and the cursor menu search the same things:
