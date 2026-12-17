@@ -273,6 +273,9 @@ impl App {
             crate::trayui::close_flyout();
             crate::tray::stop();
         }
+        crate::privacy::set_enabled(
+            self.config.bar.privacy_dot && self.wants_taskbar_hidden() && crate::bar::count() > 0,
+        );
         crate::badges::apply(
             self.config.bar.app_badges,
             self.config.bar.app_progress,

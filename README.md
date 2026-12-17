@@ -173,6 +173,15 @@ by default) to show CPU, graphics and memory use on the bar, updated every two
 seconds. Graphics is the busiest GPU engine, the way Task Manager counts it.
 Hover for details (memory in GB), click to open Task Manager.
 
+## Microphone and camera in use
+
+While an app uses the microphone or camera, a microphone or camera icon with
+an orange dot shows beside the tray (two dots when both are in use). Hover to
+see which apps; click to mute or unmute the microphone, or, when only the
+camera is in use, to open the camera privacy settings. Beckon reads Windows'
+own record of what is in use every two seconds. Turn it off on the Bar page
+(`[bar] privacy_dot = false`).
+
 ## One button per app
 
 Windows of the same app share one button on the bar (matched by the app's

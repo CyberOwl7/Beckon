@@ -494,6 +494,8 @@ pub struct Bar {
     pub volume_icon: bool,
     /// CPU, GPU and memory use on the bar, refreshed every 2 seconds.
     pub perf_widget: bool,
+    /// An orange-dotted microphone/camera icon while an app uses them.
+    pub privacy_dot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +546,7 @@ impl Default for Bar {
             media_player: false,
             volume_icon: true,
             perf_widget: false,
+            privacy_dot: true,
         }
     }
 }
