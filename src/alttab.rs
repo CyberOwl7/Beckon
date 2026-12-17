@@ -377,14 +377,25 @@ fn show() {
         let s = sw.popup.dpi as f32 / 96.0;
         let host = sw.popup.hwnd;
         for it in sw.items.iter_mut() {
-            if it.thumb == 0 && it.tag.is_none() {
+            // A minimized window with no saved picture: Windows usually keeps
+            // its last frame for previews, sized as the restored window.
+            let minimized_unseen =
+                it.tag == Some("Minimized") && crate::snapshot::size_of(it.hwnd).is_none();
+            if it.thumb == 0 && (it.tag.is_none() || minimized_unseen) {
                 it.thumb = unsafe { DwmRegisterThumbnail(host, it.hwnd) }.unwrap_or(0);
             }
             if it.thumb == 0 {
                 continue;
             }
-            let src =
-                unsafe { DwmQueryThumbnailSourceSize(it.thumb) }.unwrap_or(SIZE { cx: 16, cy: 9 });
+            let normal = minimized_unseen
+                .then(|| crate::snapshot::normal_size(it.hwnd))
+                .flatten()
+                .map(|(w, h)| SIZE { cx: w, cy: h });
+            let src = match normal {
+                Some(n) => n,
+                None => unsafe { DwmQueryThumbnailSourceSize(it.thumb) }
+                    .unwrap_or(SIZE { cx: 16, cy: 9 }),
+            };
             let b = thumb_box(it.rect);
             let (sw_, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
             let k = (b.w / sw_).min(b.h / sh);
@@ -517,7 +528,7 @@ fn paint() {
                     // The saved picture sits under a live thumbnail too, so a
                     // window that draws nothing into DWM still shows something.
                     let pictured = crate::snapshot::draw(p, *hwnd, b);
-                    if *no_thumb && !pictured {
+                    if (*no_thumb || tags[i].is_some()) && !pictured {
                         // No live preview and no saved picture: a big icon instead.
                         p.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         let sz = 40.0;
