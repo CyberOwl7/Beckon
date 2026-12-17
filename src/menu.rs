@@ -2197,6 +2197,7 @@ fn run_command(c: Command, main: HWND) {
             );
         },
         Command::Explorer => apps::open("explorer.exe"),
+        Command::ShowDesktop if crate::shell::active() => crate::shellkeys::toggle_desktop(),
         Command::ShowDesktop => {
             // The classic "minimize all" command of the (hidden) Explorer taskbar.
             if let Some(tray) = crate::taskbar::taskbar_windows().first() {

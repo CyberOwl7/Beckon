@@ -39,6 +39,12 @@ use crate::util;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LEAVING: AtomicBool = AtomicBool::new(false);
 static RUN_STARTUP: AtomicBool = AtomicBool::new(false);
+static SHELL_HOOK_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The SHELLHOOK message the main window gets in shell mode (0 otherwise).
+pub fn shell_hook_msg() -> u32 {
+    SHELL_HOOK_MSG.load(Ordering::Relaxed)
+}
 static DESKTOP: AtomicIsize = AtomicIsize::new(0);
 
 /// Hotkey id for Ctrl+Win+Alt+E (Bring back Explorer), on the main window.
@@ -201,6 +207,14 @@ pub fn setup(main: HWND) {
     if let Some(f) = user32_fn(s!("SetTaskmanWindow")) {
         unsafe {
             f(main);
+        }
+    }
+    // Keys no app handled (volume, media) reach the shell through the shell hook.
+    unsafe {
+        let m = RegisterWindowMessageW(w!("SHELLHOOK"));
+        let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
+        if RegisterShellHookWindow(main).as_bool() {
+            SHELL_HOOK_MSG.store(m, Ordering::Relaxed);
         }
     }
     // Minimized windows go nowhere instead of piling up as title bars in a corner.

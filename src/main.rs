@@ -53,6 +53,7 @@ mod render;
 mod search;
 mod settings;
 mod shell;
+mod shellkeys;
 mod snapshot;
 mod start;
 mod startup;
