@@ -242,6 +242,7 @@ impl App {
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::calendar::set_options(&self.config.clock);
+        crate::theme::set_options(&self.config.theme);
         crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);
         crate::winlist::refresh();
@@ -693,6 +694,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            // SPI_SETDESKWALLPAPER: a new wallpaper can mean a new accent colour.
+            if wparam.0 == 0x0014
+                && with_app(|a| a.config.theme.accent == "wallpaper").unwrap_or(false)
+            {
+                let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 500, None);
+            }
             if lparam.0 != 0 {
                 let area = PCWSTR(lparam.0 as *const u16)
                     .to_string()

@@ -19,6 +19,29 @@ pub struct Config {
     pub mixer: Mixer,
     pub clipboard: ClipboardCfg,
     pub clock: ClockCfg,
+    pub theme: ThemeCfg,
+}
+
+/// Beckon's colors and see-through look.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThemeCfg {
+    /// "windows" (the Windows accent), "wallpaper" (picked from the wallpaper) or "custom".
+    pub accent: String,
+    /// With accent = "custom": "#RRGGBB".
+    pub custom_color: String,
+    /// "system" (follow Windows' transparency effects), "off", "light" or "strong".
+    pub translucency: String,
+}
+
+impl Default for ThemeCfg {
+    fn default() -> Self {
+        ThemeCfg {
+            accent: "windows".into(),
+            custom_color: "#4CC2FF".into(),
+            translucency: "system".into(),
+        }
+    }
 }
 
 /// The clock panel (clock or bell on the bar): calendar, events and weather.

@@ -684,7 +684,7 @@ pub fn destroy_all() {
 /// (Re)creates a bar on every monitor whose mode is not Off.
 pub fn rebuild(cfg: &config::Bar, main: HWND) {
     destroy_all();
-    let theme = Theme::current(cfg.theme, cfg.blur);
+    let theme = Theme::current(cfg.theme, crate::theme::wants_blur(cfg.blur));
     tracing::info!(
         dark = theme.dark,
         blur = cfg.blur,
@@ -791,7 +791,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         );
     }
     apply_dark_mode(hwnd);
-    if cfg.blur && crate::theme::transparency_enabled() {
+    if crate::theme::wants_blur(cfg.blur) {
         enable_blur(hwnd);
     }
     // Every bar registers as an app bar so it hears about full-screen apps;
