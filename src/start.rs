@@ -218,6 +218,17 @@ pub fn type_char(c: char) {
     }
 }
 
+thread_local! {
+    /// The next opening goes right at the pointer instead of centered.
+    static AT_POINTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next `toggle` open the menu at its point (the Windows key's
+/// "at the pointer" setting) rather than centered on the monitor.
+pub fn set_at_pointer(on: bool) {
+    AT_POINTER.with(|c| c.set(on));
+}
+
 /// Opens the start menu from `at` (the Beckon button's inner edge), or closes it.
 pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     if is_visible() {
@@ -434,8 +445,13 @@ impl Start {
         let hp = ((self.opts.height.clamp(400, 1200) as f32 * s).round() as i32).min(avail);
         let mid = (self.work.top + self.work.bottom) / 2;
         let above = at.y > mid;
-        // Always centered on the monitor, whichever button or key opened it.
-        let x = (self.work.left + ((self.work.right - self.work.left) - wp) / 2).clamp(
+        // Centered on the monitor, unless the Windows key is set to open it at the pointer.
+        let left = if AT_POINTER.with(|c| c.replace(false)) {
+            at.x - wp / 2
+        } else {
+            self.work.left + ((self.work.right - self.work.left) - wp) / 2
+        };
+        let x = left.clamp(
             self.work.left + gap,
             (self.work.right - gap - wp).max(self.work.left),
         );

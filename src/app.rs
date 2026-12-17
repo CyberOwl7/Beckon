@@ -398,13 +398,27 @@ impl App {
                 PENDING_MIXER.with(|p| p.set(Some(at)));
             }
             Action::Start | Action::StartFromKey => {
+                let mut at_pointer = false;
                 let anchor = if action == Action::StartFromKey {
-                    // From the keyboard: the monitor of the window you're working in.
-                    let on = focused_monitor_point().unwrap_or(at);
-                    crate::bar::start_anchor(on).unwrap_or(on)
+                    match self.config.windows_shortcuts.start_position.as_str() {
+                        // At the pointer: the bar there comes up, the menu opens at the pointer.
+                        "pointer" => {
+                            let _ = crate::bar::start_anchor(at);
+                            at_pointer = true;
+                            at
+                        }
+                        // The pointer's monitor, above its bar.
+                        "pointer_monitor" => crate::bar::start_anchor(at).unwrap_or(at),
+                        // The monitor of the window you're working in.
+                        _ => {
+                            let on = focused_monitor_point().unwrap_or(at);
+                            crate::bar::start_anchor(on).unwrap_or(on)
+                        }
+                    }
                 } else {
                     at
                 };
+                crate::start::set_at_pointer(at_pointer);
                 PENDING_CFG.with(|p| *p.borrow_mut() = Some(self.config.clone()));
                 PENDING_START.with(|p| p.set(Some((anchor, self.hwnd))));
             }
