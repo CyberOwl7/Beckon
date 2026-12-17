@@ -502,6 +502,8 @@ pub struct Bar {
     pub snapshots: bool,
     /// Volume, mute and a level meter on previews of windows whose app plays sound.
     pub preview_audio: bool,
+    /// Rest on a preview for a second to see that window alone (Windows' peek).
+    pub peek: bool,
     /// Show the badges apps put on their taskbar button (Discord's unread dot
     /// or ping count) while Beckon replaces the taskbar.
     pub app_badges: bool,
@@ -568,6 +570,7 @@ impl Default for Bar {
             previews: true,
             snapshots: true,
             preview_audio: true,
+            peek: true,
             app_badges: true,
             app_progress: true,
             attention: true,
