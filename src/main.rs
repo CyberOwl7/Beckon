@@ -28,6 +28,7 @@ mod notify;
 mod overlay;
 mod paths;
 mod pins;
+mod popup;
 mod preview;
 mod render;
 mod search;

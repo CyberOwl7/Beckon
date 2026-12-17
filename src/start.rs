@@ -1101,49 +1101,55 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     let count = with_start(|m| m.pins.start.len()).unwrap_or(0);
     let is_file =
         !pin.target.to_ascii_lowercase().starts_with("shell:") && !pins::is_url(&pin.target);
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let item = |id: usize, text: &str| {
-            let t = util::wide(text);
-            let _ = AppendMenuW(menu, MF_STRING, id, util::pcwstr(&t));
-        };
-        item(OPEN, "Open");
-        match pinned_at {
-            Some(i) => {
-                item(UNPIN, "Unpin from Start");
-                if matches!(hit, Hit::Pin(_)) {
-                    item(RENAME, "Rename");
-                    if i > 0 {
-                        item(LEFT, "Move left");
-                    }
-                    if i + 1 < count {
-                        item(RIGHT, "Move right");
-                    }
+    use crate::popup::{icons, Image, Item};
+    let mut items = Vec::new();
+    let open = Item::header(OPEN, &pin.name);
+    items.push(if pins::is_url(&pin.target) {
+        open.icon(icons::OPEN)
+    } else {
+        open.image(Image::Target(pin.target.clone()))
+    });
+    items.push(Item::sep());
+    match pinned_at {
+        Some(i) => {
+            items.push(Item::new(UNPIN, "Unpin from Start").icon(icons::UNPIN));
+            if matches!(hit, Hit::Pin(_)) {
+                items.push(Item::new(RENAME, "Rename").icon(icons::RENAME));
+                if i > 0 {
+                    items.push(Item::new(LEFT, "Move left").icon(icons::LEFT));
+                }
+                if i + 1 < count {
+                    items.push(Item::new(RIGHT, "Move right").icon(icons::RIGHT));
                 }
             }
-            None => item(PIN, "Pin to Start"),
         }
-        if Pins::load().is_bar_pinned(&pin.target) {
-            item(UNPIN_BAR, "Unpin from the bar");
-        } else {
-            item(PIN_BAR, "Pin to the bar");
-        }
-        if is_file {
-            item(LOCATION, "Open file location");
-        }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        match cmd.0 as usize {
+        None => items.push(Item::new(PIN, "Pin to Start").icon(icons::PIN)),
+    }
+    if Pins::load().is_bar_pinned(&pin.target) {
+        items.push(Item::new(UNPIN_BAR, "Unpin from the bar").icon(icons::UNPIN));
+    } else {
+        items.push(Item::new(PIN_BAR, "Pin to the bar").icon(icons::PIN));
+    }
+    if is_file {
+        items.push(Item::new(LOCATION, "Open file location").icon(icons::FOLDER_OPEN));
+    }
+    let Some(theme) = with_start(|m| m.theme) else {
+        return;
+    };
+    let cmd = crate::popup::show(items, theme);
+    // The menu took focus from the start menu: give it back, or close the
+    // start menu too if the menu was dismissed by clicking another app.
+    if crate::popup::lost_focus() {
+        hide();
+        return;
+    }
+    unsafe {
+        crate::winlist::activate(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    let cmd = cmd.unwrap_or(0);
+    unsafe {
+        match cmd {
             OPEN => {
                 hide();
                 pins::launch(&pin);
@@ -1178,7 +1184,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
             }
             LEFT | RIGHT => {
                 if let Some(i) = pinned_at {
-                    let j = if cmd.0 as usize == LEFT { i - 1 } else { i + 1 };
+                    let j = if cmd == LEFT { i - 1 } else { i + 1 };
                     with_start(|m| {
                         m.pins.start.swap(i, j);
                         m.pins.save();
@@ -1188,7 +1194,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
             }
             PIN_BAR | UNPIN_BAR => {
                 let mut all = Pins::load();
-                if cmd.0 as usize == PIN_BAR {
+                if cmd == PIN_BAR {
                     all.add_bar(Pin {
                         group: false,
                         items: Vec::new(),
@@ -1247,7 +1253,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             })
             .unwrap_or(false);
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
-                if settling {
+                if crate::popup::is_open() {
+                    // A right-click menu of ours took focus; it hands it back.
+                } else if settling {
                     let _ = PostMessageW(Some(hwnd), WM_START_REACTIVATE, WPARAM(0), LPARAM(0));
                 } else {
                     hide();
