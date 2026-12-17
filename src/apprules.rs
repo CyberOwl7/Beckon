@@ -113,7 +113,14 @@ pub fn save(list: Vec<Rule>) {
         "# Beckon app sound rules: applied when an app opens its sound.\n\
          # app = program path or file name; mute = true/false; volume = 0-100; device = output device id.\n\n{text}"
     );
-    if let Err(e) = std::fs::write(path(), body) {
+    // A file with a typo reads as no rules: don't overwrite it with that.
+    if let Ok(old) = std::fs::read_to_string(path()) {
+        if let Err(e) = toml::from_str::<RuleFile>(&old) {
+            tracing::error!("app_rules.toml has an error, not overwriting it: {e}");
+            return;
+        }
+    }
+    if let Err(e) = crate::util::write_atomic(&path(), body) {
         tracing::error!("app rules not saved: {e}");
     }
     RULES.with(|r| *r.borrow_mut() = Some(list));
@@ -162,11 +169,14 @@ pub fn tick() {
         // Nothing to apply. When the first rule appears, the apps running at
         // that moment are only recorded, so the rule hits new processes only.
         PRIMED.with(|p| p.set(false));
+        SEEN.with(|s| s.borrow_mut().clear());
         return;
     }
     let first = !PRIMED.with(|p| p.replace(true));
+    let mut present: HashSet<u32> = HashSet::new();
     for dev in crate::audio::devices(true) {
         for app in &dev.apps {
+            present.extend(app.pids.iter().copied());
             if app.system {
                 continue;
             }
@@ -194,4 +204,7 @@ pub fn tick() {
             }
         }
     }
+    // Forget processes whose sound is gone, so the set doesn't grow forever
+    // and a reused process id counts as new.
+    SEEN.with(|s| s.borrow_mut().retain(|p| present.contains(p)));
 }

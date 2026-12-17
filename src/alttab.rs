@@ -242,10 +242,8 @@ fn build(all: bool, keep: Option<HWND>) {
     let dpi = dx.max(96);
     let s = dpi as f32 / 96.0;
     let work = mi.rcWork;
-    let max_w = ((work.right - work.left) as f32 / s * 0.86).max(CELL_W + 2.0 * PAD);
+    let max_w_full = (work.right - work.left) as f32 / s * 0.86;
     let max_h = (work.bottom - work.top) as f32 / s * 0.86;
-    let per_row = (((max_w - 2.0 * PAD + GAP) / (CELL_W + GAP)).floor() as usize).max(1);
-
     // Group by monitor number, keeping MRU order inside each group.
     let number_of = |m: isize| {
         monitors
@@ -267,58 +265,69 @@ fn build(all: bool, keep: Option<HWND>) {
     };
     let desktops = crate::vdesk::list().0.len();
 
-    let mut items: Vec<Item> = Vec::with_capacity(list.len());
-    let mut heads = Vec::new();
-    let mut y = PAD;
-    let chips = (desktops > 1).then(|| {
-        let a = RectF::new(PAD, y, 110.0, 26.0);
-        let b = RectF::new(PAD + 116.0, y, 110.0, 26.0);
-        (a, b)
-    });
-    if chips.is_some() {
-        y += TOP_H;
-    }
-    let mut widest: f32 = 0.0;
-    let mut last_mon = None;
-    let mut col = 0usize;
-    // Map from list index to item index, to fill `mru`.
-    let mut at = vec![0usize; list.len()];
-    for &li in &order {
-        let w = &list[li];
-        let num = number_of(w.monitor.0 as isize);
-        if last_mon != Some(num) {
-            if last_mon.is_some() {
-                y += CELL_H + GAP;
-            }
-            if groups_n > 1 {
-                let text = if num == usize::MAX {
-                    "Other".to_string()
-                } else {
-                    format!("Monitor {num}")
-                };
-                heads.push((text, RectF::new(PAD, y, 200.0, HEAD_H)));
-                y += HEAD_H;
-            }
-            last_mon = Some(num);
-            col = 0;
-        } else if col == per_row {
-            col = 0;
-            y += CELL_H + GAP;
-        }
-        let x = PAD + col as f32 * (CELL_W + GAP);
-        widest = widest.max(x + CELL_W);
-        at[li] = items.len();
-        items.push(Item {
-            hwnd: w.hwnd,
-            title: w.title.clone(),
-            rect: RectF::new(x, y, CELL_W, CELL_H),
-            thumb: 0,
+    // Shrink the previews until every window fits on screen (no scrolling).
+    let mut k = 1.0f32;
+    let (items, heads, chips, at, wd, hd) = loop {
+        let (cw, ch) = (CELL_W * k, CELL_H * k);
+        let max_w = max_w_full.max(cw + 2.0 * PAD);
+        let per_row = (((max_w - 2.0 * PAD + GAP) / (cw + GAP)).floor() as usize).max(1);
+        let mut items: Vec<Item> = Vec::with_capacity(list.len());
+        let mut heads = Vec::new();
+        let mut y = PAD;
+        let chips = (desktops > 1).then(|| {
+            let a = RectF::new(PAD, y, 110.0, 26.0);
+            let b = RectF::new(PAD + 116.0, y, 110.0, 26.0);
+            (a, b)
         });
-        col += 1;
-    }
-    let content_h = if items.is_empty() { y } else { y + CELL_H };
-    let wd = (widest + PAD).max(chips.map(|(_, b)| b.x + b.w + PAD).unwrap_or(0.0));
-    let hd = (content_h + PAD).min(max_h.max(CELL_H + 2.0 * PAD));
+        if chips.is_some() {
+            y += TOP_H;
+        }
+        let mut widest: f32 = 0.0;
+        let mut last_mon = None;
+        let mut col = 0usize;
+        // Map from list index to item index, to fill `mru`.
+        let mut at = vec![0usize; list.len()];
+        for &li in &order {
+            let w = &list[li];
+            let num = number_of(w.monitor.0 as isize);
+            if last_mon != Some(num) {
+                if last_mon.is_some() {
+                    y += ch + GAP;
+                }
+                if groups_n > 1 {
+                    let text = if num == usize::MAX {
+                        "Other".to_string()
+                    } else {
+                        format!("Monitor {num}")
+                    };
+                    heads.push((text, RectF::new(PAD, y, 200.0, HEAD_H)));
+                    y += HEAD_H;
+                }
+                last_mon = Some(num);
+                col = 0;
+            } else if col == per_row {
+                col = 0;
+                y += ch + GAP;
+            }
+            let x = PAD + col as f32 * (cw + GAP);
+            widest = widest.max(x + cw);
+            at[li] = items.len();
+            items.push(Item {
+                hwnd: w.hwnd,
+                title: w.title.clone(),
+                rect: RectF::new(x, y, cw, ch),
+                thumb: 0,
+            });
+            col += 1;
+        }
+        let content_h = if items.is_empty() { y } else { y + ch };
+        let wd = (widest + PAD).max(chips.map(|(_, b)| b.x + b.w + PAD).unwrap_or(0.0));
+        if content_h + PAD <= max_h || k <= 0.45 {
+            let hd = (content_h + PAD).min(max_h.max(ch + 2.0 * PAD));
+            break (items, heads, chips, at, wd, hd);
+        }
+        k *= 0.85;
+    };
     let mru: Vec<usize> = (0..list.len()).map(|li| at[li]).collect();
 
     with(|sw| {

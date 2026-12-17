@@ -451,6 +451,13 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     }
 }
 
+/// The clipboard history changed: rows point into it by index, so rebuild them.
+pub fn history_changed() {
+    if with_menu(|m| m.rebuild_rows()).is_some() {
+        layout_and_paint();
+    }
+}
+
 pub fn hide() {
     // Re-read installed apps next time, to pick up installs and uninstalls.
     apps::invalidate();
@@ -2753,7 +2760,8 @@ fn clip_menu(hwnd: HWND, index: usize) {
             }
         }
         (Some(UNPIN), Kind::Snippet(i)) => crate::clipboard::unpin_snippet(i),
-        (Some(DELETE), Kind::Clip(i)) => crate::clipboard::remove(i),
+        // By content: the history may have moved while the popup was open.
+        (Some(DELETE), Kind::Clip(_)) => crate::clipboard::remove_clip(&clip),
         (Some(CLEAR), _) => crate::clipboard::clear(),
         _ => return,
     }

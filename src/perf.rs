@@ -6,7 +6,6 @@
 //! way Task Manager shows it).
 
 use std::cell::RefCell;
-use std::time::Instant;
 
 use windows::core::w;
 use windows::Win32::Foundation::FILETIME;
@@ -25,7 +24,6 @@ pub struct Sample {
 
 #[derive(Default)]
 struct State {
-    last: Option<Instant>,
     times: Option<(u64, u64, u64)>,
     sample: Sample,
     query: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
@@ -116,7 +114,13 @@ fn gpu(state: &mut State) -> Option<f32> {
                 continue;
             }
             let name = item.szName.to_string().unwrap_or_default();
-            let kind = name.rsplit("engtype_").next().unwrap_or("").to_string();
+            // Busiest engine type per adapter, so two GPUs don't add up.
+            let luid = name
+                .split("_luid_")
+                .nth(1)
+                .and_then(|r| r.split("_phys").next())
+                .unwrap_or("");
+            let kind = format!("{luid}/{}", name.rsplit("engtype_").next().unwrap_or(""));
             let v = item.FmtValue.Anonymous.doubleValue;
             match by_type.iter_mut().find(|(k, _)| *k == kind) {
                 Some((_, s)) => *s += v,
@@ -143,30 +147,67 @@ fn ram() -> (f32, f32, f32) {
 }
 
 /// Takes a new sample if the last one is older than 1.5 s; returns the latest.
+/// Latest sample, written by the sampling thread.
+static LATEST: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
+/// When the bar last asked for numbers (seconds); the thread stops when nobody does.
+static WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn take_sample(s: &mut State) -> Sample {
+    let cpu = cpu(s);
+    let gpu = gpu(s).or(if s.gpu_failed { None } else { s.sample.gpu });
+    let (ram, used, total) = ram();
+    s.sample = Sample {
+        cpu,
+        gpu,
+        ram,
+        ram_used_gb: used,
+        ram_total_gb: total,
+    };
+    s.sample
+}
+
+/// Asks for fresh numbers and returns the latest. Sampling (the GPU counters
+/// can take a while) runs on its own thread, never on the bar's.
 pub fn sample() -> Sample {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.last.is_some_and(|t| t.elapsed().as_millis() < 1500) {
-            return s.sample;
+    use std::sync::atomic::Ordering;
+    WANTED.store(crate::util::now_secs(), Ordering::Relaxed);
+    if !RUNNING.swap(true, Ordering::SeqCst) {
+        let spawned = std::thread::Builder::new()
+            .name("beckon-perf".into())
+            .spawn(|| {
+                STATE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    loop {
+                        let smp = take_sample(&mut st);
+                        if let Ok(mut l) = LATEST.lock() {
+                            *l = Some(smp);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let idle =
+                            crate::util::now_secs().saturating_sub(WANTED.load(Ordering::Relaxed));
+                        if idle > 10 {
+                            break;
+                        }
+                    }
+                    if let Some((q, _)) = st.query.take() {
+                        unsafe {
+                            let _ = PdhCloseQuery(q);
+                        }
+                    }
+                });
+                RUNNING.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            RUNNING.store(false, Ordering::SeqCst);
         }
-        s.last = Some(Instant::now());
-        let cpu = cpu(&mut s);
-        let gpu = gpu(&mut s).or(if s.gpu_failed { None } else { s.sample.gpu });
-        let (ram, used, total) = ram();
-        s.sample = Sample {
-            cpu,
-            gpu,
-            ram,
-            ram_used_gb: used,
-            ram_total_gb: total,
-        };
-        s.sample
-    })
+    }
+    latest()
 }
 
 /// The latest sample without taking a new one.
 pub fn latest() -> Sample {
-    STATE.with(|s| s.borrow().sample)
+    LATEST.lock().ok().and_then(|l| *l).unwrap_or_default()
 }
 
 /// What the widget shows: "CPU 12%  GPU 30%  RAM 45%".

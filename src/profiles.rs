@@ -128,7 +128,7 @@ fn write(p: &Profile) -> bool {
     } else {
         p.file.clone()
     };
-    match std::fs::write(&path, body) {
+    match crate::util::write_atomic(&path, body) {
         Ok(()) => true,
         Err(e) => {
             tracing::error!("profile not saved: {e}");
@@ -143,9 +143,11 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
     let existing = list();
     let name = match name {
         Some(n) => n.to_string(),
-        None => (1..)
-            .map(|i| format!("Profile {i}"))
-            .find(|n| !existing.iter().any(|p| p.name.eq_ignore_ascii_case(n)))?,
+        // A free name whose file doesn't exist either (hand-made files).
+        None => (1..).map(|i| format!("Profile {i}")).find(|n| {
+            !existing.iter().any(|p| p.name.eq_ignore_ascii_case(n))
+                && !dir().join(file_name(n)).exists()
+        })?,
     };
     let old = existing
         .into_iter()
@@ -171,6 +173,13 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
             if let Some(t) = doc.get("theme") {
                 table.insert("theme".into(), t.clone());
             }
+        }
+    }
+    // Without one, the defaults: switching to this profile then undoes a
+    // custom theme another profile set.
+    if !table.contains_key("theme") {
+        if let Ok(toml::Value::Table(t)) = toml::Value::try_from(&cfg.theme) {
+            table.insert("theme".into(), toml::Value::Table(t));
         }
     }
     let out = crate::audio::endpoints(false)

@@ -144,6 +144,28 @@ pub fn of_pin(pin: &crate::pins::Pin) -> AppId {
     id
 }
 
+/// Splits a command line into arguments, keeping "quoted parts" together.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn resolve_target(target: &str) -> AppId {
     let lower = target.to_lowercase();
     if lower.ends_with(".exe") && !lower.starts_with("shell:") {
@@ -168,8 +190,8 @@ fn resolve_target(target: &str) -> AppId {
         let has_args = item
             .GetString(&PKEY_Link_Arguments)
             .map(|p| {
-                take_pwstr(p)
-                    .split_whitespace()
+                split_args(&take_pwstr(p))
+                    .iter()
                     .any(|a| !a.starts_with("--"))
             })
             .unwrap_or(false);

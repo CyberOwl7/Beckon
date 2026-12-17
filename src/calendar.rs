@@ -242,14 +242,19 @@ fn fetch_events(y: i32, m: u32) -> Result<Vec<Event>, String> {
     for a in list {
         let Ok(t) = a.StartTime() else { continue };
         let all_day = a.AllDay().unwrap_or(false);
-        let mut local = t.universal_time + local_offset(t.universal_time);
-        if all_day {
-            // Calendars store all-day starts either as true UTC or as local
-            // midnight; either way the nearest midnight is the right day.
-            local = (local - EPOCH_1601 + TICKS_PER_DAY / 2).div_euclid(TICKS_PER_DAY)
-                * TICKS_PER_DAY
-                + EPOCH_1601;
-        }
+        let raw = t.universal_time;
+        let local = if all_day && (raw - EPOCH_1601).rem_euclid(TICKS_PER_DAY) == 0 {
+            // Stored as the day's midnight itself (no time zone applied).
+            raw
+        } else if all_day {
+            // Stored as local midnight in UTC: back to local, then to the
+            // nearest midnight in case of a DST or zone mismatch.
+            let l = raw + local_offset(raw);
+            (l - EPOCH_1601 + TICKS_PER_DAY / 2).div_euclid(TICKS_PER_DAY) * TICKS_PER_DAY
+                + EPOCH_1601
+        } else {
+            raw + local_offset(raw)
+        };
         let since = local - EPOCH_1601;
         let day = since.div_euclid(TICKS_PER_DAY);
         let minute = (since.rem_euclid(TICKS_PER_DAY) / 600_000_000) as u32;

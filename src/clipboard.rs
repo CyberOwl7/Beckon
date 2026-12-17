@@ -101,7 +101,14 @@ fn save_snippets(list: Vec<Snippet>) {
     let body = format!(
         "# Beckon snippets: pinned clipboard texts, listed first in clipboard history.\n\n{text}"
     );
-    if let Err(e) = std::fs::write(snippets_path(), body) {
+    // A file with a typo reads as no snippets: don't overwrite it with that.
+    if let Ok(old) = std::fs::read_to_string(snippets_path()) {
+        if let Err(e) = toml::from_str::<SnippetFile>(&old) {
+            tracing::error!("snippets.toml has an error, not overwriting it: {e}");
+            return;
+        }
+    }
+    if let Err(e) = crate::util::write_atomic(&snippets_path(), body) {
         tracing::error!("snippets not saved: {e}");
     }
 }
@@ -138,13 +145,9 @@ pub fn is_image(i: usize) -> bool {
     HISTORY.with(|h| matches!(h.borrow().get(i), Some(Clip::Image { .. })))
 }
 
-pub fn remove(i: usize) {
-    HISTORY.with(|h| {
-        let mut h = h.borrow_mut();
-        if i < h.len() {
-            h.remove(i);
-        }
-    });
+/// Removes the entry equal to `c`, wherever it is now.
+pub fn remove_clip(c: &Clip) {
+    HISTORY.with(|h| h.borrow_mut().retain(|x| x != c));
 }
 
 pub fn clear() {
@@ -210,20 +213,21 @@ pub fn on_update(owner: HWND) {
     let can_include = format(w!("CanIncludeInClipboardHistory"));
     let viewer_ignore = format(w!("Clipboard Viewer Ignore"));
     unsafe {
-        if IsClipboardFormatAvailable(exclude).is_ok()
-            || IsClipboardFormatAvailable(viewer_ignore).is_ok()
-        {
-            return;
-        }
         if !open(owner) {
             return;
         }
+        // Checked with the clipboard open, so a private copy written while
+        // `open` was retrying is still seen as private.
         let mut clip = None;
-        let private = IsClipboardFormatAvailable(can_include).is_ok()
-            && GetClipboardData(can_include)
-                .ok()
-                .and_then(|h| global_bytes(h))
-                .is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0);
+        let private = IsClipboardFormatAvailable(exclude).is_ok()
+            || IsClipboardFormatAvailable(viewer_ignore).is_ok()
+            || (IsClipboardFormatAvailable(can_include).is_ok()
+                && GetClipboardData(can_include)
+                    .ok()
+                    .and_then(|h| global_bytes(h))
+                    .is_some_and(|b| {
+                        b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0
+                    }));
         if !private {
             if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
                 if let Some(b) = global_bytes(h) {
@@ -254,6 +258,8 @@ pub fn on_update(owner: HWND) {
         let _ = CloseClipboard();
         if let Some(c) = clip {
             remember(c);
+            // Rows of an open clipboard menu point into the history by index.
+            crate::menu::history_changed();
         }
     }
 }
