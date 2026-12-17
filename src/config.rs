@@ -17,6 +17,21 @@ pub struct Config {
     pub search: Search,
     pub windows_shortcuts: WindowsShortcuts,
     pub mixer: Mixer,
+    pub clipboard: ClipboardCfg,
+}
+
+/// Clipboard history (kept in memory for this session only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardCfg {
+    /// Remember the last 50 copies. Copies marked private are always skipped.
+    pub history: bool,
+}
+
+impl Default for ClipboardCfg {
+    fn default() -> Self {
+        ClipboardCfg { history: true }
+    }
 }
 
 /// The volume mixer.
@@ -59,6 +74,8 @@ pub struct WindowsShortcuts {
     pub tasks: bool,
     /// Win+Alt+D opens Beckon's calendar and notifications panel.
     pub calendar: bool,
+    /// Win+V opens Beckon's clipboard history instead of Windows'.
+    pub clipboard: bool,
 }
 
 impl Default for WindowsShortcuts {
@@ -72,6 +89,7 @@ impl Default for WindowsShortcuts {
             tray: true,
             tasks: true,
             calendar: true,
+            clipboard: false,
         }
     }
 }
@@ -290,6 +308,8 @@ pub struct Hotkeys {
     pub escape_hatch: String,
     /// Opens the volume mixer.
     pub mixer: String,
+    /// Opens clipboard history and snippets at the pointer.
+    pub clipboard: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +485,7 @@ impl Default for Hotkeys {
             zone_editor: "Alt+Shift+Z".into(),
             escape_hatch: "Ctrl+Alt+Shift+B".into(),
             mixer: "Alt+Shift+V".into(),
+            clipboard: "Alt+Shift+C".into(),
         }
     }
 }

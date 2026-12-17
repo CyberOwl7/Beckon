@@ -9,6 +9,7 @@ mod apps;
 mod audio;
 mod backup;
 mod bar;
+mod clipboard;
 mod config;
 mod crash;
 mod find;

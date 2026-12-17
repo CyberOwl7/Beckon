@@ -1,0 +1,333 @@
+//! Clipboard history (this session only, in memory) and pinned snippets
+//! (saved in `%APPDATA%\Beckon\snippets.toml`).
+//!
+//! Beckon listens for clipboard changes and keeps the last 50 text or image
+//! copies. Copies that an app marks as private are skipped: password managers
+//! set "ExcludeClipboardContentFromMonitorProcessing" or
+//! "CanIncludeInClipboardHistory" = 0, the same signals Windows' own history
+//! honours. Nothing from the history is written to disk.
+
+use std::cell::RefCell;
+
+use serde::{Deserialize, Serialize};
+use windows::core::w;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL,
+};
+
+const CF_UNICODETEXT: u32 = 13;
+const CF_DIB: u32 = 8;
+const MAX: usize = 50;
+/// Images bigger than this aren't kept (a full-screen 4K capture is ~33 MB).
+const MAX_IMAGE: usize = 48 * 1024 * 1024;
+
+#[derive(Clone, PartialEq)]
+pub enum Clip {
+    Text(String),
+    /// A device-independent bitmap (CF_DIB), with its size for the label.
+    Image {
+        dib: Vec<u8>,
+        w: i32,
+        h: i32,
+    },
+}
+
+impl Clip {
+    /// One line for the menu.
+    pub fn label(&self) -> String {
+        match self {
+            Clip::Text(t) => {
+                let one: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut s: String = one.chars().take(90).collect();
+                if one.chars().count() > 90 {
+                    s.push('…');
+                }
+                s
+            }
+            Clip::Image { w, h, .. } => format!("Image, {w} × {h}"),
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Clip::Text(t) => Some(t),
+            Clip::Image { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Snippet {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SnippetFile {
+    snippets: Vec<Snippet>,
+}
+
+thread_local! {
+    static HISTORY: RefCell<Vec<Clip>> = const { RefCell::new(Vec::new()) };
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn snippets_path() -> std::path::PathBuf {
+    crate::paths::config_dir().join("snippets.toml")
+}
+
+pub fn snippets() -> Vec<Snippet> {
+    std::fs::read_to_string(snippets_path())
+        .ok()
+        .and_then(|t| toml::from_str::<SnippetFile>(&t).ok())
+        .map(|f| f.snippets)
+        .unwrap_or_default()
+}
+
+fn save_snippets(list: Vec<Snippet>) {
+    let text = toml::to_string_pretty(&SnippetFile { snippets: list }).unwrap_or_default();
+    let body = format!(
+        "# Beckon snippets: pinned clipboard texts, listed first in clipboard history.\n\n{text}"
+    );
+    if let Err(e) = std::fs::write(snippets_path(), body) {
+        tracing::error!("snippets not saved: {e}");
+    }
+}
+
+/// Pins a text as a snippet (no duplicates).
+pub fn pin_snippet(text: &str) {
+    let mut list = snippets();
+    if !list.iter().any(|s| s.text == text) {
+        list.insert(
+            0,
+            Snippet {
+                text: text.to_string(),
+            },
+        );
+        save_snippets(list);
+    }
+}
+
+pub fn unpin_snippet(i: usize) {
+    let mut list = snippets();
+    if i < list.len() {
+        list.remove(i);
+        save_snippets(list);
+    }
+}
+
+/// The history, newest first.
+pub fn history() -> Vec<Clip> {
+    HISTORY.with(|h| h.borrow().clone())
+}
+
+pub fn remove(i: usize) {
+    HISTORY.with(|h| {
+        let mut h = h.borrow_mut();
+        if i < h.len() {
+            h.remove(i);
+        }
+    });
+}
+
+pub fn clear() {
+    HISTORY.with(|h| h.borrow_mut().clear());
+}
+
+/// Starts listening for clipboard changes on `hwnd` (it gets WM_CLIPBOARDUPDATE).
+pub fn listen(hwnd: HWND) {
+    if let Err(e) = unsafe { AddClipboardFormatListener(hwnd) } {
+        tracing::warn!("clipboard history unavailable: {e}");
+    }
+}
+
+/// History on or off (off also forgets what was kept).
+pub fn set_enabled(on: bool) {
+    ENABLED.with(|c| c.set(on));
+    if !on {
+        clear();
+    }
+}
+
+pub fn enabled() -> bool {
+    ENABLED.with(|c| c.get())
+}
+
+fn format(name: windows::core::PCWSTR) -> u32 {
+    unsafe { RegisterClipboardFormatW(name) }
+}
+
+/// Reads a whole global memory block.
+unsafe fn global_bytes(h: HANDLE) -> Option<Vec<u8>> {
+    let g = HGLOBAL(h.0);
+    let size = GlobalSize(g);
+    if size == 0 || size > MAX_IMAGE {
+        return None;
+    }
+    let p = GlobalLock(g) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let v = std::slice::from_raw_parts(p, size).to_vec();
+    let _ = GlobalUnlock(g);
+    Some(v)
+}
+
+/// Opens the clipboard, retrying briefly while another app holds it.
+fn open(owner: HWND) -> bool {
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    false
+}
+
+/// WM_CLIPBOARDUPDATE: keeps the new copy unless it is marked private.
+pub fn on_update(owner: HWND) {
+    if !ENABLED.with(|c| c.get()) {
+        return;
+    }
+    let exclude = format(w!("ExcludeClipboardContentFromMonitorProcessing"));
+    let can_include = format(w!("CanIncludeInClipboardHistory"));
+    let viewer_ignore = format(w!("Clipboard Viewer Ignore"));
+    unsafe {
+        if IsClipboardFormatAvailable(exclude).is_ok()
+            || IsClipboardFormatAvailable(viewer_ignore).is_ok()
+        {
+            return;
+        }
+        if !open(owner) {
+            return;
+        }
+        let mut clip = None;
+        let private = IsClipboardFormatAvailable(can_include).is_ok()
+            && GetClipboardData(can_include)
+                .ok()
+                .and_then(|h| global_bytes(h))
+                .is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0);
+        if !private {
+            if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+                if let Some(b) = global_bytes(h) {
+                    let wide: Vec<u16> = b
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|c| *c != 0)
+                        .collect();
+                    let t = String::from_utf16_lossy(&wide);
+                    if !t.trim().is_empty() {
+                        clip = Some(Clip::Text(t));
+                    }
+                }
+            } else if let Ok(h) = GetClipboardData(CF_DIB) {
+                if let Some(b) = global_bytes(h) {
+                    if b.len() >= 12 {
+                        let w = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                        let h = i32::from_le_bytes([b[8], b[9], b[10], b[11]]).abs();
+                        clip = Some(Clip::Image { dib: b, w, h });
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        if let Some(c) = clip {
+            HISTORY.with(|h| {
+                let mut h = h.borrow_mut();
+                h.retain(|x| *x != c);
+                h.insert(0, c);
+                h.truncate(MAX);
+            });
+        }
+    }
+}
+
+/// Puts a clip back on the clipboard.
+pub fn set(owner: HWND, clip: &Clip) -> bool {
+    let (fmt, bytes): (u32, Vec<u8>) = match clip {
+        Clip::Text(t) => {
+            let mut v: Vec<u8> = t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+            v.extend_from_slice(&[0, 0]);
+            (CF_UNICODETEXT, v)
+        }
+        Clip::Image { dib, .. } => (CF_DIB, dib.clone()),
+    };
+    if !open(owner) {
+        return false;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+            Ok(g) => {
+                let p = GlobalLock(g) as *mut u8;
+                if p.is_null() {
+                    let _ = GlobalFree(Some(g));
+                    false
+                } else {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                    let _ = GlobalUnlock(g);
+                    if SetClipboardData(fmt, Some(HANDLE(g.0))).is_ok() {
+                        true
+                    } else {
+                        let _ = GlobalFree(Some(g));
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Puts `clip` on the clipboard, brings back `target` and presses Ctrl+V there.
+pub fn paste(owner: HWND, clip: &Clip, target: HWND) {
+    if !set(owner, clip) {
+        return;
+    }
+    if !target.is_invalid() {
+        crate::winlist::activate(target);
+    }
+    let _ = std::thread::Builder::new()
+        .name("beckon-paste".into())
+        .spawn(|| {
+            // Let the target window take focus first.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        time: 0,
+                        dwExtraInfo: crate::mouse::BECKON_INPUT_TAG,
+                    },
+                },
+            };
+            let v = VIRTUAL_KEY(b'V' as u16);
+            let inputs = [
+                key(VK_CONTROL, false),
+                key(v, false),
+                key(v, true),
+                key(VK_CONTROL, true),
+            ];
+            unsafe {
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        });
+}

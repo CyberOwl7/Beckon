@@ -203,6 +203,10 @@ enum Kind {
     NowPlaying(crate::media::NowPlaying),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
+    /// A clipboard history entry, by index (newest first).
+    Clip(usize),
+    /// A pinned clipboard snippet, by index.
+    Snippet(usize),
     Note,
 }
 
@@ -931,6 +935,50 @@ impl Menu {
                     push_group(&mut rows, "Layout", group);
                 }
             }
+            MenuSection::Clipboard => {
+                let snippets: Vec<Row> = crate::clipboard::snippets()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let clip = crate::clipboard::Clip::Text(s.text.clone());
+                        search::score(&q, &s.text)?;
+                        Some(Row {
+                            kind: Kind::Snippet(i),
+                            title: clip.label(),
+                            subtitle: String::new(),
+                            header: None,
+                        })
+                    })
+                    .collect();
+                push_group(&mut rows, "Snippets", snippets);
+                let recent: Vec<Row> = crate::clipboard::history()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let label = c.label();
+                        match c.text() {
+                            Some(t) => search::score(&q, t)?,
+                            None => search::score(&q, &label)?,
+                        };
+                        Some(Row {
+                            kind: Kind::Clip(i),
+                            title: label,
+                            subtitle: String::new(),
+                            header: None,
+                        })
+                    })
+                    .collect();
+                if recent.is_empty() && q.is_empty() {
+                    let note = if crate::clipboard::enabled() {
+                        "Nothing copied yet"
+                    } else {
+                        "Clipboard history is off in Settings"
+                    };
+                    push_group(&mut rows, "Recent", vec![Row::note(note)]);
+                } else {
+                    push_group(&mut rows, "Recent", recent);
+                }
+            }
             _ => {}
         }
 
@@ -1168,6 +1216,7 @@ impl Menu {
                     MenuSection::QuickSettings => "Quick settings",
                     MenuSection::Layout => "Arrange a window",
                     MenuSection::Apps => "Search apps and commands",
+                    MenuSection::Clipboard => "Search clipboard history",
                     _ => "Search windows, apps and commands",
                 };
                 p.text(hint, text_r, 14.0, 400, false, theme.text_dim);
@@ -1279,6 +1328,19 @@ impl Menu {
                         p.fill_circle(ix + icon / 2.0, iy + icon / 2.0, 2.5, theme.text_dim);
                     }
                     (Kind::Note, None) => {}
+                    (Kind::Clip(i), None) => {
+                        let image = crate::clipboard::history()
+                            .get(*i)
+                            .is_some_and(|c| c.text().is_none());
+                        let g = if image { '\u{EB9F}' } else { '\u{E77F}' };
+                        p.glyph(g, RectF::new(ix, iy, icon, icon), 15.0, theme.text)
+                    }
+                    (Kind::Snippet(_), None) => p.glyph(
+                        '\u{E718}',
+                        RectF::new(ix, iy, icon, icon),
+                        15.0,
+                        theme.accent,
+                    ),
                     (Kind::Found(f), None) => {
                         p.glyph(f.glyph(), RectF::new(ix, iy, icon, icon), 15.0, theme.text)
                     }
@@ -1792,6 +1854,13 @@ fn execute(index: usize) {
         Kind::Window(h) => {
             hide();
             winlist::activate(util::isize_to_hwnd(h));
+        }
+        Kind::Clip(_) | Kind::Snippet(_) => {
+            if let Some(clip) = clip_of(&row.kind) {
+                let (hwnd, target) = with_menu(|m| (m.hwnd, m.previous)).unwrap_or_default();
+                hide();
+                crate::clipboard::paste(hwnd, &clip, target);
+            }
         }
         Kind::Found(f) => {
             hide();
@@ -2401,6 +2470,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip_point(lparam) {
                 if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
                     pin_menu(hwnd, i);
+                } else if let Some(i) = with_menu(|m| {
+                    m.hit_row(x, y)
+                        .filter(|&i| matches!(m.rows[i].kind, Kind::Clip(_) | Kind::Snippet(_)))
+                })
+                .flatten()
+                {
+                    clip_menu(hwnd, i);
                 }
             }
             LRESULT(0)
@@ -2593,6 +2669,74 @@ fn open_bar_pin(_hwnd: HWND, i: usize) {
 }
 
 /// Right-click on a mirrored bar pin.
+/// The clip behind a clipboard or snippet row.
+fn clip_of(kind: &Kind) -> Option<crate::clipboard::Clip> {
+    match kind {
+        Kind::Clip(i) => crate::clipboard::history().get(*i).cloned(),
+        Kind::Snippet(i) => crate::clipboard::snippets()
+            .get(*i)
+            .map(|s| crate::clipboard::Clip::Text(s.text.clone())),
+        _ => None,
+    }
+}
+
+/// Right-click menu of a clipboard row: paste, pin/unpin, delete, clear.
+fn clip_menu(hwnd: HWND, index: usize) {
+    use crate::popup::{icons, Item};
+    const PASTE: usize = 1;
+    const PIN: usize = 2;
+    const UNPIN: usize = 3;
+    const DELETE: usize = 4;
+    const CLEAR: usize = 5;
+    const COPY: usize = 6;
+    let Some((kind, theme)) =
+        with_menu(|m| m.rows.get(index).map(|r| (r.kind.clone(), m.theme))).flatten()
+    else {
+        return;
+    };
+    let Some(clip) = clip_of(&kind) else { return };
+    let mut items = vec![
+        Item::new(PASTE, "Paste").icon('\u{E77F}'),
+        Item::new(COPY, "Copy").icon('\u{E8C8}'),
+        Item::sep(),
+    ];
+    match kind {
+        Kind::Snippet(_) => items.push(Item::new(UNPIN, "Unpin snippet").icon(icons::UNPIN)),
+        _ if clip.text().is_some() => items.push(Item::new(PIN, "Pin as snippet").icon(icons::PIN)),
+        _ => {}
+    }
+    if matches!(kind, Kind::Clip(_)) {
+        items.push(Item::new(DELETE, "Delete").icon('\u{E74D}'));
+        items.push(Item::new(CLEAR, "Clear history").icon(icons::CLOSE_ALL));
+    }
+    let picked = crate::popup::show(items, theme);
+    if !after_popup(hwnd) {
+        return;
+    }
+    match (picked, kind) {
+        (Some(PASTE), _) => {
+            let (hwnd, target) = with_menu(|m| (m.hwnd, m.previous)).unwrap_or_default();
+            hide();
+            crate::clipboard::paste(hwnd, &clip, target);
+            return;
+        }
+        (Some(COPY), _) => {
+            crate::clipboard::set(hwnd, &clip);
+        }
+        (Some(PIN), _) => {
+            if let Some(t) = clip.text() {
+                crate::clipboard::pin_snippet(t);
+            }
+        }
+        (Some(UNPIN), Kind::Snippet(i)) => crate::clipboard::unpin_snippet(i),
+        (Some(DELETE), Kind::Clip(i)) => crate::clipboard::remove(i),
+        (Some(CLEAR), _) => crate::clipboard::clear(),
+        _ => return,
+    }
+    with_menu(|m| m.rebuild_rows());
+    layout_and_paint();
+}
+
 fn pin_menu(hwnd: HWND, i: usize) {
     use crate::popup::{icons, Image, Item};
     const OPEN: usize = 1;

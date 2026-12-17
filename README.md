@@ -105,8 +105,9 @@ Beckon answers these Windows key shortcuts instead of Windows, so they open Beck
 | Win+B | The tray icons | `tray` |
 | Win+T | Steps through the window buttons (press T again for the next); release Win to switch | `tasks` |
 | Win+Alt+D | The calendar and notifications panel | `calendar` |
+| Win+V | Beckon's clipboard history (off by default) | `clipboard` |
 
-All are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+V, Win+X and Win+Tab always stay with Windows.
+All but Win+V are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows.
 
 ### Editing text
 
@@ -196,6 +197,16 @@ The bar's pins sit in a strip just above the bottom row, in the same order as on
 [menu]
 width = 440
 ```
+
+### Clipboard history (`Alt`+`Shift`+`C`)
+
+Lists your last 50 copies (text and images) with a search box; click one, or
+press `Enter`, to paste it into the window you were in. Pinned **snippets**
+come first and are kept in `snippets.toml`; the history itself lives in memory
+only and is gone when Beckon quits. Copies that apps mark as private (password
+managers) are skipped. Right-click an entry to paste, copy, pin it as a
+snippet, delete it or clear the history. Turn history off on the Hotkeys page;
+`Win`+`V` can open it instead of Windows' clipboard (off by default).
 
 ## Tray and notifications
 
