@@ -213,6 +213,19 @@ show_all = false                # true puts every icon on the bar
 
 How it works: Beckon registers its own tray window, which apps find first, and passes a copy of every message on to Explorer. Explorer's tray stays complete, so if Beckon quits or crashes nothing is lost.
 
+## Volume mixer
+
+A detailed mixer in Beckon's style: every output device and every app playing sound on it, each with its own volume slider, mute button and live level meter.
+
+- **Open it** with the volume icon on the bar (next to the tray), the **Mixer** tile in quick settings, "Volume mixer" in the cursor menu, or `Alt`+`Shift`+`V`.
+- **The volume icon** shows the current level. Scroll over it to change the volume, middle-click it to mute.
+- **In the mixer:** drag or scroll a slider, click the speaker to mute. Click a device's name to make it the default output. Right-click an app for **Play on**, which sends just that app to another device (or back to the default). Right-click anything for Sound settings.
+- **Keys:** Up/Down pick a row, Left/Right change its volume (`Ctrl` for steps of 10), `M` or `Space` mutes, `Enter` makes a device the default, `Esc` closes.
+- It updates live as apps start and stop sound and devices come and go.
+- Settings > Bar: turn the volume icon off, or show only the default device in the mixer (`[mixer] all_devices = false`).
+
+Making a device the default and Play on use the same undocumented Windows features other mixers rely on. If Windows ever refuses them, the mixer hides those actions.
+
 ## Zones
 
 Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.

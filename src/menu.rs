@@ -52,6 +52,7 @@ fn footer_h(n: usize) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Settings,
+    Mixer,
     TaskManager,
     Explorer,
     ShowDesktop,
@@ -60,8 +61,13 @@ enum Command {
     Quit,
 }
 
-const COMMANDS: [(Command, &str, &str); 7] = [
+const COMMANDS: [(Command, &str, &str); 8] = [
     (Command::Settings, "Settings", "Windows settings"),
+    (
+        Command::Mixer,
+        "Volume mixer",
+        "Volume of every device and app",
+    ),
     (Command::TaskManager, "Task Manager", "See what is running"),
     (Command::Explorer, "File Explorer", "Browse files"),
     (
@@ -106,6 +112,7 @@ enum TileId {
     /// Switch to the virtual desktop with this index.
     Desktop(usize),
     NewDesktop,
+    Mixer,
 }
 
 impl TileId {
@@ -128,6 +135,7 @@ impl TileId {
             TileId::EditZones => '\u{E70F}',
             TileId::Desktop(_) => '\u{E7C4}',
             TileId::NewDesktop => '\u{E710}',
+            TileId::Mixer => '\u{E9E9}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
@@ -707,6 +715,7 @@ impl Menu {
                 tile(TileId::Previous, "Previous", false),
                 tile(TileId::PlayPause, "Play / pause", false),
                 tile(TileId::Next, "Next", false),
+                tile(TileId::Mixer, "Mixer", false),
             ]));
             quick.retain(|r| !matches!(r.kind, Kind::Note));
             // The windows group stays first; quick controls go after it.
@@ -731,6 +740,7 @@ impl Menu {
                     tile(TileId::Previous, "Previous", false),
                     tile(TileId::PlayPause, "Play / pause", false),
                     tile(TileId::Next, "Next", false),
+                    tile(TileId::Mixer, "Mixer", false),
                 ]));
                 push_group(&mut rows, "Sound", group);
 
@@ -1566,6 +1576,13 @@ fn run_tile(id: TileId) {
             system::toggle_mute();
             refresh();
         }
+        TileId::Mixer => {
+            let main = with_menu(|m| m.main);
+            hide();
+            if let Some(main) = main {
+                open_mixer(main);
+            }
+        }
         TileId::Previous => crate::media::command(crate::media::Cmd::Previous),
         TileId::PlayPause => crate::media::command(crate::media::Cmd::PlayPause),
         TileId::Next => crate::media::command(crate::media::Cmd::Next),
@@ -1639,6 +1656,7 @@ fn run_command(c: Command, main: HWND) {
     match c {
         Command::Settings => apps::open("ms-settings:"),
         Command::TaskManager => apps::open("taskmgr.exe"),
+        Command::Mixer => open_mixer(main),
         Command::Explorer => apps::open("explorer.exe"),
         Command::ShowDesktop => {
             // The classic "minimize all" command of the (hidden) Explorer taskbar.
@@ -1655,6 +1673,21 @@ fn run_command(c: Command, main: HWND) {
         Command::Quit => unsafe {
             let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
         },
+    }
+}
+
+/// Asks the main window to open the volume mixer at the pointer.
+fn open_mixer(main: HWND) {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+        let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
+        let _ = PostMessageW(
+            Some(main),
+            crate::app::WM_BECKON_ACTION,
+            WPARAM(crate::app::Action::Mixer.to_wparam()),
+            LPARAM(packed as isize),
+        );
     }
 }
 

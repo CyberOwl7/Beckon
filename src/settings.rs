@@ -536,7 +536,7 @@ fn down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-const HOTKEYS: [(&str, &str, &str); 7] = [
+const HOTKEYS: [(&str, &str, &str); 8] = [
     (
         "menu",
         "Cursor menu",
@@ -556,6 +556,11 @@ const HOTKEYS: [(&str, &str, &str); 7] = [
         "Edit the zones of the monitor under the pointer",
     ),
     (
+        "mixer",
+        "Volume mixer",
+        "Every device and app, with its own volume",
+    ),
+    (
         "escape_hatch",
         "Escape hatch",
         "Brings back the Windows taskbar and pauses Beckon; press again to resume",
@@ -571,6 +576,7 @@ fn hotkey_value(cfg: &Config, key: &str) -> String {
         "apps" => &h.apps,
         "layout" => &h.layout,
         "zone_editor" => &h.zone_editor,
+        "mixer" => &h.mixer,
         _ => &h.escape_hatch,
     }
     .clone()
@@ -739,6 +745,18 @@ impl Settings {
                     "Off: only on the main monitor",
                     c.bar.tray_on_all_monitors,
                     &["bar", "tray_on_all_monitors"],
+                ));
+                r.push(toggle(
+                    "Volume icon",
+                    "Click for the volume mixer, scroll to change the volume, middle-click to mute",
+                    c.bar.volume_icon,
+                    &["bar", "volume_icon"],
+                ));
+                r.push(toggle(
+                    "Mixer shows every output device",
+                    "Off: only the default device and its apps",
+                    c.mixer.all_devices,
+                    &["mixer", "all_devices"],
                 ));
             }
             Page::Start => {

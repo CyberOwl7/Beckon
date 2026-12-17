@@ -49,6 +49,8 @@ enum Hit {
     /// The chevron that opens hidden tray icons.
     Overflow,
     Bell,
+    /// The volume icon: click opens the mixer.
+    Volume,
     /// Centered bar: the button listing task icons that did not fit.
     TaskMore,
     /// A shortcut, folder or group pinned to the bar, by index.
@@ -132,6 +134,7 @@ struct Layout {
     tray: Vec<(RectF, u64)>,
     overflow: Option<RectF>,
     bell: RectF,
+    volume: Option<RectF>,
     task_more: Option<RectF>,
     pins: Vec<(RectF, usize)>,
     desktops: Option<RectF>,
@@ -296,6 +299,10 @@ thread_local! {
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// Open popups (context menus) that keep auto-hiding bars on screen.
     static HOLD: Cell<u32> = const { Cell::new(0) };
+    /// The mixer lists every output device (config `[mixer] all_devices`).
+    static MIXER_ALL: Cell<bool> = const { Cell::new(true) };
+    /// The volume icon's last drawn state, to repaint when it changes elsewhere.
+    static VOLUME_SEEN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
     /// A point whose monitor's bar should come up once the bar list is free.
     static PENDING_REVEAL: Cell<Option<POINT>> = const { Cell::new(None) };
     /// Win+T: the window button picked so far, and the bar it is on.
@@ -326,6 +333,69 @@ pub fn reveal_at(pt: POINT) {
         Some(h) => paint(h),
         None => PENDING_REVEAL.with(|c| c.set(Some(pt))),
     }
+}
+
+pub fn set_mixer_all_devices(all: bool) {
+    MIXER_ALL.with(|c| c.set(all));
+}
+
+/// Opens the volume mixer for a hotkey or menu: from the volume icon on the
+/// bar of `pt`'s monitor if there is one, else at `pt`.
+pub fn open_mixer(pt: POINT) {
+    let all = MIXER_ALL.with(|c| c.get());
+    let from_bar = BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let bar = bars.iter_mut().find(|x| x.on_monitor(pt))?;
+        bar.layout.volume?;
+        bar.force_reveal();
+        Some((
+            bar.anchor_for(Hit::Volume),
+            bar.edge == Edge::Bottom,
+            bar.hwnd,
+        ))
+    });
+    let Some(theme) = shared(|s| s.theme) else {
+        return;
+    };
+    match from_bar {
+        Some((anchor, above, hwnd)) => {
+            paint(hwnd);
+            crate::mixer::toggle(anchor, above, theme, all);
+        }
+        None => {
+            let mid = unsafe {
+                let m = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                    pt,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                );
+                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>()
+                        as u32,
+                    ..Default::default()
+                };
+                let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(m, &mut mi);
+                (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2
+            };
+            crate::mixer::toggle(pt, pt.y > mid, theme, all);
+        }
+    }
+}
+
+/// The volume icon: a speaker glyph for the default output's level.
+fn draw_volume(p: &crate::render::Painter, r: RectF, theme: &Theme) {
+    let state = crate::audio::master();
+    VOLUME_SEEN.with(|c| c.set(state));
+    let g = match state {
+        Some((v, m)) => crate::audio::glyph(v, m),
+        None => '\u{E74F}',
+    };
+    p.glyph(g, r, 14.0, theme.text);
+}
+
+/// Repaints bars when the volume was changed elsewhere (keyboard keys, apps).
+fn volume_changed() -> bool {
+    let seen = VOLUME_SEEN.with(|c| c.get());
+    seen.is_some() && crate::audio::master() != seen
 }
 
 /// Slides auto-hidden bars back in (a menu hotkey was pressed).
@@ -1024,6 +1094,9 @@ impl Bar {
         if self.layout.bell.contains(x, y) {
             return Some(Hit::Bell);
         }
+        if self.layout.volume.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Volume);
+        }
         if self.layout.beckon.contains(x, y) {
             Some(Hit::Beckon)
         } else if self.layout.clock.contains(x, y) {
@@ -1088,6 +1161,7 @@ impl Bar {
         let mut tray_rects: Vec<(RectF, u64)> = Vec::new();
         let mut overflow_rect: Option<RectF> = None;
         let mut bell = RectF::default();
+        let mut volume_rect = None;
         let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
@@ -1169,6 +1243,13 @@ impl Bar {
                 );
             }
             let mut x = bell.x - 4.0;
+            if cfg.volume_icon {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                fill_state(Hit::Volume, r);
+                draw_volume(p, r, &theme);
+                volume_rect = Some(r);
+            }
             for icon in tray_shown.iter().rev() {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
@@ -1314,6 +1395,7 @@ impl Bar {
             tray: tray_rects,
             overflow: overflow_rect,
             bell,
+            volume: volume_rect,
             task_more: None,
             pins: pin_rects,
             desktops: desk_rect,
@@ -1358,7 +1440,7 @@ impl Bar {
             + 16.0;
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
-        let right_cells = tray_shown.len() + has_overflow as usize + 1;
+        let right_cells = tray_shown.len() + has_overflow as usize + 1 + cfg.volume_icon as usize;
         let divider = 9.0;
         let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
         let open_pin = crate::folders::open_pin();
@@ -1562,6 +1644,13 @@ impl Bar {
                 );
                 layout.overflow = Some(r);
             }
+            if cfg.volume_icon {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                fill_state(Hit::Volume, r);
+                draw_volume(p, r, &theme);
+                layout.volume = Some(r);
+            }
             let bell = RectF::new(x, pad, cell, cell);
             x += cell + 2.0;
             fill_state(Hit::Bell, bell);
@@ -1599,6 +1688,11 @@ impl Bar {
             Hit::Beckon => Some("Beckon".into()),
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
+            Hit::Volume => Some(match crate::audio::master() {
+                Some((_, true)) => "Muted. Click for the volume mixer".into(),
+                Some((v, false)) => format!("Volume {v}%. Click for the mixer"),
+                None => "No sound output".into(),
+            }),
             Hit::TaskMore => Some(format!("{} more", self.layout.task_hidden.len())),
             Hit::Desktops => {
                 let (all, cur) = crate::vdesk::list();
@@ -1666,6 +1760,17 @@ impl Bar {
             }
             // Windows' own notification center and calendar don't open while its
             // taskbar is hidden, so the clock opens Beckon's panel like the bell.
+            Hit::Volume => {
+                if let Some(theme) = shared(|s| s.theme) {
+                    crate::trayui::hide_tip();
+                    crate::mixer::toggle(
+                        self.anchor_for(hit),
+                        self.edge == Edge::Bottom,
+                        theme,
+                        MIXER_ALL.with(|c| c.get()),
+                    );
+                }
+            }
             Hit::Clock | Hit::Bell => {
                 if let Some((theme, main)) = shared(|s| (s.theme, s.main)) {
                     crate::notes::toggle(
@@ -1690,6 +1795,7 @@ impl Bar {
                 .map(|(r, _)| *r),
             Hit::Overflow => self.layout.overflow,
             Hit::Bell => Some(self.layout.bell),
+            Hit::Volume => self.layout.volume,
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
@@ -1767,6 +1873,7 @@ fn held() -> bool {
         || crate::preview::is_visible()
         || crate::settings::keeps_bar()
         || crate::popup::is_open()
+        || crate::mixer::is_open()
         || STEP.with(|c| c.get()).is_some()
         || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
@@ -2068,10 +2175,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let on = with_bar(hwnd, |b| {
                 let s = b.scale();
-                b.hit(pt.x as f32 / s, pt.y as f32 / s) == Some(Hit::Desktops)
-            });
-            if on == Some(true) {
-                crate::vdesk::step(if delta > 0 { -1 } else { 1 });
+                b.hit(pt.x as f32 / s, pt.y as f32 / s)
+            })
+            .flatten();
+            match on {
+                Some(Hit::Desktops) => crate::vdesk::step(if delta > 0 { -1 } else { 1 }),
+                Some(Hit::Volume) => {
+                    crate::audio::nudge_master(if delta > 0 { 2 } else { -2 });
+                    repaint_all();
+                    if let Some((v, m)) = crate::audio::master() {
+                        let tip = if m {
+                            "Muted".to_string()
+                        } else {
+                            format!("Volume {v}%")
+                        };
+                        if let (Some(theme), Some(anchor)) = (
+                            shared(|s| s.theme),
+                            with_bar(hwnd, |b| {
+                                (b.anchor_for(Hit::Volume), b.edge == Edge::Bottom)
+                            }),
+                        ) {
+                            crate::trayui::show_tip(&tip, anchor.0, anchor.1, theme);
+                        }
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -2080,6 +2208,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 match with_bar(hwnd, |b| b.hit(x, y)) {
                     Some(Some(Hit::Task(h))) => crate::winlist::close(util::isize_to_hwnd(h)),
+                    Some(Some(Hit::Volume)) => {
+                        crate::audio::toggle_master_mute();
+                        repaint_all();
+                    }
                     Some(None) => post_action(Action::Menu(MenuSection::Full)),
                     _ => {}
                 }
@@ -2188,6 +2320,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
                     paint(hwnd);
+                } else if cfg.volume_icon && volume_changed() {
+                    repaint_all();
                 }
             }
             LRESULT(0)
