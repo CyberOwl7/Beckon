@@ -1666,9 +1666,7 @@ fn run_command(c: Command, main: HWND) {
                 }
             }
         }
-        Command::Lock => unsafe {
-            let _ = windows::Win32::System::Shutdown::LockWorkStation();
-        },
+        Command::Lock => crate::system::lock(),
         Command::EditConfig => crate::app::open_settings(main),
         Command::Quit => unsafe {
             let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));

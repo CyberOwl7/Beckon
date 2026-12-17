@@ -228,6 +228,9 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;
         let vk = VIRTUAL_KEY(k.vkCode as u16);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if down {
+            crate::system::note_press(k.flags.0 & LLKHF_INJECTED.0 != 0);
+        }
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
         if !injected_by_us
             && down

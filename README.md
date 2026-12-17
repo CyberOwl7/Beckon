@@ -273,6 +273,12 @@ For the wheel double-click, the first middle click still reaches the app under t
 
 Lock, sign out, restart, shut down and Quit Beckon take three presses: the first press arms the icon and shows "Press twice more to restart", the second shows "once more" in red, and the third runs it. Presses closer together than 0.3 seconds count as one, so a double-click can never get there by accident. If you stop, the icon disarms after 3 seconds. The Lock and Quit Beckon commands in the cursor menu count the same way. Sleep and the settings icons run on the first press. Change the number of presses with `confirm_presses`.
 
+Lock, sleep, sign out, restart and shut down also run only for a real person:
+Beckon ignores the confirming press when it came from synthetic input (test
+automation, remote-control tools), and turns all of them off while the file
+`%APPDATA%\Beckon\no-power-actions` exists. Each blocked or allowed request
+is written to the log.
+
 ## Settings
 
 Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away.

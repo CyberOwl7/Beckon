@@ -62,7 +62,14 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Input from remapping tools (and test automation) counts; only input
         // Beckon itself injects, tagged with BECKON_INPUT_TAG, is ignored.
-        let ours = info.flags & LLMHF_INJECTED != 0 && info.dwExtraInfo == BECKON_INPUT_TAG;
+        let injected = info.flags & LLMHF_INJECTED != 0;
+        let ours = injected && info.dwExtraInfo == BECKON_INPUT_TAG;
+        if matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        ) {
+            crate::system::note_press(injected);
+        }
         if !ours {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
