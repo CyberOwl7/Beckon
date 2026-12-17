@@ -94,6 +94,7 @@ Command line:
 Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. Desktop icons and the wallpaper go away (the desktop is plain black); tray icons, app bars, Settings and Store apps keep working.
 
 - **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back.
+- **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings.
 - **If Beckon crashes** it restarts as the shell, at most 3 times in 5 minutes; after that Explorer comes back on its own.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
 
