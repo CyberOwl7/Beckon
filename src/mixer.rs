@@ -501,6 +501,11 @@ fn paint() {
                         } else {
                             String::new()
                         };
+                        let sub = match (crate::bt::battery_for(&dev.name), sub.is_empty()) {
+                            (Some(b), true) => format!("Battery {b}%"),
+                            (Some(b), false) => format!("{sub} · Battery {b}%"),
+                            (None, _) => sub,
+                        };
                         let lower = dev.name.to_lowercase();
                         let glyph = if lower.contains("head") || lower.contains("ear") {
                             '\u{E7F6}'

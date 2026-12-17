@@ -247,6 +247,7 @@ impl App {
         );
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
+        crate::bt::set_enabled(self.config.mixer.bluetooth_battery);
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::snapshot::set_enabled(self.config.bar.snapshots);
         crate::preview::set_audio(self.config.bar.preview_audio);
