@@ -61,6 +61,19 @@ pub struct Snap {
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// How many pictures are kept, and their size in KB.
+pub fn count() -> (usize, usize) {
+    store()
+        .lock()
+        .map(|s| {
+            (
+                s.len(),
+                s.values().map(|v| v.bgra.len()).sum::<usize>() / 1024,
+            )
+        })
+        .unwrap_or((0, 0))
+}
+
 fn store() -> &'static Mutex<HashMap<isize, Snap>> {
     static S: OnceLock<Mutex<HashMap<isize, Snap>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))

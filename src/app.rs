@@ -36,6 +36,8 @@ const TIMER_NOTES_POLL: usize = 5;
 const TIMER_UPDATE_CHECK: usize = 6;
 /// App sound rules look for apps that opened their sound.
 const TIMER_APP_RULES: usize = 7;
+/// Logs memory use: a minute after start, then every 30 minutes.
+const TIMER_STATS: usize = 8;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,6 +745,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_STATS => {
+            crate::stats::log_memory();
+            let _ = SetTimer(Some(hwnd), TIMER_STATS, 30 * 60_000, None);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_APP_RULES => {
             crate::apprules::tick();
             LRESULT(0)
@@ -998,12 +1005,15 @@ pub fn run() -> Result<(), String> {
         Config::default()
     });
 
+    crate::stats::mark("config loaded");
     crate::install::apply_autostart(config.general.start_with_windows);
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
+    crate::stats::mark("main window");
 
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, 2000, None);
+        let _ = SetTimer(Some(hwnd), TIMER_STATS, 60_000, None);
     }
 
     // With package identity Beckon can read notifications for the bell's badge.
@@ -1051,7 +1061,9 @@ pub fn run() -> Result<(), String> {
         profile_names: Vec::new(),
     };
     app.register_inputs();
+    crate::stats::mark("hotkeys and hooks");
     app.apply_all();
+    crate::stats::mark("bars and tray");
     APP.with(|a| *a.borrow_mut() = Some(app));
     crate::winlist::start(hwnd);
     crate::media::start(hwnd);
@@ -1069,6 +1081,7 @@ pub fn run() -> Result<(), String> {
 
     unsafe {
         let mut msg = MSG::default();
+        crate::stats::mark("ready");
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if crate::qnotes::pre_translate(&msg) {
                 continue;

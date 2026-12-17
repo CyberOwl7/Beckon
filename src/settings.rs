@@ -131,6 +131,7 @@ enum AboutAct {
     Uninstall,
     Update,
     Backup,
+    Report,
 }
 
 #[derive(Debug, Clone)]
@@ -1884,6 +1885,21 @@ impl Settings {
                     c.general.middle_click_in_games,
                     &["general", "middle_click_in_games"],
                 ));
+                r.push(header("Performance"));
+                let m = crate::stats::memory();
+                r.push(row(
+                    "Startup and memory",
+                    &format!(
+                        "Ready {} after start · using {:.0} MB (peak {:.0} MB)",
+                        crate::stats::ready_ms()
+                            .map(|ms| format!("{:.1} s", ms as f64 / 1000.0))
+                            .unwrap_or_else(|| "?".into()),
+                        m.working_mb,
+                        m.peak_working_mb
+                    ),
+                    Ctl::Buttons(vec!["Copy report".into()]),
+                    Act::About(AboutAct::Report),
+                ));
                 r.push(header("Files"));
                 r.push(row(
                     "Settings and logs",
@@ -2773,6 +2789,10 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
         },
         (Act::About(AboutAct::Install), _) => crate::install::spawn_installer(),
+        (Act::About(AboutAct::Report), _) => {
+            crate::stats::log_memory();
+            crate::textbox::set_clipboard(&crate::stats::report());
+        }
         (Act::About(AboutAct::Update), Ctl::Buttons(labels)) => {
             match (
                 labels.get(part as usize).map(String::as_str),
