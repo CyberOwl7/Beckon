@@ -313,6 +313,8 @@ impl TextField {
         self.checkpoint(kind);
         let mut buf = [0u8; 4];
         self.replace_selection(c.encode_utf8(&mut buf));
+        // Typing over a selection and the letters after it undo together.
+        self.last = EditKind::Typing;
         if c.is_whitespace() {
             self.break_run();
         }
@@ -498,6 +500,18 @@ mod tests {
         assert_eq!(f.as_str(), "a b c");
         f.undo();
         assert_eq!(f.as_str(), "hello world");
+    }
+
+    #[test]
+    fn typing_over_selection_undoes_at_once() {
+        let mut f = typed("Settings");
+        f.select_all();
+        for c in "TestPin".chars() {
+            f.type_char(c);
+        }
+        assert_eq!(f.as_str(), "TestPin");
+        f.undo();
+        assert_eq!(f.as_str(), "Settings");
     }
 
     #[test]
