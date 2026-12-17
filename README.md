@@ -44,6 +44,14 @@ Right-click menus throughout Beckon (window buttons, pins, the Beckon button, th
 
 **Virtual desktops:** with two or more desktops, the bar shows a small button with the current desktop's number after your pins. Click it for a list of desktops (and New desktop), or scroll over it to step through them. The cursor menu has a Desktops row too. Each bar lists only the current desktop's windows; set `all_desktops = true` to list them all. Moving another app's window to a different desktop relies on Explorer internals that Microsoft changes between Windows versions; Beckon supports Windows 11 24H2 and later and tells you if your build isn't supported.
 
+## Startup and memory
+
+Beckon logs how long each startup step takes and, a minute after start and
+then every 30 minutes, how much memory it uses (working set, private bytes,
+GDI/USER objects and window snapshots). Settings > About > Performance shows
+the startup time and current memory, and **Copy report** puts the full report
+on the clipboard.
+
 ## Install
 
 Build Beckon, then install it for your account:

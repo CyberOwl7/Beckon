@@ -54,6 +54,7 @@ mod settings;
 mod snapshot;
 mod start;
 mod state;
+mod stats;
 mod system;
 mod taskbar;
 mod textbox;
@@ -120,6 +121,7 @@ USAGE:
 ";
 
 fn main() -> ExitCode {
+    stats::begin();
     let mode = match parse_args() {
         Ok(m) => m,
         Err(e) => {
