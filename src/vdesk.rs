@@ -234,6 +234,19 @@ pub fn on_other_desktop(hwnd: HWND) -> bool {
     })
 }
 
+/// Whether `hwnd` shows on all desktops; None when Windows won't say
+/// (unsupported build), so the menu can leave the option out.
+pub fn on_all_desktops(hwnd: HWND) -> Option<bool> {
+    internal::is_view_pinned(hwnd).ok()
+}
+
+/// Shows `hwnd` on every desktop (true) or only the current one.
+pub fn set_on_all_desktops(hwnd: HWND, on: bool) {
+    if let Err(e) = internal::pin_view(hwnd, on) {
+        tracing::warn!("show on all desktops failed: {e}");
+    }
+}
+
 // ---------- Explorer's internal interfaces (Windows 11 24H2, build 26100+) ----------
 
 #[allow(non_snake_case)]
@@ -261,6 +274,49 @@ mod internal {
         fn GetViewsByZOrder(&self, out: *mut *mut c_void) -> HRESULT;
         fn GetViewsByAppUserModelId(&self, id: *const u16, out: *mut *mut c_void) -> HRESULT;
         fn GetViewForHwnd(&self, hwnd: HWND, out: *mut *mut c_void) -> HRESULT;
+    }
+
+    #[interface("4CE81583-1E4C-4632-A621-07A53543148F")]
+    unsafe trait IVirtualDesktopPinnedApps: IUnknown {
+        fn IsAppIdPinned(&self, id: *const u16, out: *mut i32) -> HRESULT;
+        fn PinAppID(&self, id: *const u16) -> HRESULT;
+        fn UnpinAppID(&self, id: *const u16) -> HRESULT;
+        fn IsViewPinned(&self, view: *mut c_void, out: *mut i32) -> HRESULT;
+        fn PinView(&self, view: *mut c_void) -> HRESULT;
+        fn UnpinView(&self, view: *mut c_void) -> HRESULT;
+    }
+
+    const SID_PINNED_APPS: GUID = GUID::from_u128(0xB5A399E7_1C87_46B8_88E9_FC5747B171BD);
+
+    fn pinned_view(hwnd: HWND) -> windows::core::Result<(IVirtualDesktopPinnedApps, IUnknown)> {
+        let sp = shell()?;
+        let pins: IVirtualDesktopPinnedApps = unsafe { sp.QueryService(&SID_PINNED_APPS)? };
+        let views: IApplicationViewCollection =
+            unsafe { sp.QueryService(&IApplicationViewCollection::IID)? };
+        unsafe {
+            let mut view: *mut c_void = std::ptr::null_mut();
+            views.GetViewForHwnd(hwnd, &mut view).ok()?;
+            Ok((pins, IUnknown::from_raw(view)))
+        }
+    }
+
+    /// Whether the window shows on every desktop.
+    pub fn is_view_pinned(hwnd: HWND) -> windows::core::Result<bool> {
+        let (pins, view) = pinned_view(hwnd)?;
+        let mut on = 0i32;
+        unsafe { pins.IsViewPinned(view.as_raw(), &mut on).ok()? };
+        Ok(on != 0)
+    }
+
+    pub fn pin_view(hwnd: HWND, on: bool) -> windows::core::Result<()> {
+        let (pins, view) = pinned_view(hwnd)?;
+        unsafe {
+            if on {
+                pins.PinView(view.as_raw()).ok()
+            } else {
+                pins.UnpinView(view.as_raw()).ok()
+            }
+        }
     }
 
     const IID_IVIRTUAL_DESKTOP: GUID = GUID::from_u128(0x3F07F4BE_B107_441A_AF0F_39D82529072C);
