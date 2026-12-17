@@ -118,8 +118,9 @@ struct Press {
     to: usize,
     /// The pin it is held over, to make a folder with (or add to that folder).
     onto: Option<usize>,
-    /// A slot the pointer rests near the edge of, and since when.
-    pending: Option<(usize, std::time::Instant)>,
+    /// A slot the pointer rests near the edge of, since when, and where the
+    /// pointer was then (moving on restarts the wait).
+    pending: Option<(usize, std::time::Instant, f32, f32)>,
 }
 
 /// A press on a shortcut inside the open folder; dragged out, it leaves it.
@@ -1734,7 +1735,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = KillTimer(Some(hwnd), TIMER_DRAG);
             let moved = with_start(|m| {
                 let p = m.press.as_mut()?;
-                let (slot, since) = p.pending?;
+                let (slot, since, _, _) = p.pending?;
                 if !p.dragging || p.onto.is_some() || since.elapsed() < DRAG_DWELL {
                     return None;
                 }
@@ -1855,8 +1856,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 p.pending = None;
                             } else {
                                 // Shift only after resting near the edge a moment.
+                                // The pointer must nearly stop there: a slow drag
+                                // toward a pin's middle keeps moving and never shifts.
                                 match p.pending {
-                                    Some((slot, since)) if slot == to => {
+                                    Some((slot, since, px, py))
+                                        if slot == to
+                                            && (x - px).abs() <= 3.0
+                                            && (y - py).abs() <= 3.0 =>
+                                    {
                                         if since.elapsed() >= DRAG_DWELL {
                                             p.to = to;
                                             p.pending = None;
@@ -1864,7 +1871,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                         }
                                     }
                                     _ => {
-                                        p.pending = Some((to, std::time::Instant::now()));
+                                        p.pending = Some((to, std::time::Instant::now(), x, y));
                                         SetTimer(
                                             Some(hwnd),
                                             TIMER_DRAG,
