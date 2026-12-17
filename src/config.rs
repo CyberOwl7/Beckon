@@ -25,11 +25,16 @@ pub struct Config {
 pub struct Mixer {
     /// Every output device with its apps; false shows only the default device.
     pub all_devices: bool,
+    /// Volume sliders for apps in quick settings (cursor menu and Win+A).
+    pub quick_apps: bool,
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Mixer { all_devices: true }
+        Mixer {
+            all_devices: true,
+            quick_apps: true,
+        }
     }
 }
 

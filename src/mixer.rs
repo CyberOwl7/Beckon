@@ -525,6 +525,12 @@ fn paint() {
                     },
                     Err(g) => p.glyph(g, ir, 16.0, theme.text),
                 }
+                // A dot on apps that are playing right now.
+                if let Row::App(d, a) = row {
+                    if m.devices[d].apps[a].playing {
+                        p.fill_circle(ir.x + ir.w, ir.y + ir.h, 3.5, theme.accent);
+                    }
+                }
                 // Name (and the device's note under it).
                 let nx = ir.x + isz + 10.0;
                 let nw = name_r.x + name_r.w - nx;

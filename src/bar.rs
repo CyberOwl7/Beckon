@@ -395,6 +395,60 @@ fn draw_volume(p: &crate::render::Painter, r: RectF, theme: &Theme) {
 }
 
 /// Repaints bars when the volume was changed elsewhere (keyboard keys, apps).
+/// A small crossed speaker on a window button whose app is muted.
+fn draw_mute_badge(p: &crate::render::Painter, ir: RectF, hwnd: HWND, theme: &Theme) {
+    let Some(key) = crate::audio::key_of_window(hwnd) else {
+        return;
+    };
+    if !crate::audio::app_muted(&key) {
+        return;
+    }
+    let d = (ir.w * 0.6).max(11.0);
+    let br = RectF::new(ir.x + ir.w - d * 0.6, ir.y + ir.h - d * 0.6, d, d);
+    p.fill_circle(
+        br.x + d / 2.0,
+        br.y + d / 2.0,
+        d / 2.0,
+        theme.bar_bg.with_alpha(1.0),
+    );
+    p.glyph('\u{E74F}', br, d * 0.62, theme.text);
+}
+
+/// Alt+wheel or Alt+middle-click on a window button: changes or mutes its
+/// app's volume and shows the level in a tip.
+fn app_volume(hwnd: HWND, h: isize, delta: Option<i32>) {
+    let win = util::isize_to_hwnd(h);
+    let Some(key) = crate::audio::key_of_window(win) else {
+        return;
+    };
+    let level = match delta {
+        Some(d) => crate::audio::nudge_app(&key, if d > 0 { 2 } else { -2 }),
+        None => crate::audio::toggle_app_mute(&key),
+    };
+    let tip = match level {
+        Some(l) if l.muted => format!("{}: muted", l.name),
+        Some(l) => format!("{}: volume {}%", l.name, l.volume),
+        None => "This app hasn't played sound yet".to_string(),
+    };
+    repaint_all();
+    if let (Some(theme), Some(anchor)) = (
+        shared(|s| s.theme),
+        with_bar(hwnd, |b| {
+            (b.anchor_for(Hit::Task(h)), b.edge == Edge::Bottom)
+        }),
+    ) {
+        crate::trayui::show_tip(&tip, anchor.0, anchor.1, theme);
+    }
+}
+
+fn alt_down() -> bool {
+    unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
+        ) < 0
+    }
+}
+
 fn volume_changed() -> bool {
     let seen = VOLUME_SEEN.with(|c| c.get());
     seen.is_some() && crate::audio::master() != seen
@@ -1381,6 +1435,7 @@ impl Bar {
                         theme.text_dim.with_alpha(0.4),
                     ),
                 }
+                draw_mute_badge(p, RectF::new(ix, iy, icon, icon), t.hwnd, &theme);
                 if labels {
                     let tx = ix + icon + 8.0;
                     let tr = RectF::new(tx, r.y, (r.x + r.w - 8.0) - tx, r.h);
@@ -1614,6 +1669,7 @@ impl Bar {
                     Some(b) => p.bitmap(&b, ir, opacity),
                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
                 }
+                draw_mute_badge(p, ir, t.hwnd, &theme);
                 let (pw, pc) = if is_active {
                     (12.0, theme.accent)
                 } else {
@@ -2220,6 +2276,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             .flatten();
             match on {
                 Some(Hit::Desktops) => crate::vdesk::step(if delta > 0 { -1 } else { 1 }),
+                Some(Hit::Task(h)) if alt_down() => app_volume(hwnd, h, Some(delta)),
                 Some(Hit::Volume) => {
                     crate::audio::nudge_master(if delta > 0 { 2 } else { -2 });
                     repaint_all();
@@ -2247,6 +2304,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Middle click closes a task, or opens the menu on empty bar space.
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 match with_bar(hwnd, |b| b.hit(x, y)) {
+                    Some(Some(Hit::Task(h))) if alt_down() => app_volume(hwnd, h, None),
                     Some(Some(Hit::Task(h))) => crate::winlist::close(util::isize_to_hwnd(h)),
                     Some(Some(Hit::Volume)) => {
                         crate::audio::toggle_master_mute();
@@ -2360,7 +2418,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
                     paint(hwnd);
-                } else if cfg.volume_icon && volume_changed() {
+                } else if (cfg.volume_icon && volume_changed()) || crate::audio::muted_changed() {
                     repaint_all();
                 }
             }

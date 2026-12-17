@@ -758,6 +758,12 @@ impl Settings {
                     c.mixer.all_devices,
                     &["mixer", "all_devices"],
                 ));
+                r.push(toggle(
+                    "App volumes in quick settings",
+                    "A slider for each app that can play sound, playing ones first. Alt+wheel over a window button changes its app's volume",
+                    c.mixer.quick_apps,
+                    &["mixer", "quick_apps"],
+                ));
             }
             Page::Start => {
                 r.push(toggle(

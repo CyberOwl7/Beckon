@@ -17,9 +17,9 @@ use windows::core::{interface, IUnknown, Interface, GUID, HRESULT, HSTRING, PCWS
 use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired, ERole,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
@@ -41,6 +41,8 @@ pub struct App {
     pub exe: Option<String>,
     pub pids: Vec<u32>,
     pub system: bool,
+    /// Playing sound right now (an idle app still has a session and can play).
+    pub playing: bool,
     sessions: Vec<(ISimpleAudioVolume, Option<IAudioMeterInformation>)>,
 }
 
@@ -179,9 +181,11 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
             let Ok(ctl) = list.GetSession(i) else {
                 continue;
             };
-            if ctl.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
+            let state = ctl.GetState().ok();
+            if state == Some(AudioSessionStateExpired) {
                 continue;
             }
+            let active = state == Some(AudioSessionStateActive);
             let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
                 continue;
             };
@@ -192,7 +196,8 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
             let system = ctl2.IsSystemSoundsSession() == HRESULT(0);
             let pid = ctl2.GetProcessId().unwrap_or(0);
             let exe = if system { None } else { exe_of_pid(pid) };
-            if !system && exe.is_none() && pid == 0 {
+            // A session whose program has exited can't play again.
+            if !system && exe.is_none() {
                 continue;
             }
             let key = if system {
@@ -204,6 +209,7 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
             };
             if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                 a.sessions.push((simple, meter));
+                a.playing |= active;
                 if !a.pids.contains(&pid) {
                     a.pids.push(pid);
                 }
@@ -232,12 +238,13 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
                 exe,
                 pids: vec![pid],
                 system,
+                playing: active,
                 sessions: vec![(simple, meter)],
             });
         }
     }
-    // Apps A to Z, system sounds last.
-    apps.sort_by_key(|a| (a.system, a.name.to_lowercase()));
+    // Playing apps first, then A to Z, system sounds last.
+    apps.sort_by_key(|a| (a.system, !a.playing, a.name.to_lowercase()));
     apps
 }
 
@@ -505,4 +512,157 @@ pub fn routed_to(pid: u32) -> Option<String> {
 /// True if `policy_id` (from `routed_to`) names device `id`.
 pub fn same_device(policy_id: &str, id: &str) -> bool {
     policy_id.to_lowercase().contains(&id.to_lowercase())
+}
+
+// ---------- Quick per-app volume ----------
+
+/// Apps that can play sound on the default output, playing ones first,
+/// without system sounds: at most `max`.
+pub fn quick_apps(max: usize) -> Vec<App> {
+    let mut apps: Vec<App> = devices(false)
+        .into_iter()
+        .next()
+        .map(|d| d.apps)
+        .unwrap_or_default();
+    apps.retain(|a| !a.system);
+    apps.truncate(max);
+    apps
+}
+
+/// The key the mixer uses for a window's app: its program path in lower case.
+pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid))
+    };
+    if pid == 0 {
+        return None;
+    }
+    if let Some(k) = KEYS.with(|c| c.borrow().get(&pid).cloned()) {
+        return k;
+    }
+    let k = exe_of_pid(pid).map(|e| e.to_lowercase());
+    KEYS.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() > 512 {
+            m.clear();
+        }
+        m.insert(pid, k.clone());
+    });
+    k
+}
+
+/// Every session of the app with `key`, on every output.
+fn sessions_of(key: &str) -> (String, Vec<App>) {
+    let mut name = String::new();
+    let mut found = Vec::new();
+    for d in devices(true) {
+        for a in d.apps {
+            if a.key == key {
+                if name.is_empty() {
+                    name = a.name.clone();
+                }
+                found.push(a);
+            }
+        }
+    }
+    (name, found)
+}
+
+/// What the bar shows after an app's volume changed: name, percent, muted.
+pub struct AppLevel {
+    pub name: String,
+    pub volume: u32,
+    pub muted: bool,
+}
+
+/// Changes the volume of the app with `key` by `delta` percent. None when the
+/// app has no audio session (it never opened a sound device).
+pub fn nudge_app(key: &str, delta: i32) -> Option<AppLevel> {
+    let (name, apps) = sessions_of(key);
+    let first = apps.first()?;
+    let v = ((first.volume() * 100.0).round() as i32 + delta).clamp(0, 100);
+    for a in &apps {
+        a.set_volume(v as f32 / 100.0);
+    }
+    invalidate_muted();
+    Some(AppLevel {
+        name,
+        volume: v as u32,
+        muted: first.muted(),
+    })
+}
+
+/// Mutes or unmutes the app with `key` everywhere.
+pub fn toggle_app_mute(key: &str) -> Option<AppLevel> {
+    let (name, apps) = sessions_of(key);
+    let first = apps.first()?;
+    let m = !first.muted();
+    for a in &apps {
+        a.set_muted(m);
+    }
+    invalidate_muted();
+    Some(AppLevel {
+        name,
+        volume: (first.volume() * 100.0).round() as u32,
+        muted: m,
+    })
+}
+
+/// Whether the app with `key` is muted, from a list refreshed every 1.5 s.
+pub fn app_muted(key: &str) -> bool {
+    let stale = MUTED.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_none_or(|(t, _)| t.elapsed().as_millis() >= 1500)
+    });
+    if stale {
+        let mut keys = Vec::new();
+        for d in devices(true) {
+            for a in d.apps {
+                if !a.system && a.muted() && !keys.contains(&a.key) {
+                    keys.push(a.key.clone());
+                }
+            }
+        }
+        MUTED.with(|c| *c.borrow_mut() = Some((std::time::Instant::now(), keys)));
+    }
+    MUTED.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(_, k)| k.iter().any(|x| x == key))
+    })
+}
+
+/// True if the muted-apps list changed since the last call (for repainting).
+pub fn muted_changed() -> bool {
+    let now: Vec<String> = {
+        app_muted("");
+        MUTED.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|(_, k)| k.clone())
+                .unwrap_or_default()
+        })
+    };
+    LAST_MUTED.with(|c| {
+        let mut last = c.borrow_mut();
+        if *last != now {
+            *last = now;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn invalidate_muted() {
+    MUTED.with(|c| *c.borrow_mut() = None);
+}
+
+thread_local! {
+    static KEYS: RefCell<std::collections::HashMap<u32, Option<String>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static MUTED: RefCell<Option<(std::time::Instant, Vec<String>)>> = const { RefCell::new(None) };
+    static LAST_MUTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }

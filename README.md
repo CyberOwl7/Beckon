@@ -226,6 +226,18 @@ A detailed mixer in Beckon's style: every output device and every app playing so
 
 Making a device the default and Play on use the same undocumented Windows features other mixers rely on. If Windows ever refuses them, the mixer hides those actions.
 
+Every app that can play sound is listed, also when it is quiet right now;
+apps that are playing come first and carry a small dot.
+
+Quick per-app volume:
+- Quick settings (the cursor menu and Win+A) has an "Apps" section with a
+  slider for up to 5 apps, playing ones first, and "All apps…" for the mixer.
+  Click an app's icon to mute it.
+- Alt+wheel over a window button on the bar changes that app's volume, and
+  Alt+middle-click mutes it. A muted app's buttons show a small crossed
+  speaker.
+- Settings > Bar > "App volumes in quick settings" turns the Apps section off.
+
 ## Games and full-screen apps
 
 While a game or another full-screen app has the focus on a monitor, Beckon
