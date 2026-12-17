@@ -1870,7 +1870,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "Restart Beckon after a crash",
-                    "At most 3 times in 5 minutes",
+                    "Up to twice in 5 minutes",
                     c.general.restart_after_crash,
                     &["general", "restart_after_crash"],
                 ));

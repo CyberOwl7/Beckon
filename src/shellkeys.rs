@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
@@ -288,14 +288,51 @@ fn minimize_all() -> Vec<isize> {
 fn restore_all() {
     let list = SHOWN_DESKTOP.with(|s| std::mem::take(&mut *s.borrow_mut()));
     // Bottom first, so the window that was in front ends up in front again.
-    for h in list.iter().rev() {
-        let h = crate::util::isize_to_hwnd(*h);
+    let mut waiting = Vec::new();
+    for raw in list.iter().rev() {
+        let h = crate::util::isize_to_hwnd(*raw);
         unsafe {
-            if IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() {
+            // Some apps also hide their window when minimized (to the tray).
+            if IsWindow(Some(h)).as_bool()
+                && (IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool())
+            {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
+                waiting.push(*raw);
             }
         }
     }
+    if waiting.is_empty() {
+        return;
+    }
+    // Some windows ignore the first request (apps that run as administrator,
+    // or that handle minimizing themselves): try again the other ways.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for raw in waiting {
+            let h = crate::util::isize_to_hwnd(raw);
+            unsafe {
+                if !IsWindow(Some(h)).as_bool() || !IsIconic(h).as_bool() {
+                    continue;
+                }
+                let _ = OpenIcon(h);
+                let _ = PostMessageW(
+                    Some(h),
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if IsIconic(h).as_bool() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    tracing::warn!(
+                        exe = crate::audio::exe_of_pid(pid).unwrap_or_default(),
+                        "window stayed minimized after Win+Shift+M"
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// Win+D: minimize every window, or bring back the ones it minimized.

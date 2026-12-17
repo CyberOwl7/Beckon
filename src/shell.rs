@@ -261,7 +261,11 @@ pub fn sign_in_check() -> bool {
         );
         st.shell_unready_starts = 0;
         st.save();
-        start_explorer();
+        // Explorer now, then Beckon as a taskbar. This process holds no shell
+        // window or instance lock yet, so the helper need not wait for it.
+        if !spawn_self(&["--explorer-helper", "0", "1"]) {
+            start_explorer();
+        }
         crate::install::show_message(
             "Beckon could not start as your shell the last two times you signed in, so Explorer is your shell for this sign-in.\n\nBeckon will try again next time. To stop that, turn off Sign in to Beckon in Beckon's Settings > About > Shell.",
         );
@@ -466,7 +470,9 @@ pub fn leave(main: HWND, restart: bool) {
 /// exit, starts Explorer, waits for its taskbar, then optionally starts Beckon.
 pub fn explorer_helper(pid: u32, restart: bool) {
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+        if pid == 0 {
+            // Nothing to wait for (Beckon already gone).
+        } else if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             if WaitForSingleObject(h, 15_000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
                 tracing::warn!("Beckon did not exit in 15 s; ending it");
                 let _ = CloseHandle(h);

@@ -321,7 +321,7 @@ impl Default for Menu {
 pub struct General {
     /// Hide the Windows taskbar and take its place. Set to false to keep it.
     pub replace_taskbar: bool,
-    /// Restart Beckon automatically after a crash (at most 3 times in 5 minutes).
+    /// Restart Beckon automatically after a crash (up to twice in 5 minutes).
     pub restart_after_crash: bool,
     /// Start the installed Beckon when you sign in.
     pub start_with_windows: bool,
