@@ -251,6 +251,21 @@ pub fn forget(hwnd: isize) {
     });
 }
 
+/// Forgets the buttons of windows that are gone (closed without a
+/// "window destroyed" shell message).
+pub fn prune() {
+    let dead: Vec<isize> = with(|bars| {
+        bars.keys()
+            .copied()
+            .filter(|h| unsafe { !IsWindow(Some(HWND(*h as *mut _))).as_bool() })
+            .collect()
+    })
+    .unwrap_or_default();
+    for h in dead {
+        forget(h);
+    }
+}
+
 /// The visible buttons of a window, in order.
 pub fn buttons(hwnd: HWND) -> Vec<Button> {
     with(|bars| {

@@ -26,15 +26,34 @@ pub fn apply(cfg: &DndCfg) {
     }
 }
 
+/// Marks that Beckon turned Do not disturb on, so a restart (or a reboot
+/// in between) still turns it back off when the schedule ends.
+fn ours_marker() -> std::path::PathBuf {
+    crate::paths::config_dir().join("dnd-on-by-beckon")
+}
+
+fn set_ours(on: bool) -> bool {
+    let p = ours_marker();
+    if on {
+        let _ = std::fs::write(&p, b"");
+    } else {
+        let _ = std::fs::remove_file(&p);
+    }
+    on
+}
+
 fn watch() {
-    let mut wanted = false;
-    let mut ours = false;
+    let mut ours = ours_marker().exists();
+    // As if it was wanted while ours, so it goes off once it no longer is.
+    let mut wanted = ours;
     loop {
         let Some(cfg) = CFG.lock().ok().and_then(|c| c.clone()) else {
             // Turned off: undo our own change, then stop.
             if ours && crate::toggles::dnd() == Some(true) {
                 crate::toggles::toggle_dnd();
             }
+            ours = set_ours(false);
+            wanted = false;
             RUNNING.store(false, Ordering::SeqCst);
             // Turned back on meanwhile: keep going.
             if CFG.lock().ok().is_some_and(|c| c.is_some()) && !RUNNING.swap(true, Ordering::SeqCst)
@@ -48,14 +67,14 @@ fn watch() {
         if want != wanted {
             let now = crate::toggles::dnd();
             if want && now == Some(false) {
-                ours = crate::toggles::toggle_dnd();
+                ours = set_ours(crate::toggles::toggle_dnd());
                 tracing::info!("do not disturb on (schedule or full screen): {ours}");
             } else if !want && ours {
                 if now == Some(true) {
                     crate::toggles::toggle_dnd();
                     tracing::info!("do not disturb off (schedule or full screen ended)");
                 }
-                ours = false;
+                ours = set_ours(false);
             }
             wanted = want;
         }

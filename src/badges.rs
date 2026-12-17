@@ -99,6 +99,7 @@ pub fn apply(badges: bool, progress: bool, attention: bool, replacing: bool) {
         }
         s.taken
     });
+    sync_spin();
     if take && !was_taken {
         take_band();
         // Ask every app to send its taskbar state again (Explorer had it).
@@ -217,9 +218,9 @@ pub fn draw_attention(p: &crate::render::Painter, r: RectF, windows: &[isize]) {
 }
 
 fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
-    let spin = with(|s| {
+    let on = with(|s| {
         if !s.progress_on {
-            return None;
+            return false;
         }
         let e = s.progress.entry(target).or_insert((TBPF_NORMAL, 0));
         if let Some(st) = state {
@@ -233,12 +234,24 @@ fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
                 e.1 = v;
             }
         }
+        true
+    });
+    if on {
+        sync_spin();
+    }
+    request_repaint();
+}
+
+/// Runs the repaint timer for moving stripes only while some window's
+/// progress has an unknown length.
+fn sync_spin() {
+    let spin = with(|s| {
         let any_spin = s.progress.values().any(|(st, _)| *st == TBPF_INDETERMINATE);
         let changed = any_spin != s.spinning;
         s.spinning = any_spin;
-        Some((changed, any_spin, s.hwnd))
+        (changed, any_spin, s.hwnd)
     });
-    if let Some((true, on, Some(h))) = spin {
+    if let (true, on, Some(h)) = spin {
         unsafe {
             if on {
                 SetTimer(Some(h), TIMER_SPIN, 50, None);
@@ -247,7 +260,6 @@ fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
             }
         }
     }
-    request_repaint();
 }
 
 fn ensure_window() -> Option<HWND> {
@@ -296,10 +308,14 @@ fn ensure_window() -> Option<HWND> {
 }
 
 fn destroy_window() {
-    if let Some(h) = with(|s| s.hwnd.take()) {
+    if let Some(h) = with(|s| {
+        s.spinning = false;
+        s.hwnd.take()
+    }) {
         unsafe {
             let _ = DeregisterShellHookWindow(h);
             let _ = KillTimer(Some(h), TIMER_CHECK);
+            let _ = KillTimer(Some(h), TIMER_SPIN);
             let _ = DestroyWindow(h);
         }
     }
@@ -418,6 +434,10 @@ fn request_repaint() {
 }
 
 fn set_overlay(target: isize, icon: HICON) {
+    // Progress alone also takes the band: then overlays arrive but aren't kept.
+    if !with(|s| s.badges_on) {
+        return;
+    }
     let copy = if icon.is_invalid() {
         None
     } else {
@@ -446,6 +466,7 @@ fn set_overlay(target: isize, icon: HICON) {
 
 /// Drops state of closed windows and re-takes the band if Explorer reset it.
 fn check() {
+    crate::thumbbar::prune();
     let gone: Vec<Badge> = with(|s| {
         s.flashing
             .retain(|h| unsafe { IsWindow(Some(crate::util::isize_to_hwnd(*h))).as_bool() });
@@ -459,6 +480,7 @@ fn check() {
             .collect();
         dead.iter().filter_map(|h| s.badges.remove(h)).collect()
     });
+    sync_spin();
     let changed = !gone.is_empty();
     for b in gone {
         unsafe {
@@ -541,6 +563,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             if code == HSHELL_WINDOWDESTROYED_ {
                 crate::thumbbar::forget(target);
+                if with(|s| s.progress.remove(&target)).is_some() {
+                    sync_spin();
+                    request_repaint();
+                }
                 if let Some(b) = with(|s| s.badges.remove(&target)) {
                     let _ = DestroyIcon(b.icon);
                     request_repaint();

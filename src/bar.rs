@@ -3277,7 +3277,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         }
         Some(n) if n >= CMD_RECENT => {
             if let Some(r) = jump.recent.get(n - CMD_RECENT) {
-                r.open();
+                r.open_with(&id.exe);
             }
         }
         Some(n) if n >= CMD_TASK => {
