@@ -193,6 +193,8 @@ struct Level {
     open_child: Option<usize>,
     scroll: f32,
     tracking: bool,
+    /// Last pointer position, so a move that isn't one doesn't steal the keyboard highlight.
+    last_mouse: isize,
 }
 
 thread_local! {
@@ -245,8 +247,24 @@ pub fn show(items: Vec<Item>, theme: Theme) -> Option<usize> {
     show_at(items, theme, pt)
 }
 
+/// Shows `items` from a bar: at screen x `x`, opening away from the bar's
+/// inner edge `edge_y` (upward when `above`), so the bar never covers it.
+pub fn show_from_bar(
+    items: Vec<Item>,
+    theme: Theme,
+    x: i32,
+    edge_y: i32,
+    above: bool,
+) -> Option<usize> {
+    run(items, theme, Place::Edge(POINT { x, y: edge_y }, above))
+}
+
 /// Like `show`, with the menu's corner at `at` (screen pixels).
 pub fn show_at(items: Vec<Item>, theme: Theme, at: POINT) -> Option<usize> {
+    run(items, theme, Place::Point(at))
+}
+
+fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
     if is_open() || items.iter().all(|i| !i.selectable()) || register().is_err() {
         return None;
     }
@@ -257,7 +275,7 @@ pub fn show_at(items: Vec<Item>, theme: Theme, at: POINT) -> Option<usize> {
     RESULT.with(|r| r.set(None));
     crate::trayui::hide_tip();
     crate::preview::hide();
-    open_level(items, Place::Point(at));
+    open_level(items, place);
     unsafe {
         let mut msg = MSG::default();
         while !DONE.with(|d| d.get()) {
@@ -301,6 +319,8 @@ pub fn show_at(items: Vec<Item>, theme: Theme, at: POINT) -> Option<usize> {
 
 enum Place {
     Point(POINT),
+    /// From a bar's inner edge: above it (bottom bar) or below it (top bar).
+    Edge(POINT, bool),
     /// Beside a row of the parent menu: the row's screen rect.
     Beside(RECT),
 }
@@ -347,7 +367,7 @@ fn layout(items: &[Item]) -> (f32, Vec<f32>, f32) {
 
 fn open_level(items: Vec<Item>, place: Place) {
     let point = match place {
-        Place::Point(p) => p,
+        Place::Point(p) | Place::Edge(p, _) => p,
         Place::Beside(r) => POINT {
             x: r.right,
             y: r.top,
@@ -380,6 +400,11 @@ fn open_level(items: Vec<Item>, place: Place) {
                 p.y - h
             };
             (x, y)
+        }
+        Place::Edge(p, above) => {
+            let gap = (6.0 * s) as i32;
+            let x = if p.x + w <= work.right { p.x } else { p.x - w };
+            (x, if above { p.y - gap - h } else { p.y + gap })
         }
         Place::Beside(r) => {
             let x = if r.right + 2 + w <= work.right {
@@ -458,6 +483,7 @@ fn open_level(items: Vec<Item>, place: Place) {
             open_child: None,
             scroll: 0.0,
             tracking: false,
+            last_mouse: -1,
         })
     });
     paint(hwnd);
@@ -831,8 +857,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             // Another window took focus: close, unless it is one of our submenus.
             let other = HWND(lparam.0 as *mut _);
-            if depth_of(hwnd) == Some(0) && !ours(other) {
-                LOST.with(|l| l.set(!other.is_invalid()));
+            if depth_of(hwnd) == Some(0) && !ours(other) && !DONE.with(|d| d.get()) {
+                LOST.with(|l| l.set(true));
                 finish(None);
             }
             LRESULT(0)
@@ -894,6 +920,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         dwHoverTime: 0,
                     };
                     lv.tracking = TrackMouseEvent(&mut tme).is_ok();
+                }
+                if std::mem::replace(&mut lv.last_mouse, lparam.0) == lparam.0 {
+                    return Some(false);
                 }
                 let i = i.filter(|&i| lv.items[i].selectable());
                 let changed = lv.hover != i;

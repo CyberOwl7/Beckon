@@ -2288,8 +2288,19 @@ fn task_menu(bar: HWND, target: HWND) {
 /// Shows a Beckon menu at the pointer for `bar`, keeping the bar up meanwhile.
 fn run_popup(bar: HWND, items: Vec<crate::popup::Item>) -> Option<usize> {
     let theme = shared(|s| s.theme)?;
+    let (edge_y, above) = with_bar(bar, |b| {
+        if b.edge == Edge::Bottom {
+            (b.full_rect.top, true)
+        } else {
+            (b.full_rect.bottom, false)
+        }
+    })?;
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
     hold(true);
-    let picked = crate::popup::show(items, theme);
+    let picked = crate::popup::show_from_bar(items, theme, pt.x, edge_y, above);
     hold(false);
     paint(bar);
     picked
