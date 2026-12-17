@@ -34,6 +34,10 @@ struct Cell {
     rect: RectF,
     close: RectF,
     thumb: isize,
+    /// Where the thumbnail (or saved picture) goes, in DIPs.
+    thumb_rect: RectF,
+    /// "Minimized" / "Other desktop" when no live thumbnail can show.
+    tag: Option<&'static str>,
 }
 
 struct Preview {
@@ -190,15 +194,24 @@ fn show_pending() {
         let mut x = PAD;
         let mut sizes = Vec::new();
         for t in &targets {
-            let thumb = if unsafe { IsIconic(*t).as_bool() } {
+            let tag = crate::snapshot::tag(*t);
+            let thumb = if tag.is_some() {
                 0
             } else {
+                crate::snapshot::request(*t);
                 unsafe { DwmRegisterThumbnail(p.popup.hwnd, *t) }.unwrap_or(0)
             };
+            let saved = crate::snapshot::size_of(*t).map(|(w, h)| SIZE {
+                cx: w as i32,
+                cy: h as i32,
+            });
             let src = if thumb != 0 {
-                unsafe { DwmQueryThumbnailSourceSize(thumb) }.unwrap_or(SIZE { cx: 16, cy: 9 })
+                unsafe { DwmQueryThumbnailSourceSize(thumb) }
+                    .ok()
+                    .or(saved)
+                    .unwrap_or(SIZE { cx: 16, cy: 9 })
             } else {
-                SIZE { cx: 16, cy: 9 }
+                saved.unwrap_or(SIZE { cx: 16, cy: 9 })
             };
             let (sw, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
             let k = (box_w / sw).min(box_h / sh);
@@ -211,6 +224,8 @@ fn show_pending() {
                 rect,
                 close: RectF::new(rect.x + rect.w - PAD - 24.0, 2.0, 24.0, 24.0),
                 thumb,
+                thumb_rect: RectF::new(x + PAD, TITLE_H, tw, th),
+                tag,
             });
             x += tw + 2.0 * PAD;
         }
@@ -276,6 +291,8 @@ fn paint() {
             .iter()
             .map(|c| (c.rect, c.close, c.title.clone(), c.hwnd, c.thumb == 0))
             .collect();
+        let extra: Vec<(RectF, Option<&'static str>)> =
+            p.cells.iter().map(|c| (c.thumb_rect, c.tag)).collect();
         let hover = p.hover;
         let active = crate::winlist::active();
         let dpi = p.popup.dpi;
@@ -312,7 +329,14 @@ fn paint() {
                     if !many || hovered {
                         pt.glyph('\u{E8BB}', *close, 10.0, theme.text);
                     }
-                    if *no_thumb {
+                    let (tr, tag) = extra[i];
+                    // The saved picture sits under a live thumbnail too, so a
+                    // window that draws nothing into DWM still shows something.
+                    let pictured = crate::snapshot::draw(pt, *hwnd, tr);
+                    if let (true, Some(tag)) = (pictured, tag) {
+                        crate::snapshot::draw_tag(pt, tag, tr);
+                    }
+                    if *no_thumb && !pictured {
                         let b = RectF::new(
                             cell.x + PAD,
                             TITLE_H,
@@ -320,6 +344,9 @@ fn paint() {
                             cell.h - TITLE_H - PAD,
                         );
                         pt.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
+                        if let Some(tag) = tag {
+                            crate::snapshot::draw_tag(pt, tag, b);
+                        }
                         let sz = 32.0f32.min(b.h - 4.0).max(12.0);
                         let ir = RectF::new(b.x + (b.w - sz) / 2.0, b.y + (b.h - sz) / 2.0, sz, sz);
                         if let Some(bm) = &icon {

@@ -947,6 +947,12 @@ impl Settings {
                     &["bar", "previews"],
                 ));
                 r.push(toggle(
+                    "Keep window snapshots for previews",
+                    "Remembers a small picture of each window (in memory only) so previews of minimized windows and windows on other desktops aren't blank",
+                    c.bar.snapshots,
+                    &["bar", "snapshots"],
+                ));
+                r.push(toggle(
                     "Compact player on the bar",
                     "Cover, song and play/pause while something plays",
                     c.bar.media_player,

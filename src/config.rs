@@ -465,6 +465,9 @@ pub struct Bar {
     pub button_width: u32,
     /// Live previews when hovering task buttons.
     pub previews: bool,
+    /// Keep a small picture of each window (in memory only) so previews of
+    /// minimized and other-desktop windows aren't blank.
+    pub snapshots: bool,
     /// One button per app: windows of the same app share it (with a count),
     /// and a pinned app's windows show on its pin.
     pub group_windows: bool,
@@ -518,6 +521,7 @@ impl Default for Bar {
             auto_icon_size: true,
             button_width: 0,
             previews: true,
+            snapshots: true,
             group_windows: true,
             show_desktops: true,
             all_desktops: false,
