@@ -96,7 +96,7 @@ fn shell_window() -> Option<HWND> {
 }
 
 /// Process ids of every running `exe_name` (case-insensitive file name) in this session.
-fn pids_named(exe_name: &str) -> Vec<u32> {
+pub fn pids_named(exe_name: &str) -> Vec<u32> {
     let mut pids = vec![0u32; 4096];
     let mut bytes = 0u32;
     let ok = unsafe {
@@ -127,11 +127,6 @@ fn pids_named(exe_name: &str) -> Vec<u32> {
             })
         })
         .collect()
-}
-
-/// True if a program with this file name runs in this session.
-pub fn is_running(exe_name: &str) -> bool {
-    !pids_named(exe_name).is_empty()
 }
 
 /// Ends a process and waits up to `ms` for it to go.
