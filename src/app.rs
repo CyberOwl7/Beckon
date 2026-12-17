@@ -443,6 +443,8 @@ impl App {
         crate::trayui::close_flyout();
         crate::tray::stop();
         crate::badges::stop();
+        crate::preview::hide();
+        crate::snapshot::set_enabled(false);
         crate::winlist::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
