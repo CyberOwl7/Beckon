@@ -192,10 +192,10 @@ pub fn tick() {
             };
             tracing::info!(app = %app.key, rule = %rule.describe(), "app rule applied");
             if let Some(m) = rule.mute {
-                app.set_muted(m);
+                app.set_muted_for(&new, m);
             }
             if let Some(v) = rule.volume {
-                app.set_volume(v.min(100) as f32 / 100.0);
+                app.set_volume_for(&new, v.min(100) as f32 / 100.0);
             }
             if let Some(id) = &rule.device {
                 if crate::audio::can_route_apps() && !id.eq_ignore_ascii_case(&dev.id) {
