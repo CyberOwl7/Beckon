@@ -376,17 +376,26 @@ fn show_pending() {
         let mut sizes = Vec::new();
         for t in &targets {
             let tag = crate::snapshot::tag(*t);
-            let thumb = if tag.is_some() {
-                0
-            } else {
-                crate::snapshot::request(*t);
-                unsafe { DwmRegisterThumbnail(p.popup.hwnd, *t) }.unwrap_or(0)
-            };
             let saved = crate::snapshot::size_of(*t).map(|(w, h)| SIZE {
                 cx: w as i32,
                 cy: h as i32,
             });
-            let src = if thumb != 0 {
+            // A minimized window with no saved picture: Windows usually keeps
+            // its last frame for previews, sized as the restored window.
+            let minimized_unseen = tag == Some("Minimized") && saved.is_none();
+            let thumb = if tag.is_some() && !minimized_unseen {
+                0
+            } else {
+                if tag.is_none() {
+                    crate::snapshot::request(*t);
+                }
+                unsafe { DwmRegisterThumbnail(p.popup.hwnd, *t) }.unwrap_or(0)
+            };
+            let src = if minimized_unseen {
+                crate::snapshot::normal_size(*t)
+                    .map(|(w, h)| SIZE { cx: w, cy: h })
+                    .unwrap_or(SIZE { cx: 16, cy: 9 })
+            } else if thumb != 0 {
                 unsafe { DwmQueryThumbnailSourceSize(thumb) }
                     .ok()
                     .or(saved)
@@ -598,7 +607,7 @@ fn paint() {
                             pt.text(&pct, tr, 11.0, 400, true, theme.text_dim);
                         }
                     }
-                    if *no_thumb && !pictured {
+                    if (*no_thumb || tag.is_some()) && !pictured {
                         let b = tr;
                         pt.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         if let Some(tag) = tag {
