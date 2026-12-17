@@ -404,15 +404,7 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
     if from.handle == to.handle {
         return;
     }
-    unsafe {
-        let maximized = IsZoomed(hwnd).as_bool();
-        if maximized {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return;
-        }
+    let place = |r: &RECT| {
         let (fw, fh) = (
             (from.work.right - from.work.left) as f32,
             (from.work.bottom - from.work.top) as f32,
@@ -423,17 +415,70 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
         );
         let rx = (r.left - from.work.left) as f32 / fw;
         let ry = (r.top - from.work.top) as f32 / fh;
-        let w = ((r.right - r.left) as f32).min(tw);
-        let h = ((r.bottom - r.top) as f32).min(th);
+        let w = ((r.right - r.left) as f32).min(tw) as i32;
+        let h = ((r.bottom - r.top) as f32).min(th) as i32;
         let x = to.work.left + (rx * tw) as i32;
         let y = to.work.top + (ry * th) as i32;
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    };
+    unsafe {
+        // A minimized window sits off-screen: move where it restores to.
+        if IsIconic(hwnd).as_bool() {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_err() {
+                return;
+            }
+            // rcNormalPosition is in workspace coordinates: offset by the
+            // primary monitor's work area (not for tool windows).
+            let tool = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            let (ox, oy) = mons
+                .iter()
+                .find(|m| m.rect.left == 0 && m.rect.top == 0)
+                .filter(|_| !tool)
+                .map(|m| (m.work.left - m.rect.left, m.work.top - m.rect.top))
+                .unwrap_or((0, 0));
+            let n = wp.rcNormalPosition;
+            let screen = RECT {
+                left: n.left + ox,
+                top: n.top + oy,
+                right: n.right + ox,
+                bottom: n.bottom + oy,
+            };
+            let r = place(&screen);
+            wp.rcNormalPosition = RECT {
+                left: r.left - ox,
+                top: r.top - oy,
+                right: r.right - ox,
+                bottom: r.bottom - oy,
+            };
+            wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            let _ = SetWindowPlacement(hwnd, &wp);
+            return;
+        }
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let n = place(&r);
         let _ = SetWindowPos(
             hwnd,
             None,
-            x,
-            y,
-            w as i32,
-            h as i32,
+            n.left,
+            n.top,
+            n.right - n.left,
+            n.bottom - n.top,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         if maximized {

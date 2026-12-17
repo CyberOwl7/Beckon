@@ -42,8 +42,31 @@ fn path() -> std::path::PathBuf {
     crate::paths::config_dir().join("notes.txt")
 }
 
+/// The note file exists but couldn't be read: don't save over it.
+static READ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load() -> String {
-    std::fs::read_to_string(path()).unwrap_or_default()
+    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let p = path();
+    let bytes = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(e) => {
+            // Saving over a file we couldn't read would lose it.
+            tracing::warn!("reading quick notes failed, not saving this time: {e}");
+            READ_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return String::new();
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            // Not UTF-8 (saved in another encoding elsewhere): keep the
+            // original before the note is saved back as UTF-8.
+            let _ = std::fs::write(p.with_extension("original.txt"), e.as_bytes());
+            String::from_utf8_lossy(e.as_bytes()).into_owned()
+        }
+    }
 }
 
 fn dpi_of(mon: HMONITOR) -> u32 {
@@ -235,7 +258,7 @@ fn save() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(st) = s.as_mut() else { return };
-        if !st.dirty {
+        if !st.dirty || READ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         st.dirty = false;
