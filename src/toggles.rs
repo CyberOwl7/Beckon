@@ -170,29 +170,42 @@ fn night_blob() -> Option<Vec<u8>> {
 /// Whether night light is on. None if its settings can't be read.
 pub fn night_light() -> Option<bool> {
     let b = night_blob()?;
-    (b.len() > 18).then(|| b[18] == 0x15)
+    night_flag_at(&b).map(|i| b[i] == 0x15)
+}
+
+/// Where the on/off flag is: right after the 2A 2B 0E marker (byte 18 in the
+/// usual layout; the timestamp before it can be a byte longer or shorter).
+fn night_flag_at(b: &[u8]) -> Option<usize> {
+    if b.len() > 18 && (b[18] == 0x13 || b[18] == 0x15) {
+        return Some(18);
+    }
+    b.windows(4)
+        .position(|w| {
+            w[0] == 0x2A && w[1] == 0x2B && w[2] == 0x0E && (w[3] == 0x13 || w[3] == 0x15)
+        })
+        .map(|p| p + 3)
 }
 
 /// Pure blob edit: night light's state flag sits at byte 18 (0x15 on, 0x13
 /// off), and the "on" form carries two extra bytes at 23. The timestamp at
 /// 10..15 must move forward for Windows to apply the change.
 fn flip_night_blob(b: &[u8]) -> Option<Vec<u8>> {
-    if b.len() < 25 {
+    let f = night_flag_at(b)?;
+    let ins = f + 5;
+    if b.len() < ins + 2 {
         return None;
     }
-    let mut out = if b[18] == 0x15 {
-        let mut v = b[..23].to_vec();
-        v.extend_from_slice(&b[25..]);
-        v[18] = 0x13;
-        v
-    } else if b[18] == 0x13 {
-        let mut v = b[..23].to_vec();
-        v.extend_from_slice(&[0x10, 0x00]);
-        v.extend_from_slice(&b[23..]);
-        v[18] = 0x15;
+    let mut out = if b[f] == 0x15 {
+        let mut v = b[..ins].to_vec();
+        v.extend_from_slice(&b[ins + 2..]);
+        v[f] = 0x13;
         v
     } else {
-        return None;
+        let mut v = b[..ins].to_vec();
+        v.extend_from_slice(&[0x10, 0x00]);
+        v.extend_from_slice(&b[ins..]);
+        v[f] = 0x15;
+        v
     };
     if let Some(b) = out[10..15].iter_mut().find(|b| **b != 0xFF) {
         *b += 1;
@@ -202,10 +215,16 @@ fn flip_night_blob(b: &[u8]) -> Option<Vec<u8>> {
 
 /// Turns night light on or off. False if the settings blob wasn't understood.
 pub fn toggle_night_light() -> bool {
-    let Some(new) = night_blob().as_deref().and_then(flip_night_blob) else {
+    let Some(blob) = night_blob() else {
+        tracing::warn!("night light: no saved state (turn it on once in Settings first)");
         return false;
     };
-    unsafe {
+    let Some(new) = flip_night_blob(&blob) else {
+        let head: String = blob.iter().take(40).map(|b| format!("{b:02x} ")).collect();
+        tracing::warn!(len = blob.len(), %head, "night light: state format not understood");
+        return false;
+    };
+    let ok = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             NIGHT_KEY,
@@ -214,7 +233,11 @@ pub fn toggle_night_light() -> bool {
             Some(new.as_ptr() as *const _),
             new.len() as u32,
         ) == ERROR_SUCCESS
+    };
+    if !ok {
+        tracing::warn!("night light: could not write its state");
     }
+    ok
 }
 
 // ---------- Do not disturb ----------

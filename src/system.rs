@@ -199,6 +199,21 @@ fn power_allowed(what: &str) -> bool {
     true
 }
 
+/// Quit Beckon from its menus: guarded like the power actions, so a test run
+/// (or a stray synthetic click) can't quit it.
+pub fn quit(main: windows::Win32::Foundation::HWND) {
+    if power_allowed("quit") {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(main),
+                crate::app::WM_BECKON_QUIT,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
 pub fn lock() {
     if power_allowed("lock") {
         unsafe {

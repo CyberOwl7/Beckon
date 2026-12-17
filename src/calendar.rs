@@ -207,6 +207,10 @@ fn local_offset(utc_ticks: i64) -> i64 {
     0
 }
 
+/// Shown when Windows doesn't let Beckon read the calendar; clicking it opens
+/// the privacy page where it can be allowed.
+pub const ACCESS_OFF: &str = "calendar access is off: click to allow Beckon";
+
 fn fetch_events(y: i32, m: u32) -> Result<Vec<Event>, String> {
     use windows::ApplicationModel::Appointments::{AppointmentManager, AppointmentStoreAccessType};
     use windows::Foundation::{DateTime, TimeSpan};
@@ -222,7 +226,14 @@ fn fetch_events(y: i32, m: u32) -> Result<Vec<Event>, String> {
     let store =
         AppointmentManager::RequestStoreAsync(AppointmentStoreAccessType::AllCalendarsReadOnly)
             .and_then(|op| op.join())
-            .map_err(|e| format!("calendar access: {}", e.message()))?;
+            .map_err(|e| {
+                if e.code().is_ok() {
+                    // No store and no error: Windows' calendar access is off for Beckon.
+                    ACCESS_OFF.to_string()
+                } else {
+                    format!("calendar access: {}", e.message())
+                }
+            })?;
     // From the grid's first cell to its last (6 weeks), in UTC.
     let first = days_from_civil(y, m, 1) - 7;
     let local_start = EPOCH_1601 + first * TICKS_PER_DAY;
