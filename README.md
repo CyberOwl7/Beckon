@@ -184,7 +184,7 @@ its windows (click one to switch, X or middle-click to close it). Click switches
 to the app's last-used window, and clicking again steps through the others;
 with a single window, clicking it while it's in front minimizes it.
 Middle-click opens a new window. Right-click lists the windows, plus Close all
-windows. Dragging a button moves all its windows together. Turn it off with
+windows. Dragging a button moves all its windows together. Drop a button (or a running pin) on another monitor's bar to move its windows to that monitor, keeping their relative size and place. Turn it off with
 **Group windows of the same app** on the Bar page (`[bar] group_windows`).
 
 The pins at the bottom of the cursor menu work the same way: a running app shows

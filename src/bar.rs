@@ -235,6 +235,8 @@ enum DropAt {
     Merge(usize),
     /// Off the bar: unpin.
     Unpin,
+    /// Onto another monitor's bar: move the windows there.
+    Monitor(isize),
     Nowhere,
 }
 
@@ -974,6 +976,9 @@ fn enable_accent_blur(hwnd: HWND) {
 impl Bar {
     /// Works out where the dragged item would land at (x, y) in DIPs.
     fn drop_at(&self, item: DragItem, x: f32, y: f32) -> (DropAt, Option<f32>) {
+        if let Some(m) = self.other_bar_monitor(x, y) {
+            return (DropAt::Monitor(m), None);
+        }
         let (_, bh) = self.size_dips();
         let off_bar = y < -30.0 || y > bh + 30.0;
         if off_bar {
@@ -1162,6 +1167,31 @@ impl Bar {
                 rect.bottom - rect.top,
                 SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// The monitor of another monitor's bar under (x, y) (this bar's DIPs).
+    fn other_bar_monitor(&self, x: f32, y: f32) -> Option<isize> {
+        let s = self.scale();
+        let pt = POINT {
+            x: self.rect.left + (x * s) as i32,
+            y: self.rect.top + (y * s) as i32,
+        };
+        unsafe {
+            let w = WindowFromPoint(pt);
+            if w.is_invalid() || w == self.hwnd {
+                return None;
+            }
+            let mut buf = [0u16; 32];
+            let n = GetClassNameW(w, &mut buf) as usize;
+            if String::from_utf16_lossy(&buf[..n]) != CLASS {
+                return None;
+            }
+            let m = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                w,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            );
+            (m != self.monitor.handle).then_some(m.0 as isize)
         }
     }
 
@@ -2451,6 +2481,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         (DropAt::Merge(_), Some(theme)) => {
                             crate::trayui::show_tip("Make a group", anchor, above, theme)
                         }
+                        (DropAt::Monitor(_), Some(theme)) => {
+                            crate::trayui::show_tip("Move to this monitor", anchor, above, theme)
+                        }
                         _ => crate::trayui::hide_tip(),
                     }
                     paint(hwnd);
@@ -3153,6 +3186,39 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
 
 /// Applies a finished drag: reorder, pin, unpin or add to a group.
 fn finish_drag(d: Drag) {
+    if let DropAt::Monitor(m) = d.at {
+        // Every window the dragged button stands for.
+        let wins: Vec<isize> = BARS.with(|b| {
+            b.try_borrow()
+                .ok()
+                .and_then(|bars| {
+                    bars.iter().find_map(|bar| match d.item {
+                        DragItem::Task(h) => {
+                            bar.layout.tasks.iter().any(|(_, t)| *t == h).then(|| {
+                                bar.layout
+                                    .members
+                                    .iter()
+                                    .find(|(x, _)| *x == h)
+                                    .map(|(_, m)| m.clone())
+                                    .unwrap_or_else(|| vec![h])
+                            })
+                        }
+                        DragItem::Pin(i) => bar
+                            .layout
+                            .pin_windows
+                            .get(i)
+                            .filter(|w| !w.is_empty())
+                            .cloned(),
+                    })
+                })
+                .unwrap_or_default()
+        });
+        let to = windows::Win32::Graphics::Gdi::HMONITOR(m as *mut _);
+        for h in wins {
+            crate::winlist::move_to_monitor(util::isize_to_hwnd(h), to);
+        }
+        return;
+    }
     let mut pins = crate::pins::Pins::load();
     match (d.item, d.at) {
         (DragItem::Pin(i), DropAt::Unpin) => {
