@@ -9,7 +9,9 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::RectF;
@@ -22,6 +24,170 @@ const TIMER_HIDE: usize = 2;
 const SHOW_DELAY: u32 = 400;
 const HIDE_DELAY: u32 = 250;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_METER: usize = 3;
+/// Height of the audio row under a playing window's picture.
+const AUDIO_H: f32 = 30.0;
+
+static AUDIO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// "Audio controls on previews" on or off.
+pub fn set_audio(on: bool) {
+    AUDIO_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Audio controls for a window whose app has sound: they act on the whole app
+/// (Windows can't tell browser windows apart: they share one audio process).
+struct AudioRow {
+    apps: std::rc::Rc<Vec<crate::audio::App>>,
+    /// This window is the one playing (title matches the song, or it's the
+    /// app's only window here): a speaker next to its title.
+    here: bool,
+    /// Its title matches what Windows reports as playing: play/pause and next.
+    media: bool,
+}
+
+impl AudioRow {
+    fn volume(&self) -> f32 {
+        self.apps.first().map(|a| a.volume()).unwrap_or(0.0)
+    }
+    fn muted(&self) -> bool {
+        self.apps.first().is_some_and(|a| a.muted())
+    }
+    fn peak(&self) -> f32 {
+        self.apps.iter().map(|a| a.peak()).fold(0.0, f32::max)
+    }
+    fn set_volume(&self, v: f32) {
+        for a in self.apps.iter() {
+            a.set_volume(v);
+        }
+        crate::audio::app_changed();
+    }
+    fn toggle_mute(&self) {
+        let m = !self.muted();
+        for a in self.apps.iter() {
+            a.set_muted(m);
+        }
+        crate::audio::app_changed();
+    }
+}
+
+/// What the audio row draws: volume, muted, level, playing here, media buttons.
+type Sound = (f32, bool, f32, bool, bool);
+
+/// Parts of the audio row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Mute,
+    Slider,
+    Play,
+    Next,
+}
+
+/// The audio row of a cell, and its parts.
+fn audio_rect(cell: RectF) -> RectF {
+    RectF::new(
+        cell.x + PAD,
+        cell.y + cell.h - AUDIO_H,
+        cell.w - 2.0 * PAD,
+        AUDIO_H - 4.0,
+    )
+}
+
+fn part_rects(row: RectF, media: bool) -> [(Part, RectF); 4] {
+    let b = 24.0;
+    let cy = row.y + (row.h - b) / 2.0;
+    let mute = RectF::new(row.x, cy, b, b);
+    let next = RectF::new(row.x + row.w - b, cy, b, b);
+    let play = RectF::new(next.x - b - 2.0, cy, b, b);
+    let right = if media {
+        play.x - 6.0
+    } else {
+        row.x + row.w - 36.0
+    };
+    let slider = RectF::new(
+        mute.x + b + 6.0,
+        row.y,
+        (right - mute.x - b - 6.0).max(10.0),
+        row.h,
+    );
+    let none = RectF::new(0.0, 0.0, 0.0, 0.0);
+    [
+        (Part::Mute, mute),
+        (Part::Slider, slider),
+        (Part::Play, if media { play } else { none }),
+        (Part::Next, if media { next } else { none }),
+    ]
+}
+
+/// Which audio part of which cell is at (x, y).
+fn audio_hit(p: &Preview, x: f32, y: f32) -> Option<(usize, Part)> {
+    p.cells.iter().enumerate().find_map(|(i, c)| {
+        let a = c.audio.as_ref()?;
+        let row = audio_rect(c.rect);
+        if !row.contains(x, y) {
+            return None;
+        }
+        let part = part_rects(row, a.media)
+            .into_iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(k, _)| k);
+        // Elsewhere in the row does nothing (it never switches windows).
+        Some((i, part.unwrap_or(Part::Slider)))
+    })
+}
+
+fn slider_value(c: &Cell, x: f32) -> f32 {
+    let Some(a) = c.audio.as_ref() else {
+        return 0.0;
+    };
+    let r = part_rects(audio_rect(c.rect), a.media)[1].1;
+    ((x - r.x) / r.w).clamp(0.0, 1.0)
+}
+
+/// Audio controls for each target, when its app has sound.
+fn audio_rows(targets: &[HWND]) -> Vec<Option<AudioRow>> {
+    if !AUDIO_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return targets.iter().map(|_| None).collect();
+    }
+    let keys: Vec<Option<String>> = targets
+        .iter()
+        .map(|t| crate::audio::key_of_window(*t))
+        .collect();
+    let now = crate::media::now().filter(|n| !n.title.trim().is_empty());
+    let mut rows: Vec<Option<AudioRow>> = Vec::new();
+    let mut seen: Vec<(String, std::rc::Rc<Vec<crate::audio::App>>)> = Vec::new();
+    for (t, key) in targets.iter().zip(&keys) {
+        let Some(key) = key else {
+            rows.push(None);
+            continue;
+        };
+        let apps = match seen.iter().find(|(k, _)| k == key) {
+            Some((_, a)) => a.clone(),
+            None => {
+                let a = std::rc::Rc::new(crate::audio::app_sessions(key));
+                seen.push((key.clone(), a.clone()));
+                a
+            }
+        };
+        let playing = apps.iter().any(|a| a.playing);
+        let muted = apps.first().is_some_and(|a| a.muted());
+        if apps.is_empty() || !(playing || muted) {
+            rows.push(None);
+            continue;
+        }
+        let title = title_of(*t).to_lowercase();
+        let media = now
+            .as_ref()
+            .is_some_and(|n| title.contains(&n.title.trim().to_lowercase()));
+        let alone = keys.iter().filter(|k| k.as_deref() == Some(key)).count() == 1;
+        rows.push(Some(AudioRow {
+            apps,
+            here: playing && (media || alone),
+            media,
+        }));
+    }
+    rows
+}
 const PAD: f32 = 8.0;
 const TITLE_H: f32 = 28.0;
 const MAX_W: f32 = 260.0;
@@ -38,6 +204,8 @@ struct Cell {
     thumb_rect: RectF,
     /// "Minimized" / "Other desktop" when no live thumbnail can show.
     tag: Option<&'static str>,
+    /// Volume controls when the window's app has sound.
+    audio: Option<AudioRow>,
 }
 
 struct Preview {
@@ -49,6 +217,10 @@ struct Preview {
     cells: Vec<Cell>,
     /// Hovered cell, and whether on its close button.
     hover: Option<(usize, bool)>,
+    /// Hovered audio control.
+    audio_hover: Option<(usize, Part)>,
+    /// The cell whose volume slider is being dragged.
+    drag: Option<usize>,
     tracking: bool,
     /// Where the shown strip is anchored, and whether it opens above.
     anchor: POINT,
@@ -83,6 +255,8 @@ fn ensure() -> Option<HWND> {
             pending: None,
             cells: Vec::new(),
             hover: None,
+            audio_hover: None,
+            drag: None,
             tracking: false,
             anchor: POINT::default(),
             above: true,
@@ -153,8 +327,11 @@ pub fn hide() {
         p.pending = None;
         p.shown = None;
         p.hover = None;
+        p.audio_hover = None;
+        p.drag = None;
         drop_thumbs(p);
         unsafe {
+            let _ = KillTimer(Some(p.popup.hwnd), TIMER_METER);
             let _ = KillTimer(Some(p.popup.hwnd), TIMER_SHOW);
             let _ = KillTimer(Some(p.popup.hwnd), TIMER_HIDE);
             let _ = ShowWindow(p.popup.hwnd, SW_HIDE);
@@ -188,6 +365,10 @@ fn show_pending() {
     let k_fit = ((room - PAD) / n - PAD) / MAX_W;
     let scale = k_fit.clamp(0.45, 1.0);
     let (box_w, box_h) = (MAX_W * scale, MAX_H * scale);
+    let audio_v = audio_rows(&targets);
+    let any_audio = audio_v.iter().any(Option::is_some);
+    let mut audio = audio_v.into_iter();
+    let extra_h = if any_audio { AUDIO_H } else { 0.0 };
     let shown = with(|p| {
         drop_thumbs(p);
         let mut cells = Vec::new();
@@ -217,7 +398,7 @@ fn show_pending() {
             let k = (box_w / sw).min(box_h / sh);
             let (tw, th) = ((sw * k).max(120.0 * scale), (sh * k).max(40.0));
             sizes.push((tw, th));
-            let rect = RectF::new(x, 0.0, tw + 2.0 * PAD, TITLE_H + th + PAD);
+            let rect = RectF::new(x, 0.0, tw + 2.0 * PAD, TITLE_H + th + PAD + extra_h);
             cells.push(Cell {
                 hwnd: *t,
                 title: title_of(*t),
@@ -226,6 +407,7 @@ fn show_pending() {
                 thumb,
                 thumb_rect: RectF::new(x + PAD, TITLE_H, tw, th),
                 tag,
+                audio: audio.next().flatten(),
             });
             x += tw + 2.0 * PAD;
         }
@@ -273,6 +455,15 @@ fn show_pending() {
             let _ = unsafe { DwmUpdateThumbnailProperties(c.thumb, &props) };
         }
         p.cells = cells;
+        p.audio_hover = None;
+        p.drag = None;
+        unsafe {
+            if any_audio {
+                SetTimer(Some(p.popup.hwnd), TIMER_METER, 50, None);
+            } else {
+                let _ = KillTimer(Some(p.popup.hwnd), TIMER_METER);
+            }
+        }
         true
     });
     if shown == Some(true) {
@@ -293,6 +484,18 @@ fn paint() {
             .collect();
         let extra: Vec<(RectF, Option<&'static str>)> =
             p.cells.iter().map(|c| (c.thumb_rect, c.tag)).collect();
+        // Volume, muted, level, playing here, media buttons.
+        let sound: Vec<Option<Sound>> = p
+            .cells
+            .iter()
+            .map(|c| {
+                c.audio
+                    .as_ref()
+                    .map(|a| (a.volume(), a.muted(), a.peak(), a.here, a.media))
+            })
+            .collect();
+        let audio_hover = p.audio_hover;
+        let media_playing = crate::media::now().is_some_and(|n| n.playing);
         let hover = p.hover;
         let active = crate::winlist::active();
         let dpi = p.popup.dpi;
@@ -315,9 +518,17 @@ fn paint() {
                         pt.bitmap(b, RectF::new(tx, (TITLE_H - 16.0) / 2.0, 16.0, 16.0), 1.0);
                         tx += 22.0;
                     }
+                    let mut title_right = close.x - 4.0;
+                    if let Some((v, m, _, true, _)) = sound[i] {
+                        // This window is the one playing.
+                        let g = crate::audio::glyph((v * 100.0).round() as u32, m);
+                        let gr = RectF::new(title_right - 18.0, (TITLE_H - 18.0) / 2.0, 18.0, 18.0);
+                        pt.glyph(g, gr, 11.0, theme.accent);
+                        title_right = gr.x - 2.0;
+                    }
                     pt.text(
                         title,
-                        RectF::new(tx, 0.0, close.x - tx - 4.0, TITLE_H),
+                        RectF::new(tx, 0.0, title_right - tx, TITLE_H),
                         12.0,
                         400,
                         false,
@@ -336,13 +547,59 @@ fn paint() {
                     if let (true, Some(tag)) = (pictured, tag) {
                         crate::snapshot::draw_tag(pt, tag, tr);
                     }
-                    if *no_thumb && !pictured {
-                        let b = RectF::new(
-                            cell.x + PAD,
-                            TITLE_H,
-                            cell.w - 2.0 * PAD,
-                            cell.h - TITLE_H - PAD,
+                    if let Some((v, m, peak, _, media)) = sound[i] {
+                        let row = audio_rect(*cell);
+                        let parts = part_rects(row, media);
+                        let hov = |k: Part| audio_hover == Some((i, k));
+                        let (mr, sr, pr, nr) = (parts[0].1, parts[1].1, parts[2].1, parts[3].1);
+                        if hov(Part::Mute) {
+                            pt.fill_round_rect(mr, 4.0, theme.hover);
+                        }
+                        let g = crate::audio::glyph((v * 100.0).round() as u32, m);
+                        pt.glyph(g, mr, 12.0, if m { theme.text_dim } else { theme.text });
+                        // Track, level meter and knob.
+                        let cy = sr.y + sr.h / 2.0;
+                        let track = RectF::new(sr.x + 6.0, cy - 2.0, (sr.w - 12.0).max(1.0), 4.0);
+                        pt.fill_round_rect(track, 2.0, theme.text_dim.fade(0.3));
+                        let fill_c = if m { theme.text_dim } else { theme.accent };
+                        pt.fill_round_rect(
+                            RectF::new(track.x, track.y, track.w * v, track.h),
+                            2.0,
+                            fill_c,
                         );
+                        let level = if m { 0.0 } else { (peak * v).clamp(0.0, 1.0) };
+                        if level > 0.005 {
+                            pt.fill_round_rect(
+                                RectF::new(track.x, track.y + 6.0, track.w * level, 2.0),
+                                1.0,
+                                theme.accent.fade(0.6),
+                            );
+                        }
+                        let kr = if hov(Part::Slider) { 7.0 } else { 6.0 };
+                        pt.fill_circle(track.x + track.w * v, cy, kr, fill_c);
+                        if media {
+                            if hov(Part::Play) {
+                                pt.fill_round_rect(pr, 4.0, theme.hover);
+                            }
+                            if hov(Part::Next) {
+                                pt.fill_round_rect(nr, 4.0, theme.hover);
+                            }
+                            let pg = if media_playing {
+                                '\u{E769}'
+                            } else {
+                                '\u{E768}'
+                            };
+                            pt.glyph(pg, pr, 12.0, theme.text);
+                            pt.glyph('\u{E893}', nr, 12.0, theme.text);
+                        } else {
+                            let pct = format!("{}", (v * 100.0).round() as u32);
+                            let tr =
+                                RectF::new(sr.x + sr.w, row.y, row.x + row.w - sr.x - sr.w, row.h);
+                            pt.text(&pct, tr, 11.0, 400, true, theme.text_dim);
+                        }
+                    }
+                    if *no_thumb && !pictured {
+                        let b = tr;
                         pt.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         if let Some(tag) = tag {
                             crate::snapshot::draw_tag(pt, tag, b);
@@ -378,10 +635,74 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_METER => {
+            paint();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let started = dip(lparam)
+                .and_then(|(x, y)| {
+                    with(|p| match audio_hit(p, x, y) {
+                        Some((i, Part::Slider)) => {
+                            p.drag = Some(i);
+                            let v = slider_value(&p.cells[i], x);
+                            if let Some(a) = p.cells[i].audio.as_ref() {
+                                a.set_volume(v);
+                            }
+                            true
+                        }
+                        _ => false,
+                    })
+                })
+                .unwrap_or(false);
+            if started {
+                SetCapture(hwnd);
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // Wheel over the audio row changes the app's volume.
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let changed = with(|p| {
+                let s = p.popup.dpi as f32 / 96.0;
+                let (i, _) = audio_hit(p, pt.x as f32 / s, pt.y as f32 / s)?;
+                let a = p.cells[i].audio.as_ref()?;
+                let step = if delta > 0 { 0.02 } else { -0.02 };
+                a.set_volume((a.volume() + step).clamp(0.0, 1.0));
+                Some(())
+            })
+            .flatten();
+            if changed.is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+            let dragged = dip(lparam)
+                .and_then(|(x, _)| {
+                    with(|p| {
+                        let i = p.drag?;
+                        let v = slider_value(&p.cells[i], x);
+                        p.cells[i].audio.as_ref()?.set_volume(v);
+                        Some(())
+                    })
+                })
+                .flatten();
+            if dragged.is_some() {
+                paint();
+                return LRESULT(0);
+            }
             let changed = dip(lparam).and_then(|(x, y)| {
                 with(|p| {
+                    let ah = audio_hit(p, x, y);
+                    let audio_moved = std::mem::replace(&mut p.audio_hover, ah) != ah;
                     if !p.tracking {
                         let mut tme = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -396,7 +717,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .iter()
                         .position(|c| c.rect.contains(x, y))
                         .map(|i| (i, p.cells[i].close.contains(x, y)));
-                    std::mem::replace(&mut p.hover, on) != on
+                    (std::mem::replace(&mut p.hover, on) != on) | audio_moved
                 })
             });
             if changed == Some(true) {
@@ -405,14 +726,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            if with(|p| p.drag.is_some()) == Some(true) {
+                return LRESULT(0);
+            }
             with(|p| {
                 p.tracking = false;
                 p.hover = None;
+                p.audio_hover = None;
             });
             leave();
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
+            if with(|p| p.drag.take()).flatten().is_some() {
+                let _ = ReleaseCapture();
+                paint();
+                return LRESULT(0);
+            }
+            // The audio row never switches or closes windows.
+            let part = dip(lparam)
+                .and_then(|(x, y)| with(|p| audio_hit(p, x, y)))
+                .flatten();
+            if let Some((i, part)) = part {
+                if msg == WM_LBUTTONUP {
+                    match part {
+                        Part::Mute => {
+                            with(|p| {
+                                if let Some(a) = p.cells[i].audio.as_ref() {
+                                    a.toggle_mute();
+                                }
+                            });
+                            crate::bar::repaint_all();
+                        }
+                        Part::Play => crate::media::command(crate::media::Cmd::PlayPause),
+                        Part::Next => crate::media::command(crate::media::Cmd::Next),
+                        Part::Slider => {}
+                    }
+                    paint();
+                }
+                return LRESULT(0);
+            }
             let hit = dip(lparam)
                 .and_then(|(x, y)| {
                     with(|p| {

@@ -244,6 +244,7 @@ impl App {
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::snapshot::set_enabled(self.config.bar.snapshots);
+        crate::preview::set_audio(self.config.bar.preview_audio);
         crate::calendar::set_options(&self.config.clock);
         crate::theme::set_options(&self.config.theme);
         crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
