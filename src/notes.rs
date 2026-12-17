@@ -801,7 +801,11 @@ fn draw_calendar(
         match ev {
             cal::Events::Loading => line(p, 0, "Loading events…", true),
             cal::Events::Unavailable(why) => {
-                line(p, 0, &format!("No calendar events ({why})"), true);
+                if why == cal::ACCESS_OFF {
+                    line(p, 0, cal::ACCESS_OFF, true);
+                } else {
+                    line(p, 0, &format!("No calendar events ({why})"), true);
+                }
                 if why == cal::ACCESS_OFF {
                     targets.push((
                         RectF::new(r.x + 12.0, r.y + 26.0, r.w - 24.0, 20.0),

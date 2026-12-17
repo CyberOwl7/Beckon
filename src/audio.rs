@@ -44,6 +44,8 @@ pub struct App {
     /// Playing sound right now (an idle app still has a session and can play).
     pub playing: bool,
     sessions: Vec<(ISimpleAudioVolume, Option<IAudioMeterInformation>)>,
+    /// The process of each entry in `sessions`.
+    session_pids: Vec<u32>,
 }
 
 pub struct Device {
@@ -120,6 +122,32 @@ impl App {
         for (s, _) in &self.sessions {
             unsafe {
                 let _ = s.SetMute(m, std::ptr::null());
+            }
+        }
+    }
+    /// The sessions of these processes only (app rules touch new processes,
+    /// not copies of the app that were already playing).
+    fn sessions_of<'a>(
+        &'a self,
+        pids: &'a [u32],
+    ) -> impl Iterator<Item = &'a ISimpleAudioVolume> + 'a {
+        self.sessions
+            .iter()
+            .zip(&self.session_pids)
+            .filter(move |(_, p)| pids.contains(p))
+            .map(|((s, _), _)| s)
+    }
+    pub fn set_muted_for(&self, pids: &[u32], m: bool) {
+        for s in self.sessions_of(pids) {
+            unsafe {
+                let _ = s.SetMute(m, std::ptr::null());
+            }
+        }
+    }
+    pub fn set_volume_for(&self, pids: &[u32], v: f32) {
+        for s in self.sessions_of(pids) {
+            unsafe {
+                let _ = s.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
             }
         }
     }
@@ -209,6 +237,7 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
             };
             if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                 a.sessions.push((simple, meter));
+                a.session_pids.push(pid);
                 a.playing |= active;
                 if !a.pids.contains(&pid) {
                     a.pids.push(pid);
@@ -240,6 +269,7 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
                 system,
                 playing: active,
                 sessions: vec![(simple, meter)],
+                session_pids: vec![pid],
             });
         }
     }
