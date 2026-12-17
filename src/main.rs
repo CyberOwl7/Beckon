@@ -55,6 +55,7 @@ mod settings;
 mod shell;
 mod snapshot;
 mod start;
+mod startup;
 mod state;
 mod stats;
 mod system;
@@ -226,6 +227,9 @@ fn main() -> ExitCode {
             if let Mode::Shell { session } = mode {
                 tracing::info!(session, "starting as the shell");
                 shell::set_active();
+                if !session {
+                    shell::set_run_startup();
+                }
                 shell::prepare();
             } else if install::offer_on_first_run() {
                 return ExitCode::SUCCESS;

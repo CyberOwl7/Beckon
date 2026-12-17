@@ -38,6 +38,7 @@ use crate::util;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LEAVING: AtomicBool = AtomicBool::new(false);
+static RUN_STARTUP: AtomicBool = AtomicBool::new(false);
 static DESKTOP: AtomicIsize = AtomicIsize::new(0);
 
 /// Hotkey id for Ctrl+Win+Alt+E (Bring back Explorer), on the main window.
@@ -57,6 +58,15 @@ pub fn active() -> bool {
 
 pub fn set_active() {
     ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// Started by Windows at sign-in (not `--session`): the startup apps are ours to run.
+pub fn set_run_startup() {
+    RUN_STARTUP.store(true, Ordering::Relaxed);
+}
+
+pub fn run_startup() -> bool {
+    RUN_STARTUP.load(Ordering::Relaxed)
 }
 
 /// True once Beckon has started handing the shell back to Explorer.
