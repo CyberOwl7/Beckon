@@ -274,6 +274,9 @@ unsafe extern "system" fn event_proc(
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
         return;
     }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        crate::snapshot::on_foreground(hwnd);
+    }
     if event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_NAMECHANGE {
         // Very frequent: only tracked windows can change what we show.
         let tracked = TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == hwnd));

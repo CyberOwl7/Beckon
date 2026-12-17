@@ -43,6 +43,7 @@ mod profiles;
 mod render;
 mod search;
 mod settings;
+mod snapshot;
 mod start;
 mod state;
 mod system;
