@@ -208,6 +208,11 @@ pub struct General {
     pub density: Density,
     /// Text size in percent (85 to 130).
     pub text_scale: u32,
+    /// Keep the bar down and leave the middle mouse button to the app while a
+    /// game or other full-screen app has the focus on that monitor.
+    pub hide_in_fullscreen: bool,
+    /// Let the double middle-click open the menu even in a full-screen game.
+    pub middle_click_in_games: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +434,8 @@ impl Default for General {
             confirm_presses: 3,
             density: Density::Normal,
             text_scale: 100,
+            hide_in_fullscreen: true,
+            middle_click_in_games: false,
         }
     }
 }

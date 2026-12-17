@@ -156,6 +156,8 @@ struct Bar {
     pressed: Option<Hit>,
     tracking: bool,
     hidden_for_fullscreen: bool,
+    /// A docked bar hidden because a game has the focus on its monitor.
+    hidden_for_game: bool,
     /// Shown over a fullscreen app for a menu; hidden again once the menu closes.
     forced: bool,
     time: String,
@@ -566,6 +568,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         pressed: None,
         tracking: false,
         hidden_for_fullscreen: false,
+        hidden_for_game: false,
         forced: false,
         time: String::new(),
         date: String::new(),
@@ -882,6 +885,10 @@ impl Bar {
         if self.hidden_for_fullscreen || self.show_target >= 1.0 {
             return false;
         }
+        // A game has the focus here: only a key press (force_reveal) brings it.
+        if !self.forced && crate::gamemode::active_on(self.monitor.handle) {
+            return false;
+        }
         self.show_target = 1.0;
         if !self.visible {
             self.visible = true;
@@ -901,6 +908,13 @@ impl Bar {
             self.hidden_for_fullscreen = false;
             self.forced = true;
             self.visible = false;
+        } else if crate::gamemode::active_on(self.monitor.handle) {
+            self.forced = true;
+        }
+        if self.hidden_for_game {
+            // Docked bars keep show_target at 1, so SWP_SHOWWINDOW below shows it.
+            self.hidden_for_game = false;
+            self.forced = true;
         }
         self.reveal();
         unsafe {
@@ -966,12 +980,38 @@ impl Bar {
         if self.forced && !held() {
             // The menu that brought the bar over a fullscreen app has closed.
             self.forced = false;
+            if crate::gamemode::active_on(self.monitor.handle) && !self.auto_hides(cfg) {
+                // A docked bar over a game: hide it until the game loses focus.
+                self.hidden_for_game = true;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return false;
+            }
             if self.covered_by_fullscreen() {
                 self.hidden_for_fullscreen = true;
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 return false;
+            }
+        }
+        // A docked bar steps aside while a game has the focus here, and comes
+        // back when the game loses it (borderless games send no appbar notice).
+        if !self.auto_hides(cfg) && !self.forced {
+            let game = crate::gamemode::active_on(self.monitor.handle) && !held();
+            if game && !self.hidden_for_game {
+                self.hidden_for_game = true;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            } else if !game && self.hidden_for_game {
+                self.hidden_for_game = false;
+                if !self.hidden_for_fullscreen && self.visible {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
             }
         }
         if !self.auto_hides(cfg) || self.hidden_for_fullscreen {

@@ -1316,6 +1316,19 @@ impl Settings {
                     c.general.restart_after_crash,
                     &["general", "restart_after_crash"],
                 ));
+                r.push(header("Games"));
+                r.push(toggle(
+                    "Stay hidden in full-screen apps and games",
+                    "The bar stays down and the middle mouse button goes to the game. The Windows key still opens Beckon",
+                    c.general.hide_in_fullscreen,
+                    &["general", "hide_in_fullscreen"],
+                ));
+                r.push(toggle(
+                    "Double middle-click works in games",
+                    "Off: the game gets every middle click",
+                    c.general.middle_click_in_games,
+                    &["general", "middle_click_in_games"],
+                ));
                 r.push(header("Files"));
                 r.push(row(
                     "Settings and logs",

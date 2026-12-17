@@ -14,6 +14,7 @@ mod crash;
 mod find;
 mod folders;
 mod footer;
+mod gamemode;
 mod guard;
 mod hotkey;
 mod icons;

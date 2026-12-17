@@ -226,6 +226,21 @@ A detailed mixer in Beckon's style: every output device and every app playing so
 
 Making a device the default and Play on use the same undocumented Windows features other mixers rely on. If Windows ever refuses them, the mixer hides those actions.
 
+## Games and full-screen apps
+
+While a game or another full-screen app has the focus on a monitor, Beckon
+stays out of its way there: the bar doesn't slide up when the pointer touches
+the edge, a docked bar steps aside, and the double middle-click goes to the
+game instead of opening the cursor menu. Beckon counts a window as full screen
+when Windows reports exclusive Direct3D full screen or presentation mode, or
+when the focused window covers the whole monitor without being maximized
+(borderless games).
+
+The Windows key and Beckon's keyboard shortcuts still work over a game, and
+the bar hides again when you close what they opened. Settings > General >
+Games has "Stay hidden in full-screen apps and games" (on) and "Double
+middle-click works in games" (off).
+
 ## Zones
 
 Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.

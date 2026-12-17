@@ -258,6 +258,10 @@ impl App {
         ];
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
+        crate::gamemode::set_options(
+            self.config.general.hide_in_fullscreen,
+            self.config.general.middle_click_in_games,
+        );
         crate::mouse::set_options(
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,

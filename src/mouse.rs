@@ -79,7 +79,10 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
     match msg {
         WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
         WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
-        WM_MBUTTONDOWN if WHEEL_ENABLED.with(|c| c.get()) => {
+        WM_MBUTTONDOWN
+            if WHEEL_ENABLED.with(|c| c.get())
+                && !crate::gamemode::blocks_middle_click(info.pt) =>
+        {
             let last_t = LAST_MDOWN_TIME.with(|c| c.get());
             let (lx, ly) = LAST_MDOWN_PT.with(|c| c.get());
             let (dt, dx, dy) = unsafe {
