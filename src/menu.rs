@@ -1752,6 +1752,7 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
         "Commands" => "commands",
         "Settings" | "Browser tabs" | "Files" => "search",
         "Desktops" => "desktops",
+        "Answer (Enter copies)" => "answer",
         _ => "",
     };
     let mut groups: Vec<(&'static str, Vec<Row>)> = Vec::new();
@@ -1762,7 +1763,13 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
             (None, None) => groups.push(("", vec![r])),
         }
     }
+    // A calculator answer always comes first.
     let mut out = Vec::new();
+    for (k, g) in groups.iter_mut() {
+        if *k == "answer" {
+            out.append(g);
+        }
+    }
     for want in order {
         for (k, g) in groups.iter_mut() {
             if *k == want.as_str() {

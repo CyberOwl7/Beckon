@@ -4,7 +4,8 @@
 //! `HKCU\...\CapabilityAccessManager\ConsentStore\{microphone,webcam}`: a use
 //! in progress has a `LastUsedTimeStart` but a `LastUsedTimeStop` of 0. A
 //! background thread reads those keys every 2 seconds while the bar's dot is on
-//! (`[bar] privacy_dot`).
+//! (`[bar] privacy_dot`). Active recording sessions on any microphone count
+//! as well, since that record isn't always kept up to date.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -50,9 +51,24 @@ pub fn set_enabled(on: bool) {
     let _ = std::thread::Builder::new()
         .name("privacy".into())
         .spawn(|| {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
             while ENABLED.load(Ordering::SeqCst) {
+                // Windows' record can stop updating (seen on a real PC), so
+                // active recording sessions count too.
+                let mut mic = in_use("microphone");
+                for app in crate::audio::recording_apps() {
+                    if !mic.iter().any(|m| m.eq_ignore_ascii_case(&app)) {
+                        mic.push(app);
+                    }
+                }
+                mic.sort();
                 let now = InUse {
-                    mic: in_use("microphone"),
+                    mic,
                     camera: in_use("webcam"),
                 };
                 if let Ok(mut s) = STATE.lock() {

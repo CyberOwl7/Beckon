@@ -373,6 +373,12 @@ pub fn leave() {
     };
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+        // The bar's "mouse left" can arrive after the pointer already reached
+        // the preview (a quick jump over the gap): then keep it up.
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() && is_visible() && WindowFromPoint(pt) == hwnd {
+            return;
+        }
         SetTimer(Some(hwnd), TIMER_HIDE, HIDE_DELAY, None);
     }
 }

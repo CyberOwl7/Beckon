@@ -127,7 +127,8 @@ pub fn hash(app_id: &str) -> String {
             }
         }
     }
-    format!("{c:016x}")
+    // Windows writes the number without leading zeros.
+    format!("{c:x}")
 }
 
 fn recent(app_id: &str) -> Vec<Entry> {
