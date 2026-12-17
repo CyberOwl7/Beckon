@@ -233,7 +233,11 @@ fn recover_shell(may_restart: bool) {
         return; // Explorer is already back
     }
     tracing::warn!(count, "bringing Explorer back as the shell");
-    crate::shell::start_explorer();
+    // The helper starts Explorer, waits for its taskbar, then starts Beckon as
+    // a taskbar again (its own guard and the crash count still apply).
+    if !crate::shell::spawn_self(&["--explorer-helper", "0", "1"]) {
+        crate::shell::start_explorer();
+    }
     if count >= MAX_CRASHES {
         let log = crate::paths::log_dir();
         let text = util::wide(&format!(

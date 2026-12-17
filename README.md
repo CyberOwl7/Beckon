@@ -102,7 +102,7 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 - **Win+arrows:** Win+Left/Right move the window one zone over (your zone layout, or screen halves), onto the next monitor past the edge; Win+Up maximizes, Win+Down restores or minimizes.
 - **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps); click it for the notification panel.
 - **USB drives:** search for *Safely remove hardware*.
-- **If Beckon crashes** it restarts as the shell, at most 3 times in 5 minutes; after that Explorer comes back on its own.
+- **If Beckon crashes** it restarts as the shell, up to twice in 5 minutes; a third crash brings Explorer back on its own, with Beckon as your taskbar again.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
 
 ## The start menu

@@ -168,11 +168,8 @@ fn ensure() -> Option<HWND> {
 
 fn show(note: Note, more: usize) {
     let Some(hwnd) = ensure() else { return };
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
-    let (work, dpi) = trayui::monitor_at(pt);
+    // The primary monitor, where the main bar and the clock are.
+    let (work, dpi) = trayui::monitor_at(POINT { x: 0, y: 0 });
     let s = dpi as f32 / 96.0;
     let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
     let margin = (16.0 * s).round() as i32;

@@ -1041,7 +1041,9 @@ pub fn run() -> Result<(), String> {
 
     // Startup safety net: a previous run left the taskbar hidden (power cut, kill -9).
     let mut state = State::load();
-    if state.taskbar_hidden {
+    // As the shell there is no Explorer taskbar; the flag stays for when
+    // Explorer and the taskbar Beckon come back.
+    if state.taskbar_hidden && !crate::shell::active() {
         tracing::warn!("taskbar was left hidden by a previous run; restoring first");
         taskbar::restore(&mut state);
     }
