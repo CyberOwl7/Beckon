@@ -3119,6 +3119,8 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     const CMD_OPACITY: usize = 20;
     const CMD_DESK: usize = 100;
     const CMD_WIN: usize = 200;
+    const CMD_TASK: usize = 300;
+    const CMD_RECENT: usize = 400;
     const OPACITIES: [u8; 4] = [100, 90, 75, 50];
     let exe = crate::icons::exe_path(target);
     let pins = crate::pins::Pins::load();
@@ -3144,6 +3146,24 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     if let Some(e) = &exe {
         let name = crate::pins::for_path(e).name;
         items.push(Item::header(CMD_NEW, &name).image(Image::Window(target.0 as isize)));
+        items.push(Item::sep());
+    }
+    // The app's jump list: its tasks, then recent files in a submenu.
+    let id = crate::appgroup::of_window(target);
+    let jump = crate::jumplist::for_app(&id.aumid, &id.exe);
+    if !jump.is_empty() {
+        for (i, t) in jump.tasks.iter().enumerate() {
+            items.push(Item::new(CMD_TASK + i, &t.title));
+        }
+        if !jump.recent.is_empty() {
+            let sub = jump
+                .recent
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Item::new(CMD_RECENT + i, &r.title))
+                .collect();
+            items.push(Item::sub("Recent", sub).icon(icons::RECENT));
+        }
         items.push(Item::sep());
     }
     items.extend(window_items(&group, CMD_WIN));
@@ -3253,6 +3273,16 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
                     pins.save();
                 }
                 reload_pins();
+            }
+        }
+        Some(n) if n >= CMD_RECENT => {
+            if let Some(r) = jump.recent.get(n - CMD_RECENT) {
+                r.open();
+            }
+        }
+        Some(n) if n >= CMD_TASK => {
+            if let Some(t) = jump.tasks.get(n - CMD_TASK) {
+                t.open();
             }
         }
         Some(n) if n >= CMD_WIN => {
