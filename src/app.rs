@@ -1133,6 +1133,9 @@ pub fn run() -> Result<(), String> {
         crate::stats::mark("ready");
         if crate::shell::active() {
             crate::shell::signal_ready();
+            if crate::shell::run_startup() {
+                crate::startup::run_once_per_sign_in();
+            }
         }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if crate::qnotes::pre_translate(&msg) {
