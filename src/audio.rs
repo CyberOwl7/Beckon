@@ -602,6 +602,21 @@ fn sessions_of(key: &str) -> (String, Vec<App>) {
     (name, found)
 }
 
+/// The app with `key`'s audio sessions on every output (not system sounds).
+pub fn app_sessions(key: &str) -> Vec<App> {
+    sessions_of(key)
+        .1
+        .into_iter()
+        .filter(|a| !a.system)
+        .collect()
+}
+
+/// Call after changing an app's volume or mute directly, so the bar's mute
+/// marks catch up.
+pub fn app_changed() {
+    invalidate_muted();
+}
+
 /// What the bar shows after an app's volume changed: name, percent, muted.
 pub struct AppLevel {
     pub name: String,

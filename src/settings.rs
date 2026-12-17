@@ -953,6 +953,12 @@ impl Settings {
                     &["bar", "snapshots"],
                 ));
                 r.push(toggle(
+                    "Audio controls on previews",
+                    "Mute, volume and a level meter on the preview of a window whose app is playing sound (the whole app's volume)",
+                    c.bar.preview_audio,
+                    &["bar", "preview_audio"],
+                ));
+                r.push(toggle(
                     "Show unread badges from apps",
                     "The marker apps put on their taskbar button, like Discord's red dot or ping count",
                     c.bar.app_badges,
