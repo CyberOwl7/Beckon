@@ -18,6 +18,7 @@ mod calendar;
 mod clipboard;
 mod config;
 mod crash;
+mod dnd;
 mod find;
 mod folders;
 mod footer;
