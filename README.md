@@ -371,7 +371,7 @@ Quick per-app volume:
   speaker.
 - Settings > Bar > "App volumes in quick settings" turns the Apps section off.
 
-**On the bar.** Hover the volume icon and a small slider slides out beside it: drag it or scroll over it. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
+**On the bar.** Scroll over the volume icon to change the volume. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
 
 ### App sound rules
 
