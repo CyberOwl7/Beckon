@@ -93,6 +93,9 @@ fn show_all(show: bool) {
 
 /// Hides the taskbar, remembering the user's own auto-hide setting first.
 pub fn hide(state: &mut State) {
+    if crate::shell::active() {
+        return; // no Explorer taskbar to hide
+    }
     if !state.taskbar_hidden || state.original_autohide.is_none() {
         state.original_autohide = Some(get_autohide());
     }
@@ -111,6 +114,9 @@ pub fn rehide() {
 
 /// Shows the taskbar and puts auto-hide back the way the user had it. Safe to call any time.
 pub fn restore(state: &mut State) {
+    if crate::shell::active() {
+        return;
+    }
     if let Some(orig) = state.original_autohide.take() {
         set_autohide(orig);
     } else if state.taskbar_hidden {

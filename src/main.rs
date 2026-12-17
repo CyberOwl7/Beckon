@@ -6,6 +6,7 @@ compile_error!("Beckon only builds for Windows targets.");
 
 mod alttab;
 mod app;
+mod appbars;
 mod appgroup;
 mod apprules;
 mod apps;
@@ -51,6 +52,7 @@ mod qnotes;
 mod render;
 mod search;
 mod settings;
+mod shell;
 mod snapshot;
 mod start;
 mod state;
@@ -76,7 +78,11 @@ use std::process::ExitCode;
 
 enum Mode {
     Normal,
-    Guard { pid: u32, hwnd: isize },
+    Guard { pid: u32, hwnd: isize, shell: bool },
+    Shell { session: bool },
+    ShellNow,
+    Explorer,
+    ExplorerHelper { pid: u32, restart: bool },
     Restore,
     Quit,
     Install,
@@ -98,7 +104,21 @@ fn parse_args() -> Result<Mode, String> {
                 .get(2)
                 .and_then(|s| s.parse().ok())
                 .ok_or("--guard needs a window handle")?;
-            Ok(Mode::Guard { pid, hwnd })
+            let shell = args.get(3).is_some_and(|s| s == "shell");
+            Ok(Mode::Guard { pid, hwnd, shell })
+        }
+        Some("--shell") => Ok(Mode::Shell {
+            session: args.get(1).is_some_and(|s| s == "--session"),
+        }),
+        Some("--shell-now") => Ok(Mode::ShellNow),
+        Some("--explorer") => Ok(Mode::Explorer),
+        Some("--explorer-helper") => {
+            let pid = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or("--explorer-helper needs a pid")?;
+            let restart = args.get(2).is_some_and(|s| s == "1");
+            Ok(Mode::ExplorerHelper { pid, restart })
         }
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
@@ -119,6 +139,9 @@ USAGE:
   beckon --install   Install (or update) Beckon for this account and start it
   beckon --update    Like --install, without the confirmation message
   beckon --uninstall Remove Beckon, bring the Windows taskbar back
+  beckon --shell-now Close Explorer and run Beckon as the shell until sign-out
+  beckon --explorer  Bring Explorer back as the shell
+  beckon --shell     Run as the shell (what Windows starts at sign-in in shell mode)
 ";
 
 fn main() -> ExitCode {
@@ -148,8 +171,11 @@ fn main() -> ExitCode {
             app::request_quit();
             ExitCode::SUCCESS
         }
-        Mode::Guard { pid, hwnd } => {
+        Mode::Guard { pid, hwnd, shell } => {
             let _log = logging::init("guard");
+            if shell {
+                shell::set_active();
+            }
             guard::run(pid, hwnd);
             ExitCode::SUCCESS
         }
@@ -180,9 +206,28 @@ fn main() -> ExitCode {
             install::uninstall();
             ExitCode::SUCCESS
         }
-        Mode::Normal => {
+        Mode::ShellNow => {
+            let _log = logging::init("cli");
+            shell::try_now();
+            ExitCode::SUCCESS
+        }
+        Mode::Explorer => {
+            let _log = logging::init("cli");
+            shell::request_explorer();
+            ExitCode::SUCCESS
+        }
+        Mode::ExplorerHelper { pid, restart } => {
+            let _log = logging::init("cli");
+            shell::explorer_helper(pid, restart);
+            ExitCode::SUCCESS
+        }
+        Mode::Normal | Mode::Shell { .. } => {
             let _log = logging::init("beckon");
-            if install::offer_on_first_run() {
+            if let Mode::Shell { session } = mode {
+                tracing::info!(session, "starting as the shell");
+                shell::set_active();
+                shell::prepare();
+            } else if install::offer_on_first_run() {
                 return ExitCode::SUCCESS;
             }
             let code = match app::run() {
