@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
@@ -31,6 +31,11 @@ pub fn set_options(enabled: bool, middle_click_in_games: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
     MIDDLE_CLICK.store(middle_click_in_games, Ordering::Relaxed);
     CACHED_AT.store(0, Ordering::Relaxed);
+}
+
+/// "Stay hidden in full-screen apps and games" is on.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
 }
 
 /// True when a game or full-screen app has the focus on `monitor`.
@@ -81,13 +86,13 @@ fn detect() -> Option<isize> {
         if mon.is_invalid() {
             return None;
         }
-        // Windows' own verdict: exclusive Direct3D full screen, presentation
-        // mode, or a full-screen app (the state that also holds back toasts).
+        // Windows' own verdict: exclusive Direct3D full screen or presentation
+        // mode. Its "busy" state isn't trusted alone, since any always-on-top
+        // full-screen overlay sets it; the focused window must cover its
+        // monitor (borderless full screen) for that.
         let state = SHQueryUserNotificationState().unwrap_or_default();
-        let windows_says = state == QUNS_RUNNING_D3D_FULL_SCREEN
-            || state == QUNS_PRESENTATION_MODE
-            || state == QUNS_BUSY;
-        if windows_says || covers(fg, mon) {
+        let exclusive = state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
+        if exclusive || covers(fg, mon) {
             Some(mon.0 as isize)
         } else {
             None

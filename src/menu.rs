@@ -1440,7 +1440,13 @@ fn draw_slider(
     let t = slider_track(r);
     let fill = t.w * value as f32 / 100.0;
     p.fill_round_rect(t, 2.0, theme.text_dim.with_alpha(0.35));
-    p.fill_round_rect(RectF::new(t.x, t.y, fill, t.h), 2.0, theme.accent);
+    let muted = match id {
+        SliderId::App(i) => QUICK_APPS.with(|q| q.borrow().get(i).is_some_and(|a| a.muted())),
+        SliderId::Volume => system::muted(),
+        SliderId::Brightness(_) => false,
+    };
+    let tint = if muted { theme.text_dim } else { theme.accent };
+    p.fill_round_rect(RectF::new(t.x, t.y, fill, t.h), 2.0, tint);
     let cx = t.x + fill;
     let cy = t.y + t.h / 2.0;
     p.fill_circle(
@@ -1453,7 +1459,7 @@ fn draw_slider(
             Rgba::hex(0xFFFFFF, 1.0)
         },
     );
-    p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, theme.accent);
+    p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, tint);
     p.text(
         &value.to_string(),
         RectF::new(r.x + r.w - 44.0, r.y, 36.0, r.h),

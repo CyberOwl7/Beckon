@@ -85,7 +85,7 @@ pub struct WinKeyHook(HHOOK);
 /// VK 0xE8 is unassigned; pressing it cancels the Start menu like any other key.
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
-fn send_mask() {
+pub fn send_mask() {
     let make = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {

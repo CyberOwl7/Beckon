@@ -417,6 +417,9 @@ fn draw_mute_badge(p: &crate::render::Painter, ir: RectF, hwnd: HWND, theme: &Th
 /// Alt+wheel or Alt+middle-click on a window button: changes or mutes its
 /// app's volume and shows the level in a tip.
 fn app_volume(hwnd: HWND, h: isize, delta: Option<i32>) {
+    // A bare Alt tap would put the focused app into menu mode on release:
+    // an unassigned key press in between makes it a chord instead.
+    crate::winkey::send_mask();
     let win = util::isize_to_hwnd(h);
     let Some(key) = crate::audio::key_of_window(win) else {
         return;
@@ -1042,12 +1045,21 @@ impl Bar {
                 }
                 return false;
             }
-            if self.covered_by_fullscreen() {
+            if crate::gamemode::enabled() && self.covered_by_fullscreen() {
                 self.hidden_for_fullscreen = true;
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 return false;
+            }
+        }
+        // The setting was turned off while hidden over a full-screen app.
+        if self.hidden_for_fullscreen && !crate::gamemode::enabled() {
+            self.hidden_for_fullscreen = false;
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
         // A docked bar steps aside while a game has the focus here, and comes
@@ -2439,7 +2451,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 ABN_FULLSCREENAPP => {
-                    let opening = lparam.0 != 0;
+                    // "Stay hidden in full-screen apps and games" off: stay put.
+                    let opening = lparam.0 != 0 && crate::gamemode::enabled();
                     with_bar(hwnd, |b| {
                         if opening && b.covered_by_fullscreen() {
                             b.hidden_for_fullscreen = true;
