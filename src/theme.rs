@@ -50,7 +50,237 @@ pub fn transparency_enabled() -> bool {
     personalize_dword(w!("EnableTransparency")).unwrap_or(1) != 0
 }
 
+/// Beckon's own theme settings (`[theme]`), set when the config loads.
+#[derive(Clone, Debug, Default)]
+struct Options {
+    accent: String,
+    custom: String,
+    translucency: String,
+}
+
+thread_local! {
+    static OPTIONS: std::cell::RefCell<Options> = std::cell::RefCell::new(Options::default());
+    /// Wallpaper accent, by wallpaper path and modified time.
+    static WALL: std::cell::RefCell<Option<(String, u64, Rgba)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_options(c: &crate::config::ThemeCfg) {
+    OPTIONS.with(|o| {
+        *o.borrow_mut() = Options {
+            accent: c.accent.to_lowercase(),
+            custom: c.custom_color.clone(),
+            translucency: c.translucency.to_lowercase(),
+        }
+    });
+}
+
+/// Whether bars get the blur behind them: Beckon's translucency setting, or
+/// with "system" the bar's blur switch and Windows' transparency effects.
+pub fn wants_blur(bar_blur: bool) -> bool {
+    match OPTIONS.with(|o| o.borrow().translucency.clone()).as_str() {
+        "off" => false,
+        "light" | "strong" => true,
+        _ => bar_blur && transparency_enabled(),
+    }
+}
+
+/// How opaque the bar's fill is.
+fn bg_alpha(blur: bool) -> f32 {
+    match OPTIONS.with(|o| o.borrow().translucency.clone()).as_str() {
+        "off" => 1.0,
+        "light" => 0.86,
+        "strong" => 0.62,
+        _ if !transparency_enabled() => 1.0,
+        _ if blur => 0.72,
+        _ => 0.92,
+    }
+}
+
+/// Parses "#RRGGBB" or "RRGGBB".
+pub fn parse_color(s: &str) -> Option<Rgba> {
+    let h = s.trim().trim_start_matches('#');
+    (h.len() == 6)
+        .then(|| u32::from_str_radix(h, 16).ok())
+        .flatten()
+        .map(|v| Rgba::hex(v, 1.0))
+}
+
 fn accent() -> Rgba {
+    let o = OPTIONS.with(|o| o.borrow().clone());
+    match o.accent.as_str() {
+        "custom" => {
+            if let Some(c) = parse_color(&o.custom) {
+                return c;
+            }
+        }
+        "wallpaper" => {
+            if let Some(c) = wallpaper_accent() {
+                return c;
+            }
+        }
+        _ => {}
+    }
+    windows_accent()
+}
+
+/// The current wallpaper's file.
+fn wallpaper_path() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut buf = [0u16; 520];
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let p = String::from_utf16_lossy(&buf[..n]);
+    (!p.is_empty()).then_some(p)
+}
+
+/// A lively color from the wallpaper (cached until the wallpaper changes).
+fn wallpaper_accent() -> Option<Rgba> {
+    let path = wallpaper_path()?;
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(c) = WALL.with(|w| {
+        w.borrow()
+            .as_ref()
+            .filter(|(p, t, _)| *p == path && *t == mtime)
+            .map(|(_, _, c)| *c)
+    }) {
+        return Some(c);
+    }
+    let c = sample_image(&path)?;
+    WALL.with(|w| *w.borrow_mut() = Some((path, mtime, c)));
+    Some(c)
+}
+
+/// Decodes an image small and picks its most colorful common hue, then makes
+/// it bright enough to read on dark and light surfaces.
+fn sample_image(path: &str) -> Option<Rgba> {
+    use windows::core::HSTRING;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    const N: u32 = 48;
+    let px = unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = wic
+            .CreateDecoderFromFilename(
+                &HSTRING::from(path),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, N, N, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let mut buf = vec![0u8; (N * N * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), N * 4, &mut buf).ok()?;
+        buf
+    };
+    pick_accent(&px)
+        .map(|(r, g, b)| Rgba::hex(((r as u32) << 16) | ((g as u32) << 8) | b as u32, 1.0))
+}
+
+/// RGB to (hue 0..360, saturation 0..1, value 0..1).
+fn hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+fn from_hsv(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    )
+}
+
+/// From BGRA pixels: the hue bucket with the most saturation-weighted
+/// pixels, as a clear, mid-bright color. None for a gray image.
+fn pick_accent(bgra: &[u8]) -> Option<(u8, u8, u8)> {
+    let mut buckets = [(0.0f32, 0.0f32, 0.0f32); 24]; // weight, sum sat, sum val
+    let mut hue_x = [0.0f32; 24];
+    let mut hue_y = [0.0f32; 24];
+    for p in bgra.chunks_exact(4) {
+        let (b, g, r) = (
+            p[0] as f32 / 255.0,
+            p[1] as f32 / 255.0,
+            p[2] as f32 / 255.0,
+        );
+        let (h, s, v) = hsv(r, g, b);
+        if s < 0.18 || v < 0.15 {
+            continue;
+        }
+        let w = s * s * v;
+        let i = ((h / 15.0) as usize).min(23);
+        buckets[i].0 += w;
+        buckets[i].1 += s * w;
+        buckets[i].2 += v * w;
+        hue_x[i] += h.to_radians().cos() * w;
+        hue_y[i] += h.to_radians().sin() * w;
+    }
+    let (i, best) = buckets
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))?;
+    if best.0 < 0.5 {
+        return None;
+    }
+    let h = hue_y[i].atan2(hue_x[i]).to_degrees().rem_euclid(360.0);
+    let s = (best.1 / best.0).clamp(0.45, 0.85);
+    let v = (best.2 / best.0).clamp(0.75, 0.95);
+    Some(from_hsv(h, s, v))
+}
+
+fn windows_accent() -> Rgba {
     let mut argb = 0u32;
     let mut opaque = windows::core::BOOL(0);
     if unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) }.is_ok() {
@@ -68,13 +298,7 @@ impl Theme {
         };
         // With blur behind, the fill can be more see-through. With Windows
         // transparency effects off, the bar is opaque like the rest of Windows.
-        let bg_alpha = if !transparency_enabled() {
-            1.0
-        } else if blur {
-            0.72
-        } else {
-            0.92
-        };
+        let bg_alpha = bg_alpha(blur);
         if dark {
             Theme {
                 dark,
@@ -122,5 +346,24 @@ pub fn apply_menu_mode() {
             let flush: extern "system" fn() = std::mem::transmute(flush);
             flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accent_from_pixels() {
+        // Mostly blue with some gray: blue wins.
+        let mut px = Vec::new();
+        for _ in 0..300 {
+            px.extend_from_slice(&[200, 80, 20, 255]); // BGRA blue-ish
+        }
+        for _ in 0..500 {
+            px.extend_from_slice(&[128, 128, 128, 255]);
+        }
+        let (r, g, b) = pick_accent(&px).unwrap();
+        assert!(b > r && b > g);
+        assert!(pick_accent(&[128, 128, 128, 255].repeat(100)).is_none());
     }
 }

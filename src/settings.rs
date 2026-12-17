@@ -113,6 +113,8 @@ enum Act {
     ProfileSave,
     /// The weather city: Change / Clear.
     WeatherCity,
+    /// The custom accent colour: Change / Reset.
+    CustomColor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +158,12 @@ fn keywords(r: &Row) -> String {
         ("monitor", "display screen"),
         ("full-screen", "fullscreen game gaming"),
         ("volume", "sound audio"),
+        ("accent", "theme color colour wallpaper highlight"),
+        ("colour", "color hex accent theme"),
+        (
+            "translucen",
+            "transparency transparent blur acrylic glass theme",
+        ),
     ] {
         if t.contains(has) {
             k.push(' ');
@@ -234,6 +242,7 @@ enum EditTarget {
     Bar(usize),
     Profile(usize),
     WeatherCity,
+    CustomColor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1076,6 +1085,45 @@ impl Settings {
                 ));
             }
             Page::Look => {
+                r.push(header("Theme"));
+                r.push(choice(
+                    "Accent colour",
+                    "Highlights, switches and the active-window line",
+                    &[
+                        ("windows", "Windows"),
+                        ("wallpaper", "Wallpaper"),
+                        ("custom", "Custom"),
+                    ],
+                    &c.theme.accent,
+                    &["theme", "accent"],
+                ));
+                let color_ctl = self
+                    .editing
+                    .as_ref()
+                    .filter(|(e, _)| *e == EditTarget::CustomColor)
+                    .map(|(_, t)| Ctl::Edit(t.to_string()))
+                    .unwrap_or_else(|| Ctl::Buttons(vec!["Change".into(), "Reset".into()]));
+                r.push(row(
+                    "Custom colour",
+                    &format!(
+                        "{} (hex, used when the accent is Custom)",
+                        c.theme.custom_color
+                    ),
+                    color_ctl,
+                    Act::CustomColor,
+                ));
+                r.push(choice(
+                    "Translucency",
+                    "See-through bar and panels. System follows Windows' transparency effects",
+                    &[
+                        ("system", "System"),
+                        ("off", "Off"),
+                        ("light", "Light"),
+                        ("strong", "Strong"),
+                    ],
+                    &c.theme.translucency,
+                    &["theme", "translucency"],
+                ));
                 r.push(header("Sizes"));
                 r.push(choice(
                     "Spacing",
@@ -2141,6 +2189,17 @@ fn commit_edit() {
         write_value(&path(&["clock", "weather_city"]), Some(name.into()));
         return;
     }
+    if target == EditTarget::CustomColor {
+        if crate::theme::parse_color(name).is_some() {
+            let v = if name.starts_with('#') {
+                name.to_string()
+            } else {
+                format!("#{name}")
+            };
+            write_value(&path(&["theme", "custom_color"]), Some(v.into()));
+        }
+        return;
+    }
     if name.is_empty() {
         return;
     }
@@ -2154,7 +2213,7 @@ fn commit_edit() {
             }
             return;
         }
-        EditTarget::WeatherCity => return,
+        EditTarget::WeatherCity | EditTarget::CustomColor => return,
     };
     if let Some(p) = pin {
         p.name = name.to_string();
@@ -2419,6 +2478,22 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                     s.editing = Some((
                         EditTarget::WeatherCity,
                         crate::textbox::TextField::new(&city),
+                    ))
+                });
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+        }
+        (Act::CustomColor, _) => {
+            if part == 1 {
+                write_value(&path(&["theme", "custom_color"]), Some("#4CC2FF".into()));
+            } else {
+                let color = cfg.theme.custom_color.clone();
+                with_settings(|s| {
+                    s.editing = Some((
+                        EditTarget::CustomColor,
+                        crate::textbox::TextField::new(&color),
                     ))
                 });
                 unsafe {
