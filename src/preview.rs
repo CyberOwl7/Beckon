@@ -30,6 +30,73 @@ const AUDIO_H: f32 = 30.0;
 
 static AUDIO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+static PEEK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Peek starts after resting on a picture this long (ms).
+const PEEK_DELAY: u32 = 1000;
+const TIMER_PEEK: usize = 4;
+
+/// "Peek at windows" on or off.
+pub fn set_peek(on: bool) {
+    PEEK_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Windows' own peek (undocumented dwmapi ordinal 113, what the taskbar uses):
+/// shows `target` alone and turns every other window into glass outlines;
+/// `keep` stays on top (the preview strip). None ends the peek.
+fn live_preview(target: Option<HWND>, keep: HWND) -> bool {
+    type Peek = unsafe extern "system" fn(u32, HWND, HWND, u32, usize) -> i32;
+    thread_local! {
+        static FUNC: Option<Peek> = unsafe {
+            use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            LoadLibraryW(windows::core::w!("dwmapi.dll")).ok().and_then(|m| {
+                GetProcAddress(m, windows::core::PCSTR(113 as *const u8))
+                    .map(|f| std::mem::transmute::<_, Peek>(f))
+            })
+        };
+    }
+    FUNC.with(|f| {
+        let Some(f) = f else { return false };
+        unsafe {
+            match target {
+                Some(h) => f(1, h, keep, 3, 0) >= 0,
+                None => f(0, HWND::default(), HWND::default(), 3, 0) >= 0,
+            }
+        }
+    })
+}
+
+/// Ends a peek in progress.
+fn end_peek(p: &mut Preview) {
+    unsafe {
+        let _ = KillTimer(Some(p.popup.hwnd), TIMER_PEEK);
+    }
+    if p.peeking.take().is_some() {
+        live_preview(None, p.popup.hwnd);
+    }
+}
+
+/// The hovered picture changed: peek at it now if already peeking, else after a rest.
+fn peek_hover(p: &mut Preview) {
+    let target = p
+        .hover
+        .and_then(|(i, close)| (!close).then(|| p.cells.get(i).map(|c| c.hwnd)).flatten());
+    unsafe {
+        let _ = KillTimer(Some(p.popup.hwnd), TIMER_PEEK);
+    }
+    match (target, p.peeking) {
+        (None, Some(_)) => end_peek(p),
+        (Some(t), Some(cur)) if t != cur => {
+            if live_preview(Some(t), p.popup.hwnd) {
+                p.peeking = Some(t);
+            }
+        }
+        (Some(_), None) if PEEK_ON.load(std::sync::atomic::Ordering::Relaxed) => unsafe {
+            SetTimer(Some(p.popup.hwnd), TIMER_PEEK, PEEK_DELAY, None);
+        },
+        _ => {}
+    }
+}
+
 /// "Audio controls on previews" on or off.
 pub fn set_audio(on: bool) {
     AUDIO_ON.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -222,6 +289,8 @@ struct Preview {
     /// The cell whose volume slider is being dragged.
     drag: Option<usize>,
     tracking: bool,
+    /// The window Windows is peeking at.
+    peeking: Option<HWND>,
     /// Where the shown strip is anchored, and whether it opens above.
     anchor: POINT,
     above: bool,
@@ -258,6 +327,7 @@ fn ensure() -> Option<HWND> {
             audio_hover: None,
             drag: None,
             tracking: false,
+            peeking: None,
             anchor: POINT::default(),
             above: true,
         })
@@ -324,6 +394,7 @@ fn drop_thumbs(p: &mut Preview) {
 /// Closes the preview now.
 pub fn hide() {
     with(|p| {
+        end_peek(p);
         p.pending = None;
         p.shown = None;
         p.hover = None;
@@ -644,6 +715,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_PEEK => {
+            let _ = KillTimer(Some(hwnd), TIMER_PEEK);
+            with(|p| {
+                let target = p.hover.and_then(|(i, close)| {
+                    (!close).then(|| p.cells.get(i).map(|c| c.hwnd)).flatten()
+                });
+                if let Some(t) = target {
+                    if live_preview(Some(t), p.popup.hwnd) {
+                        p.peeking = Some(t);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_METER => {
             paint();
             LRESULT(0)
@@ -726,7 +811,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .iter()
                         .position(|c| c.rect.contains(x, y))
                         .map(|i| (i, p.cells[i].close.contains(x, y)));
-                    (std::mem::replace(&mut p.hover, on) != on) | audio_moved
+                    let moved = std::mem::replace(&mut p.hover, on) != on;
+                    if moved {
+                        peek_hover(p);
+                    }
+                    moved | audio_moved
                 })
             });
             if changed == Some(true) {
@@ -742,6 +831,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 p.tracking = false;
                 p.hover = None;
                 p.audio_hover = None;
+                end_peek(p);
             });
             leave();
             LRESULT(0)

@@ -977,6 +977,12 @@ impl Settings {
                     &["bar", "preview_audio"],
                 ));
                 r.push(toggle(
+                    "Peek at windows",
+                    "Rest on a preview for a second to see that window alone; the others turn to glass until you move away",
+                    c.bar.peek,
+                    &["bar", "peek"],
+                ));
+                r.push(toggle(
                     "Show unread badges from apps",
                     "The marker apps put on their taskbar button, like Discord's red dot or ping count",
                     c.bar.app_badges,
