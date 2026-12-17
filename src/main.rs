@@ -37,6 +37,7 @@ mod paths;
 mod pins;
 mod popup;
 mod preview;
+mod profiles;
 mod render;
 mod search;
 mod settings;

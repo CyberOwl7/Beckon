@@ -43,10 +43,11 @@ enum Page {
     Tray,
     Notifications,
     Rules,
+    Profiles,
     About,
 }
 
-const PAGES: [(Page, &str, char); 11] = [
+const PAGES: [(Page, &str, char); 12] = [
     (Page::Bar, "Bar", '\u{E75B}'),
     (Page::Start, "Start menu", '\u{E8FC}'),
     (Page::Pins, "Pins", '\u{E718}'),
@@ -57,6 +58,7 @@ const PAGES: [(Page, &str, char); 11] = [
     (Page::Tray, "Tray", '\u{E9E9}'),
     (Page::Notifications, "Notifications", '\u{E7E7}'),
     (Page::Rules, "App rules", '\u{E767}'),
+    (Page::Profiles, "Profiles", '\u{E77B}'),
     (Page::About, "General and about", '\u{E946}'),
 ];
 
@@ -106,6 +108,9 @@ enum Act {
     GoTo(usize),
     /// Remove app sound rule i.
     RuleRemove(usize),
+    /// A profile's buttons (Switch, Update, Rename, Delete), by index in `profiles::list()`.
+    Profile(usize),
+    ProfileSave,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +230,7 @@ fn name_of<T: serde::Serialize>(v: &T) -> String {
 enum EditTarget {
     Start(usize),
     Bar(usize),
+    Profile(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -628,6 +634,13 @@ const HOTKEYS: [(&str, &str, &str); 9] = [
 ];
 
 fn hotkey_value(cfg: &Config, key: &str) -> String {
+    if let Some(name) = key.strip_prefix("profile:") {
+        return crate::profiles::list()
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.hotkey)
+            .unwrap_or_default();
+    }
     let h = &cfg.hotkeys;
     match key {
         "menu" => &h.menu,
@@ -1184,6 +1197,7 @@ impl Settings {
                         ("bluetooth", "Bluetooth"),
                         ("dnd", "Do not disturb"),
                         ("hdr", "HDR (one tile per display)"),
+                        ("profiles", "Profiles (one tile each)"),
                         ("mute", "Mute"),
                     ],
                     &c.menu.quick_tiles,
@@ -1384,6 +1398,60 @@ impl Settings {
                         &desc,
                         Ctl::Toggle(pinned || promoted),
                         Act::TrayPin(exe.clone()),
+                    ));
+                }
+            }
+            Page::Profiles => {
+                r.push(row(
+                    "Switch everything at once",
+                    "A profile keeps the bar layout, game mode, volume, default output and input devices and app sound rules. Switch from quick settings, the Beckon button's right-click menu or a hotkey",
+                    Ctl::Note,
+                    Act::None,
+                ));
+                r.push(row(
+                    "Save the current setup as a new profile",
+                    "",
+                    Ctl::Buttons(vec!["Save".into()]),
+                    Act::ProfileSave,
+                ));
+                let active = crate::profiles::active();
+                for (i, p) in crate::profiles::list().into_iter().enumerate() {
+                    let on = active.as_deref() == Some(p.name.as_str());
+                    r.push(header(&if on {
+                        format!("{} (current)", p.name)
+                    } else {
+                        p.name.clone()
+                    }));
+                    let ctl = self
+                        .editing
+                        .as_ref()
+                        .filter(|(e, _)| *e == EditTarget::Profile(i))
+                        .map(|(_, t)| Ctl::Edit(t.to_string()))
+                        .unwrap_or_else(|| {
+                            Ctl::Buttons(vec![
+                                "Switch".into(),
+                                "Update".into(),
+                                "Rename".into(),
+                                "Delete".into(),
+                            ])
+                        });
+                    r.push(row(&p.name, &p.describe(), ctl, Act::Profile(i)));
+                    let key = format!("profile:{}", p.name);
+                    let shown = if self.recording.as_deref() == Some(key.as_str()) {
+                        "Press keys…".to_string()
+                    } else {
+                        p.hotkey.clone()
+                    };
+                    let warn = self
+                        .hotkey_warn
+                        .as_ref()
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, w)| w.clone());
+                    r.push(row(
+                        "Hotkey",
+                        &warn.unwrap_or_else(|| "Switches to this profile".into()),
+                        Ctl::Hotkey(shown),
+                        Act::Hotkey(key),
                     ));
                 }
             }
@@ -2030,6 +2098,12 @@ fn commit_edit() {
     let pin = match target {
         EditTarget::Start(i) => pins.start.get_mut(i),
         EditTarget::Bar(i) => pins.bar.get_mut(i),
+        EditTarget::Profile(i) => {
+            if let Some(p) = crate::profiles::list().get(i) {
+                crate::profiles::rename(&p.name, name);
+            }
+            return;
+        }
     };
     if let Some(p) = pin {
         p.name = name.to_string();
@@ -2149,7 +2223,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::Hotkey(key), _) => {
             if part == 1 {
-                write_value(&path(&["hotkeys", key]), Some("".into()));
+                set_hotkey(key, "");
                 with_settings(|s| s.recording = None);
             } else {
                 with_settings(|s| {
@@ -2285,6 +2359,33 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             };
             zones::assign_preset(&m, zones::PRESETS[next].0);
         }
+        (Act::ProfileSave, _) => {
+            crate::profiles::save_current(None);
+        }
+        (Act::Profile(i), _) => {
+            let Some(p) = crate::profiles::list().into_iter().nth(*i) else {
+                return;
+            };
+            match part {
+                0 => crate::profiles::apply(&p.name),
+                1 => {
+                    crate::profiles::save_current(Some(&p.name));
+                }
+                2 => {
+                    with_settings(|s| {
+                        s.editing = Some((
+                            EditTarget::Profile(*i),
+                            crate::textbox::TextField::new(&p.name),
+                        ))
+                    });
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                }
+                3 => crate::profiles::delete(&p.name),
+                _ => {}
+            }
+        }
         (Act::RuleRemove(usize::MAX), _) => {
             let p = crate::paths::config_dir().join("app_rules.toml");
             if !p.exists() {
@@ -2390,7 +2491,7 @@ fn record_key(vk: VIRTUAL_KEY) -> bool {
         return true;
     }
     if plain && vk == VK_BACK {
-        write_value(&path(&["hotkeys", &key]), Some("".into()));
+        set_hotkey(&key, "");
         with_settings(|s| {
             s.recording = None;
             s.reload();
@@ -2438,7 +2539,7 @@ fn record_key(vk: VIRTUAL_KEY) -> bool {
             with_settings(|s| s.hotkey_warn = Some((key, format!("{text}: {w}"))));
         }
         None => {
-            write_value(&path(&["hotkeys", &key]), Some(text.as_str().into()));
+            set_hotkey(&key, &text);
             with_settings(|s| {
                 s.recording = None;
                 s.hotkey_warn = None;
@@ -2447,6 +2548,21 @@ fn record_key(vk: VIRTUAL_KEY) -> bool {
         }
     }
     true
+}
+
+/// Saves a recorded hotkey: Beckon's own in config.toml, a profile's in its file.
+fn set_hotkey(key: &str, text: &str) {
+    match key.strip_prefix("profile:") {
+        Some(name) => crate::profiles::set_hotkey(name, text),
+        None => write_value(&path(&["hotkeys", key]), Some(text.into())),
+    }
+}
+
+/// Opens Settings on the Profiles page.
+pub fn open_profiles() {
+    open(crate::app::main_hwnd());
+    with_settings(|s| s.set_page(Page::Profiles));
+    paint();
 }
 
 fn paint() {

@@ -3307,6 +3307,21 @@ fn beckon_menu(bar: HWND) {
     const PIN_FOLDER: usize = 4;
     const NEW_GROUP: usize = 5;
     const UPDATE: usize = 6;
+    const PROFILE_SAVE: usize = 7;
+    const PROFILE_MANAGE: usize = 8;
+    const PROFILE: usize = 100;
+    let profiles = crate::profiles::list();
+    let active = crate::profiles::active();
+    let mut sub: Vec<Item> = profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Item::new(PROFILE + i, &p.name).checked(active.as_deref() == Some(&p.name)))
+        .collect();
+    if !sub.is_empty() {
+        sub.push(Item::sep());
+    }
+    sub.push(Item::new(PROFILE_SAVE, "Save current as new profile").icon(icons::ADD));
+    sub.push(Item::new(PROFILE_MANAGE, "Manage profiles…").icon(icons::SETTINGS));
     let mut items = vec![
         Item::new(PIN_FOLDER, "Pin a folder to the bar…").icon(icons::FOLDER),
         Item::new(NEW_GROUP, "New group on the bar").icon(icons::NEW_GROUP),
@@ -3319,6 +3334,7 @@ fn beckon_menu(bar: HWND) {
         );
         items.push(Item::sep());
     }
+    items.push(Item::sub("Profiles", sub).icon('\u{E77B}'));
     items.push(Item::new(SETTINGS, "Beckon settings").icon(icons::SETTINGS));
     items.push(Item::new(MENU, "Open the cursor menu").icon(icons::MENU));
     items.push(Item::new(PINS, "Edit pins").icon(icons::EDIT));
@@ -3330,6 +3346,16 @@ fn beckon_menu(bar: HWND) {
             }
         }
         Some(MENU) => post_action(Action::Menu(MenuSection::Full)),
+        Some(PROFILE_SAVE) => {
+            crate::profiles::save_current(None);
+            crate::settings::open_profiles();
+        }
+        Some(PROFILE_MANAGE) => crate::settings::open_profiles(),
+        Some(n) if n >= PROFILE => {
+            if let Some(p) = profiles.get(n - PROFILE) {
+                crate::profiles::apply(&p.name);
+            }
+        }
         Some(PINS) => crate::settings::open_pins(shared(|s| s.main).unwrap_or_default()),
         Some(PIN_FOLDER) => {
             if let Some(path) = crate::settings::pick(bar, true) {

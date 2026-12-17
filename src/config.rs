@@ -221,6 +221,7 @@ impl Default for Menu {
                 "bluetooth",
                 "dnd",
                 "hdr",
+                "profiles",
             ]
             .iter()
             .map(|s| s.to_string())
