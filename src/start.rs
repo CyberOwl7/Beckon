@@ -531,7 +531,7 @@ impl Start {
                 crate::find::Found::File { folder: true, .. } => "Folder",
                 crate::find::Found::File { .. } => "File",
                 crate::find::Found::Tab { .. } => "Tab",
-                crate::find::Found::Setting { .. } => "Settings",
+                crate::find::Found::Setting { kind, .. } => kind,
             };
             let title = match &f {
                 crate::find::Found::File { .. } => format!("{}   {}", f.title(), f.subtitle()),
