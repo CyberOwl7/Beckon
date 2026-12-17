@@ -3147,7 +3147,12 @@ fn finish_drag(d: Drag) {
             if i < pins.bar.len() && g < pins.bar.len() && pins.bar[g].group {
                 let p = pins.bar.remove(i);
                 let g = if g > i { g - 1 } else { g };
-                pins.bar[g].items.push(p);
+                // Groups don't nest: a dragged group brings its shortcuts.
+                if p.group {
+                    pins.bar[g].items.extend(p.items);
+                } else {
+                    pins.bar[g].items.push(p);
+                }
             }
         }
         (DragItem::Pin(i), DropAt::Merge(t)) if i != t => {
@@ -3155,11 +3160,18 @@ fn finish_drag(d: Drag) {
                 let p = pins.bar.remove(i);
                 let t = if t > i { t - 1 } else { t };
                 let first = std::mem::take(&mut pins.bar[t]);
+                let (name, moved) = if p.group {
+                    (p.name.clone(), p.items)
+                } else {
+                    ("Group".to_string(), vec![p])
+                };
+                let mut items = vec![first];
+                items.extend(moved);
                 pins.bar[t] = crate::pins::Pin {
-                    name: "Group".into(),
+                    name,
                     target: String::new(),
                     group: true,
-                    items: vec![first, p],
+                    items,
                 };
             }
         }
@@ -3350,8 +3362,8 @@ fn volume_menu(bar: HWND) {
         }
         LEGACY => crate::apps::open("sndvol.exe"),
         SETTINGS => crate::apps::open("ms-settings:sound"),
-        PANEL => crate::apps::open("control.exe mmsys.cpl,,0"),
-        RECORDING => crate::apps::open("control.exe mmsys.cpl,,1"),
+        PANEL => crate::apps::run("control.exe", "mmsys.cpl,,0"),
+        RECORDING => crate::apps::run("control.exe", "mmsys.cpl,,1"),
         n if (OUT..OUT + outs.len()).contains(&n) => {
             crate::audio::set_default(&outs[n - OUT].id);
         }

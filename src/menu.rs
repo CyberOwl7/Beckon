@@ -1349,9 +1349,7 @@ impl Menu {
                     }
                     (Kind::Note, None) => {}
                     (Kind::Clip(i), None) => {
-                        let image = crate::clipboard::history()
-                            .get(*i)
-                            .is_some_and(|c| c.text().is_none());
+                        let image = crate::clipboard::is_image(*i);
                         let g = if image { '\u{EB9F}' } else { '\u{E77F}' };
                         p.glyph(g, RectF::new(ix, iy, icon, icon), 15.0, theme.text)
                     }
