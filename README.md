@@ -100,7 +100,7 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 - **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings.
 - **Keys Explorer used to answer** work as before: Win+R (Run), Win+E (your file manager, at your user folder), Win+I (Settings), Win+D (show desktop, again to bring windows back), Win+M / Win+Shift+M, Win+P, Win+K, Win+X (Beckon's menu), Win+Shift+S (snip), Win+PrtScn (screenshot to Pictures\\Screenshots), and the volume and media keys.
 - **Win+arrows:** Win+Left/Right move the window one zone over (your zone layout, or screen halves), onto the next monitor past the edge; Win+Up maximizes, Win+Down restores or minimizes.
-- **Notifications:** Windows keeps showing its own pop-ups. If its pop-up host is not running, Beckon shows new notifications in a small card above the bar (not during Do not disturb or full-screen apps); click it for the notification panel.
+- **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps); click it for the notification panel.
 - **USB drives:** search for *Safely remove hardware*.
 - **If Beckon crashes** it restarts as the shell, at most 3 times in 5 minutes; after that Explorer comes back on its own.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
