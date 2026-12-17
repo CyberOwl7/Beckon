@@ -250,6 +250,7 @@ impl App {
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::snapshot::set_enabled(self.config.bar.snapshots);
         crate::preview::set_audio(self.config.bar.preview_audio);
+        crate::preview::set_peek(self.config.bar.peek);
         crate::osd::set_options(
             self.config.windows_shortcuts.volume_osd && !self.paused,
             self.config.bar.theme,
