@@ -217,7 +217,7 @@ impl App {
         crate::render::set_ui(
             g.text_scale as f32 / 100.0,
             g.density.factor(),
-            self.config.bar.icon_size as f32,
+            self.config.bar.effective_icon(),
         );
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);

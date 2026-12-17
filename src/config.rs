@@ -394,8 +394,10 @@ pub struct Bar {
     pub centered_max_width_pct: u32,
     /// Folder and group pins open their list on hover instead of on click.
     pub folder_open_on_hover: bool,
-    /// Icon size on the bar in DIPs (16 to 32).
+    /// Icon size on the bar in DIPs (12 to 48), used when `auto_icon_size` is off.
     pub icon_size: u32,
+    /// Icons grow with the bar height (about 60% of it).
+    pub auto_icon_size: bool,
     /// Width of icon buttons on the bar in DIPs; 0 sizes them from the bar height.
     pub button_width: u32,
     /// Live previews when hovering task buttons.
@@ -444,6 +446,7 @@ impl Default for Bar {
             centered_max_width_pct: 60,
             folder_open_on_hover: false,
             icon_size: 16,
+            auto_icon_size: true,
             button_width: 0,
             previews: true,
             group_windows: true,
@@ -464,7 +467,18 @@ impl Bar {
     }
 
     pub fn clamped_height(&self) -> u32 {
-        self.height.clamp(24, 48)
+        self.height.clamp(24, 64)
+    }
+
+    /// The icon size the bar draws with, in DIPs.
+    pub fn effective_icon(&self) -> f32 {
+        if self.auto_icon_size {
+            ((self.clamped_height() as f32 - 8.0) * 0.62)
+                .round()
+                .clamp(16.0, 48.0)
+        } else {
+            self.icon_size.clamp(12, 48) as f32
+        }
     }
 }
 

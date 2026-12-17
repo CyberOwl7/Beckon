@@ -341,6 +341,12 @@ is written to the log.
 
 ## Settings
 
+Type in the search box at the top of the sidebar (or press `Ctrl`+`F`) to find
+a setting on any page by its name, description or a common word for it
+("autohide", "thumbnail", "dark"). Results keep their controls, so you can
+change them right there; **Open page** jumps to the page with the matches
+outlined. `Esc` clears the search.
+
 Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away.
 
 **Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
@@ -409,7 +415,7 @@ zone_right_click = true
 
 [bar]
 edge = "bottom"             # or "top"
-height = 32                 # 24 to 48; 40 and up shows the date under the time
+height = 32                 # 24 to 64; 40 and up shows the date under the time
 mode = "centered"           # default for every monitor: "centered", "docked", "floating" or "off"
 monitors = { "2" = "floating" }   # per-monitor overrides; 1 is the leftmost monitor
 floating_margin = 8         # gap around a floating bar
@@ -425,7 +431,8 @@ auto_hide = true            # centered and floating bars slide away when not in 
 smart_hide = false          # with auto_hide: only hide while a window overlaps the bar
 hide_delay_ms = 1000        # how long after the pointer leaves before the bar hides
 centered_max_width_pct = 60 # widest a centered bar grows, as a share of the monitor
-icon_size = 16              # 12 to 32
+auto_icon_size = true       # icons grow with the bar height (about 60% of it)
+icon_size = 16              # 12 to 48, used when auto_icon_size = false
 button_width = 0            # 0 sizes task buttons to the bar height
 previews = true             # live window previews on hover
 show_desktops = true        # desktop button when there are 2+ virtual desktops
