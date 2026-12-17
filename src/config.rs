@@ -76,6 +76,10 @@ pub struct WindowsShortcuts {
     pub calendar: bool,
     /// Win+V opens Beckon's clipboard history instead of Windows'.
     pub clipboard: bool,
+    /// Alt+Tab opens Beckon's switcher (live previews, grouped by monitor).
+    pub alt_tab: bool,
+    /// Beckon's Alt+Tab lists windows from every virtual desktop by default.
+    pub alt_tab_all_desktops: bool,
 }
 
 impl Default for WindowsShortcuts {
@@ -90,6 +94,8 @@ impl Default for WindowsShortcuts {
             tasks: true,
             calendar: true,
             clipboard: false,
+            alt_tab: true,
+            alt_tab_all_desktops: false,
         }
     }
 }

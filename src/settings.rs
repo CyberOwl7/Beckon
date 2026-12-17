@@ -1111,6 +1111,19 @@ impl Settings {
                     c.clipboard.history,
                     &["clipboard", "history"],
                 ));
+                r.push(header("Alt+Tab"));
+                r.push(toggle(
+                    "Beckon's Alt+Tab",
+                    "Live previews of every window, grouped by monitor. Arrows move, Delete closes, D switches desktops, Esc cancels. Full-screen games keep Windows' Alt+Tab",
+                    c.windows_shortcuts.alt_tab,
+                    &["windows_shortcuts", "alt_tab"],
+                ));
+                r.push(toggle(
+                    "Show windows from all desktops",
+                    "Otherwise only this desktop's windows are listed at first; press D to switch",
+                    c.windows_shortcuts.alt_tab_all_desktops,
+                    &["windows_shortcuts", "alt_tab_all_desktops"],
+                ));
                 r.push(header("Windows shortcuts"));
                 r.push(row(
                     "Beckon answers these instead of Windows",

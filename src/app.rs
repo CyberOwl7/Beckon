@@ -222,6 +222,7 @@ impl App {
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::clipboard::set_enabled(self.config.clipboard.history);
+        crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
         crate::winlist::set_all_desktops(self.config.bar.all_desktops);
         crate::winlist::refresh();
         if self.config.search.files {
@@ -544,6 +545,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::bar::retract_all();
                 }
                 other => crate::bar::shortcut(other, lparam.0 as usize, pt),
+            }
+            LRESULT(0)
+        }
+        crate::alttab::WM_BECKON_ALTTAB => {
+            if let Some(op) = crate::alttab::Op::from_wparam(wparam.0) {
+                crate::alttab::handle(op, lparam.0);
             }
             LRESULT(0)
         }
