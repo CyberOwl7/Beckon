@@ -1,0 +1,186 @@
+//! Which apps are using the microphone or camera right now.
+//!
+//! Windows records each app's use under
+//! `HKCU\...\CapabilityAccessManager\ConsentStore\{microphone,webcam}`: a use
+//! in progress has a `LastUsedTimeStart` but a `LastUsedTimeStop` of 0. A
+//! background thread reads those keys every 2 seconds while the bar's dot is on
+//! (`[bar] privacy_dot`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use windows::core::{HSTRING, PWSTR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::*;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InUse {
+    /// App names using the microphone.
+    pub mic: Vec<String>,
+    /// App names using the camera.
+    pub camera: Vec<String>,
+}
+
+impl InUse {
+    pub fn any(&self) -> bool {
+        !self.mic.is_empty() || !self.camera.is_empty()
+    }
+}
+
+static STATE: Mutex<Option<InUse>> = Mutex::new(None);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Starts or stops watching.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::SeqCst);
+    if !on {
+        if let Ok(mut s) = STATE.lock() {
+            if s.take().is_some_and(|u| u.any()) {
+                CHANGED.store(true, Ordering::SeqCst);
+            }
+        }
+        return;
+    }
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("privacy".into())
+        .spawn(|| {
+            while ENABLED.load(Ordering::SeqCst) {
+                let now = InUse {
+                    mic: in_use("microphone"),
+                    camera: in_use("webcam"),
+                };
+                if let Ok(mut s) = STATE.lock() {
+                    if s.as_ref() != Some(&now) {
+                        CHANGED.store(true, Ordering::SeqCst);
+                        *s = Some(now);
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            // Turned back on while we were finishing: keep going.
+            if ENABLED.load(Ordering::SeqCst) {
+                set_enabled(true);
+            }
+        });
+}
+
+/// What's in use now (empty while off).
+pub fn current() -> InUse {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|s| s.clone())
+        .unwrap_or_default()
+}
+
+/// True once after the set of apps changed (the bar repaints).
+pub fn take_changed() -> bool {
+    CHANGED.swap(false, Ordering::SeqCst)
+}
+
+fn in_use(capability: &str) -> Vec<String> {
+    let base = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{capability}"
+    );
+    let mut out = Vec::new();
+    for app in subkeys(&base) {
+        if app == "NonPackaged" {
+            let np = format!("{base}\\NonPackaged");
+            for exe in subkeys(&np) {
+                if active(&format!("{np}\\{exe}")) {
+                    out.push(exe_name(&exe));
+                }
+            }
+        } else if active(&format!("{base}\\{app}")) {
+            out.push(package_name(&app));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn subkeys(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(path),
+            None,
+            KEY_READ,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return out;
+        }
+        let mut i = 0u32;
+        loop {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if RegEnumKeyExW(
+                key,
+                i,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            ) != ERROR_SUCCESS
+            {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            i += 1;
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}
+
+fn qword(path: &str, name: &str) -> Option<u64> {
+    let mut v = 0u64;
+    let mut size = 8u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            RRF_RT_REG_QWORD,
+            None,
+            Some(&mut v as *mut u64 as *mut _),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    Some(v)
+}
+
+fn active(path: &str) -> bool {
+    qword(path, "LastUsedTimeStart").is_some_and(|s| s != 0)
+        && qword(path, "LastUsedTimeStop") == Some(0)
+}
+
+/// "C:#Program Files#App#app.exe" -> "app".
+fn exe_name(key: &str) -> String {
+    let file = key.rsplit('#').next().unwrap_or(key);
+    file.strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file)
+        .to_string()
+}
+
+/// "Microsoft.WindowsCamera_8wekyb3d8bbwe" -> "WindowsCamera".
+fn package_name(key: &str) -> String {
+    let name = key.split('_').next().unwrap_or(key);
+    name.rsplit('.').next().unwrap_or(name).to_string()
+}

@@ -927,6 +927,12 @@ impl Settings {
                     c.bar.show_date,
                     &["bar", "show_date"],
                 ));
+                r.push(toggle(
+                    "Microphone and camera in use",
+                    "A microphone or camera icon with an orange dot while an app uses them. Click mutes the microphone",
+                    c.bar.privacy_dot,
+                    &["bar", "privacy_dot"],
+                ));
                 r.push(header("Tasks"));
                 r.push(toggle(
                     "Performance widget",
