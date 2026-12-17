@@ -209,7 +209,7 @@ fn local_offset(utc_ticks: i64) -> i64 {
 
 /// Shown when Windows doesn't let Beckon read the calendar; clicking it opens
 /// the privacy page where it can be allowed.
-pub const ACCESS_OFF: &str = "calendar access is off: click to allow Beckon";
+pub const ACCESS_OFF: &str = "Calendar access is off. Click to allow";
 
 fn fetch_events(y: i32, m: u32) -> Result<Vec<Event>, String> {
     use windows::ApplicationModel::Appointments::{AppointmentManager, AppointmentStoreAccessType};

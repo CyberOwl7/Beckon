@@ -1023,6 +1023,25 @@ impl Menu {
         }
         self.rows = rows;
         self.selected = self.first_selectable_from(0, 1);
+        if !q.is_empty() {
+            // Highlight the best match, not just the first group's first row:
+            // "lock" means the Lock command, not the Clock app above it.
+            let best = (0..self.rows.len())
+                .filter(|i| self.selectable(*i))
+                .filter_map(|i| {
+                    let r = &self.rows[i];
+                    let bonus = if matches!(r.kind, Kind::Command(_)) {
+                        30
+                    } else {
+                        0
+                    };
+                    search::score(&q, &r.title).map(|sc| (sc + bonus, i))
+                })
+                .max_by_key(|(sc, i)| (*sc, std::cmp::Reverse(*i)));
+            if let Some((_, i)) = best {
+                self.selected = i;
+            }
+        }
         self.col = 0;
     }
 

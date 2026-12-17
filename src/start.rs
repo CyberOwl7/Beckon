@@ -592,19 +592,18 @@ impl Start {
         (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
     }
 
-    /// The pin whose tile's middle is under the point (for making folders).
-    fn pin_center_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.rects.items.iter().find_map(|(r, h)| match h {
-            Hit::Pin(i)
-                if x >= r.x + r.w * 0.25
-                    && x <= r.x + r.w * 0.75
-                    && y >= r.y + r.h * 0.15
-                    && y <= r.y + r.h * 0.7 =>
-            {
-                Some(*i)
-            }
-            _ => None,
-        })
+    /// True when the point is in the middle part of a grid slot (where a drop
+    /// makes a folder rather than moving the pin).
+    fn slot_middle(&self, x: f32, y: f32) -> bool {
+        let g = self.rects.grid;
+        let tw = g.w / COLS as f32;
+        let th = tile_h();
+        if tw <= 0.0 || x < g.x || y < g.y {
+            return false;
+        }
+        let fx = ((x - g.x) / tw).fract();
+        let fy = ((y - g.y) / th).fract();
+        (0.25..=0.75).contains(&fx) && (0.15..=0.7).contains(&fy)
     }
 
     /// Drops pin `from` onto pin `onto`: into it if it is a folder, else both
@@ -1791,16 +1790,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                     let to = m.slot_at(x, y);
-                    let over = m.pin_center_at(x, y);
+                    let middle = m.slot_middle(x, y);
+                    let n = m.pins.start.len();
                     if let Some(p) = m.press.as_mut() {
                         if !p.dragging && ((x - p.x).abs() > 6.0 || (y - p.y).abs() > 6.0) {
                             p.dragging = true;
                         }
                         if p.dragging {
-                            // Over the middle of another pin: make a folder there
-                            // instead of moving into its slot.
-                            let onto = over.filter(|o| *o != p.pin);
-                            let to = if onto.is_some() { p.pin } else { to };
+                            // Over the middle of a slot: make a folder with the pin
+                            // shown there (the pins don't shift, so it stays put).
+                            // Near a slot's edges: move into that slot.
+                            let shown = |slot: usize| -> Option<usize> {
+                                let mut order: Vec<usize> =
+                                    (0..n).filter(|i| *i != p.pin).collect();
+                                order.insert(p.to.min(order.len()), p.pin);
+                                order.get(slot).copied()
+                            };
+                            let onto = middle.then(|| shown(to)).flatten().filter(|o| *o != p.pin);
+                            let to = if onto.is_some() { p.to } else { to };
                             let moved = p.to != to || p.onto != onto;
                             p.to = to;
                             p.onto = onto;
