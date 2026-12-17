@@ -21,6 +21,8 @@ pub struct State {
     pub last_update_check: u64,
     /// The folder the notification package was last registered for.
     pub package_dir: Option<String>,
+    /// Hash of the package manifest last registered (a new one re-registers).
+    pub package_manifest: Option<String>,
 }
 
 impl State {
