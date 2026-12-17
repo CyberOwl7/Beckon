@@ -242,7 +242,19 @@ fn is_alt(vk: VIRTUAL_KEY) -> bool {
 /// Alt+Tab handling. Returns Some to keep the key from Windows and apps.
 fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     use crate::alttab::{Op, WM_BECKON_ALTTAB};
-    let tabbing = ALT_TABBING.with(|c| c.get());
+    let mut tabbing = ALT_TABBING.with(|c| c.get());
+    if tabbing && !is_alt(vk) && !key_held(VK_MENU) {
+        // Alt was released where the hook couldn't see it (e.g. the secure
+        // desktop): end the switcher instead of swallowing keys system-wide.
+        ALT_TABBING.with(|c| c.set(false));
+        TAB_SHIFT.with(|c| c.set(false));
+        post(WM_BECKON_ALTTAB, Op::Cancel as usize, 0);
+        tabbing = false;
+    }
+    if !tabbing {
+        // A Shift swallowed in an earlier session must not count in this one.
+        TAB_SHIFT.with(|c| c.set(false));
+    }
     let shift = key_held(VK_SHIFT) || TAB_SHIFT.with(|c| c.get());
     if vk == VK_TAB {
         if down
@@ -265,7 +277,6 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
                     return None;
                 }
                 ALT_TABBING.with(|c| c.set(true));
-                TAB_SHIFT.with(|c| c.set(false));
                 // Keeps the app from entering its menu bar mode when Alt is released.
                 send_mask();
             }
@@ -280,6 +291,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     if is_alt(vk) {
         if !down {
             ALT_TABBING.with(|c| c.set(false));
+            TAB_SHIFT.with(|c| c.set(false));
             post(WM_BECKON_ALTTAB, Op::Commit as usize, 0);
         }
         return None;
@@ -312,6 +324,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     if down {
         if matches!(op, Op::Cancel | Op::Commit) {
             ALT_TABBING.with(|c| c.set(false));
+            TAB_SHIFT.with(|c| c.set(false));
             // Its release comes after tabbing ended: keep that from apps too.
             SWALLOWED.with(|c| c.set(vk.0));
         }

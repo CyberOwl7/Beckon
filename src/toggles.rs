@@ -328,11 +328,31 @@ pub fn hdr_displays() -> Vec<HdrDisplay> {
                 },
                 ..Default::default()
             };
-            if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
-                continue;
-            }
-            let bits = info.Anonymous.value;
-            let (supported, enabled) = (bits & 1 != 0, bits & 2 != 0);
+            // Windows 11 24H2+: the _2 query tells HDR apart from SDR wide colour
+            // (Auto Color Management), which also sets "advanced color".
+            let mut info2 = AdvancedColorInfo2 {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(15),
+                    size: std::mem::size_of::<AdvancedColorInfo2>() as u32,
+                    adapterId: adapter,
+                    id,
+                },
+                bits: 0,
+                color_encoding: 0,
+                bits_per_channel: 0,
+                active_color_mode: 0,
+            };
+            let (supported, enabled) = if DisplayConfigGetDeviceInfo(&mut info2.header) == 0 {
+                // highDynamicRangeSupported (bit 4); activeColorMode 2 = HDR.
+                (info2.bits & (1 << 4) != 0, info2.active_color_mode == 2)
+            } else {
+                if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
+                    continue;
+                }
+                let bits = info.Anonymous.value;
+                // wideColorEnforced (bit 2) means SDR colour management, not HDR.
+                (bits & 1 != 0 && bits & 4 == 0, bits & 2 != 0)
+            };
             if !supported {
                 continue;
             }
@@ -401,4 +421,14 @@ mod tests {
         assert_eq!(back[18], 0x13);
         assert_eq!(&back[23..], &off[23..]);
     }
+}
+
+/// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (not in windows-rs yet).
+#[repr(C)]
+struct AdvancedColorInfo2 {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    bits: u32,
+    color_encoding: u32,
+    bits_per_channel: u32,
+    active_color_mode: u32,
 }

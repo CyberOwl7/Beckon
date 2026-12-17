@@ -193,6 +193,7 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
     };
     write(&p).then(|| {
         let _ = std::fs::write(active_file(), &name);
+        crate::app::reapply_soon();
         name
     })
 }
@@ -229,22 +230,43 @@ pub fn delete(name: &str) {
     if active().as_deref() == Some(name) {
         let _ = std::fs::remove_file(active_file());
     }
+    crate::app::reapply_soon();
 }
 
 pub fn rename(old: &str, new: &str) {
     let new = new.trim();
-    if new.is_empty() || list().iter().any(|p| p.name == new) {
+    let all = list();
+    let Some(mut p) = all.iter().find(|p| p.name == old).cloned() else {
+        return;
+    };
+    // Windows file names ignore case, and names map to sanitized file names.
+    let new_file = file_name(new).to_lowercase();
+    let taken = all.iter().any(|o| {
+        o.name != old
+            && (o.name.eq_ignore_ascii_case(new)
+                || o.file
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().to_lowercase() == new_file))
+    });
+    if new.is_empty() || taken {
         return;
     }
-    if let Some(mut p) = list().into_iter().find(|p| p.name == old) {
-        let _ = std::fs::remove_file(&p.file);
-        p.name = new.to_string();
-        p.file = Default::default();
-        write(&p);
-        if active().as_deref() == Some(old) {
-            let _ = std::fs::write(active_file(), new);
-        }
+    let old_file = p.file.clone();
+    p.name = new.to_string();
+    p.file = Default::default();
+    if !write(&p) {
+        return;
     }
+    let same_file = old_file
+        .file_name()
+        .is_some_and(|f| f.to_string_lossy().to_lowercase() == new_file);
+    if !same_file {
+        let _ = std::fs::remove_file(&old_file);
+    }
+    if active().as_deref() == Some(old) {
+        let _ = std::fs::write(active_file(), new);
+    }
+    crate::app::reapply_soon();
 }
 
 pub fn set_hotkey(name: &str, hotkey: &str) {
