@@ -380,6 +380,12 @@ device = "{0.0.0.00000000}.{…}"            # an output device id
 device_name = "Headphones"
 ```
 
+**Bluetooth battery:** connected Bluetooth headphones, mice and keyboards that
+report a battery level show it: on the mixer's row for that audio device
+("Battery 80%") and as a "Devices" line under Quick settings in the cursor
+menu. Read from Windows every minute. Turn it off on the mixer settings
+(`[mixer] bluetooth_battery = false`).
+
 ## Volume pop-up
 
 Beckon replaces Windows' volume pop-up. The volume keys (and headset buttons
