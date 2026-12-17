@@ -44,6 +44,7 @@ mod popup;
 mod preview;
 mod privacy;
 mod profiles;
+mod qnotes;
 mod render;
 mod search;
 mod settings;
