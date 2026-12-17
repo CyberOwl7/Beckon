@@ -312,6 +312,10 @@ impl Rgba {
     pub fn with_alpha(self, a: f32) -> Rgba {
         Rgba(self.0, self.1, self.2, a)
     }
+    /// The same colour with its alpha scaled by `f` (fainter, never lighter).
+    pub fn fade(self, f: f32) -> Rgba {
+        Rgba(self.0, self.1, self.2, self.3 * f)
+    }
     fn d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: self.0,

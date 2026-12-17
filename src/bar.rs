@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::{Action, MenuSection, WM_BECKON_ACTION, WM_BECKON_REBUILD};
 use crate::config::{self, BarMode, Edge, TaskScope};
 use crate::monitors::{self, Monitor};
-use crate::render::{RectF, Surface};
+use crate::render::{RectF, Rgba, Surface};
 use crate::theme::Theme;
 use crate::util;
 
@@ -37,6 +37,10 @@ const TIMER_ANIM: usize = 2;
 /// Auto-hide: watches the pointer while the bar hides itself.
 const TIMER_POLL: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Closes the volume icon's inline slider a moment after the pointer leaves it.
+const TIMER_VOL: usize = 4;
+/// Width of the inline volume slider that slides out beside the volume icon.
+const VOL_W: f32 = 108.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -51,6 +55,8 @@ enum Hit {
     Bell,
     /// The volume icon: click opens the mixer.
     Volume,
+    /// The inline volume slider shown while the pointer is on the volume icon.
+    VolumeSlider,
     /// Centered bar: the button listing task icons that did not fit.
     TaskMore,
     /// A shortcut, folder or group pinned to the bar, by index.
@@ -135,6 +141,7 @@ struct Layout {
     overflow: Option<RectF>,
     bell: RectF,
     volume: Option<RectF>,
+    vol_slider: Option<RectF>,
     task_more: Option<RectF>,
     pins: Vec<(RectF, usize)>,
     desktops: Option<RectF>,
@@ -158,6 +165,11 @@ struct Bar {
     hidden_for_fullscreen: bool,
     /// A docked bar hidden because a game has the focus on its monitor.
     hidden_for_game: bool,
+    /// The window region clipping it to its monitor: top, bottom, width (px).
+    clip: Option<(i32, i32, i32)>,
+    /// The inline volume slider is out, and whether it is being dragged.
+    vol_open: bool,
+    vol_drag: bool,
     /// Shown over a fullscreen app for a menu; hidden again once the menu closes.
     forced: bool,
     time: String,
@@ -195,6 +207,8 @@ enum DropAt {
     Tasks(usize),
     /// Onto a group or folder pin.
     Group(usize),
+    /// Onto a plain pin: both become a new group there.
+    Merge(usize),
     /// Off the bar: unpin.
     Unpin,
     Nowhere,
@@ -381,6 +395,54 @@ pub fn open_mixer(pt: POINT) {
             crate::mixer::toggle(pt, pt.y > mid, theme, all);
         }
     }
+}
+
+/// The track inside the inline volume slider (room on the right for the %).
+fn vol_track(r: RectF) -> (f32, f32) {
+    (r.x + 6.0, (r.w - 6.0 - 34.0).max(10.0))
+}
+
+/// The inline volume slider beside the volume icon: track, level, thumb, %.
+fn draw_vol_slider(p: &crate::render::Painter, r: RectF, theme: &Theme) {
+    let (v, muted) = crate::audio::master().unwrap_or((0, false));
+    let (tx, tw) = vol_track(r);
+    let cy = r.y + r.h / 2.0;
+    let track = if theme.dark {
+        Rgba::hex(0xFFFFFF, 0.16)
+    } else {
+        Rgba::hex(0x000000, 0.16)
+    };
+    p.fill_round_rect(RectF::new(tx, cy - 2.0, tw, 4.0), 2.0, track);
+    let fill = if muted {
+        theme.text_dim.fade(0.6)
+    } else {
+        theme.accent
+    };
+    let fx = tw * v as f32 / 100.0;
+    p.fill_round_rect(RectF::new(tx, cy - 2.0, fx, 4.0), 2.0, fill);
+    p.fill_circle(
+        tx + fx,
+        cy,
+        6.0,
+        if theme.dark {
+            Rgba::hex(0x454545, 1.0)
+        } else {
+            Rgba::hex(0xFFFFFF, 1.0)
+        },
+    );
+    p.fill_circle(tx + fx, cy, 3.5, fill);
+    p.text(
+        &if muted {
+            "Muted".to_string()
+        } else {
+            v.to_string()
+        },
+        RectF::new(tx + tw + 4.0, r.y, 32.0, r.h),
+        11.5,
+        400,
+        true,
+        theme.text_dim,
+    );
 }
 
 /// The volume icon: a speaker glyph for the default output's level.
@@ -641,6 +703,9 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         tracking: false,
         hidden_for_fullscreen: false,
         hidden_for_game: false,
+        clip: None,
+        vol_open: false,
+        vol_drag: false,
         forced: false,
         time: String::new(),
         date: String::new(),
@@ -797,6 +862,10 @@ impl Bar {
             if is_group && !own && x >= r.x + r.w * 0.25 && x <= r.x + r.w * 0.75 {
                 return (DropAt::Group(*i), None);
             }
+            // Onto the middle of a plain pin: the two become a group.
+            if !is_group && !own && x >= r.x + r.w * 0.3 && x <= r.x + r.w * 0.7 {
+                return (DropAt::Merge(*i), None);
+            }
         }
         let b = self.layout.beckon;
         let pins_end = pins.last().map(|(r, _)| r.x + r.w).unwrap_or(b.x + b.w);
@@ -906,7 +975,27 @@ impl Bar {
             rect.bottom += off;
         }
         self.rect = rect;
+        // Clip to this bar's own monitor, so a slide past the screen edge never
+        // shows on the monitor next to it (above or below).
+        let clip_top = (m.top - rect.top).max(0);
+        let clip_bottom = (m.bottom - rect.top).min(rect.bottom - rect.top);
+        let full = clip_top == 0 && clip_bottom == rect.bottom - rect.top;
+        let want = (!full).then_some((clip_top, clip_bottom, rect.right - rect.left));
         unsafe {
+            if want != self.clip {
+                match want {
+                    Some((t, b, w)) => {
+                        let rgn = windows::Win32::Graphics::Gdi::CreateRectRgn(0, t, w, b.max(t));
+                        // The window owns the region from here on.
+                        let _ =
+                            windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, Some(rgn), true);
+                    }
+                    None => {
+                        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
+                    }
+                }
+                self.clip = want;
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -1215,6 +1304,9 @@ impl Bar {
         if self.layout.bell.contains(x, y) {
             return Some(Hit::Bell);
         }
+        if self.layout.vol_slider.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::VolumeSlider);
+        }
         if self.layout.volume.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Volume);
         }
@@ -1283,6 +1375,8 @@ impl Bar {
         let mut overflow_rect: Option<RectF> = None;
         let mut bell = RectF::default();
         let mut volume_rect = None;
+        let mut vol_slider_rect = None;
+        let vol_open = self.vol_open;
         let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
@@ -1364,6 +1458,12 @@ impl Bar {
                 );
             }
             let mut x = bell.x - 4.0;
+            if cfg.volume_icon && vol_open {
+                let r = RectF::new(x - VOL_W, pad, VOL_W, h - 2.0 * pad);
+                x -= VOL_W;
+                draw_vol_slider(p, r, &theme);
+                vol_slider_rect = Some(r);
+            }
             if cfg.volume_icon {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
@@ -1518,6 +1618,7 @@ impl Bar {
             overflow: overflow_rect,
             bell,
             volume: volume_rect,
+            vol_slider: vol_slider_rect,
             task_more: None,
             pins: pin_rects,
             desktops: desk_rect,
@@ -1587,6 +1688,11 @@ impl Bar {
             + player_w
             + divider
             + right_cells as f32 * cell
+            + if cfg.volume_icon && self.vol_open {
+                VOL_W
+            } else {
+                0.0
+            }
             + 2.0
             + clock_w
             + pad;
@@ -1629,6 +1735,7 @@ impl Bar {
         let pressed = self.pressed;
         let edge_bottom = self.edge == Edge::Bottom;
         let time = self.time.clone();
+        let vol_open = self.vol_open;
         let mut layout = Layout::default();
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
@@ -1773,6 +1880,12 @@ impl Bar {
                 fill_state(Hit::Volume, r);
                 draw_volume(p, r, &theme);
                 layout.volume = Some(r);
+                if vol_open {
+                    let r = RectF::new(x, pad, VOL_W, cell);
+                    x += VOL_W;
+                    draw_vol_slider(p, r, &theme);
+                    layout.vol_slider = Some(r);
+                }
             }
             let bell = RectF::new(x, pad, cell, cell);
             x += cell + 2.0;
@@ -1860,6 +1973,7 @@ impl Bar {
                     crate::pins::launch(&pin);
                 }
             }
+            Hit::VolumeSlider => {} // pressing it sets the volume (WM_LBUTTONDOWN)
             Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
             Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
             Hit::MediaInfo => {
@@ -1919,6 +2033,7 @@ impl Bar {
             Hit::Overflow => self.layout.overflow,
             Hit::Bell => Some(self.layout.bell),
             Hit::Volume => self.layout.volume,
+            Hit::VolumeSlider => self.layout.vol_slider,
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
@@ -1949,6 +2064,13 @@ impl Bar {
             x: self.full_rect.left + ((r.x + r.w / 2.0) * s) as i32,
             y,
         }
+    }
+
+    /// Volume (0..=100) at x on the inline slider.
+    fn vol_value_at(&self, x: f32) -> Option<u32> {
+        let r = self.layout.vol_slider?;
+        let (tx, tw) = vol_track(r);
+        Some((((x - tx) / tw).clamp(0.0, 1.0) * 100.0).round() as u32)
     }
 
     fn on_monitor(&self, pt: POINT) -> bool {
@@ -2057,6 +2179,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
+                // Dragging the inline volume slider.
+                if let Some(Some(v)) =
+                    with_bar(hwnd, |b| b.vol_drag.then(|| b.vol_value_at(x)).flatten())
+                {
+                    crate::audio::set_master(v);
+                    repaint_all();
+                    return LRESULT(0);
+                }
                 let dragging = with_bar(hwnd, |b| {
                     let mut d = b.drag?;
                     if !d.active {
@@ -2087,6 +2217,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         (DropAt::Group(_), Some(theme)) => {
                             crate::trayui::show_tip("Add to this group", anchor, above, theme)
                         }
+                        (DropAt::Merge(_), Some(theme)) => {
+                            crate::trayui::show_tip("Make a group", anchor, above, theme)
+                        }
                         _ => crate::trayui::hide_tip(),
                     }
                     paint(hwnd);
@@ -2103,7 +2236,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         b.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
                     let h = b.hit(x, y);
-                    let changed = std::mem::replace(&mut b.hover, h) != h;
+                    let mut changed = std::mem::replace(&mut b.hover, h) != h;
+                    // The volume icon slides out its inline slider; it closes a
+                    // moment after the pointer leaves both.
+                    let on_vol = matches!(h, Some(Hit::Volume | Hit::VolumeSlider));
+                    if on_vol && !b.vol_open {
+                        b.vol_open = true;
+                        changed = true;
+                    }
+                    if on_vol {
+                        let _ = KillTimer(Some(hwnd), TIMER_VOL);
+                    } else if b.vol_open && !b.vol_drag {
+                        SetTimer(Some(hwnd), TIMER_VOL, 700, None);
+                    }
                     let above = b.edge == Edge::Bottom;
                     let tip = match h {
                         Some(hit) if changed => {
@@ -2182,6 +2327,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            if with_bar(hwnd, |b| b.vol_open && !b.vol_drag) == Some(true) {
+                SetTimer(Some(hwnd), TIMER_VOL, 700, None);
+            }
             crate::trayui::hide_tip();
             crate::preview::leave();
             with_bar(hwnd, |b| {
@@ -2213,6 +2361,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
+                // Press on the inline volume slider: set and start dragging.
+                let vol = with_bar(hwnd, |b| {
+                    if b.hit(x, y) != Some(Hit::VolumeSlider) {
+                        return None;
+                    }
+                    b.vol_drag = true;
+                    b.vol_value_at(x)
+                })
+                .flatten();
+                if let Some(v) = vol {
+                    windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                    crate::trayui::hide_tip();
+                    crate::audio::set_master(v);
+                    repaint_all();
+                    return LRESULT(0);
+                }
                 let capture = with_bar(hwnd, |b| {
                     b.pressed = b.hit(x, y);
                     let item = match b.pressed {
@@ -2237,6 +2401,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            with_bar(hwnd, |b| b.vol_drag = false);
             // Capture lost mid-drag (Esc, another window): cancel the drag.
             let had = with_bar(hwnd, |b| b.drag.take().is_some_and(|d| d.active));
             if had == Some(true) {
@@ -2246,6 +2411,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with_bar(hwnd, |b| std::mem::take(&mut b.vol_drag)) == Some(true) {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                SetTimer(Some(hwnd), TIMER_VOL, 700, None);
+                return LRESULT(0);
+            }
             let drag = with_bar(hwnd, |b| b.drag.take()).flatten();
             if drag.is_some() {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -2304,7 +2474,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match on {
                 Some(Hit::Desktops) => crate::vdesk::step(if delta > 0 { -1 } else { 1 }),
                 Some(Hit::Task(h)) if alt_down() => app_volume(hwnd, h, Some(delta)),
-                Some(Hit::Volume) => {
+                Some(Hit::Volume | Hit::VolumeSlider) => {
                     crate::audio::nudge_master(if delta > 0 { 2 } else { -2 });
                     repaint_all();
                     if let Some((v, m)) = crate::audio::master() {
@@ -2333,7 +2503,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match with_bar(hwnd, |b| b.hit(x, y)) {
                     Some(Some(Hit::Task(h))) if alt_down() => app_volume(hwnd, h, None),
                     Some(Some(Hit::Task(h))) => crate::winlist::close(util::isize_to_hwnd(h)),
-                    Some(Some(Hit::Volume)) => {
+                    Some(Some(Hit::Volume | Hit::VolumeSlider)) => {
                         crate::audio::toggle_master_mute();
                         repaint_all();
                     }
@@ -2355,6 +2525,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         task_menu(hwnd, util::isize_to_hwnd(h))
                     }
                     Some((Some(Hit::Desktops), _)) => desktops_menu(hwnd),
+                    Some((Some(Hit::Volume | Hit::VolumeSlider), _)) => {
+                        crate::trayui::hide_tip();
+                        volume_menu(hwnd);
+                    }
                     Some((Some(Hit::Beckon), _)) => beckon_menu(hwnd),
                     Some((Some(Hit::Pin(i)), _)) => {
                         crate::trayui::hide_tip();
@@ -2437,6 +2611,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_ANIM => {
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 with_bar(hwnd, |b| b.anim_step(&cfg));
+                paint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_VOL => {
+            let _ = KillTimer(Some(hwnd), TIMER_VOL);
+            let closed = with_bar(hwnd, |b| {
+                let on = matches!(b.hover, Some(Hit::Volume | Hit::VolumeSlider));
+                if b.vol_open && !b.vol_drag && !on {
+                    b.vol_open = false;
+                    b.layout.vol_slider = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if closed == Some(true) {
                 paint(hwnd);
             }
             LRESULT(0)
@@ -2686,6 +2877,33 @@ fn finish_drag(d: Drag) {
                 pins.bar[g].items.push(p);
             }
         }
+        (DragItem::Pin(i), DropAt::Merge(t)) if i != t => {
+            if i < pins.bar.len() && t < pins.bar.len() {
+                let p = pins.bar.remove(i);
+                let t = if t > i { t - 1 } else { t };
+                let first = std::mem::take(&mut pins.bar[t]);
+                pins.bar[t] = crate::pins::Pin {
+                    name: "Group".into(),
+                    target: String::new(),
+                    group: true,
+                    items: vec![first, p],
+                };
+            }
+        }
+        (DragItem::Task(h), DropAt::Merge(t)) => {
+            if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
+                let p = crate::pins::for_path(&exe);
+                if t < pins.bar.len() && pins.bar[t].target != p.target {
+                    let first = std::mem::take(&mut pins.bar[t]);
+                    pins.bar[t] = crate::pins::Pin {
+                        name: "Group".into(),
+                        target: String::new(),
+                        group: true,
+                        items: vec![first, p],
+                    };
+                }
+            }
+        }
         (DragItem::Task(h), DropAt::Pins(slot)) => {
             if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
                 let pin = crate::pins::for_path(&exe);
@@ -2762,6 +2980,102 @@ fn desktops_menu(bar: HWND) {
 }
 
 /// Right-click menu for the Beckon button.
+/// Right-click menu for the volume icon: mute, default devices, mixers and
+/// Windows' sound settings.
+fn volume_menu(bar: HWND) {
+    use crate::popup::{icons, Item};
+    const MUTE: usize = 1;
+    const MIC_MUTE: usize = 2;
+    const MIXER: usize = 3;
+    const LEGACY: usize = 4;
+    const SETTINGS: usize = 5;
+    const PANEL: usize = 6;
+    const RECORDING: usize = 7;
+    const OUT: usize = 100;
+    const IN: usize = 200;
+    let muted = crate::audio::master().is_some_and(|(_, m)| m);
+    let outs = crate::audio::endpoints(false);
+    let ins = crate::audio::endpoints(true);
+    let can_default = crate::audio::can_set_default();
+    let mut items = vec![
+        Item::new(MUTE, if muted { "Unmute" } else { "Mute" }).icon(if muted {
+            '\u{E767}'
+        } else {
+            '\u{E74F}'
+        }),
+    ];
+    if let Some(m) = crate::audio::mic_muted() {
+        items.push(
+            Item::new(
+                MIC_MUTE,
+                if m {
+                    "Unmute microphone"
+                } else {
+                    "Mute microphone"
+                },
+            )
+            .icon(if m { '\u{E720}' } else { '\u{EC54}' }),
+        );
+    }
+    items.push(Item::sep());
+    let device_items = |list: &[crate::audio::Endpoint], base: usize| -> Vec<Item> {
+        list.iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let it = Item::new(base + i, &d.name).checked(d.default);
+                if can_default || d.default {
+                    it
+                } else {
+                    it.disabled(true)
+                }
+            })
+            .collect()
+    };
+    if !outs.is_empty() {
+        items.push(Item::sub("Output device", device_items(&outs, OUT)).icon('\u{E7F5}'));
+    }
+    if !ins.is_empty() {
+        items.push(Item::sub("Input device", device_items(&ins, IN)).icon('\u{E720}'));
+    }
+    items.push(Item::sep());
+    items.push(Item::new(MIXER, "Volume mixer").icon('\u{E9E9}'));
+    items.push(Item::new(LEGACY, "Legacy volume mixer").icon('\u{E995}'));
+    items.push(Item::sep());
+    items.push(Item::new(SETTINGS, "Sound settings").icon(icons::SETTINGS));
+    items.push(Item::new(PANEL, "Playback devices (control panel)").icon('\u{E7F5}'));
+    items.push(Item::new(RECORDING, "Recording devices (control panel)").icon('\u{E720}'));
+    let Some(picked) = run_popup(bar, items) else {
+        return;
+    };
+    match picked {
+        MUTE => crate::audio::toggle_master_mute(),
+        MIC_MUTE => {
+            if let Some(m) = crate::audio::mic_muted() {
+                crate::audio::set_mic_muted(!m);
+            }
+        }
+        MIXER => {
+            if let Some(Some(anchor)) = with_bar(bar, |b| {
+                shared(|s| s.theme).map(|t| (b.anchor_for(Hit::Volume), b.edge == Edge::Bottom, t))
+            }) {
+                crate::mixer::toggle(anchor.0, anchor.1, anchor.2, MIXER_ALL.with(|c| c.get()));
+            }
+        }
+        LEGACY => crate::apps::open("sndvol.exe"),
+        SETTINGS => crate::apps::open("ms-settings:sound"),
+        PANEL => crate::apps::open("control.exe mmsys.cpl,,0"),
+        RECORDING => crate::apps::open("control.exe mmsys.cpl,,1"),
+        n if (OUT..OUT + outs.len()).contains(&n) => {
+            crate::audio::set_default(&outs[n - OUT].id);
+        }
+        n if (IN..IN + ins.len()).contains(&n) => {
+            crate::audio::set_default(&ins[n - IN].id);
+        }
+        _ => {}
+    }
+    repaint_all();
+}
+
 fn beckon_menu(bar: HWND) {
     use crate::popup::{icons, Item};
     const SETTINGS: usize = 1;

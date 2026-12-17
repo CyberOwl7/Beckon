@@ -458,10 +458,31 @@ fn paint() {
                 let rr = RectF::new(PAD, y, wd - 2.0 * PAD, h);
                 let selected = m.selected == Some(row);
                 let hovered = m.hover.map(|(r, _)| r) == Some(row);
-                if let Row::Device(_) = row {
-                    p.fill_round_rect(rr.inset(0.0, 2.0), 6.0, theme.hover.with_alpha(0.5));
-                }
-                if selected || hovered {
+                // Device rows: a slightly raised band, dark in the dark theme,
+                // with an accent stripe (full accent on the default device).
+                let (band, band_hover) = if theme.dark {
+                    (Rgba::hex(0x2C2C2C, 1.0), Rgba::hex(0x363636, 1.0))
+                } else {
+                    (Rgba::hex(0xEBEBEB, 1.0), Rgba::hex(0xE2E2E2, 1.0))
+                };
+                if let Row::Device(d) = row {
+                    let bg = if selected || hovered {
+                        band_hover
+                    } else {
+                        band
+                    };
+                    p.fill_round_rect(rr.inset(0.0, 2.0), 6.0, bg);
+                    let stripe = if m.devices[d].default {
+                        theme.accent
+                    } else {
+                        theme.text_dim.with_alpha(0.35)
+                    };
+                    p.fill_round_rect(
+                        RectF::new(rr.x + 1.0, rr.y + 10.0, 3.0, rr.h - 20.0),
+                        1.5,
+                        stripe,
+                    );
+                } else if selected || hovered {
                     p.fill_round_rect(rr.inset(0.0, 2.0), 6.0, theme.hover);
                 }
                 if selected {
@@ -586,7 +607,13 @@ fn paint() {
                 let tx = slider_r.x + 8.0;
                 let tw = slider_r.w - 16.0;
                 p.fill_round_rect(RectF::new(tx, ty - 2.0, tw, 4.0), 2.0, track);
-                let fill = if muted { theme.text_dim } else { theme.accent };
+                // Muted: a dim grey that reads as "off" without lighting up.
+                let off = if theme.dark {
+                    Rgba::hex(0x5C5C5C, 1.0)
+                } else {
+                    Rgba::hex(0xA0A0A0, 1.0)
+                };
+                let fill = if muted { off } else { theme.accent };
                 p.fill_round_rect(RectF::new(tx, ty - 2.0, tw * vol, 4.0), 2.0, fill);
                 if !muted && peak > 0.001 {
                     p.fill_round_rect(
