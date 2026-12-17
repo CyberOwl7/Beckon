@@ -78,11 +78,19 @@ fn end_peek(p: &mut Preview) {
     }
 }
 
+/// The window to peek at: the hovered picture's, unless the pointer is on its
+/// close button or one of its thumbnail toolbar buttons.
+fn peek_target(p: &Preview) -> Option<HWND> {
+    if p.btn_hover.is_some() {
+        return None;
+    }
+    p.hover
+        .and_then(|(i, close)| (!close).then(|| p.cells.get(i).map(|c| c.hwnd)).flatten())
+}
+
 /// The hovered picture changed: peek at it now if already peeking, else after a rest.
 fn peek_hover(p: &mut Preview) {
-    let target = p
-        .hover
-        .and_then(|(i, close)| (!close).then(|| p.cells.get(i).map(|c| c.hwnd)).flatten());
+    let target = peek_target(p);
     unsafe {
         let _ = KillTimer(Some(p.popup.hwnd), TIMER_PEEK);
     }
@@ -823,10 +831,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_PEEK => {
             let _ = KillTimer(Some(hwnd), TIMER_PEEK);
             with(|p| {
-                let target = p.hover.and_then(|(i, close)| {
-                    (!close).then(|| p.cells.get(i).map(|c| c.hwnd)).flatten()
-                });
-                if let Some(t) = target {
+                if let Some(t) = peek_target(p) {
                     if live_preview(Some(t), p.popup.hwnd) {
                         p.peeking = Some(t);
                     }
@@ -934,7 +939,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .position(|c| c.rect.contains(x, y))
                         .map(|i| (i, p.cells[i].close.contains(x, y)));
                     let moved = std::mem::replace(&mut p.hover, on) != on;
-                    if moved {
+                    if moved || btn_moved {
                         peek_hover(p);
                     }
                     moved | audio_moved | btn_moved

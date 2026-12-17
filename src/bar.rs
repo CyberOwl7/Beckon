@@ -2998,7 +2998,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         unsafe { (IsIconic(target).as_bool(), IsZoomed(target).as_bool()) };
     let mut items = Vec::new();
     if let Some(e) = &exe {
-        let name = crate::pins::for_path(e).name;
+        let name = crate::pins::app_name(e);
         items.push(Item::header(CMD_NEW, &name).image(Image::Window(target.0 as isize)));
         items.push(Item::sep());
     }
