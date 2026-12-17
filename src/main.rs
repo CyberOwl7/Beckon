@@ -65,6 +65,7 @@ mod textbox;
 mod textfield;
 mod theme;
 mod thumbbar;
+mod toasts;
 mod toggles;
 mod tray;
 mod trayui;

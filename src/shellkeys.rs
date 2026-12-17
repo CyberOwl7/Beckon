@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
@@ -32,6 +32,10 @@ pub enum ShellKey {
     PowerMenu = 9,
     Snip = 10,
     Screenshot = 11,
+    SnapLeft = 12,
+    SnapRight = 13,
+    SnapUp = 14,
+    SnapDown = 15,
 }
 
 impl ShellKey {
@@ -49,6 +53,10 @@ impl ShellKey {
             9 => PowerMenu,
             10 => Snip,
             11 => Screenshot,
+            12 => SnapLeft,
+            13 => SnapRight,
+            14 => SnapUp,
+            15 => SnapDown,
             _ => return None,
         })
     }
@@ -69,6 +77,10 @@ pub fn key_for(vk: VIRTUAL_KEY, shift: bool) -> Option<ShellKey> {
         (0x58, false) => PowerMenu,
         (0x53, true) => Snip, // Shift+S
         (v, _) if v == VK_SNAPSHOT.0 => Screenshot,
+        (v, false) if v == VK_LEFT.0 => SnapLeft,
+        (v, false) if v == VK_RIGHT.0 => SnapRight,
+        (v, false) if v == VK_UP.0 => SnapUp,
+        (v, false) if v == VK_DOWN.0 => SnapDown,
         _ => return None,
     })
 }
@@ -102,8 +114,129 @@ pub fn perform(k: ShellKey) {
                 }
             });
         }
+        ShellKey::SnapLeft => snap_step(-1),
+        ShellKey::SnapRight => snap_step(1),
+        ShellKey::SnapUp => unsafe {
+            if let Some(h) = snap_target() {
+                let _ = ShowWindow(h, SW_MAXIMIZE);
+            }
+        },
+        ShellKey::SnapDown => unsafe {
+            if let Some(h) = snap_target() {
+                let _ = ShowWindow(
+                    h,
+                    if IsZoomed(h).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MINIMIZE
+                    },
+                );
+            }
+        },
         // Handled by the caller (opens Beckon's menu at the pointer).
         ShellKey::PowerMenu => {}
+    }
+}
+
+// ---------- Win+arrows ----------
+
+fn snap_target() -> Option<HWND> {
+    let h = unsafe { GetForegroundWindow() };
+    (!h.is_invalid() && crate::winlist::is_task_window(h)).then_some(h)
+}
+
+/// The zones of a monitor, left to right: the monitor's zone layout, or its
+/// two halves when it has none.
+fn zone_rects(m: &crate::monitors::Monitor) -> Vec<RECT> {
+    let gap = crate::config::Config::load()
+        .map(|c| c.zones.gap.min(64) as i32)
+        .unwrap_or(8);
+    let mut fracs = crate::zones::layout_for(m);
+    if fracs.len() < 2 {
+        fracs = vec![
+            crate::layout::Frac(0.0, 0.0, 0.5, 1.0),
+            crate::layout::Frac(0.5, 0.0, 0.5, 1.0),
+        ];
+    }
+    let mut rects: Vec<RECT> = fracs
+        .into_iter()
+        .map(|f| crate::zones::zone_rect(m.work, f, gap))
+        .collect();
+    rects.sort_by_key(|r| (r.left, r.top));
+    rects
+}
+
+fn visible_frame(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(
+            h,
+            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(h, &mut r);
+        }
+    }
+    r
+}
+
+/// Win+Left / Win+Right: move the window one zone over, onto the next
+/// monitor past the last zone.
+fn snap_step(dir: i32) {
+    let Some(h) = snap_target() else { return };
+    let mut monitors = crate::monitors::all();
+    monitors.sort_by_key(|m| (m.rect.left, m.rect.top));
+    let frame = visible_frame(h);
+    let (cx, cy) = (
+        (frame.left + frame.right) / 2,
+        (frame.top + frame.bottom) / 2,
+    );
+    let Some(mi) = monitors.iter().position(|m| {
+        cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom
+    }) else {
+        return;
+    };
+    let rects = zone_rects(&monitors[mi]);
+    let near = |a: &RECT, b: &RECT| {
+        (a.left - b.left).abs() < 24
+            && (a.right - b.right).abs() < 24
+            && (a.top - b.top).abs() < 24
+            && (a.bottom - b.bottom).abs() < 24
+    };
+    let zoomed = unsafe { IsZoomed(h).as_bool() };
+    let current = (!zoomed)
+        .then(|| rects.iter().position(|r| near(r, &frame)))
+        .flatten();
+    let target = match current {
+        Some(i) => {
+            let j = i as i32 + dir;
+            if j >= 0 && (j as usize) < rects.len() {
+                Some(rects[j as usize])
+            } else {
+                // Past the edge: the nearest zone of the neighbouring monitor.
+                let k = mi as i32 + dir;
+                (k >= 0 && (k as usize) < monitors.len()).then(|| {
+                    let other = zone_rects(&monitors[k as usize]);
+                    if dir < 0 {
+                        *other.last().unwrap()
+                    } else {
+                        other[0]
+                    }
+                })
+            }
+        }
+        // Not in a zone yet: the zone on that side of this monitor.
+        None => Some(if dir < 0 {
+            rects[0]
+        } else {
+            *rects.last().unwrap()
+        }),
+    };
+    if let Some(t) = target {
+        crate::layout::place_rect(h, t);
     }
 }
 

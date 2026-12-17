@@ -698,6 +698,12 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
         "Tool",
     ),
     (
+        "Safely remove hardware",
+        "eject usb drive unplug",
+        "rundll32.exe shell32.dll,Control_RunDLL hotplug.dll",
+        "Tool",
+    ),
+    (
         "Resource Monitor",
         "resmon performance",
         "resmon.exe",
