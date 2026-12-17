@@ -100,6 +100,8 @@ enum Act {
     ZoneMonitor(usize),
     NotifyAccess,
     About(AboutAct),
+    /// A search result heading: open this page (index into PAGES).
+    GoTo(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -118,6 +120,38 @@ struct Row {
     desc: String,
     ctl: Ctl,
     act: Act,
+}
+
+/// Extra words a setting can be found by (its config key and common names).
+fn keywords(r: &Row) -> String {
+    let mut k = match &r.act {
+        Act::Set(p) | Act::SetOrRemove(p) | Act::Number(p, ..) => p.join(" ").replace('_', " "),
+        Act::Hotkey(k) => format!("{k} shortcut keyboard"),
+        _ => String::new(),
+    };
+    let t = r.title.to_lowercase();
+    for (has, extra) in [
+        ("hide", "autohide auto-hide"),
+        ("height", "size tall"),
+        ("icon", "size big small scale"),
+        ("width", "size wide ultrawide"),
+        ("theme", "dark light mode color colour"),
+        ("blur", "acrylic transparency translucent"),
+        ("hotkey", "shortcut keyboard"),
+        ("preview", "thumbnail"),
+        ("clock", "time date"),
+        ("tray", "notification area system icons"),
+        ("pin", "pinned shortcut"),
+        ("monitor", "display screen"),
+        ("full-screen", "fullscreen game gaming"),
+        ("volume", "sound audio"),
+    ] {
+        if t.contains(has) {
+            k.push(' ');
+            k.push_str(extra);
+        }
+    }
+    k
 }
 
 fn row(title: &str, desc: &str, ctl: Ctl, act: Act) -> Row {
@@ -194,6 +228,8 @@ enum Hit {
     Nav(usize),
     /// The "Show bar" switch at the bottom of the sidebar.
     ShowBar,
+    /// The search box at the top of the sidebar.
+    Search,
     /// Row index and the part of its control (segment, button, -1/+1...).
     Ctl(usize, i32),
 }
@@ -221,6 +257,11 @@ struct Settings {
     /// The left button went down in the rename field; moving selects.
     selecting: bool,
     size_px: (i32, i32),
+    /// The settings search box, and whether it has the keyboard.
+    search: crate::textbox::TextField,
+    search_focus: bool,
+    /// Rows to highlight after jumping from a search result (by title).
+    flash: Vec<String>,
 }
 
 thread_local! {
@@ -364,6 +405,9 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             recording: None,
             hotkey_warn: None,
             editing: None,
+            search: crate::textbox::TextField::new(""),
+            search_focus: false,
+            flash: Vec::new(),
             selecting: false,
             size_px: (rc.right - rc.left, rc.bottom - rc.top),
         })
@@ -599,9 +643,64 @@ impl Settings {
     }
 
     fn build_rows(&self) -> Vec<Row> {
+        let q = self.search.as_str().trim().to_lowercase();
+        if q.is_empty() {
+            self.page_rows(self.page)
+        } else {
+            self.search_rows(&q)
+        }
+    }
+
+    /// Every setting whose name, description, section or page matches all the
+    /// words typed, grouped under its page. The controls work right here; the
+    /// page heading opens the page with the matches highlighted.
+    fn search_rows(&self, q: &str) -> Vec<Row> {
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let mut out = Vec::new();
+        for (pi, (pg, label, _)) in PAGES.iter().enumerate() {
+            let mut section = String::new();
+            let mut hits = Vec::new();
+            for row in self.page_rows(*pg) {
+                if matches!(row.ctl, Ctl::Header) {
+                    section = row.title.clone();
+                    continue;
+                }
+                if matches!(row.ctl, Ctl::Note) && row.desc.is_empty() {
+                    continue;
+                }
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    row.title,
+                    row.desc,
+                    section,
+                    label,
+                    keywords(&row)
+                )
+                .to_lowercase();
+                if words.iter().all(|w| hay.contains(w)) {
+                    hits.push(row);
+                }
+            }
+            if !hits.is_empty() {
+                out.push(row(label, "", Ctl::Header, Act::GoTo(pi)));
+                out.extend(hits);
+            }
+        }
+        if out.is_empty() {
+            out.push(row(
+                "No settings match",
+                "Try another word",
+                Ctl::Note,
+                Act::None,
+            ));
+        }
+        out
+    }
+
+    fn page_rows(&self, page: Page) -> Vec<Row> {
         let c = &self.cfg;
         let mut r = Vec::new();
-        match self.page {
+        match page {
             Page::Bar => {
                 let modes = [
                     ("centered", "Centered"),
@@ -646,12 +745,12 @@ impl Settings {
                 ));
                 r.push(number(
                     "Height",
-                    "24 to 48",
+                    "24 to 64",
                     c.bar.height as i64,
                     "px",
                     &["bar", "height"],
                     24,
-                    48,
+                    64,
                     2,
                 ));
                 r.push(number(
@@ -965,14 +1064,20 @@ impl Settings {
                     150,
                     5,
                 ));
+                r.push(toggle(
+                    "Bar icons fit the bar",
+                    "Icons grow with the bar height; turn off to pick a size below",
+                    c.bar.auto_icon_size,
+                    &["bar", "auto_icon_size"],
+                ));
                 r.push(number(
                     "Bar icon size",
-                    "",
+                    "Used when icons don't fit the bar automatically",
                     c.bar.icon_size as i64,
                     "px",
                     &["bar", "icon_size"],
                     12,
-                    32,
+                    48,
                     2,
                 ));
                 r.push(number(
@@ -1485,17 +1590,45 @@ impl Settings {
         let scroll = self.scroll;
         let recording = self.recording.clone();
         let edit_field = self.editing.as_ref().map(|(_, f)| f);
+        let search = &self.search;
+        let search_focus = self.search_focus;
+        let searching = !search.as_str().trim().is_empty();
+        let flash = &self.flash;
         let mut content_h = 0.0;
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
 
             // Navigation.
             p.text("Beckon Settings", RectF::new(PAD, 18.0, NAV_W - PAD, 32.0), 14.0, 600, false, theme.text);
-            let mut y = 64.0;
+            // Search box.
+            let sb = RectF::new(12.0, 56.0, NAV_W - 24.0, 34.0);
+            p.fill_round_rect(sb, 6.0, field);
+            if search_focus {
+                p.fill_round_rect(RectF::new(sb.x + 4.0, sb.y + sb.h - 2.0, sb.w - 8.0, 2.0), 1.0, theme.accent);
+            } else if hover == Some(Hit::Search) {
+                p.stroke_round_rect(sb, 6.0, theme.text_dim.fade(0.5), 1.0);
+            }
+            p.glyph('\u{E721}', RectF::new(sb.x + 6.0, sb.y, 22.0, sb.h), 12.0, theme.text_dim);
+            let st = RectF::new(sb.x + 32.0, sb.y, sb.w - 40.0, sb.h);
+            if search.as_str().is_empty() && !search_focus {
+                p.text("Find a setting  (Ctrl+F)", st, 13.0, 400, false, theme.text_dim);
+            } else {
+                let style = crate::textbox::Style {
+                    size: 13.0,
+                    weight: 400,
+                    text: theme.text,
+                    selection: crate::textbox::selection_color(theme.accent),
+                    caret: search_focus.then_some(theme.text),
+                };
+                crate::textbox::draw(p, search, st, &style);
+            }
+            hits.push((sb, Hit::Search));
+
+            let mut y = 104.0;
             for (i, (pg, label, g)) in PAGES.iter().enumerate() {
                 let r = RectF::new(12.0, y, NAV_W - 24.0, 38.0);
                 y += 40.0;
-                if *pg == page {
+                if *pg == page && !searching {
                     p.fill_round_rect(r, 6.0, theme.hover);
                     p.fill_round_rect(RectF::new(r.x, r.y + 11.0, 3.0, 16.0), 1.5, theme.accent);
                 } else if hover == Some(Hit::Nav(i)) {
@@ -1526,7 +1659,11 @@ impl Settings {
             // Page content.
             let cx = NAV_W + 8.0;
             let cw = w - cx - PAD;
-            let title = PAGES.iter().find(|(pg, _, _)| *pg == page).map(|(_, l, _)| *l).unwrap_or("");
+            let title = if searching {
+                "Search results"
+            } else {
+                PAGES.iter().find(|(pg, _, _)| *pg == page).map(|(_, l, _)| *l).unwrap_or("")
+            };
             let area = RectF::new(cx, 0.0, w - cx, h);
             p.push_clip(area);
             let mut y = 20.0 - scroll;
@@ -1541,9 +1678,18 @@ impl Settings {
                 }
                 if matches!(row.ctl, Ctl::Header) {
                     p.text(&row.title, RectF::new(r.x + 2.0, r.y + 10.0, r.w, r.h - 10.0), 14.0, 600, false, theme.text);
+                    if matches!(row.act, Act::GoTo(_)) {
+                        let lr = RectF::new(r.x + r.w - 120.0, r.y + 10.0, 120.0, r.h - 10.0);
+                        let c = if hover == Some(Hit::Ctl(i, 0)) { theme.accent } else { theme.text_dim };
+                        p.text("Open page \u{203A}", lr, 12.5, 400, false, c);
+                        hits.push((lr, Hit::Ctl(i, 0)));
+                    }
                     continue;
                 }
                 p.fill_round_rect(r, 6.0, card);
+                if flash.contains(&row.title) {
+                    p.stroke_round_rect(r, 6.0, theme.accent, 2.0);
+                }
                 let ctl_w = control_width(p, &row.ctl);
                 let tx = r.x + 18.0;
                 let tw = (r.w - 36.0 - ctl_w - 16.0).max(80.0);
@@ -1685,6 +1831,9 @@ impl Settings {
     fn set_page(&mut self, page: Page) {
         self.page = page;
         self.scroll = 0.0;
+        self.search.clear();
+        self.search_focus = false;
+        self.flash.clear();
         self.recording = None;
         self.hotkey_warn = None;
         self.editing = None;
@@ -1854,7 +2003,53 @@ fn click(hit: Hit) {
         commit_edit();
         with_settings(|s| s.rebuild());
     }
+    if hit != Hit::Search {
+        with_settings(|s| s.search_focus = false);
+    }
+    // A search result heading: open its page with the matches highlighted.
+    if let Hit::Ctl(i, _) = hit {
+        let jumped = with_settings(|s| {
+            let Some(Act::GoTo(pi)) = s.rows.get(i).map(|r| r.act.clone()) else {
+                return false;
+            };
+            let titles: Vec<String> = s.rows[i + 1..]
+                .iter()
+                .take_while(|r| !matches!(r.ctl, Ctl::Header))
+                .map(|r| r.title.clone())
+                .collect();
+            s.set_page(PAGES[pi].0);
+            s.flash = titles;
+            // Scroll so the first match is in view.
+            let mut y = 64.0;
+            for r in &s.rows {
+                if s.flash.contains(&r.title) && !matches!(r.ctl, Ctl::Header) {
+                    s.scroll = (y - 120.0f32).max(0.0);
+                    break;
+                }
+                y += Settings::row_height(r)
+                    + if matches!(r.ctl, Ctl::Header) {
+                        0.0
+                    } else {
+                        4.0
+                    };
+            }
+            s.content_h = s.content_h.max(y + 400.0);
+            s.clamp_scroll();
+            true
+        });
+        if jumped == Some(true) {
+            paint();
+            return;
+        }
+    }
     match hit {
+        Hit::Search => {
+            with_settings(|s| {
+                s.search_focus = true;
+                s.editing = None;
+                s.recording = None;
+            });
+        }
         Hit::Nav(i) => {
             with_settings(|s| s.set_page(PAGES[i].0));
         }
@@ -2259,7 +2454,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             mmi.ptMinTrackSize = POINT {
                 x: (720.0 * s) as i32,
-                y: (480.0 * s) as i32,
+                y: (580.0 * s) as i32,
             };
             LRESULT(0)
         }
@@ -2282,6 +2477,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(lparam) {
+                let in_search = with_settings(|s| {
+                    if s.hit(x, y) != Some(Hit::Search) {
+                        return false;
+                    }
+                    s.search_focus = true;
+                    if crate::textbox::contains(&s.search, x, y) {
+                        crate::textbox::mouse_down(&mut s.search, x);
+                    }
+                    true
+                });
+                if in_search == Some(true) {
+                    paint();
+                    return LRESULT(0);
+                }
                 let in_box = with_settings(|s| {
                     let Some((_, f)) = s.editing.as_mut() else {
                         return false;
@@ -2367,6 +2576,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             }
+            LRESULT(0)
+        }
+        WM_KEYDOWN
+            if VIRTUAL_KEY(wparam.0 as u16) == VK_F
+                && down(VK_CONTROL)
+                && with_settings(|s| s.recording.is_none()) == Some(true) =>
+        {
+            if with_settings(|s| s.editing.is_some()) == Some(true) {
+                commit_edit();
+            }
+            with_settings(|s| {
+                s.editing = None;
+                s.search_focus = true;
+                s.search.select_all();
+                s.rebuild();
+            });
+            paint();
+            LRESULT(0)
+        }
+        WM_KEYDOWN if with_settings(|s| s.search_focus) == Some(true) => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            let edited = with_settings(|s| crate::textbox::key(&mut s.search, vk, true)).flatten();
+            match edited {
+                Some(changed) => {
+                    if changed {
+                        with_settings(|s| {
+                            s.scroll = 0.0;
+                            s.rebuild();
+                        });
+                    }
+                }
+                None if vk == VK_ESCAPE => with_settings(|s| {
+                    if s.search.as_str().is_empty() {
+                        s.search_focus = false;
+                    }
+                    s.search.clear();
+                    s.scroll = 0.0;
+                    s.rebuild();
+                })
+                .unwrap_or(()),
+                None => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+            paint();
+            LRESULT(0)
+        }
+        WM_CHAR if with_settings(|s| s.search_focus) == Some(true) => {
+            let ch = wparam.0 as u32;
+            let changed = with_settings(|s| crate::textbox::char_in(&mut s.search, ch));
+            if changed == Some(true) {
+                with_settings(|s| {
+                    s.scroll = 0.0;
+                    s.rebuild();
+                });
+            }
+            paint();
             LRESULT(0)
         }
         WM_KEYDOWN if with_settings(|s| s.editing.is_some()) == Some(true) => {
