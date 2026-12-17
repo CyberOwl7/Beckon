@@ -107,6 +107,8 @@ Beckon answers these Windows key shortcuts instead of Windows, so they open Beck
 | Win+Alt+D | The calendar and notifications panel | `calendar` |
 | Win+V | Beckon's clipboard history (off by default) | `clipboard` |
 
+**Where Win opens Start.** `start_position` (Settings > Hotkeys, "Windows key opens Start") picks where the start menu and the bar come up: `"focused"` (the default) on the monitor of the window you're working in, `"pointer_monitor"` centered on the monitor the pointer is on, or `"pointer"` right at the pointer.
+
 All but Win+V are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows.
 
 ### Alt+Tab
