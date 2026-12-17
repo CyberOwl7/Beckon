@@ -35,11 +35,16 @@ New-Item -ItemType Directory -Force (Join-Path $content 'Assets') | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'AppxManifest.xml') $content
 Copy-Item (Join-Path $PSScriptRoot 'Assets\*') (Join-Path $content 'Assets')
 
-# Replace an earlier registration.
-Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage
-
 if ($DevMode) {
-    Add-AppxPackage -Register (Join-Path $content 'AppxManifest.xml') -ExternalLocation $ExeDir
+    # Update in place (keeps notification access); replace only if that fails.
+    $manifest = Join-Path $content 'AppxManifest.xml'
+    try {
+        Add-AppxPackage -Register $manifest -ExternalLocation $ExeDir -ForceApplicationShutdown -ErrorAction Stop
+    }
+    catch {
+        Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage
+        Add-AppxPackage -Register $manifest -ExternalLocation $ExeDir
+    }
 }
 else {
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -53,6 +58,9 @@ else {
     if (-not $makeappx -or -not $signtool) {
         throw "Windows SDK tools (makeappx.exe, signtool.exe) not found under $kits. Install the Windows SDK, or turn on Developer Mode and run with -DevMode."
     }
+
+    # Replace an earlier registration.
+    Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage
 
     $msix = Join-Path $work 'Beckon.msix'
     & $makeappx.FullName pack /d $content /p $msix /nv /o | Out-Host

@@ -289,10 +289,22 @@ fn start_menu_shortcut() -> PathBuf {
 fn package_current(dir: &Path) -> bool {
     let state = crate::state::State::load();
     state.package_dir.as_deref() == Some(&*dir.display().to_string())
+        && state.package_manifest.as_deref() == Some(&*manifest_hash())
         && powershell(
             "if (Get-AppxPackage -Name 'Beckon') { exit 0 } else { exit 1 }",
             Duration::from_secs(30),
         )
+}
+
+/// Identifies the manifest built into this exe (FNV-1a), so a newer build with
+/// new capabilities registers its manifest again.
+fn manifest_hash() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in MANIFEST.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 /// Writes the package manifest and logos and returns the PowerShell that
@@ -305,10 +317,14 @@ fn package_script(dir: &Path) -> Option<String> {
     for (name, bytes) in ASSETS {
         let _ = std::fs::write(content.join("Assets").join(name), bytes);
     }
+    // Registering over the existing package (a newer manifest version) updates
+    // it in place, which keeps permissions such as notification access. Only if
+    // that fails is the old registration removed first.
+    let m = ps_quote(&content.join("AppxManifest.xml"));
+    let d = ps_quote(dir);
     Some(format!(
-        "Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage; Add-AppxPackage -Register {} -ExternalLocation {}",
-        ps_quote(&content.join("AppxManifest.xml")),
-        ps_quote(dir)
+        "try {{ Add-AppxPackage -Register {m} -ExternalLocation {d} -ForceApplicationShutdown -ErrorAction Stop }} \
+         catch {{ Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage; Add-AppxPackage -Register {m} -ExternalLocation {d} }}"
     ))
 }
 
@@ -327,6 +343,7 @@ fn register_and_start(dir: &Path, exe: &Path) -> bool {
     );
     let mut state = crate::state::State::load();
     state.package_dir = Some(dir.display().to_string());
+    state.package_manifest = Some(manifest_hash());
     state.save();
     std::process::Command::new("powershell.exe")
         .args([
