@@ -218,6 +218,15 @@ pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }
 
+/// Closes an open Beckon right-click menu as if another app took focus, so
+/// whatever opened it closes as well.
+pub fn cancel() {
+    if is_open() {
+        LOST.with(|l| l.set(true));
+        finish(None);
+    }
+}
+
 fn finish(result: Option<usize>) {
     RESULT.with(|r| r.set(result));
     DONE.with(|d| d.set(true));

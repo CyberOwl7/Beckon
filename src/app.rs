@@ -433,6 +433,33 @@ fn unpack_point(l: LPARAM) -> POINT {
 }
 
 /// Opens a menu requested during the last app-state borrow.
+/// Closes every Beckon panel and menu that is open (start menu, cursor menu,
+/// mixer, notifications, folder lists, tray, right-click menus) and lets the
+/// bars they held up slide away. False if nothing was open.
+fn close_panels() -> bool {
+    let any = crate::start::is_visible()
+        || crate::menu::is_visible()
+        || crate::mixer::is_open()
+        || crate::notes::is_open()
+        || crate::folders::is_open()
+        || crate::trayui::flyout_open()
+        || crate::popup::is_open();
+    if !any {
+        return false;
+    }
+    tracing::debug!("Windows key: closing Beckon panels");
+    crate::popup::cancel();
+    crate::start::hide();
+    crate::menu::hide();
+    crate::mixer::close();
+    crate::notes::close();
+    crate::folders::close_all();
+    crate::trayui::close_flyout();
+    crate::preview::hide();
+    crate::bar::retract_all();
+    true
+}
+
 fn open_pending_menu() {
     if let Some((section, at, main)) = PENDING_MENU.with(|p| p.take()) {
         if let Some(cfg) = PENDING_CFG.with(|p| p.borrow_mut().take()) {
@@ -469,6 +496,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_BECKON_ACTION => {
             let action = Action::from_wparam(wparam.0);
+            // The Windows key toggles: with anything of Beckon's open, it closes
+            // it all instead of opening the start menu.
+            if action == Action::StartFromKey && close_panels() {
+                return LRESULT(0);
+            }
             let at = (lparam.0 != 0).then(|| unpack_point(lparam));
             with_app(|a| a.perform(action, at));
             LRESULT(0)
@@ -481,12 +513,26 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let pt = cursor_pos();
             match sc {
                 Shortcut::QuickSettings => {
+                    // The menu toggles itself closed when quick settings is up.
+                    let was_open = crate::menu::is_visible();
                     with_app(|a| a.perform(Action::Menu(MenuSection::QuickSettings), Some(pt)));
+                    if was_open {
+                        crate::bar::retract_all();
+                    }
                 }
                 Shortcut::Search => {
                     if !crate::start::is_visible() {
                         with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
                     }
+                }
+                // Win+N / Win+B with their panel open: close it (and the bar).
+                Shortcut::Notifications if crate::notes::is_open() => {
+                    crate::notes::close();
+                    crate::bar::retract_all();
+                }
+                Shortcut::Tray if crate::trayui::flyout_open() => {
+                    crate::trayui::close_flyout();
+                    crate::bar::retract_all();
                 }
                 other => crate::bar::shortcut(other, lparam.0 as usize, pt),
             }

@@ -89,6 +89,8 @@ The Windows key opens Beckon's start menu. See [Windows shortcuts](#windows-shor
 
 When the bar auto-hides, the Windows key brings it up on the monitor of the window you're working in, together with the start menu, and the cursor menu's gestures and hotkeys bring it up on the pointer's monitor. It stays up (even over a full-screen app) while the menu is open. A maximized window doesn't count as full screen, so pushing the pointer to the edge still reveals the bar over it.
 
+The Windows key also closes things: with any Beckon panel open (start menu, cursor menu, quick settings, mixer, notifications, folder lists, tray, right-click menus), pressing it closes them all and lets the bar slide away again instead of opening the start menu. Win+A, Win+N and Win+B close their own panel when it is already open.
+
 ### Windows shortcuts
 
 Beckon answers these Windows key shortcuts instead of Windows, so they open Beckon's versions. Each has its own switch under Settings > Hotkeys > Windows shortcuts, or in `config.toml`:
