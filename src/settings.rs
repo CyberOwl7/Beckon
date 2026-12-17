@@ -1055,6 +1055,12 @@ impl Settings {
                     c.mixer.quick_apps,
                     &["mixer", "quick_apps"],
                 ));
+                r.push(toggle(
+                    "Bluetooth battery levels",
+                    "Battery of Bluetooth headphones, mice and keyboards on the mixer's device rows and in quick settings",
+                    c.mixer.bluetooth_battery,
+                    &["mixer", "bluetooth_battery"],
+                ));
             }
             Page::Start => {
                 r.push(toggle(

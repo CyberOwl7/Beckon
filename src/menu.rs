@@ -793,6 +793,9 @@ impl Menu {
                 quick.extend(app_sliders());
             }
             quick.retain(|r| !matches!(r.kind, Kind::Note));
+            if let Some(line) = crate::bt::summary() {
+                quick.push(Row::note(&format!("Devices: {line}")));
+            }
             // The windows group stays first; quick controls go after it.
             let at = rows
                 .iter()

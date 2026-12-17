@@ -117,6 +117,8 @@ pub struct Mixer {
     pub all_devices: bool,
     /// Volume sliders for apps in quick settings (cursor menu and Win+A).
     pub quick_apps: bool,
+    /// Battery levels of Bluetooth headphones, mice and keyboards.
+    pub bluetooth_battery: bool,
 }
 
 impl Default for Mixer {
@@ -124,6 +126,7 @@ impl Default for Mixer {
         Mixer {
             all_devices: true,
             quick_apps: true,
+            bluetooth_battery: true,
         }
     }
 }
