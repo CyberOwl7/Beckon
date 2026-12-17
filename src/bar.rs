@@ -921,11 +921,8 @@ impl Bar {
                     Some((t, b, w)) => {
                         let rgn = windows::Win32::Graphics::Gdi::CreateRectRgn(0, t, w, b.max(t));
                         // The window owns the region from here on.
-                        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(
-                            self.hwnd,
-                            Some(rgn),
-                            true,
-                        );
+                        let _ =
+                            windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, Some(rgn), true);
                     }
                     None => {
                         let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
