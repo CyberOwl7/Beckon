@@ -389,6 +389,20 @@ pub fn hdr_displays() -> Vec<HdrDisplay> {
 
 /// Turns HDR on or off for a display. True if Windows accepted it.
 pub fn set_hdr(d: &HdrDisplay, on: bool) -> bool {
+    // Windows 11 24H2+: DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE switches HDR
+    // itself (the older call can mean SDR colour management there).
+    let hdr = SetHdrState {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(16),
+            size: std::mem::size_of::<SetHdrState>() as u32,
+            adapterId: d.adapter,
+            id: d.id,
+        },
+        enable: on as u32,
+    };
+    if unsafe { DisplayConfigSetDeviceInfo(&hdr.header) } == 0 {
+        return true;
+    }
     let mut set = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
@@ -431,4 +445,11 @@ struct AdvancedColorInfo2 {
     color_encoding: u32,
     bits_per_channel: u32,
     active_color_mode: u32,
+}
+
+/// DISPLAYCONFIG_SET_HDR_STATE (not in windows-rs yet).
+#[repr(C)]
+struct SetHdrState {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    enable: u32,
 }
