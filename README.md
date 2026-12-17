@@ -398,6 +398,17 @@ Open **Beckon Settings** from the start menu (the gear at the bottom), by right-
 
 **Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
 
+### Theme
+
+**Menus and sizes > Theme** sets the accent colour used for highlights, switches and the active-window line: **Windows** (your Windows accent), **Wallpaper** (picked from the most colourful part of your desktop picture, and updated when the wallpaper changes) or **Custom** (any hex colour, e.g. `#4CC2FF`). **Translucency** makes the bar and panels see-through: **System** follows Windows' transparency effects, **Off** is solid, **Light** and **Strong** set how much shows through. Windows only draws the blur when its transparency effects are on (Settings > Personalization > Colors); with them off, the glass falls back to a solid tint.
+
+```toml
+[theme]
+accent = "windows"          # "wallpaper" or "custom"
+custom_color = "#4CC2FF"
+translucency = "system"     # "off", "light" or "strong"
+```
+
 While Settings is open, the bar on every monitor stays visible so you can see changes to its look as you make them. The **Show bar** switch at the bottom of the sidebar turns that off, for example to try auto-hide.
 
 ### Drag and drop on the bar
