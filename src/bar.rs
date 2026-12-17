@@ -3019,8 +3019,12 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     const CMD_NEW: usize = 6;
     const CMD_PIN_BAR: usize = 7;
     const CMD_CLOSE_ALL: usize = 8;
+    const CMD_TOPMOST: usize = 9;
+    const CMD_ALL_DESKS: usize = 10;
+    const CMD_OPACITY: usize = 20;
     const CMD_DESK: usize = 100;
     const CMD_WIN: usize = 200;
+    const OPACITIES: [u8; 4] = [100, 90, 75, 50];
     let exe = crate::icons::exe_path(target);
     let pins = crate::pins::Pins::load();
     let start_pinned = exe.as_deref().is_some_and(|e| pins.is_start_pinned(e));
@@ -3070,6 +3074,30 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
             .collect();
         items.push(Item::sub("Move to desktop", sub).icon(icons::DESKTOPS));
     }
+    // Window extras: always on top, every desktop, see-through.
+    let topmost = crate::winlist::is_topmost(target);
+    let all_desks = crate::vdesk::on_all_desktops(target);
+    let opacity = crate::winlist::opacity(target);
+    let mut extras = vec![Item::new(CMD_TOPMOST, "Always on top").checked(topmost)];
+    if let Some(on) = all_desks {
+        extras.push(Item::new(CMD_ALL_DESKS, "Show on all desktops").checked(on));
+    }
+    if crate::winlist::can_set_opacity(target) {
+        extras.push(Item::sep());
+        for (i, p) in OPACITIES.iter().enumerate() {
+            let label = if *p == 100 {
+                "Not see-through".to_string()
+            } else {
+                format!("See-through {p}%")
+            };
+            let near = OPACITIES
+                .iter()
+                .min_by_key(|q| (**q as i32 - opacity as i32).abs())
+                .copied();
+            extras.push(Item::new(CMD_OPACITY + i, &label).checked(near == Some(*p)));
+        }
+    }
+    items.push(Item::sub("Window", extras).icon(icons::WINDOW));
     if exe.is_some() && (!bar_pinned || !start_pinned) {
         items.push(Item::sep());
         if !bar_pinned {
@@ -3106,6 +3134,13 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         Some(CMD_MAX) => crate::winlist::toggle_maximize(target),
         Some(CMD_MOVE) => crate::winlist::move_to_next_monitor(target),
         Some(CMD_CLOSE) => crate::winlist::close(target),
+        Some(CMD_TOPMOST) => crate::winlist::set_topmost(target, !topmost),
+        Some(CMD_ALL_DESKS) => {
+            crate::vdesk::set_on_all_desktops(target, !all_desks.unwrap_or(false))
+        }
+        Some(n) if (CMD_OPACITY..CMD_OPACITY + OPACITIES.len()).contains(&n) => {
+            crate::winlist::set_opacity(target, OPACITIES[n - CMD_OPACITY])
+        }
         Some(CMD_CLOSE_ALL) => {
             for h in siblings {
                 crate::winlist::close(h);

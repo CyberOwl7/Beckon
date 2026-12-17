@@ -441,3 +441,108 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
         }
     }
 }
+
+/// Whether the window stays above others.
+pub fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+/// Turns "always on top" on or off for a window.
+pub fn set_topmost(hwnd: HWND, on: bool) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+thread_local! {
+    /// Windows Beckon made see-through, so it can undo only its own change.
+    static FADED: std::cell::RefCell<std::collections::HashSet<isize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether a window's see-through level can be changed: Store apps and
+/// windows that draw their own transparency (UpdateLayeredWindow) can't.
+pub fn can_set_opacity(hwnd: HWND) -> bool {
+    let class = class_of(hwnd);
+    if class == "ApplicationFrameWindow" || class == "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED.0 == 0 {
+            return true;
+        }
+        // Layered already: only if it uses attributes (ours or its own alpha).
+        let mut key = windows::Win32::Foundation::COLORREF(0);
+        let mut alpha = 0u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (FADED.with(|f| f.borrow().contains(&(hwnd.0 as isize)))
+                || flags.0 & LWA_COLORKEY.0 == 0)
+    }
+}
+
+/// The window's opacity in percent (100 when it isn't see-through).
+pub fn opacity(hwnd: HWND) -> u8 {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED.0 == 0 {
+            return 100;
+        }
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_err()
+            || flags.0 & LWA_ALPHA.0 == 0
+        {
+            return 100;
+        }
+        ((alpha as u32 * 100 + 127) / 255) as u8
+    }
+}
+
+/// Sets a window's opacity in percent; 100 undoes Beckon's change.
+pub fn set_opacity(hwnd: HWND, percent: u8) {
+    let key = hwnd.0 as isize;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if percent >= 100 {
+            let ours = FADED.with(|f| f.borrow_mut().remove(&key));
+            if ours {
+                let _ = SetLayeredWindowAttributes(
+                    hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    255,
+                    LWA_ALPHA,
+                );
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            } else if ex as u32 & WS_EX_LAYERED.0 != 0 {
+                let _ = SetLayeredWindowAttributes(
+                    hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    255,
+                    LWA_ALPHA,
+                );
+            }
+            return;
+        }
+        if ex as u32 & WS_EX_LAYERED.0 == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            FADED.with(|f| f.borrow_mut().insert(key));
+        }
+        let alpha = (percent as u32 * 255 / 100) as u8;
+        let _ = SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            alpha,
+            LWA_ALPHA,
+        );
+    }
+}
