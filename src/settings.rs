@@ -42,10 +42,11 @@ enum Page {
     Zones,
     Tray,
     Notifications,
+    Rules,
     About,
 }
 
-const PAGES: [(Page, &str, char); 10] = [
+const PAGES: [(Page, &str, char); 11] = [
     (Page::Bar, "Bar", '\u{E75B}'),
     (Page::Start, "Start menu", '\u{E8FC}'),
     (Page::Pins, "Pins", '\u{E718}'),
@@ -55,6 +56,7 @@ const PAGES: [(Page, &str, char); 10] = [
     (Page::Zones, "Zones", '\u{E80A}'),
     (Page::Tray, "Tray", '\u{E9E9}'),
     (Page::Notifications, "Notifications", '\u{E7E7}'),
+    (Page::Rules, "App rules", '\u{E767}'),
     (Page::About, "General and about", '\u{E946}'),
 ];
 
@@ -102,6 +104,8 @@ enum Act {
     About(AboutAct),
     /// A search result heading: open this page (index into PAGES).
     GoTo(usize),
+    /// Remove app sound rule i.
+    RuleRemove(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -309,6 +313,14 @@ pub fn open(main: HWND) {
 }
 
 /// Opens settings on the Pins page.
+/// Opens Settings on the App rules page (from the mixer).
+pub fn open_rules() {
+    let main = crate::app::main_hwnd();
+    open(main);
+    with_settings(|s| s.set_page(Page::Rules));
+    paint();
+}
+
 pub fn open_pins(main: HWND) {
     open(main);
     with_settings(|s| s.set_page(Page::Pins));
@@ -1375,6 +1387,42 @@ impl Settings {
                     ));
                 }
             }
+            Page::Rules => {
+                r.push(row(
+                    "When an app opens its sound",
+                    "Rules start an app muted, at a set volume or on another device. Make one in the volume mixer: right-click an app, Always do this",
+                    Ctl::Note,
+                    Act::None,
+                ));
+                crate::apprules::reload();
+                let rules = crate::apprules::rules();
+                if rules.is_empty() {
+                    r.push(row("No rules yet", "", Ctl::Note, Act::None));
+                }
+                for (i, rule) in rules.iter().enumerate() {
+                    let name = if rule.name.is_empty() {
+                        rule.app
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or(&rule.app)
+                            .to_string()
+                    } else {
+                        rule.name.clone()
+                    };
+                    r.push(row(
+                        &name,
+                        &rule.describe(),
+                        Ctl::Buttons(vec!["Remove".into()]),
+                        Act::RuleRemove(i),
+                    ));
+                }
+                r.push(row(
+                    "Rules file",
+                    "app_rules.toml in Beckon's settings folder, for editing by hand",
+                    Ctl::Buttons(vec!["Open".into()]),
+                    Act::RuleRemove(usize::MAX),
+                ));
+            }
             Page::Notifications => {
                 let identity = crate::notify::has_identity();
                 r.push(row(
@@ -2237,6 +2285,14 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             };
             zones::assign_preset(&m, zones::PRESETS[next].0);
         }
+        (Act::RuleRemove(usize::MAX), _) => {
+            let p = crate::paths::config_dir().join("app_rules.toml");
+            if !p.exists() {
+                crate::apprules::save(Vec::new());
+            }
+            crate::apps::open(&p.display().to_string());
+        }
+        (Act::RuleRemove(i), _) => crate::apprules::remove(*i),
         (Act::NotifyAccess, Ctl::Buttons(labels)) => {
             match labels.get(part as usize).map(String::as_str) {
                 Some("Allow access") | Some("Ask again") => crate::notify::request_access(main),

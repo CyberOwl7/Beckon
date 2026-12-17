@@ -286,6 +286,23 @@ Quick per-app volume:
 
 **On the bar.** Hover the volume icon and a small slider slides out beside it: drag it or scroll over it. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
 
+### App sound rules
+
+Right-click an app in the mixer and pick **Always do this** to make it start
+muted, at its current volume, or on the device it plays on now, every time it
+opens its sound. Rules apply once per new process of the app (apps already
+running when Beckon starts are left alone). See and remove rules on the
+**App rules** page in Settings; they live in `app_rules.toml`:
+
+```toml
+[[rules]]
+app = "c:\\program files\\spotify\\spotify.exe"   # or just "spotify.exe"
+name = "Spotify"
+volume = 30
+device = "{0.0.0.00000000}.{…}"            # an output device id
+device_name = "Headphones"
+```
+
 ## Games and full-screen apps
 
 While a game or another full-screen app has the focus on a monitor, Beckon

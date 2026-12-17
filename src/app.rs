@@ -34,6 +34,8 @@ const TIMER_WINDOWS_DEBOUNCE: usize = 3;
 const TIMER_TRAY_DEBOUNCE: usize = 4;
 const TIMER_NOTES_POLL: usize = 5;
 const TIMER_UPDATE_CHECK: usize = 6;
+/// App sound rules look for apps that opened their sound.
+const TIMER_APP_RULES: usize = 7;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +129,11 @@ thread_local! {
     static PENDING_MIXER: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
     /// A character typed on the desktop, to put in the start menu's search box.
     static PENDING_TYPED: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
+}
+
+/// Beckon's main (hidden) window.
+pub fn main_hwnd() -> HWND {
+    util::isize_to_hwnd(MAIN_HWND.with(|c| c.get()))
 }
 
 /// Opens Beckon's settings.
@@ -630,6 +637,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_APP_RULES => {
+            crate::apprules::tick();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {
             crate::notes::poll(hwnd);
             LRESULT(0)
@@ -877,6 +888,10 @@ pub fn run() -> Result<(), String> {
     crate::install::apply_autostart(config.general.start_with_windows);
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
+
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, 2000, None);
+    }
 
     // With package identity Beckon can read notifications for the bell's badge.
     if crate::notify::has_identity() {
