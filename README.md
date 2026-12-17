@@ -475,7 +475,7 @@ zone_right_click = true
 edge = "bottom"             # or "top"
 height = 32                 # 24 to 64; 40 and up shows the date under the time
 mode = "centered"           # default for every monitor: "centered", "docked", "floating" or "off"
-monitors = { "2" = "floating" }   # per-monitor overrides; 1 is the leftmost monitor
+monitors = { "2" = "floating" }   # older per-monitor style overrides; [bar.layouts] wins
 floating_margin = 8         # gap around a floating bar
 floating_max_width = 0      # 0 spans the monitor; e.g. 1600 for a centered pill on an ultrawide
 blur = true
@@ -496,7 +496,16 @@ previews = true             # live window previews on hover
 show_desktops = true        # desktop button when there are 2+ virtual desktops
 all_desktops = false        # list windows from every virtual desktop
 media_player = false        # compact player (cover, song, play/pause) on the bar
+
+[bar.layouts.2]             # monitor 2 (1 is the leftmost); leave out a key to follow [bar]
+mode = "docked"             # "centered", "docked", "floating" or "off"
+edge = "top"
+pins = false                # bar pins on this monitor
+tray = true                 # tray icons (default: main monitor only, or tray_on_all_monitors)
+clock = true
 ```
+
+**Per-monitor layouts.** On the Bar settings page, the **Per monitor** section has a **Monitor** picker. Pick a monitor to give its bar its own style, edge, and whether it shows pins, tray icons and the clock. "Same as above" and "Default" follow the main bar settings.
 
 A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
 
