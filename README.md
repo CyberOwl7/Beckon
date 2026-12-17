@@ -159,6 +159,19 @@ settings = true
 type_on_desktop = true
 ```
 
+## One button per app
+
+Windows of the same app share one button on the bar (matched by the app's
+AppUserModelID, or its program when it has none), with a small count when there
+are two or more. A pinned app's windows show on its pin instead of a second
+button: the pin gets the running line and the count. Hover for previews of all
+its windows (click one to switch, X or middle-click to close it). Click switches
+to the app's last-used window, and clicking again steps through the others;
+with a single window, clicking it while it's in front minimizes it.
+Middle-click opens a new window. Right-click lists the windows, plus Close all
+windows. Dragging a button moves all its windows together. Turn it off with
+**Group windows of the same app** on the Bar page (`[bar] group_windows`).
+
 ## Pins on the bar
 
 You can pin shortcuts, folders and groups to the bar. They sit right after the Beckon button.
