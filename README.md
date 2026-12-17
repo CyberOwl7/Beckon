@@ -348,6 +348,18 @@ device = "{0.0.0.00000000}.{…}"            # an output device id
 device_name = "Headphones"
 ```
 
+## Volume pop-up
+
+Beckon replaces Windows' volume pop-up. The volume keys (and headset buttons
+that send them) change the volume in 2% steps, and a small pill shows above the
+bar on the monitor you're using: the output device, a speaker button (click to
+mute), a slider you can drag or scroll, and the level. It also shows when the
+volume changes somewhere else (another app, a device's own buttons), but not for
+changes made in Beckon itself, and never over a full-screen game (the volume
+still changes). It fades about 1.5 s after the last change, or once the pointer
+leaves it. Turn it off with **Beckon volume pop-up** on the Hotkeys page
+(`[windows_shortcuts] volume_osd`); the keys then go back to Windows.
+
 ## Profiles
 
 A profile (say "Gaming" or "Work") keeps the bar's settings, game mode, the

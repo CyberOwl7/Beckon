@@ -157,7 +157,12 @@ pub struct Overrides {
     pub calendar: bool,
     pub clipboard: bool,
     pub alt_tab: bool,
+    /// Volume keys go to Beckon's pop-up.
+    pub volume: bool,
 }
+
+/// Posted to the main window for a volume key: 0 up, 1 down, 2 mute.
+pub const WM_BECKON_VOLKEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 47;
 
 impl Overrides {
     pub fn from_config(c: &crate::config::WindowsShortcuts) -> Overrides {
@@ -172,6 +177,7 @@ impl Overrides {
             calendar: c.calendar,
             clipboard: c.clipboard,
             alt_tab: c.alt_tab,
+            volume: c.volume_osd,
         }
     }
 
@@ -186,6 +192,7 @@ impl Overrides {
             || self.calendar
             || self.clipboard
             || self.alt_tab
+            || self.volume
     }
 }
 
@@ -193,7 +200,7 @@ thread_local! {
     static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
         start: false, notifications: false, quick_settings: false, search: false,
         numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
-        alt_tab: false,
+        alt_tab: false, volume: false,
     }) };
     /// Beckon's Alt+Tab switcher is up (Alt still held).
     static ALT_TABBING: Cell<bool> = const { Cell::new(false) };
@@ -368,6 +375,21 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             }
         }
         let o = OVERRIDES.with(|c| c.get());
+        if !injected_by_us && o.volume {
+            let which = match vk {
+                VK_VOLUME_UP => Some(0),
+                VK_VOLUME_DOWN => Some(1),
+                VK_VOLUME_MUTE => Some(2),
+                _ => None,
+            };
+            if let Some(w) = which {
+                // Keep the key from Windows so its own pop-up never shows.
+                if down {
+                    post(WM_BECKON_VOLKEY, w, 0);
+                }
+                return LRESULT(1);
+            }
+        }
         if !injected_by_us && o.alt_tab {
             if let Some(r) = alt_tab_key(vk, down) {
                 return r;

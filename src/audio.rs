@@ -328,6 +328,13 @@ thread_local! {
 
 fn invalidate() {
     CACHE.with(|c| c.set(None));
+    // Every volume change Beckon makes passes here: no pop-up for those.
+    crate::osd::note_own_change();
+}
+
+/// Forgets the cached master volume (after setting it directly).
+pub fn forget_cached() {
+    invalidate();
 }
 
 /// The default output's volume (0..=100) and mute, cached for half a second.
