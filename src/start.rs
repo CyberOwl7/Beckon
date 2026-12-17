@@ -29,6 +29,11 @@ use crate::{apps, search, util, winlist};
 const CLASS: &str = "Beckon.Start";
 const TIMER_CARET: usize = 1;
 const TIMER_LAPSE: usize = 2;
+/// Fires when a dragged pin has rested near a slot's edge long enough to move.
+const TIMER_DRAG: usize = 3;
+/// How long a dragged pin must rest near a slot's edge before the pins shift,
+/// so passing over an edge on the way to a pin's middle doesn't move anything.
+const DRAG_DWELL: std::time::Duration = std::time::Duration::from_millis(250);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_START_REACTIVATE: u32 = WM_APP + 31;
 
@@ -113,6 +118,8 @@ struct Press {
     to: usize,
     /// The pin it is held over, to make a folder with (or add to that folder).
     onto: Option<usize>,
+    /// A slot the pointer rests near the edge of, and since when.
+    pending: Option<(usize, std::time::Instant)>,
 }
 
 /// A press on a shortcut inside the open folder; dragged out, it leaves it.
@@ -1723,6 +1730,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_DRAG => {
+            let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+            let moved = with_start(|m| {
+                let p = m.press.as_mut()?;
+                let (slot, since) = p.pending?;
+                if !p.dragging || p.onto.is_some() || since.elapsed() < DRAG_DWELL {
+                    return None;
+                }
+                p.to = slot;
+                p.pending = None;
+                Some(())
+            })
+            .flatten();
+            if moved.is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_LAPSE => {
             let _ = KillTimer(Some(hwnd), TIMER_LAPSE);
             paint();
@@ -1767,6 +1792,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             dragging: false,
                             to: i,
                             onto: None,
+                            pending: None,
                         });
                     }
                     Some(Hit::FolderItem(j)) => {
@@ -1823,10 +1849,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 order.get(slot).copied()
                             };
                             let onto = middle.then(|| shown(to)).flatten().filter(|o| *o != p.pin);
-                            let to = if onto.is_some() { p.to } else { to };
-                            let moved = p.to != to || p.onto != onto;
-                            p.to = to;
+                            let mut moved = p.onto != onto;
                             p.onto = onto;
+                            if onto.is_some() || to == p.to {
+                                p.pending = None;
+                            } else {
+                                // Shift only after resting near the edge a moment.
+                                match p.pending {
+                                    Some((slot, since)) if slot == to => {
+                                        if since.elapsed() >= DRAG_DWELL {
+                                            p.to = to;
+                                            p.pending = None;
+                                            moved = true;
+                                        }
+                                    }
+                                    _ => {
+                                        p.pending = Some((to, std::time::Instant::now()));
+                                        SetTimer(
+                                            Some(hwnd),
+                                            TIMER_DRAG,
+                                            DRAG_DWELL.as_millis() as u32 + 10,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
                             return moved;
                         }
                     }

@@ -379,7 +379,8 @@ pub fn install(quiet: bool) -> Result<(), String> {
         loop {
             match std::fs::copy(&me, &exe) {
                 Ok(_) => break,
-                Err(e) if tries < 20 => {
+                // Up to 15 s: as long as the guard gives Beckon to exit.
+                Err(e) if tries < 60 => {
                     tries += 1;
                     tracing::warn!("copy failed, retrying: {e}");
                     std::thread::sleep(Duration::from_millis(250));
