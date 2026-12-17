@@ -42,9 +42,13 @@ pub enum Found {
         title: String,
         browser: String,
     },
+    /// A Settings page, Control Panel task or system tool.
     Setting {
-        uri: &'static str,
-        name: &'static str,
+        /// An `ms-settings:` URI, a shell parsing name (`::{…}`) or a command line.
+        uri: String,
+        name: String,
+        /// "Settings", "Control Panel" or "Tool".
+        kind: &'static str,
     },
 }
 
@@ -65,7 +69,7 @@ impl Found {
                 .map(|p| shorten_home(&p.display().to_string()))
                 .unwrap_or_default(),
             Found::Tab { browser, .. } => format!("{browser} tab"),
-            Found::Setting { .. } => "Settings".into(),
+            Found::Setting { kind, .. } => (*kind).into(),
         }
     }
 
@@ -75,6 +79,11 @@ impl Found {
             Found::File { folder: true, .. } => '\u{E8B7}',
             Found::File { .. } => '\u{E8A5}',
             Found::Tab { .. } => '\u{E774}',
+            Found::Setting { kind: "Tool", .. } => '\u{E90F}',
+            Found::Setting {
+                kind: "Control Panel",
+                ..
+            } => '\u{E80F}',
             Found::Setting { .. } => '\u{E713}',
         }
     }
@@ -83,7 +92,7 @@ impl Found {
     pub fn open(&self) {
         match self {
             Found::File { path, .. } => crate::apps::open(path),
-            Found::Setting { uri, .. } => crate::apps::open(uri),
+            Found::Setting { uri, .. } => open_setting(uri),
             Found::Tab { hwnd, title, .. } => {
                 crate::winlist::activate(crate::util::isize_to_hwnd(*hwnd));
                 if let Some(tx) = worker() {
@@ -306,25 +315,830 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("Graphics", "gpu", "ms-settings:display-advancedgraphics"),
 ];
 
-/// Settings pages that match, best first, with their score.
+/// More Settings pages, with the words people search for.
+const MORE_SETTINGS: &[(&str, &str, &str)] = &[
+    (
+        "Screen saver",
+        "screensaver screen saver lock timeout",
+        "control.exe desk.cpl,,@screensaver",
+    ),
+    (
+        "Scale and resolution",
+        "dpi scaling resolution size text bigger",
+        "ms-settings:display",
+    ),
+    (
+        "Advanced display",
+        "refresh rate hz monitor info",
+        "ms-settings:display-advanced",
+    ),
+    (
+        "HDR",
+        "hdr high dynamic range auto hdr",
+        "ms-settings:display-hdr",
+    ),
+    (
+        "Sound devices",
+        "output input speakers headphones microphone",
+        "ms-settings:sound-devices",
+    ),
+    (
+        "Microphone properties",
+        "mic input level",
+        "ms-settings:sound-defaultinputproperties",
+    ),
+    (
+        "Speaker properties",
+        "output spatial sound",
+        "ms-settings:sound-defaultoutputproperties",
+    ),
+    (
+        "Battery saver",
+        "battery energy saver",
+        "ms-settings:batterysaver",
+    ),
+    (
+        "Storage",
+        "disk space drives cleanup",
+        "ms-settings:storagesense",
+    ),
+    (
+        "Disks and volumes",
+        "partition drive format",
+        "ms-settings:disksandvolumes",
+    ),
+    ("Nearby sharing", "share files", "ms-settings:crossdevice"),
+    (
+        "Snap windows",
+        "snap layouts multitasking",
+        "ms-settings:multitasking",
+    ),
+    (
+        "Activation",
+        "license product key",
+        "ms-settings:activation",
+    ),
+    (
+        "Projecting to this PC",
+        "miracast wireless display",
+        "ms-settings:project",
+    ),
+    ("Cameras", "webcam camera", "ms-settings:camera"),
+    (
+        "Devices",
+        "connected devices usb",
+        "ms-settings:connecteddevices",
+    ),
+    ("Mobile devices", "phone link", "ms-settings:mobile-devices"),
+    ("USB", "usb notifications", "ms-settings:usb"),
+    (
+        "Ethernet",
+        "wired lan network adapter",
+        "ms-settings:network-ethernet",
+    ),
+    (
+        "Advanced network settings",
+        "adapters reset network",
+        "ms-settings:network-advancedsettings",
+    ),
+    ("Dial-up", "modem", "ms-settings:network-dialup"),
+    (
+        "Data usage",
+        "network usage metered",
+        "ms-settings:datausage",
+    ),
+    (
+        "Wallpaper",
+        "background desktop picture slideshow",
+        "ms-settings:personalization-background",
+    ),
+    (
+        "Accent color",
+        "colour dark mode light mode transparency",
+        "ms-settings:colors",
+    ),
+    (
+        "Dark mode",
+        "dark theme light mode colour",
+        "ms-settings:colors",
+    ),
+    (
+        "Desktop icons",
+        "this pc recycle bin icons",
+        "ms-settings:personalization-desktopicons",
+    ),
+    (
+        "Touch keyboard",
+        "on-screen keyboard",
+        "ms-settings:personalization-touchkeyboard",
+    ),
+    ("Device usage", "personalize", "ms-settings:deviceusage"),
+    (
+        "Text input",
+        "ime emoji",
+        "ms-settings:personalization-textinput",
+    ),
+    (
+        "Installed apps",
+        "uninstall programs remove software",
+        "ms-settings:appsfeatures",
+    ),
+    (
+        "Advanced app settings",
+        "app execution aliases install from",
+        "ms-settings:advanced-apps",
+    ),
+    (
+        "Default browser",
+        "browser default apps",
+        "ms-settings:defaultapps",
+    ),
+    ("Offline maps", "maps", "ms-settings:maps"),
+    (
+        "Apps for websites",
+        "links open with",
+        "ms-settings:appsforwebsites",
+    ),
+    ("Video playback", "hdr video", "ms-settings:videoplayback"),
+    (
+        "Startup apps",
+        "autostart startup programs run at login",
+        "ms-settings:startupapps",
+    ),
+    ("Windows backup", "backup onedrive", "ms-settings:backup"),
+    ("Family", "family safety", "ms-settings:family-group"),
+    (
+        "Access work or school",
+        "work account",
+        "ms-settings:workplace",
+    ),
+    ("Passkeys", "passkey", "ms-settings:savedpasskeys"),
+    (
+        "Language",
+        "language display keyboard layout",
+        "ms-settings:regionlanguage",
+    ),
+    (
+        "Region",
+        "region format country",
+        "ms-settings:regionformatting",
+    ),
+    ("Keyboard", "keyboard layout input", "ms-settings:keyboard"),
+    (
+        "Captures",
+        "game dvr recording clips",
+        "ms-settings:gaming-gamedvr",
+    ),
+    (
+        "Text size",
+        "font size bigger text",
+        "ms-settings:easeofaccess-display",
+    ),
+    (
+        "Visual effects",
+        "animations transparency scrollbars",
+        "ms-settings:easeofaccess-visualeffects",
+    ),
+    (
+        "Text cursor",
+        "caret cursor thickness",
+        "ms-settings:easeofaccess-cursor",
+    ),
+    (
+        "Color filters",
+        "colour blind filters",
+        "ms-settings:easeofaccess-colorfilter",
+    ),
+    (
+        "Contrast themes",
+        "high contrast",
+        "ms-settings:easeofaccess-highcontrast",
+    ),
+    (
+        "Live captions",
+        "captions subtitles",
+        "ms-settings:easeofaccess-closedcaptioning",
+    ),
+    (
+        "Mono audio",
+        "audio accessibility",
+        "ms-settings:easeofaccess-audio",
+    ),
+    (
+        "Sticky keys",
+        "filter keys toggle keys accessibility keyboard",
+        "ms-settings:easeofaccess-keyboard",
+    ),
+    (
+        "Mouse keys",
+        "accessibility mouse",
+        "ms-settings:easeofaccess-mouse",
+    ),
+    (
+        "Eye control",
+        "eye tracker",
+        "ms-settings:easeofaccess-eyecontrol",
+    ),
+    (
+        "Windows Security",
+        "defender antivirus virus protection",
+        "ms-settings:windowsdefender",
+    ),
+    ("Find my device", "lost device", "ms-settings:findmydevice"),
+    (
+        "For developers",
+        "developer mode sudo",
+        "ms-settings:developers",
+    ),
+    (
+        "Diagnostics and feedback",
+        "telemetry diagnostic data",
+        "ms-settings:privacy-feedback",
+    ),
+    (
+        "Activity history",
+        "timeline",
+        "ms-settings:privacy-activityhistory",
+    ),
+    (
+        "App permissions",
+        "permissions privacy",
+        "ms-settings:privacy",
+    ),
+    (
+        "Search permissions",
+        "safe search cloud search",
+        "ms-settings:search-permissions",
+    ),
+    (
+        "Searching Windows",
+        "indexer index search locations",
+        "ms-settings:cortana-windowssearch",
+    ),
+    (
+        "Delivery Optimization",
+        "update downloads peers",
+        "ms-settings:delivery-optimization",
+    ),
+    (
+        "Advanced options (Windows Update)",
+        "active hours restart update",
+        "ms-settings:windowsupdate-options",
+    ),
+    (
+        "Update history",
+        "installed updates",
+        "ms-settings:windowsupdate-history",
+    ),
+    (
+        "Windows Insider Program",
+        "insider preview builds",
+        "ms-settings:windowsinsider",
+    ),
+    (
+        "Optional updates",
+        "drivers updates",
+        "ms-settings:windowsupdate-optionalupdates",
+    ),
+    (
+        "Power mode",
+        "best performance balanced power plan",
+        "ms-settings:powersleep",
+    ),
+    (
+        "Screen and sleep",
+        "sleep timeout display off",
+        "ms-settings:powersleep",
+    ),
+    (
+        "Notifications from apps",
+        "toasts banners",
+        "ms-settings:notifications",
+    ),
+    (
+        "Do not disturb",
+        "dnd quiet hours focus",
+        "ms-settings:notifications",
+    ),
+    (
+        "Mouse",
+        "pointer speed scroll mouse buttons",
+        "ms-settings:mousetouchpad",
+    ),
+    (
+        "Mouse pointer",
+        "cursor size colour",
+        "ms-settings:easeofaccess-mousepointer",
+    ),
+    (
+        "Sign-in options",
+        "pin windows hello password fingerprint face",
+        "ms-settings:signinoptions",
+    ),
+    (
+        "Dynamic lock",
+        "lock when away bluetooth phone",
+        "ms-settings:signinoptions-dynamiclock",
+    ),
+    ("Time", "time zone clock sync", "ms-settings:dateandtime"),
+    ("Taskbar", "taskbar behaviors", "ms-settings:taskbar"),
+    (
+        "Start",
+        "start menu folders",
+        "ms-settings:personalization-start",
+    ),
+    (
+        "Recommendations and offers",
+        "ads tips suggestions",
+        "ms-settings:privacy-general",
+    ),
+];
+
+/// Control Panel applets and system tools (name, words, command line).
+const TOOLS: &[(&str, &str, &str, &str)] = &[
+    (
+        "Control Panel",
+        "classic control panel",
+        "control.exe",
+        "Tool",
+    ),
+    (
+        "Device Manager",
+        "drivers hardware devices",
+        "devmgmt.msc",
+        "Tool",
+    ),
+    (
+        "Disk Management",
+        "partition format volumes",
+        "diskmgmt.msc",
+        "Tool",
+    ),
+    ("Services", "windows services", "services.msc", "Tool"),
+    ("Event Viewer", "logs events errors", "eventvwr.msc", "Tool"),
+    ("Task Scheduler", "scheduled tasks", "taskschd.msc", "Tool"),
+    ("Computer Management", "manage", "compmgmt.msc", "Tool"),
+    ("Registry Editor", "regedit registry", "regedit.exe", "Tool"),
+    (
+        "Task Manager",
+        "processes performance",
+        "taskmgr.exe",
+        "Tool",
+    ),
+    (
+        "Resource Monitor",
+        "resmon performance",
+        "resmon.exe",
+        "Tool",
+    ),
+    ("Performance Monitor", "perfmon", "perfmon.exe", "Tool"),
+    (
+        "System Information",
+        "msinfo hardware specs",
+        "msinfo32.exe",
+        "Tool",
+    ),
+    (
+        "System Configuration",
+        "msconfig boot",
+        "msconfig.exe",
+        "Tool",
+    ),
+    ("Group Policy", "gpedit policy", "gpedit.msc", "Tool"),
+    ("Local Security Policy", "secpol", "secpol.msc", "Tool"),
+    (
+        "Windows Firewall",
+        "firewall advanced security",
+        "wf.msc",
+        "Tool",
+    ),
+    (
+        "Disk Cleanup",
+        "cleanmgr free space",
+        "cleanmgr.exe",
+        "Tool",
+    ),
+    (
+        "Defragment and Optimize Drives",
+        "defrag trim",
+        "dfrgui.exe",
+        "Tool",
+    ),
+    ("Character Map", "symbols charmap", "charmap.exe", "Tool"),
+    ("On-Screen Keyboard", "osk keyboard", "osk.exe", "Tool"),
+    ("DirectX Diagnostic Tool", "dxdiag", "dxdiag.exe", "Tool"),
+    (
+        "Windows Memory Diagnostic",
+        "ram memory test",
+        "mdsched.exe",
+        "Tool",
+    ),
+    ("ODBC Data Sources", "odbc", "odbcad32.exe", "Tool"),
+    ("Certificates", "certmgr", "certmgr.msc", "Tool"),
+    (
+        "Local Users and Groups",
+        "lusrmgr users",
+        "lusrmgr.msc",
+        "Tool",
+    ),
+    (
+        "User Accounts",
+        "netplwiz automatic login users",
+        "netplwiz.exe",
+        "Control Panel",
+    ),
+    (
+        "Credential Manager",
+        "passwords saved credentials",
+        "control.exe /name Microsoft.CredentialManager",
+        "Control Panel",
+    ),
+    (
+        "System Properties",
+        "computer name advanced system settings",
+        "SystemPropertiesAdvanced.exe",
+        "Control Panel",
+    ),
+    (
+        "Environment Variables",
+        "path env variables",
+        "rundll32.exe sysdm.cpl,EditEnvironmentVariables",
+        "Control Panel",
+    ),
+    (
+        "Performance Options",
+        "visual effects virtual memory pagefile",
+        "SystemPropertiesPerformance.exe",
+        "Control Panel",
+    ),
+    (
+        "System Protection",
+        "restore point system restore",
+        "SystemPropertiesProtection.exe",
+        "Control Panel",
+    ),
+    (
+        "Remote settings",
+        "remote assistance",
+        "SystemPropertiesRemote.exe",
+        "Control Panel",
+    ),
+    (
+        "Network Connections",
+        "adapters ncpa ethernet wifi adapter",
+        "control.exe ncpa.cpl",
+        "Control Panel",
+    ),
+    (
+        "Network and Sharing Center",
+        "sharing network",
+        "control.exe /name Microsoft.NetworkAndSharingCenter",
+        "Control Panel",
+    ),
+    (
+        "Sound (Control Panel)",
+        "playback recording mmsys audio devices",
+        "control.exe mmsys.cpl",
+        "Control Panel",
+    ),
+    (
+        "Mouse properties",
+        "pointer double-click speed main.cpl",
+        "control.exe main.cpl",
+        "Control Panel",
+    ),
+    (
+        "Keyboard properties",
+        "repeat rate cursor blink",
+        "control.exe main.cpl,@1",
+        "Control Panel",
+    ),
+    (
+        "Power Options",
+        "power plan high performance lid",
+        "control.exe powercfg.cpl",
+        "Control Panel",
+    ),
+    (
+        "Programs and Features",
+        "uninstall appwiz programs",
+        "control.exe appwiz.cpl",
+        "Control Panel",
+    ),
+    (
+        "Windows Features",
+        "optional features turn windows features on off hyper-v wsl",
+        "OptionalFeatures.exe",
+        "Control Panel",
+    ),
+    (
+        "Date and Time (Control Panel)",
+        "timedate clock",
+        "control.exe timedate.cpl",
+        "Control Panel",
+    ),
+    (
+        "Region (Control Panel)",
+        "intl formats",
+        "control.exe intl.cpl",
+        "Control Panel",
+    ),
+    (
+        "Fonts folder",
+        "fonts",
+        "control.exe fonts",
+        "Control Panel",
+    ),
+    (
+        "Internet Options",
+        "inetcpl proxy ie",
+        "control.exe inetcpl.cpl",
+        "Control Panel",
+    ),
+    (
+        "Folder Options",
+        "file explorer options hidden files extensions",
+        "control.exe folders",
+        "Control Panel",
+    ),
+    (
+        "Indexing Options",
+        "search index",
+        "control.exe srchadmin.dll",
+        "Control Panel",
+    ),
+    (
+        "Color Management",
+        "icc profile colour",
+        "colorcpl.exe",
+        "Control Panel",
+    ),
+    (
+        "Devices and Printers",
+        "printers devices",
+        "control.exe printers",
+        "Control Panel",
+    ),
+    (
+        "Recovery (Control Panel)",
+        "restore recovery drive",
+        "control.exe /name Microsoft.Recovery",
+        "Control Panel",
+    ),
+    (
+        "Backup and Restore (Windows 7)",
+        "backup restore",
+        "control.exe /name Microsoft.BackupAndRestoreCenter",
+        "Control Panel",
+    ),
+    (
+        "File History",
+        "backup history",
+        "control.exe /name Microsoft.FileHistory",
+        "Control Panel",
+    ),
+    (
+        "Security and Maintenance",
+        "action center maintenance",
+        "control.exe wscui.cpl",
+        "Control Panel",
+    ),
+    (
+        "Windows Tools",
+        "administrative tools",
+        "control.exe admintools",
+        "Control Panel",
+    ),
+    (
+        "Game Controllers",
+        "joystick gamepad joy.cpl",
+        "control.exe joy.cpl",
+        "Control Panel",
+    ),
+    (
+        "Phone and Modem",
+        "telephon",
+        "control.exe telephon.cpl",
+        "Control Panel",
+    ),
+    (
+        "Ease of Access Center",
+        "accessibility",
+        "control.exe access.cpl",
+        "Control Panel",
+    ),
+    (
+        "Speech Recognition",
+        "speech",
+        "control.exe /name Microsoft.SpeechRecognition",
+        "Control Panel",
+    ),
+    (
+        "Sync Center",
+        "offline files",
+        "control.exe /name Microsoft.SyncCenter",
+        "Control Panel",
+    ),
+    (
+        "Storage Spaces",
+        "storage pool",
+        "control.exe /name Microsoft.StorageSpaces",
+        "Control Panel",
+    ),
+    (
+        "BitLocker",
+        "drive encryption",
+        "control.exe /name Microsoft.BitLockerDriveEncryption",
+        "Control Panel",
+    ),
+    (
+        "Mail (Outlook)",
+        "mail profiles",
+        "control.exe mlcfg32.cpl",
+        "Control Panel",
+    ),
+];
+
+/// Windows' own list of Control Panel tasks (the "All Tasks" folder):
+/// (name, parsing name), read once in the background.
+static TASKS: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+static TASKS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn load_tasks() {
+    if TASKS_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("beckon-tasks".into())
+        .spawn(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            match read_tasks() {
+                Ok(list) => {
+                    tracing::info!(n = list.len(), "control panel tasks read");
+                    if let Ok(mut t) = TASKS.write() {
+                        *t = list;
+                    }
+                }
+                Err(e) => tracing::warn!("control panel tasks not read: {e}"),
+            }
+        });
+}
+
+fn read_tasks() -> windows::core::Result<Vec<(String, String)>> {
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(
+            &HSTRING::from("shell:::{ED7BA470-8E54-465E-825C-99712043E01C}"),
+            None,
+        )?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let mut out = Vec::new();
+        loop {
+            let mut got = [None];
+            let mut n = 0u32;
+            if items.Next(&mut got, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            let Some(item) = got[0].take() else { break };
+            let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            });
+            let parse = item
+                .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                });
+            if let (Some(name), Some(parse)) = (name, parse) {
+                if !name.is_empty() && !parse.is_empty() {
+                    out.push((name, parse));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Opens a Settings page, a Control Panel task (by its shell parsing name)
+/// or runs a tool's command line.
+fn open_setting(uri: &str) {
+    if uri.starts_with("ms-settings:") || uri.starts_with("shell:") {
+        crate::apps::open(uri);
+        return;
+    }
+    if uri.starts_with("::{") {
+        // A shell item: open it the way Explorer would.
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(&HSTRING::from(uri), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                let mut info = SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                    fMask: SEE_MASK_INVOKEIDLIST,
+                    lpIDList: pidl as *mut _,
+                    nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                if let Err(e) = ShellExecuteExW(&mut info) {
+                    tracing::error!(uri, "task open failed: {e}");
+                }
+                CoTaskMemFree(Some(pidl as *const _));
+                return;
+            }
+        }
+        crate::apps::open(&format!("shell:{uri}"));
+        return;
+    }
+    let (exe, args) = match uri.split_once(' ') {
+        Some((e, a)) => (e, a),
+        None => (uri, ""),
+    };
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from(exe),
+            &HSTRING::from(args),
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if (r.0 as isize) <= 32 {
+        tracing::error!(uri, code = r.0 as isize, "tool open failed");
+    }
+}
+
+/// Matches a name (full weight) and its extra words (a bit less, and not for
+/// single letters). Every word of the query must appear somewhere.
+fn setting_score(q: &str, name: &str, words: &str) -> Option<u32> {
+    let by_name = score(q, name);
+    let by_word = (q.trim().len() > 1)
+        .then(|| {
+            let hay = format!("{name} {words}").to_lowercase();
+            let all = q.to_lowercase().split_whitespace().all(|w| hay.contains(w));
+            if all {
+                Some(score(q, words).unwrap_or(700).max(700) - 150)
+            } else {
+                score(q, words).filter(|s| *s >= 600).map(|s| s - 200)
+            }
+        })
+        .flatten();
+    by_name.max(by_word)
+}
+
+/// Settings pages, Control Panel tasks and tools that match, best first.
 pub fn settings(q: &str) -> Vec<(u32, Found)> {
+    load_tasks();
     if q.trim().is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(u32, Found)> = SETTINGS
-        .iter()
-        .filter_map(|(name, words, uri)| {
-            let by_name = score(q, name);
-            // Keywords count less, and not for single letters.
-            let by_word = (q.trim().len() > 1)
-                .then(|| score(q, words).filter(|s| *s >= 600).map(|s| s - 200))
-                .flatten();
-            let s = by_name.max(by_word)?;
-            Some((s, Found::Setting { uri, name }))
-        })
-        .collect();
+    let mut out: Vec<(u32, Found)> = Vec::new();
+    let mut push = |s: u32, name: &str, uri: &str, kind: &'static str| {
+        // One entry per name (the best one).
+        if let Some(e) = out
+            .iter_mut()
+            .find(|(_, f)| f.title().eq_ignore_ascii_case(name))
+        {
+            if s > e.0 {
+                e.0 = s;
+            }
+            return;
+        }
+        out.push((
+            s,
+            Found::Setting {
+                uri: uri.to_string(),
+                name: name.to_string(),
+                kind,
+            },
+        ));
+    };
+    for (name, words, uri) in SETTINGS.iter().chain(MORE_SETTINGS) {
+        if let Some(s) = setting_score(q, name, words) {
+            push(s, name, uri, "Settings");
+        }
+    }
+    for (name, words, cmd, kind) in TOOLS {
+        if let Some(s) = setting_score(q, name, words) {
+            push(s, name, cmd, kind);
+        }
+    }
+    if let Ok(tasks) = TASKS.read() {
+        for (name, parse) in tasks.iter() {
+            // Task names are full sentences: match on their words, a little lower.
+            if let Some(s) = setting_score(q, name, "") {
+                push(s.saturating_sub(30), name, parse, "Control Panel");
+            }
+        }
+    }
     out.sort_by_key(|x| std::cmp::Reverse(x.0));
-    out.truncate(4);
+    out.truncate(6);
     out
 }
 
@@ -419,6 +1233,7 @@ pub fn results(gen: u64) -> Option<Vec<(u32, Found)>> {
 /// Starts building Beckon's own file index in the background (once).
 pub fn warm_up() {
     index::ensure();
+    load_tasks();
 }
 
 fn run(rx: Receiver<Job>) {
