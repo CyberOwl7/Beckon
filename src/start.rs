@@ -517,7 +517,8 @@ impl Start {
         }
         for (c, name) in COMMANDS {
             if let Some(sc) = search::score(&q, name) {
-                scored.push((sc, Res::Command(c), name.to_string(), "Command"));
+                // Typed commands ("quit", "lock") beat files that share the word.
+                scored.push((sc + 30, Res::Command(c), name.to_string(), "Command"));
             }
         }
         let mut found: Vec<(u32, crate::find::Found)> = if self.search.settings {
@@ -1582,10 +1583,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let got = with_start(|m| {
                 if m.visible && wparam.0 as u64 == m.found_gen {
                     if let Some(r) = crate::find::results(m.found_gen) {
+                        // Keep the highlighted result where it went: late file
+                        // matches may sort above it, and Enter must still open it.
+                        let picked = m.results.get(m.selected).map(|(_, t, k)| (t.clone(), *k));
                         let sel = m.selected;
                         m.found_extra = r;
                         m.rebuild_results();
-                        m.selected = sel.min(m.results.len().saturating_sub(1));
+                        m.selected = picked
+                            .and_then(|(t, k)| {
+                                m.results
+                                    .iter()
+                                    .position(|(_, t2, k2)| *t2 == t && *k2 == k)
+                            })
+                            .unwrap_or(sel.min(m.results.len().saturating_sub(1)));
                         return true;
                     }
                 }
@@ -1815,6 +1825,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // Take the press before releasing capture: WM_CAPTURECHANGED (sent
+            // during ReleaseCapture) would otherwise cancel the drag first.
+            let press = with_start(|m| m.press.take()).flatten();
             let _ = ReleaseCapture();
             if with_start(|m| std::mem::take(&mut m.selecting)) == Some(true) {
                 return LRESULT(0);
@@ -1846,7 +1859,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 return LRESULT(0);
             }
-            let press = with_start(|m| m.press.take()).flatten();
             if let Some((p, onto)) = press
                 .as_ref()
                 .filter(|p| p.dragging)

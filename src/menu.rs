@@ -1029,7 +1029,20 @@ impl Menu {
     /// Rebuilds the rows but keeps the cursor where it was (for value updates).
     fn rebuild_keep_selection(&mut self) {
         let (sel, col) = (self.selected, self.col);
+        let picked = self
+            .rows
+            .get(sel)
+            .filter(|r| !r.title.is_empty())
+            .map(|r| (r.title.clone(), r.subtitle.clone()));
         self.rebuild_rows();
+        // Follow the same row if new rows (late search results) moved it.
+        let sel = picked
+            .and_then(|(t, s)| {
+                self.rows
+                    .iter()
+                    .position(|r| r.title == t && r.subtitle == s)
+            })
+            .unwrap_or(sel);
         if self.selectable(sel) {
             self.selected = sel;
             self.col = col.min(self.tile_count(sel).saturating_sub(1));
@@ -2084,9 +2097,7 @@ fn run_command(c: Command, main: HWND) {
         }
         Command::Lock => crate::system::lock(),
         Command::EditConfig => crate::app::open_settings(main),
-        Command::Quit => unsafe {
-            let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
-        },
+        Command::Quit => crate::system::quit(main),
     }
 }
 

@@ -5,8 +5,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Foundation::HWND;
 
 use crate::render::{Painter, RectF};
 use crate::theme::Theme;
@@ -88,9 +87,7 @@ impl Item {
             Item::ShutDown => crate::system::shut_down(),
             Item::Settings => crate::app::open_settings(main),
             Item::WindowsSettings => crate::apps::open("ms-settings:"),
-            Item::Quit => unsafe {
-                let _ = PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
-            },
+            Item::Quit => crate::system::quit(main),
         }
     }
 }

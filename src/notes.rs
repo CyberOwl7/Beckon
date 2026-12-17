@@ -44,6 +44,8 @@ enum Target {
     CalToday,
     /// A day in the calendar grid (days since 1970).
     CalDay(i64),
+    /// Opens Windows' calendar privacy page.
+    CalAccess,
 }
 
 const CAL_HEAD_H: f32 = 36.0;
@@ -799,7 +801,13 @@ fn draw_calendar(
         match ev {
             cal::Events::Loading => line(p, 0, "Loading events…", true),
             cal::Events::Unavailable(why) => {
-                line(p, 0, &format!("No calendar events ({why})"), true)
+                line(p, 0, &format!("No calendar events ({why})"), true);
+                if why == cal::ACCESS_OFF {
+                    targets.push((
+                        RectF::new(r.x + 12.0, r.y + 26.0, r.w - 24.0, 20.0),
+                        Target::CalAccess,
+                    ));
+                }
             }
             cal::Events::Ready(list) => {
                 let day: Vec<&cal::Event> = list.iter().filter(|e| e.day == sel).collect();
@@ -861,6 +869,11 @@ fn act(t: Target) {
         Target::OpenSettings => {
             close();
             crate::apps::open("ms-settings:privacy-notifications");
+            return;
+        }
+        Target::CalAccess => {
+            close();
+            crate::apps::open("ms-settings:privacy-calendar");
             return;
         }
         Target::CalPrev | Target::CalNext => {
