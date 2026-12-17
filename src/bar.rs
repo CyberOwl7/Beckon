@@ -191,8 +191,6 @@ struct Bar {
     hidden_for_fullscreen: bool,
     /// A docked bar hidden because a game has the focus on its monitor.
     hidden_for_game: bool,
-    /// The window region clipping it to its monitor: top, bottom, width (px).
-    clip: Option<(i32, i32, i32)>,
     /// The inline volume slider is out, and whether it is being dragged.
     vol_open: bool,
     vol_drag: bool,
@@ -832,7 +830,6 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         tracking: false,
         hidden_for_fullscreen: false,
         hidden_for_game: false,
-        clip: None,
         vol_open: false,
         vol_drag: false,
         forced: false,
@@ -1132,43 +1129,30 @@ impl Bar {
             }
         };
         self.full_rect = rect;
-        let mut rect = rect;
+        // Sliding moves the drawing inside the window, never the window: a
+        // window pushed past the screen edge shows on the monitor next to it,
+        // and window regions don't clip composition content.
+        let mut off = 0;
         if self.mode != BarMode::Docked && self.shown < 1.0 {
             // Slide toward (and past) the screen edge.
-            let travel = if self.edge == Edge::Bottom {
-                m.bottom - rect.top
-            } else {
-                rect.bottom - m.top
-            };
+            let travel = rect.bottom - rect.top
+                + if self.edge == Edge::Bottom {
+                    m.bottom - rect.bottom
+                } else {
+                    rect.top - m.top
+                };
             let t = 1.0 - self.shown;
             let eased = t * t * (3.0 - 2.0 * t);
-            let off = (eased * travel as f32).round() as i32;
-            let off = if self.edge == Edge::Bottom { off } else { -off };
-            rect.top += off;
-            rect.bottom += off;
+            off = (eased * travel as f32).round() as i32;
+            if self.edge != Edge::Bottom {
+                off = -off;
+            }
         }
         self.rect = rect;
-        // Clip to this bar's own monitor, so a slide past the screen edge never
-        // shows on the monitor next to it (above or below).
-        let clip_top = (m.top - rect.top).max(0);
-        let clip_bottom = (m.bottom - rect.top).min(rect.bottom - rect.top);
-        let full = clip_top == 0 && clip_bottom == rect.bottom - rect.top;
-        let want = (!full).then_some((clip_top, clip_bottom, rect.right - rect.left));
+        if let Some(surface) = self.surface.as_ref() {
+            surface.set_offset(0.0, off as f32);
+        }
         unsafe {
-            if want != self.clip {
-                match want {
-                    Some((t, b, w)) => {
-                        let rgn = windows::Win32::Graphics::Gdi::CreateRectRgn(0, t, w, b.max(t));
-                        // The window owns the region from here on.
-                        let _ =
-                            windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, Some(rgn), true);
-                    }
-                    None => {
-                        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
-                    }
-                }
-                self.clip = want;
-            }
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),

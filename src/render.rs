@@ -177,7 +177,10 @@ pub struct Surface {
     gfx: std::rc::Rc<Gfx>,
     swap: IDXGISwapChain1,
     _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    /// Clips to the window (never beyond it, whatever the content's offset).
+    root: IDCompositionVisual,
+    /// Holds the drawing; offset to slide it within the window.
+    content: IDCompositionVisual,
     width: u32,
     height: u32,
 }
@@ -207,15 +210,24 @@ impl Surface {
                 .dxgi_factory
                 .CreateSwapChainForComposition(&gfx.d3d, &desc, None)?;
             let target = gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = gfx.dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
+            let root = gfx.dcomp.CreateVisual()?;
+            let content = gfx.dcomp.CreateVisual()?;
+            content.SetContent(&swap)?;
+            root.AddVisual(&content, true, None)?;
+            root.SetClip2(&D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: width as f32,
+                bottom: height as f32,
+            })?;
+            target.SetRoot(&root)?;
             gfx.dcomp.Commit()?;
             Ok(Surface {
                 gfx,
                 swap,
                 _target: target,
-                _visual: visual,
+                root,
+                content,
                 width,
                 height,
             })
@@ -239,7 +251,27 @@ impl Surface {
         }
         self.width = width;
         self.height = height;
+        unsafe {
+            self.root.SetClip2(&D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: width as f32,
+                bottom: height as f32,
+            })?;
+            self.gfx.dcomp.Commit()?;
+        }
         Ok(())
+    }
+
+    /// Moves the drawing by (dx, dy) pixels inside the window; whatever moves
+    /// past the window's edge is cut off (used to slide bars in and out without
+    /// the window ever leaving its monitor).
+    pub fn set_offset(&self, dx: f32, dy: f32) {
+        unsafe {
+            let _ = self.content.SetOffsetX2(dx);
+            let _ = self.content.SetOffsetY2(dy);
+            let _ = self.gfx.dcomp.Commit();
+        }
     }
 
     /// Draws one frame. `dpi` scales DIPs to pixels, so `draw` works in DIPs.
