@@ -661,6 +661,9 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     Some((x, y))
 }
 
+/// An app's key, name, volume and (device id, name) it plays on.
+type RuleCtx = (String, String, u32, Option<(String, String)>);
+
 /// Right-click on a row: device or app actions.
 fn row_menu(row: Row) {
     use crate::popup::{icons, Item};
@@ -668,7 +671,14 @@ fn row_menu(row: Row) {
     const SOUND_SETTINGS: usize = 2;
     const FOLLOW: usize = 3;
     const MUTE: usize = 4;
+    const RULE_MUTE: usize = 5;
+    const RULE_VOL: usize = 6;
+    const RULE_DEV: usize = 7;
+    const RULE_CLEAR: usize = 8;
+    const RULES_PAGE: usize = 9;
     const PLAY_ON: usize = 100;
+    // For "Always do this": the app's key and name, volume, and where it plays.
+    let mut rule_ctx: Option<RuleCtx> = None;
     let Some((theme, items, targets, pids)) = with(|m| {
         let mut items = Vec::new();
         let mut targets: Vec<String> = Vec::new();
@@ -702,6 +712,41 @@ fn row_menu(row: Row) {
                     }
                     items.push(Item::sub("Play on", sub).icon('\u{E7F5}'));
                     pids = app.pids.clone();
+                }
+                if !app.system {
+                    let vol = (app.volume() * 100.0).round() as u32;
+                    // Where it plays: a device it was sent to, else the row's device.
+                    let routed = app.pids.first().and_then(|p| audio::routed_to(*p));
+                    let all = audio::devices(true);
+                    let here = match routed {
+                        Some(r) => all
+                            .iter()
+                            .find(|d| audio::same_device(&r, &d.id))
+                            .map(|d| (d.id.clone(), d.name.clone())),
+                        None => m.devices.get(d).map(|x| (x.id.clone(), x.name.clone())),
+                    };
+                    let rule = crate::apprules::for_app(&app.key);
+                    let r = rule.clone().unwrap_or_default();
+                    let mut sub = vec![
+                        Item::new(RULE_MUTE, "Start muted").checked(r.mute == Some(true)),
+                        Item::new(RULE_VOL, &format!("Start at {vol}%"))
+                            .checked(r.volume == Some(vol)),
+                    ];
+                    if audio::can_route_apps() {
+                        if let Some((_, name)) = &here {
+                            let on = r.device.is_some() && r.device_name.as_deref() == Some(name);
+                            sub.push(
+                                Item::new(RULE_DEV, &format!("Always play on {name}")).checked(on),
+                            );
+                        }
+                    }
+                    if rule.is_some() {
+                        sub.push(Item::sep());
+                        sub.push(Item::new(RULE_CLEAR, "Forget the rule").icon(icons::CLOSE));
+                    }
+                    sub.push(Item::new(RULES_PAGE, "All app rules…").icon(icons::SETTINGS));
+                    items.push(Item::sub("Always do this", sub).icon('\u{E823}'));
+                    rule_ctx = Some((app.key.clone(), app.name.clone(), vol, here));
                 }
             }
         }
@@ -742,6 +787,48 @@ fn row_menu(row: Row) {
         }
         Some(FOLLOW) => {
             audio::route_app(&pids, None);
+        }
+        Some(c @ (RULE_MUTE | RULE_VOL | RULE_DEV | RULE_CLEAR)) => {
+            if let Some((key, name, vol, here)) = rule_ctx {
+                crate::apprules::edit(&key, &name, |r| match c {
+                    RULE_MUTE => {
+                        r.mute = if r.mute == Some(true) {
+                            None
+                        } else {
+                            Some(true)
+                        }
+                    }
+                    RULE_VOL => {
+                        r.volume = if r.volume == Some(vol) {
+                            None
+                        } else {
+                            Some(vol)
+                        }
+                    }
+                    RULE_DEV => {
+                        let same = here
+                            .as_ref()
+                            .is_some_and(|(_, n)| r.device_name.as_deref() == Some(n));
+                        if r.device.is_some() && same {
+                            r.device = None;
+                            r.device_name = None;
+                        } else if let Some((id, n)) = &here {
+                            r.device = Some(id.clone());
+                            r.device_name = Some(n.clone());
+                        }
+                    }
+                    _ => {
+                        r.mute = None;
+                        r.volume = None;
+                        r.device = None;
+                    }
+                });
+            }
+        }
+        Some(RULES_PAGE) => {
+            close();
+            crate::settings::open_rules();
+            return;
         }
         Some(n) if n >= PLAY_ON => {
             if let Some(id) = targets.get(n - PLAY_ON) {
