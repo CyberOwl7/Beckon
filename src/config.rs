@@ -400,6 +400,9 @@ pub struct Bar {
     pub button_width: u32,
     /// Live previews when hovering task buttons.
     pub previews: bool,
+    /// One button per app: windows of the same app share it (with a count),
+    /// and a pinned app's windows show on its pin.
+    pub group_windows: bool,
     /// A virtual desktop button on the bar when there are two or more desktops.
     pub show_desktops: bool,
     /// List windows from every virtual desktop, not only the current one.
@@ -443,6 +446,7 @@ impl Default for Bar {
             icon_size: 16,
             button_width: 0,
             previews: true,
+            group_windows: true,
             show_desktops: true,
             all_desktops: false,
             media_player: false,
