@@ -34,6 +34,7 @@ mod monitors;
 mod mouse;
 mod notes;
 mod notify;
+mod osd;
 mod overlay;
 mod paths;
 mod perf;

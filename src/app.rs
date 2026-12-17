@@ -245,6 +245,10 @@ impl App {
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::snapshot::set_enabled(self.config.bar.snapshots);
         crate::preview::set_audio(self.config.bar.preview_audio);
+        crate::osd::set_options(
+            self.config.windows_shortcuts.volume_osd && !self.paused,
+            self.config.bar.theme,
+        );
         crate::calendar::set_options(&self.config.clock);
         crate::theme::set_options(&self.config.theme);
         crate::alttab::set_all_desktops(self.config.windows_shortcuts.alt_tab_all_desktops);
@@ -444,6 +448,7 @@ impl App {
         crate::tray::stop();
         crate::badges::stop();
         crate::preview::hide();
+        crate::osd::hide();
         crate::snapshot::set_enabled(false);
         crate::winlist::stop();
         crate::bar::destroy_all();
@@ -631,6 +636,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if let Some(op) = crate::alttab::Op::from_wparam(wparam.0) {
                 crate::alttab::handle(op, lparam.0);
             }
+            LRESULT(0)
+        }
+        crate::winkey::WM_BECKON_VOLKEY => {
+            crate::osd::key(match wparam.0 {
+                0 => crate::osd::Key::Up,
+                1 => crate::osd::Key::Down,
+                _ => crate::osd::Key::Mute,
+            });
             LRESULT(0)
         }
         crate::winkey::WM_BECKON_TYPED => {

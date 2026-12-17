@@ -132,6 +132,8 @@ pub struct WindowsShortcuts {
     /// "focused" (the focused window's monitor), "pointer_monitor" (the
     /// pointer's monitor, centered) or "pointer" (right at the pointer).
     pub start_position: String,
+    /// The volume keys show Beckon's volume pop-up instead of Windows'.
+    pub volume_osd: bool,
 }
 
 impl Default for WindowsShortcuts {
@@ -149,6 +151,7 @@ impl Default for WindowsShortcuts {
             alt_tab: true,
             alt_tab_all_desktops: false,
             start_position: "focused".into(),
+            volume_osd: true,
         }
     }
 }

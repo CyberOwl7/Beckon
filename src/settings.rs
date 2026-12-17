@@ -1437,6 +1437,12 @@ impl Settings {
                     &c.windows_shortcuts.start_position,
                     &["windows_shortcuts", "start_position"],
                 ));
+                r.push(toggle(
+                    "Beckon volume pop-up (replaces Windows')",
+                    "The volume keys change the volume in 2% steps and show Beckon's pop-up above the bar; it also shows for changes made elsewhere",
+                    c.windows_shortcuts.volume_osd,
+                    &["windows_shortcuts", "volume_osd"],
+                ));
                 r.push(header("Windows shortcuts"));
                 r.push(row(
                     "Beckon answers these instead of Windows",
