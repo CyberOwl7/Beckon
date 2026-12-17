@@ -941,6 +941,12 @@ impl Settings {
                     &["bar", "perf_widget"],
                 ));
                 r.push(toggle(
+                    "Network speed in the widget",
+                    "Adds download and upload speed of your network adapters",
+                    c.bar.perf_network,
+                    &["bar", "perf_network"],
+                ));
+                r.push(toggle(
                     "Group windows of the same app",
                     "One button per app with a window count; a pinned app's windows show on its pin. Click steps through them, middle-click opens a new one",
                     c.bar.group_windows,

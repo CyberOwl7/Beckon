@@ -171,7 +171,9 @@ type_on_desktop = true
 Turn on **Performance widget** on the Bar page (`[bar] perf_widget = true`, off
 by default) to show CPU, graphics and memory use on the bar, updated every two
 seconds. Graphics is the busiest GPU engine, the way Task Manager counts it.
-Hover for details (memory in GB), click to open Task Manager.
+Hover for details (memory in GB), click to open Task Manager. Turn on
+**Network speed in the widget** (`[bar] perf_network = true`, off by default)
+to add download and upload speed, summed over your physical network adapters.
 
 ## Microphone and camera in use
 

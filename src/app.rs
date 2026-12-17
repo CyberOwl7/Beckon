@@ -273,6 +273,7 @@ impl App {
             crate::trayui::close_flyout();
             crate::tray::stop();
         }
+        crate::perf::set_network(self.config.bar.perf_network);
         crate::privacy::set_enabled(
             self.config.bar.privacy_dot && self.wants_taskbar_hidden() && crate::bar::count() > 0,
         );
