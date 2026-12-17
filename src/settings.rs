@@ -133,6 +133,7 @@ enum AboutAct {
     Backup,
     Report,
     Shell,
+    ShellAtSignIn,
 }
 
 #[derive(Debug, Clone)]
@@ -1889,6 +1890,17 @@ impl Settings {
                         Act::About(AboutAct::Shell),
                     ));
                 }
+                let on = crate::install::shell_at_sign_in();
+                r.push(row(
+                    "Sign in to Beckon",
+                    if on {
+                        "On: Windows starts Beckon instead of Explorer when you sign in"
+                    } else {
+                        "Start Beckon instead of Explorer every time you sign in (installed copy only)"
+                    },
+                    Ctl::Buttons(vec![if on { "Turn off…".into() } else { "Turn on…".into() }]),
+                    Act::About(AboutAct::ShellAtSignIn),
+                ));
                 r.push(header("Games"));
                 r.push(toggle(
                     "Stay hidden in full-screen apps and games",
@@ -2847,6 +2859,14 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         (Act::About(AboutAct::Uninstall), _) => crate::install::spawn_uninstaller(),
+        (Act::About(AboutAct::ShellAtSignIn), _) => {
+            let arg = if crate::install::shell_at_sign_in() {
+                "--shell-off"
+            } else {
+                "--shell-on"
+            };
+            crate::shell::spawn_self(&[arg]);
+        }
         (Act::About(AboutAct::Shell), _) => {
             if crate::shell::active() {
                 unsafe {

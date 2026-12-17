@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const WINLOGON_KEY: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Beckon");
 
 const MANIFEST: &str = include_str!("../packaging/AppxManifest.xml");
@@ -489,6 +490,9 @@ pub fn uninstall() {
         crate::taskbar::restore(&mut state);
     }
     delete_value(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+    if shell_at_sign_in() {
+        delete_value(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell");
+    }
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
     }
@@ -582,4 +586,93 @@ pub fn spawn_uninstaller() {
     let _ = std::process::Command::new(installed_exe())
         .arg("--uninstall")
         .spawn();
+}
+
+// ---------- Beckon as the shell at sign-in ----------
+
+/// The account's own shell setting (HKCU ... Winlogon\Shell), if any.
+fn user_shell() -> Option<String> {
+    get_string(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell")
+}
+
+/// True when Windows starts Beckon instead of Explorer when this account signs in.
+pub fn shell_at_sign_in() -> bool {
+    user_shell().is_some_and(|s| s.to_lowercase().contains("beckon"))
+}
+
+/// `%USERPROFILE%\restore-explorer-shell.cmd`: puts Explorer back as the
+/// sign-in shell and starts it. Run it from Task Manager (Run new task) if
+/// ever needed.
+pub fn restore_script() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("restore-explorer-shell.cmd")
+}
+
+const RESTORE_SCRIPT: &str = "@echo off\r\n\
+rem Puts Explorer back as the Windows shell for this account (undoes Beckon's \"Sign in to Beckon\").\r\n\
+reg delete \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /f\r\n\
+set B=%LOCALAPPDATA%\\Programs\\Beckon\\beckon.exe\r\n\
+if exist \"%B%\" \"%B%\" --explorer\r\n\
+timeout /t 8 /nobreak >nul\r\n\
+tasklist /fi \"imagename eq explorer.exe\" | find /i \"explorer.exe\" >nul && exit /b\r\n\
+taskkill /im beckon.exe /f >nul 2>&1\r\n\
+taskkill /im ShellAppRuntime.exe /f >nul 2>&1\r\n\
+start \"\" %SystemRoot%\\explorer.exe\r\n";
+
+/// Turns "Sign in to Beckon" on or off. Only the installed copy can be the
+/// shell (its path does not change with updates).
+pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
+    if !on {
+        if shell_at_sign_in() {
+            delete_value(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell");
+            tracing::info!("sign-in shell: Explorer");
+        }
+        return Ok(());
+    }
+    if !is_installed() {
+        return Err("Install Beckon first (Settings > About).".into());
+    }
+    if let Some(other) = user_shell().filter(|s| !s.to_lowercase().contains("beckon")) {
+        return Err(format!(
+            "This account already has another shell set: {other}"
+        ));
+    }
+    let _ = std::fs::write(restore_script(), RESTORE_SCRIPT);
+    let cmd = format!("\"{}\" --shell", installed_exe().display());
+    set_string(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell", &cmd);
+    if user_shell().as_deref() != Some(cmd.as_str()) {
+        return Err("Windows did not accept the setting.".into());
+    }
+    tracing::info!(%cmd, "sign-in shell: Beckon");
+    Ok(())
+}
+
+/// `beckon --shell-on` / `--shell-off`, and the Settings button: asks first.
+pub fn toggle_shell_at_sign_in(on: bool) {
+    let text = if on {
+        format!(
+            "Start Beckon instead of Explorer every time you sign in?\n\n\
+             Settings, Store apps, tray icons, notifications and your startup apps keep working; desktop icons and the wallpaper don't show.\n\n\
+             Ways back: Ctrl+Win+Alt+E (this sign-in), Settings > About > Shell, or {} from Task Manager (Ctrl+Shift+Esc, Run new task). If Beckon fails to start twice in a row, Explorer comes back by itself.",
+            restore_script().display()
+        )
+    } else {
+        "Go back to Explorer when you sign in? This sign-in stays as it is.".to_string()
+    };
+    if !message(&text, MB_YESNO | MB_ICONQUESTION) {
+        return;
+    }
+    match set_shell_at_sign_in(on) {
+        Ok(()) => {
+            let done = if on {
+                "Done. Beckon is your shell from your next sign-in."
+            } else {
+                "Done. Explorer is your shell from your next sign-in."
+            };
+            message(done, MB_OK | MB_ICONINFORMATION);
+        }
+        Err(e) => show_message(&e),
+    }
 }

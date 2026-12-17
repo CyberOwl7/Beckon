@@ -84,6 +84,8 @@ enum Mode {
     Guard { pid: u32, hwnd: isize, shell: bool },
     Shell { session: bool },
     ShellNow,
+    ShellOn,
+    ShellOff,
     Explorer,
     ExplorerHelper { pid: u32, restart: bool },
     Restore,
@@ -114,6 +116,8 @@ fn parse_args() -> Result<Mode, String> {
             session: args.get(1).is_some_and(|s| s == "--session"),
         }),
         Some("--shell-now") => Ok(Mode::ShellNow),
+        Some("--shell-on") => Ok(Mode::ShellOn),
+        Some("--shell-off") => Ok(Mode::ShellOff),
         Some("--explorer") => Ok(Mode::Explorer),
         Some("--explorer-helper") => {
             let pid = args
@@ -144,6 +148,8 @@ USAGE:
   beckon --uninstall Remove Beckon, bring the Windows taskbar back
   beckon --shell-now Close Explorer and run Beckon as the shell until sign-out
   beckon --explorer  Bring Explorer back as the shell
+  beckon --shell-on  Start Beckon instead of Explorer at every sign-in
+  beckon --shell-off Go back to Explorer at sign-in
   beckon --shell     Run as the shell (what Windows starts at sign-in in shell mode)
 ";
 
@@ -214,6 +220,11 @@ fn main() -> ExitCode {
             shell::try_now();
             ExitCode::SUCCESS
         }
+        Mode::ShellOn | Mode::ShellOff => {
+            let _log = logging::init("cli");
+            install::toggle_shell_at_sign_in(matches!(mode, Mode::ShellOn));
+            ExitCode::SUCCESS
+        }
         Mode::Explorer => {
             let _log = logging::init("cli");
             shell::request_explorer();
@@ -228,6 +239,9 @@ fn main() -> ExitCode {
             let _log = logging::init("beckon");
             if let Mode::Shell { session } = mode {
                 tracing::info!(session, "starting as the shell");
+                if !session && !shell::sign_in_check() {
+                    return ExitCode::SUCCESS; // Explorer took over this sign-in
+                }
                 shell::set_active();
                 if !session {
                     shell::set_run_startup();
