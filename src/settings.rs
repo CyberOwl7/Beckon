@@ -621,7 +621,7 @@ fn down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-const HOTKEYS: [(&str, &str, &str); 9] = [
+const HOTKEYS: [(&str, &str, &str); 10] = [
     (
         "menu",
         "Cursor menu",
@@ -651,6 +651,11 @@ const HOTKEYS: [(&str, &str, &str); 9] = [
         "Recent copies and pinned snippets, at the pointer",
     ),
     (
+        "notes",
+        "Quick notes",
+        "A note you can jot in, at the pointer",
+    ),
+    (
         "escape_hatch",
         "Escape hatch",
         "Brings back the Windows taskbar and pauses Beckon; press again to resume",
@@ -675,6 +680,7 @@ fn hotkey_value(cfg: &Config, key: &str) -> String {
         "zone_editor" => &h.zone_editor,
         "mixer" => &h.mixer,
         "clipboard" => &h.clipboard,
+        "notes" => &h.notes,
         _ => &h.escape_hatch,
     }
     .clone()

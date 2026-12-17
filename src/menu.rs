@@ -81,9 +81,15 @@ enum Command {
     Lock,
     EditConfig,
     Quit,
+    Notes,
 }
 
-const COMMANDS: [(Command, &str, &str); 8] = [
+const COMMANDS: [(Command, &str, &str); 9] = [
+    (
+        Command::Notes,
+        "Quick notes",
+        "Jot something down; saved as you type",
+    ),
     (Command::Settings, "Settings", "Windows settings"),
     (
         Command::Mixer,
@@ -2172,6 +2178,14 @@ fn run_command(c: Command, main: HWND) {
         Command::Settings => apps::open("ms-settings:"),
         Command::TaskManager => apps::open("taskmgr.exe"),
         Command::Mixer => open_mixer(main),
+        Command::Notes => unsafe {
+            let _ = PostMessageW(
+                Some(main),
+                crate::app::WM_BECKON_ACTION,
+                WPARAM(crate::app::Action::Notes.to_wparam()),
+                LPARAM(0),
+            );
+        },
         Command::Explorer => apps::open("explorer.exe"),
         Command::ShowDesktop => {
             // The classic "minimize all" command of the (hidden) Explorer taskbar.
@@ -2743,6 +2757,7 @@ fn commands_menu(hwnd: HWND) {
     let glyph = |c: Command| match c {
         Command::Settings => '\u{E713}',
         Command::Mixer => '\u{E9E9}',
+        Command::Notes => '\u{E70B}',
         Command::TaskManager => '\u{E9D9}',
         Command::Explorer => '\u{EC50}',
         Command::ShowDesktop => '\u{E7F4}',

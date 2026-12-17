@@ -227,6 +227,14 @@ You can pin shortcuts, folders and groups to the bar. They sit right after the B
 
 Bar pins are saved with the start menu pins in `pins.toml`.
 
+## Quick notes
+
+Type "notes" in the cursor menu (or pick **Quick notes** among its commands)
+for a small note at the pointer. Write as much as you like, on as many lines
+as you like; it is saved to `%APPDATA%\Beckon\notes.txt` as you type. Esc or
+clicking elsewhere closes it, and the text is there next time. Give it a
+hotkey on the Hotkeys page (`[hotkeys] notes`, none by default).
+
 ## The cursor menu
 
 The menu opens at the pointer, below it or above it depending on where there is room, and closes when you click elsewhere or press `Esc`. Start typing to search open windows, installed apps (desktop and Store apps) and commands together.

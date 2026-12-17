@@ -373,6 +373,8 @@ pub struct Hotkeys {
     pub mixer: String,
     /// Opens clipboard history and snippets at the pointer.
     pub clipboard: String,
+    /// Opens quick notes at the pointer (none by default).
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,6 +642,7 @@ impl Default for Hotkeys {
             escape_hatch: "Ctrl+Alt+Shift+B".into(),
             mixer: "Alt+Shift+V".into(),
             clipboard: "Alt+Shift+C".into(),
+            notes: String::new(),
         }
     }
 }
