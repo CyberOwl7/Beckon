@@ -115,6 +115,12 @@ enum Act {
     WeatherCity,
     /// The custom accent colour: Change / Reset.
     CustomColor,
+    /// Which monitor the per-monitor rows on the Bar page edit.
+    PickMonitor,
+    /// A monitor's bar style: first option follows the main setting.
+    MonitorMode(usize),
+    /// A per-monitor switch: Default (remove) / Show (true) / Hide (false).
+    BoolOrRemove(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,7 +144,10 @@ struct Row {
 /// Extra words a setting can be found by (its config key and common names).
 fn keywords(r: &Row) -> String {
     let mut k = match &r.act {
-        Act::Set(p) | Act::SetOrRemove(p) | Act::Number(p, ..) => p.join(" ").replace('_', " "),
+        Act::Set(p) | Act::SetOrRemove(p) | Act::BoolOrRemove(p) | Act::Number(p, ..) => {
+            p.join(" ").replace('_', " ")
+        }
+        Act::PickMonitor | Act::MonitorMode(_) => "per monitor display screen layout".into(),
         Act::Hotkey(k) => format!("{k} shortcut keyboard"),
         _ => String::new(),
     };
@@ -276,6 +285,8 @@ struct Settings {
     hotkey_warn: Option<(String, String)>,
     /// A pin being renamed and the text typed so far.
     editing: Option<(EditTarget, crate::textbox::TextField)>,
+    /// The monitor whose layout the Bar page shows (its number).
+    bar_monitor: usize,
     /// The left button went down in the rename field; moving selects.
     selecting: bool,
     size_px: (i32, i32),
@@ -435,6 +446,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             recording: None,
             hotkey_warn: None,
             editing: None,
+            bar_monitor: 1,
             search: crate::textbox::TextField::new(""),
             search_focus: false,
             flash: Vec::new(),
@@ -753,26 +765,6 @@ impl Settings {
                     &name_of(&c.bar.mode),
                     &["bar", "mode"],
                 ));
-                for m in monitors::all() {
-                    let cur = c
-                        .bar
-                        .monitors
-                        .get(&m.number.to_string())
-                        .map(name_of)
-                        .unwrap_or_else(|| "default".into());
-                    let mut o = vec![("default", "Same as above")];
-                    o.extend(modes);
-                    r.push(row(
-                        &format!("Monitor {}", m.number),
-                        &format!(
-                            "{} × {}",
-                            m.rect.right - m.rect.left,
-                            m.rect.bottom - m.rect.top
-                        ),
-                        Ctl::Choice(opts(&o), cur),
-                        Act::SetOrRemove(path(&["bar", "monitors", &m.number.to_string()])),
-                    ));
-                }
                 r.push(choice(
                     "Screen edge",
                     "",
@@ -780,6 +772,98 @@ impl Settings {
                     &name_of(&c.bar.edge),
                     &["bar", "edge"],
                 ));
+                let mons = monitors::all();
+                if !mons.is_empty() {
+                    r.push(header("Per monitor"));
+                    let sel = mons
+                        .iter()
+                        .find(|m| m.number == self.bar_monitor)
+                        .unwrap_or(&mons[0]);
+                    let n = sel.number;
+                    let key = n.to_string();
+                    let o: Vec<(String, String)> = mons
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.number.to_string(),
+                                format!(
+                                    "{} ({}×{})",
+                                    m.number,
+                                    m.rect.right - m.rect.left,
+                                    m.rect.bottom - m.rect.top
+                                ),
+                            )
+                        })
+                        .collect();
+                    r.push(row(
+                        "Monitor",
+                        "Pick a monitor to give its bar its own layout. 1 is the leftmost",
+                        Ctl::Choice(o, key.clone()),
+                        Act::PickMonitor,
+                    ));
+                    let l = c.bar.layout_for(n);
+                    let mode = l
+                        .mode
+                        .or_else(|| c.bar.monitors.get(&key).copied())
+                        .map(|m| name_of(&m))
+                        .unwrap_or_else(|| "default".into());
+                    let mut mo = vec![("default", "Same as above")];
+                    mo.extend(modes);
+                    r.push(row(
+                        "Style on this monitor",
+                        "",
+                        Ctl::Choice(opts(&mo), mode),
+                        Act::MonitorMode(n),
+                    ));
+                    let edge = l
+                        .edge
+                        .map(|e| name_of(&e))
+                        .unwrap_or_else(|| "default".into());
+                    r.push(row(
+                        "Edge on this monitor",
+                        "",
+                        Ctl::Choice(
+                            opts(&[
+                                ("default", "Same as above"),
+                                ("bottom", "Bottom"),
+                                ("top", "Top"),
+                            ]),
+                            edge,
+                        ),
+                        Act::SetOrRemove(path(&["bar", "layouts", &key, "edge"])),
+                    ));
+                    let tri = |v: Option<bool>| match v {
+                        None => "default".to_string(),
+                        Some(true) => "show".into(),
+                        Some(false) => "hide".into(),
+                    };
+                    let main = sel.rect.left == 0 && sel.rect.top == 0;
+                    for (part, title, def, v) in [
+                        ("pins", "Pins on this monitor", true, l.pins),
+                        (
+                            "tray",
+                            "Tray icons on this monitor",
+                            main || c.bar.tray_on_all_monitors,
+                            l.tray,
+                        ),
+                        ("clock", "Clock on this monitor", true, l.clock),
+                    ] {
+                        let d = if def {
+                            "Default (shown)"
+                        } else {
+                            "Default (hidden)"
+                        };
+                        r.push(row(
+                            title,
+                            "",
+                            Ctl::Choice(
+                                opts(&[("default", d), ("show", "Show"), ("hide", "Hide")]),
+                                tri(v),
+                            ),
+                            Act::BoolOrRemove(path(&["bar", "layouts", &key, part])),
+                        ));
+                    }
+                }
                 r.push(number(
                     "Height",
                     "24 to 64",
@@ -2485,6 +2569,26 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
             }
         }
+        (Act::PickMonitor, Ctl::Choice(o, _)) => {
+            if let Some(n) = o.get(part as usize).and_then(|(v, _)| v.parse().ok()) {
+                with_settings(|s| s.bar_monitor = n);
+            }
+        }
+        (Act::MonitorMode(n), Ctl::Choice(o, _)) => {
+            let key = n.to_string();
+            // The old `monitors` table would keep overriding "Same as above".
+            write_value(&path(&["bar", "monitors", &key]), None);
+            let p = path(&["bar", "layouts", &key, "mode"]);
+            match o.get(part as usize) {
+                Some((v, _)) if part > 0 => write_value(&p, Some(v.as_str().into())),
+                _ => write_value(&p, None),
+            }
+        }
+        (Act::BoolOrRemove(p), _) => match part {
+            1 => write_value(p, Some(true.into())),
+            2 => write_value(p, Some(false.into())),
+            _ => write_value(p, None),
+        },
         (Act::CustomColor, _) => {
             if part == 1 {
                 write_value(&path(&["theme", "custom_color"]), Some("#4CC2FF".into()));

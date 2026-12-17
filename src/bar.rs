@@ -756,6 +756,7 @@ fn register_class() -> windows::core::Result<()> {
 }
 
 fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::Result<Bar> {
+    let edge = cfg.edge_for(monitor.number);
     let class = util::wide(CLASS);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -802,7 +803,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         hwnd,
         monitor,
         mode,
-        edge: cfg.edge,
+        edge,
         rect: RECT::default(),
         surface: None,
         layout: Layout::default(),
@@ -1016,7 +1017,11 @@ impl Bar {
             .cloned()
             .collect();
         apply_task_order(&mut tasks);
-        let pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let pins = if cfg.hide_pins {
+            Vec::new()
+        } else {
+            shared(|s| s.pins.clone()).unwrap_or_default()
+        };
         let g = crate::appgroup::build(&tasks, &all, &pins, cfg.group_windows);
         let members = g
             .tasks
@@ -1028,6 +1033,11 @@ impl Bar {
             members,
             g.pinned,
         )
+    }
+
+    /// The main monitor (the one at the origin) shows the tray by default.
+    fn is_main(&self) -> bool {
+        self.monitor.rect.left == 0 && self.monitor.rect.top == 0
     }
 
     fn scale(&self) -> f32 {
@@ -1473,6 +1483,7 @@ impl Bar {
         let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
             return true;
         };
+        let cfg = cfg.for_monitor(self.monitor.number, self.is_main());
         let (w, h) = self.size_dips();
         let floating = self.mode == BarMode::Floating;
         let pad = 4.0;
@@ -1494,9 +1505,7 @@ impl Bar {
         // Center: task buttons for this monitor's windows.
         let (tasks, members, pin_windows) = self.grouped(&cfg);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
-            || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
-        {
+        let (tray_shown, tray_hidden) = if !cfg.hide_tray {
             crate::tray::icons()
         } else {
             (Vec::new(), Vec::new())
@@ -1519,7 +1528,11 @@ impl Bar {
         let mut volume_rect = None;
         let mut vol_slider_rect = None;
         let vol_open = self.vol_open;
-        let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let bar_pins = if cfg.hide_pins {
+            Vec::new()
+        } else {
+            shared(|s| s.pins.clone()).unwrap_or_default()
+        };
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
         let desk = desktops_shown(&cfg);
@@ -1597,7 +1610,11 @@ impl Bar {
             } else {
                 p.measure(&clock_text, time_size, 400)
             };
-            let cw = text_w.ceil() + 20.0;
+            let cw = if cfg.hide_clock {
+                0.0
+            } else {
+                text_w.ceil() + 20.0
+            };
             clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
             fill_state(Hit::Clock, clock);
 
@@ -1749,7 +1766,8 @@ impl Bar {
                 p.fill_round_rect(RectF::new(r.x + (r.w - pw) / 2.0, py, pw, 3.0), 1.5, pc);
                 task_rects.push((r, t.hwnd.0 as isize));
             }
-            if two_lines {
+            if cfg.hide_clock {
+            } else if two_lines {
                 let half = clock.h / 2.0;
                 p.text(
                     &self.time,
@@ -1799,6 +1817,7 @@ impl Bar {
         let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
             return true;
         };
+        let cfg = cfg.for_monitor(self.monitor.number, self.is_main());
         let s = self.scale();
         let h = cfg.clamped_height() as f32;
         let pad = 4.0;
@@ -1807,27 +1826,33 @@ impl Bar {
 
         let (tasks, members, pin_windows) = self.grouped(&cfg);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = if cfg.tray_on_all_monitors
-            || self.monitor.rect.left == 0 && self.monitor.rect.top == 0
-        {
+        let (tray_shown, tray_hidden) = if !cfg.hide_tray {
             crate::tray::icons()
         } else {
             (Vec::new(), Vec::new())
         };
         let has_overflow = crate::tray::is_running() && !tray_hidden.is_empty();
-        let clock_w = crate::render::gfx()
-            .and_then(|g| {
-                let f = g.text_format(clock_size, 400, true)?;
-                Some(g.measure(&self.time, &f))
-            })
-            .unwrap_or(40.0)
-            .ceil()
-            + 16.0;
+        let clock_w = if cfg.hide_clock {
+            0.0
+        } else {
+            crate::render::gfx()
+                .and_then(|g| {
+                    let f = g.text_format(clock_size, 400, true)?;
+                    Some(g.measure(&self.time, &f))
+                })
+                .unwrap_or(40.0)
+                .ceil()
+                + 16.0
+        };
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
         let right_cells = tray_shown.len() + has_overflow as usize + 1 + cfg.volume_icon as usize;
         let divider = 9.0;
-        let bar_pins = shared(|s| s.pins.clone()).unwrap_or_default();
+        let bar_pins = if cfg.hide_pins {
+            Vec::new()
+        } else {
+            shared(|s| s.pins.clone()).unwrap_or_default()
+        };
         let open_pin = crate::folders::open_pin();
         let pins_w = if bar_pins.is_empty() {
             0.0
@@ -2087,7 +2112,9 @@ impl Bar {
             layout.bell = bell;
             let clock = RectF::new(x, pad, clock_w, cell);
             fill_state(Hit::Clock, clock);
-            p.text(&time, clock, clock_size, 400, true, theme.text);
+            if !cfg.hide_clock {
+                p.text(&time, clock, clock_size, 400, true, theme.text);
+            }
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });

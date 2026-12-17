@@ -414,6 +414,15 @@ pub struct Bar {
     pub mode: BarMode,
     /// Per-monitor overrides by number (1 = leftmost), e.g. { "2" = "floating" }.
     pub monitors: std::collections::BTreeMap<String, BarMode>,
+    /// Per-monitor layouts by number (1 = leftmost): mode, edge and which parts show.
+    pub layouts: std::collections::BTreeMap<String, MonitorLayout>,
+    /// Filled in by `for_monitor`: parts this monitor's bar leaves out.
+    #[serde(skip)]
+    pub hide_pins: bool,
+    #[serde(skip)]
+    pub hide_tray: bool,
+    #[serde(skip)]
+    pub hide_clock: bool,
     /// Gap around a floating bar, in DIPs.
     pub floating_margin: u32,
     /// Maximum width of a floating bar in DIPs; 0 spans the monitor.
@@ -481,6 +490,10 @@ impl Default for Bar {
             height: 32,
             mode: BarMode::Centered,
             monitors: Default::default(),
+            layouts: Default::default(),
+            hide_pins: false,
+            hide_tray: false,
+            hide_clock: false,
             floating_margin: 8,
             floating_max_width: 0,
             blur: true,
@@ -510,12 +523,49 @@ impl Default for Bar {
     }
 }
 
+/// One monitor's bar layout. Unset fields follow the main bar settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorLayout {
+    pub mode: Option<BarMode>,
+    pub edge: Option<Edge>,
+    /// Bar pins on this monitor's bar.
+    pub pins: Option<bool>,
+    /// Tray icons; by default only the main monitor (or all with tray_on_all_monitors).
+    pub tray: Option<bool>,
+    pub clock: Option<bool>,
+}
+
 impl Bar {
     pub fn mode_for(&self, monitor_number: usize) -> BarMode {
-        self.monitors
-            .get(&monitor_number.to_string())
-            .copied()
+        let key = monitor_number.to_string();
+        self.layouts
+            .get(&key)
+            .and_then(|l| l.mode)
+            .or_else(|| self.monitors.get(&key).copied())
             .unwrap_or(self.mode)
+    }
+
+    pub fn layout_for(&self, monitor_number: usize) -> MonitorLayout {
+        self.layouts
+            .get(&monitor_number.to_string())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn edge_for(&self, monitor_number: usize) -> Edge {
+        self.layout_for(monitor_number).edge.unwrap_or(self.edge)
+    }
+
+    /// The settings one monitor's bar draws with: its own edge and parts.
+    pub fn for_monitor(&self, monitor_number: usize, main_monitor: bool) -> Bar {
+        let l = self.layout_for(monitor_number);
+        let mut b = self.clone();
+        b.edge = l.edge.unwrap_or(self.edge);
+        b.hide_pins = !l.pins.unwrap_or(true);
+        b.hide_clock = !l.clock.unwrap_or(true);
+        b.hide_tray = !l.tray.unwrap_or(main_monitor || self.tray_on_all_monitors);
+        b
     }
 
     pub fn clamped_height(&self) -> u32 {
@@ -631,5 +681,22 @@ mod tests {
                 .unwrap();
         assert_eq!(cfg.bar.mode_for(1), BarMode::Docked);
         assert_eq!(cfg.bar.mode_for(2), BarMode::Floating);
+    }
+
+    #[test]
+    fn per_monitor_layouts() {
+        let cfg: Config = toml::from_str(
+            "[bar]\nmode = \"centered\"\nmonitors = { \"2\" = \"floating\" }\n\
+             [bar.layouts.2]\nmode = \"docked\"\nedge = \"top\"\npins = false\ntray = true\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.bar.mode_for(2), BarMode::Docked);
+        assert_eq!(cfg.bar.edge_for(2), Edge::Top);
+        assert_eq!(cfg.bar.edge_for(1), Edge::Bottom);
+        let b = cfg.bar.for_monitor(2, false);
+        assert!(b.hide_pins && !b.hide_tray && !b.hide_clock);
+        let main = cfg.bar.for_monitor(1, true);
+        assert!(!main.hide_tray && !main.hide_pins);
+        assert!(cfg.bar.for_monitor(3, false).hide_tray);
     }
 }
