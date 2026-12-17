@@ -123,7 +123,7 @@ struct Start {
     size_px: (i32, i32),
     pins: Pins,
     apps: Vec<apps::App>,
-    query: String,
+    query: crate::textbox::TextField,
     results: Vec<(Res, String, &'static str)>,
     /// Files, tabs and Settings pages for the current results.
     found: Vec<crate::find::Found>,
@@ -139,7 +139,9 @@ struct Start {
     confirm: crate::footer::Confirm,
     footer: Vec<crate::footer::Item>,
     opts: crate::config::Start,
-    rename: Option<(usize, String)>,
+    rename: Option<(usize, crate::textbox::TextField)>,
+    /// The left button went down in the text box; moving selects.
+    selecting: bool,
     hover: Option<Hit>,
     press: Option<Press>,
     rects: Rects,
@@ -187,7 +189,7 @@ pub fn type_char(c: char) {
             return false;
         }
         m.rename = None;
-        m.query.push(c);
+        m.query.type_char(c);
         m.caret_on = true;
         m.jump = false;
         m.rebuild_results();
@@ -337,7 +339,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             size_px: (0, 0),
             pins: Pins::default(),
             apps: Vec::new(),
-            query: String::new(),
+            query: Default::default(),
             results: Vec::new(),
             found: Vec::new(),
             found_extra: Vec::new(),
@@ -352,6 +354,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             footer: Vec::new(),
             opts: crate::config::Start::default(),
             rename: None,
+            selecting: false,
             hover: None,
             press: None,
             rects: Rects::default(),
@@ -425,6 +428,30 @@ impl Start {
     fn size_dips(&self) -> (f32, f32) {
         let s = self.scale();
         (self.size_px.0 as f32 / s, self.size_px.1 as f32 / s)
+    }
+
+    /// The box being typed in: the rename field while renaming a pin, else search.
+    fn field_mut(&mut self) -> &mut crate::textbox::TextField {
+        match self.rename.as_mut() {
+            Some((_, t)) => t,
+            None => &mut self.query,
+        }
+    }
+
+    fn field(&self) -> &crate::textbox::TextField {
+        match self.rename.as_ref() {
+            Some((_, t)) => t,
+            None => &self.query,
+        }
+    }
+
+    /// After an edit: show the caret, and search again unless renaming.
+    fn text_changed(&mut self, renaming: bool) {
+        self.caret_on = true;
+        if !renaming {
+            self.jump = false;
+            self.rebuild_results();
+        }
     }
 
     fn rebuild_results(&mut self) {
@@ -605,10 +632,12 @@ impl Start {
             );
             p.glyph('\u{E721}', RectF::new(sb.x + 6.0, sb.y, 28.0, sb.h), 13.0, theme.text_dim);
             let tr = RectF::new(sb.x + 38.0, sb.y, sb.w - 52.0, sb.h);
-            let (text, hint) = match &self.rename {
-                Some((_, t)) => (t.as_str(), "Type a new name, then press Enter"),
-                None => (self.query.as_str(), "Search apps, windows and pins"),
+            let hint = if self.rename.is_some() {
+                "Type a new name, then press Enter"
+            } else {
+                "Search apps, windows and pins"
             };
+            let field = self.field();
             if self.rename.is_some() {
                 p.text("Rename:", RectF::new(tr.x, tr.y, 70.0, tr.h), 13.0, 600, false, theme.text_dim);
             }
@@ -617,15 +646,21 @@ impl Start {
             } else {
                 tr
             };
-            if text.is_empty() {
+            if field.is_empty() {
                 p.text(hint, tr, 14.0, 400, false, theme.text_dim);
-            } else {
-                p.text(text, tr, 14.0, 400, false, theme.text);
             }
-            if self.caret_on {
-                let cx = (tr.x + p.measure(text, 14.0, 400) + 1.0).min(tr.x + tr.w);
-                p.fill_round_rect(RectF::new(cx, sb.y + 10.0, 1.5, sb.h - 20.0), 0.0, theme.text);
-            }
+            crate::textbox::draw(
+                p,
+                field,
+                tr,
+                &crate::textbox::Style {
+                    size: 14.0,
+                    weight: 400,
+                    text: theme.text,
+                    selection: crate::textbox::selection_color(theme.accent),
+                    caret: self.caret_on.then_some(theme.text),
+                },
+            );
 
             let body_top = PAD + SEARCH_H + 12.0;
             let playing = crate::media::now().filter(|_| self.opts.show_media);
@@ -1136,7 +1171,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 if let Some(i) = pinned_at {
                     with_start(|m| {
                         m.query.clear();
-                        m.rename = Some((i, pin.name.clone()));
+                        m.rename = Some((i, crate::textbox::TextField::new(&pin.name)));
                     });
                     paint();
                 }
@@ -1251,6 +1286,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
+            // Editing keys for the search box (or the rename field) first.
+            let edited = with_start(|m| {
+                let renaming = m.rename.is_some();
+                let changed = crate::textbox::key(m.field_mut(), vk, true)?;
+                m.caret_on = true;
+                if changed {
+                    m.text_changed(renaming);
+                }
+                Some(())
+            })
+            .flatten();
+            if edited.is_some() {
+                paint();
+                return LRESULT(0);
+            }
             match vk {
                 VK_ESCAPE => {
                     let close = with_start(|m| {
@@ -1312,32 +1362,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let ch = wparam.0 as u32;
             let changed = with_start(|m| {
                 let renaming = m.rename.is_some();
-                let text = match m.rename.as_mut() {
-                    Some((_, t)) => t,
-                    None => &mut m.query,
-                };
-                match ch {
-                    0x08 => {
-                        text.pop();
-                    }
-                    0x7F => {
-                        let trimmed = text.trim_end().len();
-                        text.truncate(trimmed);
-                        let cut = text.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                        text.truncate(cut);
-                    }
-                    c if c >= 0x20 => {
-                        if let Some(c) = char::from_u32(c) {
-                            text.push(c);
-                        }
-                    }
-                    _ => return false,
+                if !crate::textbox::char_in(m.field_mut(), ch) {
+                    return false;
                 }
-                m.caret_on = true;
-                if !renaming {
-                    m.jump = false;
-                    m.rebuild_results();
-                }
+                m.text_changed(renaming);
                 true
             });
             if changed == Some(true) {
@@ -1366,6 +1394,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(lparam) {
+                let in_box = with_start(|m| {
+                    if !crate::textbox::contains(m.field(), x, y) {
+                        return false;
+                    }
+                    crate::textbox::mouse_down(m.field_mut(), x);
+                    m.selecting = true;
+                    m.caret_on = true;
+                    true
+                });
+                if in_box == Some(true) {
+                    SetCapture(hwnd);
+                    paint();
+                    return LRESULT(0);
+                }
                 with_start(|m| {
                     if let Some(Hit::Pin(i)) = m.hit(x, y) {
                         m.press = Some(Press {
@@ -1392,6 +1434,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             dwHoverTime: 0,
                         };
                         m.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    }
+                    if m.selecting {
+                        crate::textbox::mouse_drag(m.field_mut(), x);
+                        return true;
                     }
                     let to = m.slot_at(x, y);
                     if let Some(p) = m.press.as_mut() {
@@ -1423,6 +1469,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
+            if with_start(|m| std::mem::take(&mut m.selecting)) == Some(true) {
+                return LRESULT(0);
+            }
             let Some((x, y)) = dip_point(lparam) else {
                 return LRESULT(0);
             };
