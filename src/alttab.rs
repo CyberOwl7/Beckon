@@ -1,0 +1,715 @@
+//! Beckon's Alt+Tab: live previews of every open window, grouped by monitor.
+//!
+//! The keyboard hook (winkey.rs) keeps Alt+Tab from Windows and posts
+//! WM_BECKON_ALTTAB with an `Op`. A quick Alt+Tab tap switches straight to the
+//! previous window; holding Alt shows the switcher after a moment. Tab and
+//! Shift+Tab step in most-recently-used order, the arrow keys move around the
+//! grid, Delete closes the selected window, D flips between this desktop and
+//! all desktops, Esc cancels, and releasing Alt (or Enter) switches. The mouse
+//! works too: click a preview to switch, middle-click or its X to close it.
+
+use std::cell::RefCell;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::render::{RectF, Rgba};
+use crate::theme::Theme;
+use crate::trayui::{self, Popup};
+
+const CLASS: &str = "Beckon.AltTab";
+/// Posted to the main window by the keyboard hook: wParam is an `Op`, lParam its argument.
+pub const WM_BECKON_ALTTAB: u32 = WM_APP + 45;
+const TIMER_SHOW: usize = 1;
+/// A quick Alt+Tab tap switches without ever showing the switcher.
+const SHOW_DELAY: u32 = 120;
+
+const PAD: f32 = 16.0;
+const CELL_W: f32 = 236.0;
+const CELL_H: f32 = 170.0;
+const GAP: f32 = 8.0;
+const TITLE_H: f32 = 28.0;
+const HEAD_H: f32 = 28.0;
+const TOP_H: f32 = 36.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    /// Alt+Tab pressed (lParam 1 with Shift): start, or step if already running.
+    Step = 1,
+    /// Arrow key: lParam 0 left, 1 right, 2 up, 3 down.
+    Move = 2,
+    Commit = 3,
+    Cancel = 4,
+    CloseSelected = 5,
+    ToggleDesktops = 6,
+}
+
+impl Op {
+    pub fn from_wparam(v: usize) -> Option<Op> {
+        Some(match v {
+            1 => Op::Step,
+            2 => Op::Move,
+            3 => Op::Commit,
+            4 => Op::Cancel,
+            5 => Op::CloseSelected,
+            6 => Op::ToggleDesktops,
+            _ => return None,
+        })
+    }
+}
+
+struct Item {
+    hwnd: HWND,
+    title: String,
+    /// Cell rect in DIPs.
+    rect: RectF,
+    thumb: isize,
+}
+
+struct Switcher {
+    popup: Popup,
+    items: Vec<Item>,
+    /// Item indices in most-recently-used order (Tab order).
+    mru: Vec<usize>,
+    sel: usize,
+    hover: Option<usize>,
+    hover_close: bool,
+    active: bool,
+    shown: bool,
+    all_desktops: bool,
+    /// Monitor headings: (text, rect in DIPs).
+    heads: Vec<(String, RectF)>,
+    /// The desktop filter chips: (this desktop, all desktops).
+    chips: Option<(RectF, RectF)>,
+    /// Work area of the monitor the switcher is on, in pixels.
+    work: RECT,
+}
+
+thread_local! {
+    static SW: RefCell<Option<Switcher>> = const { RefCell::new(None) };
+    static ALL_DEFAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Switcher) -> R) -> Option<R> {
+    SW.with(|p| p.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// "Show windows from all desktops" setting, used when the switcher opens.
+pub fn set_all_desktops(on: bool) {
+    ALL_DEFAULT.with(|c| c.set(on));
+}
+
+pub fn is_active() -> bool {
+    with(|s| s.active).unwrap_or(false)
+}
+
+fn ensure() -> Option<HWND> {
+    if let Some(h) = with(|s| s.popup.hwnd) {
+        return Some(h);
+    }
+    trayui::register(CLASS, Some(wndproc)).ok()?;
+    let hwnd = trayui::create(CLASS, WS_EX_NOACTIVATE).ok()?;
+    SW.with(|p| {
+        *p.borrow_mut() = Some(Switcher {
+            popup: Popup {
+                hwnd,
+                surface: None,
+                dpi: 96,
+                size: (1, 1),
+                theme: Theme::current(crate::config::ThemeMode::System, false),
+            },
+            items: Vec::new(),
+            mru: Vec::new(),
+            sel: 0,
+            hover: None,
+            hover_close: false,
+            active: false,
+            shown: false,
+            all_desktops: false,
+            heads: Vec::new(),
+            chips: None,
+            work: RECT::default(),
+        })
+    });
+    Some(hwnd)
+}
+
+/// Handles a message from the keyboard hook.
+pub fn handle(op: Op, arg: isize) {
+    match op {
+        Op::Step => {
+            if is_active() {
+                step(arg != 0);
+            } else {
+                start(arg != 0);
+            }
+        }
+        Op::Move => move_sel(arg),
+        Op::Commit => commit(),
+        Op::Cancel => cancel(),
+        Op::CloseSelected => close_selected(),
+        Op::ToggleDesktops => {
+            let all = with(|s| !s.all_desktops).unwrap_or(false);
+            let keep = selected();
+            build(all, keep);
+            if with(|s| s.shown).unwrap_or(false) {
+                show();
+            }
+        }
+    }
+}
+
+fn selected() -> Option<HWND> {
+    with(|s| s.items.get(s.sel).map(|i| i.hwnd)).flatten()
+}
+
+fn start(back: bool) {
+    let Some(hwnd) = ensure() else { return };
+    let all = ALL_DEFAULT.with(|c| c.get());
+    with(|s| {
+        s.active = true;
+        s.shown = false;
+        s.hover = None;
+    });
+    build(all, None);
+    let n = with(|s| s.items.len()).unwrap_or(0);
+    if n == 0 {
+        with(|s| s.active = false);
+        crate::winkey::end_alt_tab();
+        return;
+    }
+    // Start on the previous window (or the last one with Shift).
+    with(|s| {
+        let pos = if n == 1 {
+            0
+        } else if back {
+            n - 1
+        } else {
+            1
+        };
+        s.sel = s.mru[pos];
+    });
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SHOW, SHOW_DELAY, None);
+    }
+}
+
+fn step(back: bool) {
+    with(|s| {
+        let n = s.mru.len();
+        if n == 0 {
+            return;
+        }
+        let pos = s.mru.iter().position(|&i| i == s.sel).unwrap_or(0);
+        let next = if back {
+            (pos + n - 1) % n
+        } else {
+            (pos + 1) % n
+        };
+        s.sel = s.mru[next];
+    });
+    repaint();
+}
+
+/// The windows to list, most recently used first.
+fn build(all: bool, keep: Option<HWND>) {
+    let list = crate::winlist::switchable(all);
+    let monitors = crate::monitors::all();
+    let fg = unsafe { GetForegroundWindow() };
+    // The switcher opens on the monitor of the window in front (else the pointer's).
+    let mon = if fg.is_invalid() {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        }
+    } else {
+        unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    let dpi = dx.max(96);
+    let s = dpi as f32 / 96.0;
+    let work = mi.rcWork;
+    let max_w = ((work.right - work.left) as f32 / s * 0.86).max(CELL_W + 2.0 * PAD);
+    let max_h = (work.bottom - work.top) as f32 / s * 0.86;
+    let per_row = (((max_w - 2.0 * PAD + GAP) / (CELL_W + GAP)).floor() as usize).max(1);
+
+    // Group by monitor number, keeping MRU order inside each group.
+    let number_of = |m: isize| {
+        monitors
+            .iter()
+            .find(|x| x.handle.0 as isize == m)
+            .map(|x| x.number)
+            .unwrap_or(usize::MAX)
+    };
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|&i| (number_of(list[i].monitor.0 as isize), i));
+    let groups_n = {
+        let mut nums: Vec<usize> = list
+            .iter()
+            .map(|w| number_of(w.monitor.0 as isize))
+            .collect();
+        nums.sort();
+        nums.dedup();
+        nums.len()
+    };
+    let desktops = crate::vdesk::list().0.len();
+
+    let mut items: Vec<Item> = Vec::with_capacity(list.len());
+    let mut heads = Vec::new();
+    let mut y = PAD;
+    let chips = (desktops > 1).then(|| {
+        let a = RectF::new(PAD, y, 110.0, 26.0);
+        let b = RectF::new(PAD + 116.0, y, 110.0, 26.0);
+        (a, b)
+    });
+    if chips.is_some() {
+        y += TOP_H;
+    }
+    let mut widest: f32 = 0.0;
+    let mut last_mon = None;
+    let mut col = 0usize;
+    // Map from list index to item index, to fill `mru`.
+    let mut at = vec![0usize; list.len()];
+    for &li in &order {
+        let w = &list[li];
+        let num = number_of(w.monitor.0 as isize);
+        if last_mon != Some(num) {
+            if last_mon.is_some() {
+                y += CELL_H + GAP;
+            }
+            if groups_n > 1 {
+                let text = if num == usize::MAX {
+                    "Other".to_string()
+                } else {
+                    format!("Monitor {num}")
+                };
+                heads.push((text, RectF::new(PAD, y, 200.0, HEAD_H)));
+                y += HEAD_H;
+            }
+            last_mon = Some(num);
+            col = 0;
+        } else if col == per_row {
+            col = 0;
+            y += CELL_H + GAP;
+        }
+        let x = PAD + col as f32 * (CELL_W + GAP);
+        widest = widest.max(x + CELL_W);
+        at[li] = items.len();
+        items.push(Item {
+            hwnd: w.hwnd,
+            title: w.title.clone(),
+            rect: RectF::new(x, y, CELL_W, CELL_H),
+            thumb: 0,
+        });
+        col += 1;
+    }
+    let content_h = if items.is_empty() { y } else { y + CELL_H };
+    let wd = (widest + PAD).max(chips.map(|(_, b)| b.x + b.w + PAD).unwrap_or(0.0));
+    let hd = (content_h + PAD).min(max_h.max(CELL_H + 2.0 * PAD));
+    let mru: Vec<usize> = (0..list.len()).map(|li| at[li]).collect();
+
+    with(|sw| {
+        for it in sw.items.drain(..) {
+            if it.thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(it.thumb);
+                }
+            }
+        }
+        sw.sel = keep
+            .and_then(|h| items.iter().position(|i| i.hwnd == h))
+            .or_else(|| mru.get(1).or(mru.first()).copied())
+            .unwrap_or(0);
+        sw.items = items;
+        sw.mru = mru;
+        sw.heads = heads;
+        sw.chips = chips;
+        sw.all_desktops = all;
+        sw.work = work;
+        sw.popup.dpi = dpi;
+        sw.popup.size = ((wd * s).round() as i32, (hd * s).round() as i32);
+        sw.popup.theme = Theme::current(crate::config::ThemeMode::System, false);
+    });
+}
+
+/// Shows (or re-shows after a change) the switcher with live thumbnails.
+fn show() {
+    with(|sw| {
+        let (w, h) = sw.popup.size;
+        let x = (sw.work.left + sw.work.right - w) / 2;
+        let y = (sw.work.top + sw.work.bottom - h) / 2;
+        unsafe {
+            let _ = SetWindowPos(
+                sw.popup.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        let s = sw.popup.dpi as f32 / 96.0;
+        let host = sw.popup.hwnd;
+        for it in sw.items.iter_mut() {
+            if it.thumb == 0 && !unsafe { IsIconic(it.hwnd).as_bool() } {
+                it.thumb = unsafe { DwmRegisterThumbnail(host, it.hwnd) }.unwrap_or(0);
+            }
+            if it.thumb == 0 {
+                continue;
+            }
+            let src =
+                unsafe { DwmQueryThumbnailSourceSize(it.thumb) }.unwrap_or(SIZE { cx: 16, cy: 9 });
+            let b = thumb_box(it.rect);
+            let (sw_, sh) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
+            let k = (b.w / sw_).min(b.h / sh);
+            let (tw, th) = (sw_ * k, sh * k);
+            let (tx, ty) = (b.x + (b.w - tw) / 2.0, b.y + (b.h - th) / 2.0);
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: RECT {
+                    left: (tx * s).round() as i32,
+                    top: (ty * s).round() as i32,
+                    right: ((tx + tw) * s).round() as i32,
+                    bottom: ((ty + th) * s).round() as i32,
+                },
+                opacity: 255,
+                fVisible: true.into(),
+                fSourceClientAreaOnly: false.into(),
+                ..Default::default()
+            };
+            let _ = unsafe { DwmUpdateThumbnailProperties(it.thumb, &props) };
+        }
+        sw.shown = true;
+    });
+    paint();
+}
+
+/// Where the thumbnail goes inside a cell.
+fn thumb_box(cell: RectF) -> RectF {
+    RectF::new(
+        cell.x + 8.0,
+        cell.y + TITLE_H,
+        cell.w - 16.0,
+        cell.h - TITLE_H - 8.0,
+    )
+}
+
+fn close_rect(cell: RectF) -> RectF {
+    RectF::new(cell.x + cell.w - 30.0, cell.y + 3.0, 24.0, 22.0)
+}
+
+fn repaint() {
+    if with(|s| s.shown).unwrap_or(false) {
+        paint();
+    }
+}
+
+fn paint() {
+    with(|sw| {
+        let (w, h) = sw.popup.size;
+        let s = sw.popup.dpi as f32 / 96.0;
+        let (wd, hd) = (w as f32 / s, h as f32 / s);
+        let theme = sw.popup.theme;
+        let dpi = sw.popup.dpi;
+        let cells: Vec<(RectF, String, HWND, bool)> = sw
+            .items
+            .iter()
+            .map(|i| (i.rect, i.title.clone(), i.hwnd, i.thumb == 0))
+            .collect();
+        let sel = sw.sel;
+        let hover = sw.hover;
+        let hover_close = sw.hover_close;
+        let heads = sw.heads.clone();
+        let chips = sw.chips;
+        let all = sw.all_desktops;
+        if let Some(surf) = trayui::ensure_surface(&mut sw.popup) {
+            surf.draw(dpi as f32, |p| {
+                let r = RectF::new(0.0, 0.0, wd, hd);
+                p.fill_round_rect(r, 10.0, trayui::panel(&theme));
+                p.stroke_round_rect(r, 10.0, theme.bar_border, 1.0);
+                if let Some((a, b)) = chips {
+                    for (rect, label, on) in [(a, "This desktop", !all), (b, "All desktops", all)] {
+                        if on {
+                            p.fill_round_rect(rect, 13.0, theme.accent.fade(0.25));
+                            p.stroke_round_rect(rect, 13.0, theme.accent, 1.0);
+                        } else {
+                            p.stroke_round_rect(rect, 13.0, theme.bar_border, 1.0);
+                        }
+                        p.text(label, rect, 12.0, 400, true, theme.text);
+                    }
+                    p.text(
+                        "D switches",
+                        RectF::new(b.x + b.w + 12.0, b.y, 120.0, b.h),
+                        11.0,
+                        400,
+                        false,
+                        theme.text_dim,
+                    );
+                }
+                for (text, rect) in &heads {
+                    p.text(text, *rect, 12.0, 600, false, theme.text_dim);
+                }
+                for (i, (cell, title, hwnd, no_thumb)) in cells.iter().enumerate() {
+                    if i == sel {
+                        p.fill_round_rect(*cell, 8.0, theme.hover);
+                        p.stroke_round_rect(*cell, 8.0, theme.accent, 2.0);
+                    } else if hover == Some(i) {
+                        p.fill_round_rect(*cell, 8.0, theme.hover.fade(0.6));
+                    }
+                    let icon = crate::icons::for_window(*hwnd);
+                    let mut tx = cell.x + 10.0;
+                    if let Some(b) = &icon {
+                        p.bitmap(b, RectF::new(tx, cell.y + 6.0, 16.0, 16.0), 1.0);
+                        tx += 22.0;
+                    }
+                    let cr = close_rect(*cell);
+                    let show_close = i == sel || hover == Some(i);
+                    let right = if show_close {
+                        cr.x - 4.0
+                    } else {
+                        cell.x + cell.w - 8.0
+                    };
+                    p.text(
+                        title,
+                        RectF::new(tx, cell.y, right - tx, TITLE_H),
+                        12.0,
+                        400,
+                        false,
+                        theme.text,
+                    );
+                    if show_close {
+                        if hover == Some(i) && hover_close {
+                            p.fill_round_rect(cr, 4.0, Rgba::hex(0xC42B1C, 1.0));
+                        }
+                        p.glyph('\u{E8BB}', cr, 10.0, theme.text);
+                    }
+                    if *no_thumb {
+                        // Minimized (or no live preview): a big icon instead.
+                        let b = thumb_box(*cell);
+                        p.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
+                        let sz = 40.0;
+                        let ir = RectF::new(b.x + (b.w - sz) / 2.0, b.y + (b.h - sz) / 2.0, sz, sz);
+                        match &icon {
+                            Some(bm) => p.bitmap(bm, ir, 1.0),
+                            None => p.glyph('\u{E737}', ir, 28.0, theme.text_dim),
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Arrow keys: 0 left, 1 right, 2 up, 3 down (in screen order, not MRU order).
+fn move_sel(dir: isize) {
+    with(|sw| {
+        let Some(cur) = sw.items.get(sw.sel).map(|i| i.rect) else {
+            return;
+        };
+        let (cx, cy) = (cur.x + cur.w / 2.0, cur.y + cur.h / 2.0);
+        let n = sw.items.len();
+        let pick = match dir {
+            0 => Some((sw.sel + n - 1) % n),
+            1 => Some((sw.sel + 1) % n),
+            _ => {
+                let down = dir == 3;
+                sw.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| {
+                        let y = it.rect.y + it.rect.h / 2.0;
+                        if down {
+                            y > cy + 1.0
+                        } else {
+                            y < cy - 1.0
+                        }
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (
+                            (a.rect.y - cur.y).abs(),
+                            (a.rect.x + a.rect.w / 2.0 - cx).abs(),
+                        );
+                        let db = (
+                            (b.rect.y - cur.y).abs(),
+                            (b.rect.x + b.rect.w / 2.0 - cx).abs(),
+                        );
+                        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1))
+                    })
+                    .map(|(i, _)| i)
+            }
+        };
+        if let Some(i) = pick {
+            sw.sel = i;
+        }
+    });
+    repaint();
+}
+
+fn hide() {
+    with(|sw| {
+        sw.active = false;
+        sw.shown = false;
+        sw.hover = None;
+        for it in sw.items.drain(..) {
+            if it.thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(it.thumb);
+                }
+            }
+        }
+        sw.mru.clear();
+        unsafe {
+            let _ = KillTimer(Some(sw.popup.hwnd), TIMER_SHOW);
+            let _ = ShowWindow(sw.popup.hwnd, SW_HIDE);
+        }
+    });
+}
+
+fn commit() {
+    if !is_active() {
+        return;
+    }
+    let target = selected();
+    hide();
+    crate::winkey::end_alt_tab();
+    if let Some(h) = target {
+        crate::winlist::activate(h);
+    }
+}
+
+fn cancel() {
+    hide();
+    crate::winkey::end_alt_tab();
+}
+
+fn close_selected() {
+    let Some(h) = selected() else { return };
+    crate::winlist::close(h);
+    // Rebuild without it; the window may take a moment to go away.
+    let all = with(|s| s.all_desktops).unwrap_or(false);
+    let next = with(|sw| {
+        let pos = sw.mru.iter().position(|&i| i == sw.sel)?;
+        let n = sw.mru.len();
+        (n > 1).then(|| sw.items[sw.mru[(pos + 1) % n]].hwnd)
+    })
+    .flatten();
+    build(all, next);
+    with(|sw| {
+        if let Some(i) = sw.items.iter().position(|i| i.hwnd == h) {
+            if sw.items[i].thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(sw.items[i].thumb);
+                }
+            }
+            sw.items.remove(i);
+            sw.mru.retain(|&m| m != i);
+            for m in sw.mru.iter_mut() {
+                if *m > i {
+                    *m -= 1;
+                }
+            }
+            if sw.sel > i {
+                sw.sel -= 1;
+            }
+            sw.sel = sw.sel.min(sw.items.len().saturating_sub(1));
+        }
+    });
+    if with(|s| s.items.is_empty()).unwrap_or(true) {
+        cancel();
+    } else if with(|s| s.shown).unwrap_or(false) {
+        show();
+    }
+}
+
+fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
+    let s = with(|sw| sw.popup.dpi as f32 / 96.0)?;
+    let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+    Some((x, y))
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wparam.0 == TIMER_SHOW => {
+            let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+            if is_active() {
+                show();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let changed = dip(lparam).and_then(|(x, y)| {
+                with(|sw| {
+                    let h = sw.items.iter().position(|i| i.rect.contains(x, y));
+                    let c = h.is_some_and(|i| close_rect(sw.items[i].rect).contains(x, y));
+                    let changed = sw.hover != h || sw.hover_close != c;
+                    sw.hover = h;
+                    sw.hover_close = c;
+                    changed
+                })
+            });
+            if changed == Some(true) {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            let Some((x, y)) = dip(lparam) else {
+                return LRESULT(0);
+            };
+            let chip = with(|sw| {
+                sw.chips.and_then(|(a, b)| {
+                    if a.contains(x, y) {
+                        Some(false)
+                    } else if b.contains(x, y) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
+            if let Some(all) = chip {
+                if with(|s| s.all_desktops != all).unwrap_or(false) {
+                    handle(Op::ToggleDesktops, 0);
+                }
+                return LRESULT(0);
+            }
+            let hit = with(|sw| {
+                sw.items
+                    .iter()
+                    .position(|i| i.rect.contains(x, y))
+                    .map(|i| (i, close_rect(sw.items[i].rect).contains(x, y)))
+            })
+            .flatten();
+            if let Some((i, on_close)) = hit {
+                with(|sw| sw.sel = i);
+                if on_close || msg == WM_MBUTTONUP {
+                    close_selected();
+                } else {
+                    commit();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

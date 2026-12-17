@@ -109,6 +109,19 @@ Beckon answers these Windows key shortcuts instead of Windows, so they open Beck
 
 All but Win+V are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows.
 
+### Alt+Tab
+
+Beckon answers Alt+Tab with its own switcher: live previews of every window,
+grouped by monitor, centered on the monitor you're working on. A quick tap
+switches straight to the previous window. While Alt is held: `Tab` /
+`Shift`+`Tab` step in recently-used order, the arrow keys move around the grid,
+`Delete` closes the selected window, `D` flips between this desktop and all
+desktops, `Esc` cancels, and releasing Alt (or `Enter`) switches. Click a
+preview to switch, middle-click it or its X to close it. Full-screen games keep
+Windows' Alt+Tab while game mode is on. Turn it off on the Hotkeys page
+(`[windows_shortcuts] alt_tab = false`); `alt_tab_all_desktops = true` lists
+every desktop's windows from the start.
+
 ### Editing text
 
 Every Beckon text box (the start menu and cursor menu search, renaming a pin, and the fields in Settings) edits like a normal Windows box:

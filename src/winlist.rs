@@ -59,6 +59,35 @@ pub fn windows_mru() -> Vec<WindowInfo> {
     })
 }
 
+/// Windows for the Alt+Tab switcher, most recently used first: those on the
+/// current desktop, or on every desktop with `all`.
+pub fn switchable(all: bool) -> Vec<WindowInfo> {
+    let before = ALL_DESKTOPS.with(|c| c.replace(all));
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut _ as isize));
+    }
+    ALL_DESKTOPS.with(|c| c.set(before));
+    let mru = TRACKER.with(|t| t.borrow().mru.clone());
+    let mut list: Vec<WindowInfo> = found
+        .into_iter()
+        .map(|h| WindowInfo {
+            hwnd: h,
+            title: text_of(h),
+            monitor: unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) },
+            minimized: unsafe { IsIconic(h).as_bool() },
+            exe: String::new(),
+        })
+        .collect();
+    // Known windows by recent use; the rest keep Windows' z-order (EnumWindows order).
+    list.sort_by_key(|w| {
+        mru.iter()
+            .position(|h| *h == w.hwnd.0 as isize)
+            .unwrap_or(usize::MAX)
+    });
+    list
+}
+
 pub fn active() -> Option<HWND> {
     TRACKER.with(|t| t.borrow().active)
 }
