@@ -180,11 +180,14 @@ The menu has the same row of small icons at the bottom as the start menu (lock, 
 
 Snaps the window that was in front when you opened the menu: halves, thirds, two thirds or maximized. The window's invisible resize borders are accounted for, so edges line up exactly.
 
-Commands: Settings, Task Manager, File Explorer, Show desktop, Lock, Beckon settings (opens `config.toml`) and Quit Beckon. Pin apps to show them before you type:
+### Commands and pins
+
+The ☰ button at the left of the bottom row opens every command in a menu: Settings, Volume mixer, Task Manager, File Explorer, Show desktop, Lock, Beckon settings and Quit Beckon. Typing in the search box still finds them. Lock and Quit count their confirming presses on the matching bottom-row icon.
+
+The bar's pins sit in a strip just above the bottom row, in the same order as on the bar: click to open, a folder or group opens its list, right-click to move or unpin. Up to two rows show; the mouse wheel scrolls through more. Pins are shared with the bar, so pinning or unpinning in either place shows in both. (The old `[menu] pinned` list in config.toml is no longer used.)
 
 ```toml
 [menu]
-pinned = ["Firefox", "Windows Terminal", "Spotify"]   # names as in the Start menu
 width = 440
 ```
 

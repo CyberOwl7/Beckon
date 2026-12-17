@@ -94,7 +94,6 @@ enum Act {
     BarAdd,
     GroupItem(usize, usize),
     GroupAdd(usize),
-    MenuPinRemove(usize),
     /// An entry of a string list in config: path, entry, whether it is shown.
     ListItem(Vec<String>, String, bool),
     TrayPin(String),
@@ -924,22 +923,12 @@ impl Settings {
                     20,
                 ));
                 r.push(header("Pinned apps"));
-                if c.menu.pinned.is_empty() {
-                    r.push(row(
-                        "No pinned apps",
-                        "Apps listed under [menu] pinned in config.toml show before you type",
-                        Ctl::Note,
-                        Act::None,
-                    ));
-                }
-                for (i, name) in c.menu.pinned.iter().enumerate() {
-                    r.push(row(
-                        name,
-                        "",
-                        Ctl::Buttons(vec!["Remove".into()]),
-                        Act::MenuPinRemove(i),
-                    ));
-                }
+                r.push(row(
+                    "The bar's pins",
+                    "The menu shows the bar's pins at the bottom; pin, unpin and reorder them on the bar or the Bar page",
+                    Ctl::Note,
+                    Act::None,
+                ));
             }
             Page::Look => {
                 r.push(header("Sizes"));
@@ -1965,13 +1954,6 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::StartPinAdd, _) => {
             if let Some(p) = pick(hwnd, part == 1) {
                 crate::pins::pin_paths_to_start(&[p]);
-            }
-        }
-        (Act::MenuPinRemove(i), _) => {
-            let mut list = cfg.menu.pinned.clone();
-            if *i < list.len() {
-                list.remove(*i);
-                write_value(&path(&["menu", "pinned"]), Some(str_array(&list)));
             }
         }
         (Act::ListItem(p, v, shown), _) => {

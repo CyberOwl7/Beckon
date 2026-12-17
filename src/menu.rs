@@ -39,14 +39,16 @@ const SLIDER_H: f32 = 44.0;
 const TILES_H: f32 = 66.0;
 const NOW_H: f32 = 52.0;
 const TILE_GAP: f32 = 6.0;
+/// One cell of the pinned-apps strip above the footer.
+const PIN_CELL: f32 = 44.0;
+/// Rows of pins shown at once; more scroll.
+const PIN_ROWS: usize = 2;
 
 /// Height of the icon row at the bottom (none when it has no icons).
-fn footer_h(n: usize) -> f32 {
-    if n == 0 {
-        0.0
-    } else {
-        44.0
-    }
+/// The bottom row: the commands button and the footer icons. Always shown,
+/// because the commands button lives there.
+fn footer_h(_n: usize) -> f32 {
+    44.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +231,6 @@ struct Menu {
     theme: Theme,
     theme_mode: crate::config::ThemeMode,
     width_dips: f32,
-    pinned: Vec<String>,
     /// Zone gap in pixels.
     gap: u32,
     section: MenuSection,
@@ -250,6 +251,16 @@ struct Menu {
     /// Full menu sections in order, and the Quick settings tiles.
     sections: Vec<String>,
     quick_tiles: Vec<String>,
+    /// The bar's pins, mirrored in a strip above the footer.
+    bar_pins: Vec<crate::pins::Pin>,
+    /// First shown row of the pin strip.
+    pin_scroll: usize,
+    /// Pin cells drawn last frame: rect and index into `bar_pins`.
+    pin_rects: Vec<(RectF, usize)>,
+    pin_hover: Option<usize>,
+    /// The commands button in the footer row.
+    cmd_rect: Option<RectF>,
+    cmd_hover: bool,
     /// Show app volume sliders in quick settings.
     quick_apps: bool,
     /// Files and tabs from the search worker, the request they answer, and its query.
@@ -357,7 +368,6 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.theme = theme;
         m.theme_mode = cfg.bar.theme;
         m.width_dips = cfg.menu.width.clamp(320, 800) as f32;
-        m.pinned = cfg.menu.pinned.clone();
         m.gap = cfg.zones.gap;
         m.section = section;
         m.query.clear();
@@ -369,6 +379,10 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();
+        m.bar_pins = crate::pins::Pins::load().bar;
+        m.pin_scroll = 0;
+        m.pin_hover = None;
+        m.cmd_hover = false;
         m.quick_apps = cfg.mixer.quick_apps;
         m.search = cfg.search.clone();
         m.found_extra.clear();
@@ -472,7 +486,6 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             theme: Theme::current(crate::config::ThemeMode::System, true),
             theme_mode: crate::config::ThemeMode::System,
             width_dips: 440.0,
-            pinned: Vec::new(),
             gap: 8,
             section: MenuSection::Full,
             query: Default::default(),
@@ -487,6 +500,12 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             footer_rects: Vec::new(),
             sections: Vec::new(),
             quick_tiles: Vec::new(),
+            bar_pins: Vec::new(),
+            pin_scroll: 0,
+            pin_rects: Vec::new(),
+            pin_hover: None,
+            cmd_rect: None,
+            cmd_hover: false,
             quick_apps: true,
             found_extra: Vec::new(),
             found_gen: 0,
@@ -598,17 +617,9 @@ impl Menu {
 
         if show_apps {
             let all = apps::all();
+            // With nothing typed, the bar's pins show in the strip at the bottom.
             let group: Vec<Row> = if q.is_empty() {
-                self.pinned
-                    .iter()
-                    .filter_map(|p| all.iter().find(|a| a.name.eq_ignore_ascii_case(p)))
-                    .map(|a| Row {
-                        kind: Kind::App(a.clone()),
-                        title: a.name.clone(),
-                        subtitle: "Pinned".into(),
-                        header: None,
-                    })
-                    .collect()
+                Vec::new()
             } else {
                 let mut scored: Vec<(u32, &apps::App)> = all
                     .iter()
@@ -642,7 +653,8 @@ impl Menu {
             }
         }
 
-        if show_commands {
+        // Commands live behind the footer's commands button; typing finds them.
+        if show_commands && !q.is_empty() {
             let mut scored: Vec<(u32, Row)> = COMMANDS
                 .iter()
                 .filter_map(|(c, title, sub)| {
@@ -661,11 +673,11 @@ impl Menu {
             if !q.is_empty() {
                 scored.sort_by_key(|x| std::cmp::Reverse(x.0));
             }
-            let limit = if q.is_empty() { COMMANDS.len() } else { 4 };
+            scored.sort_by_key(|x| std::cmp::Reverse(x.0));
             push_group(
                 &mut rows,
                 "Commands",
-                scored.into_iter().take(limit).map(|(_, r)| r).collect(),
+                scored.into_iter().take(4).map(|(_, r)| r).collect(),
             );
         }
 
@@ -937,7 +949,56 @@ impl Menu {
     fn content_height(&self) -> f32 {
         let headers = self.rows.iter().filter(|r| r.header.is_some()).count() as f32;
         let rows: f32 = self.rows.iter().map(|r| r.kind.height()).sum();
-        PAD + SEARCH_H + PAD + headers * HEADER_H + rows + PAD + footer_h(self.footer.len())
+        PAD + SEARCH_H
+            + PAD
+            + headers * HEADER_H
+            + rows
+            + PAD
+            + self.pins_h()
+            + footer_h(self.footer.len())
+    }
+
+    /// The pin strip shows in the full and apps menus while nothing is typed.
+    fn pins_shown(&self) -> bool {
+        matches!(self.section, MenuSection::Full | MenuSection::Apps)
+            && self.query.is_empty()
+            && !self.bar_pins.is_empty()
+    }
+
+    fn pin_cols(&self) -> usize {
+        (((self.width_dips - 2.0 * PAD) / PIN_CELL).floor() as usize).max(1)
+    }
+
+    fn pin_rows_total(&self) -> usize {
+        self.bar_pins.len().div_ceil(self.pin_cols())
+    }
+
+    fn pins_h(&self) -> f32 {
+        if self.pins_shown() {
+            self.pin_rows_total().min(PIN_ROWS) as f32 * PIN_CELL + 9.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Scrolls the pin strip by `rows`. True if it moved.
+    fn scroll_pins(&mut self, rows: i32) -> bool {
+        let max = self.pin_rows_total().saturating_sub(PIN_ROWS);
+        let next = (self.pin_scroll as i32 + rows).clamp(0, max as i32) as usize;
+        let moved = next != self.pin_scroll;
+        self.pin_scroll = next;
+        moved
+    }
+
+    fn pin_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.pin_rects
+            .iter()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, i)| *i)
+    }
+
+    fn on_cmd(&self, x: f32, y: f32) -> bool {
+        self.cmd_rect.is_some_and(|r| r.contains(x, y))
     }
 
     /// Sizes and positions the window for the current rows. Returns true if the size changed.
@@ -1012,7 +1073,19 @@ impl Menu {
         );
         let (footer, footer_hover, confirm) = (&self.footer, self.footer_hover, &self.confirm);
         let fh = footer_h(footer.len());
+        let ph = self.pins_h();
+        let pins_shown = self.pins_shown();
+        let (bar_pins, pin_cols, pin_scroll, pin_hover, cmd_hover) = (
+            &self.bar_pins,
+            self.pin_cols(),
+            self.pin_scroll,
+            self.pin_hover,
+            self.cmd_hover,
+        );
+        let pin_total_rows = self.pin_rows_total();
         let mut frects = Vec::new();
+        let mut prects = Vec::new();
+        let mut cmd_rect = None;
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
@@ -1050,7 +1123,7 @@ impl Menu {
             );
 
             let mut y = PAD + SEARCH_H + PAD;
-            p.push_clip(RectF::new(0.0, y, w, (h - fh - y).max(0.0)));
+            p.push_clip(RectF::new(0.0, y, w, (h - fh - ph - y).max(0.0)));
             for (i, row) in rows.iter().enumerate() {
                 if let Some(hdr) = row.header {
                     p.text(
@@ -1203,8 +1276,62 @@ impl Menu {
             }
             p.pop_clip();
 
-            // Small icons at the bottom: lock, restart, quit...
-            if fh > 0.0 {
+            // The bar's pins, in a strip above the footer.
+            if pins_shown {
+                let top = h - fh - ph;
+                p.fill_round_rect(
+                    RectF::new(PAD, top, w - 2.0 * PAD, 1.0),
+                    0.0,
+                    theme.bar_border,
+                );
+                let grid_w = pin_cols as f32 * PIN_CELL;
+                let x0 = (w - grid_w) / 2.0;
+                let y0 = top + 5.0;
+                let first = pin_scroll * pin_cols;
+                let last = (first + PIN_ROWS * pin_cols).min(bar_pins.len());
+                for (n, i) in (first..last).enumerate() {
+                    let pin = &bar_pins[i];
+                    let r = RectF::new(
+                        x0 + (n % pin_cols) as f32 * PIN_CELL + 2.0,
+                        y0 + (n / pin_cols) as f32 * PIN_CELL + 2.0,
+                        PIN_CELL - 4.0,
+                        PIN_CELL - 4.0,
+                    );
+                    if pin_hover == Some(i) {
+                        p.fill_round_rect(r, 6.0, theme.hover);
+                    }
+                    let ir = RectF::new(
+                        r.x + (r.w - 24.0) / 2.0,
+                        r.y + (r.h - 24.0) / 2.0,
+                        24.0,
+                        24.0,
+                    );
+                    if pin.group {
+                        p.glyph('\u{E8B7}', ir, 20.0, theme.text);
+                    } else {
+                        match crate::icons::for_target(&pin.target, true) {
+                            Some(b) => p.bitmap(&b, ir, 1.0),
+                            None => p.glyph('\u{E8A7}', ir, 18.0, theme.text),
+                        }
+                    }
+                    prects.push((r, i));
+                }
+                // A thin scroll bar when not every pin fits.
+                if pin_total_rows > PIN_ROWS {
+                    let track_h = PIN_ROWS as f32 * PIN_CELL - 8.0;
+                    let thumb_h = (track_h * PIN_ROWS as f32 / pin_total_rows as f32).max(12.0);
+                    let span = (pin_total_rows - PIN_ROWS) as f32;
+                    let ty = y0 + 4.0 + (track_h - thumb_h) * pin_scroll as f32 / span;
+                    p.fill_round_rect(
+                        RectF::new(w - PAD - 3.0, ty, 3.0, thumb_h),
+                        1.5,
+                        theme.text_dim.with_alpha(0.6),
+                    );
+                }
+            }
+
+            // The bottom row: the commands button, then lock, restart, quit...
+            {
                 let top = h - fh;
                 p.fill_round_rect(
                     RectF::new(PAD, top, w - 2.0 * PAD, 1.0),
@@ -1212,18 +1339,49 @@ impl Menu {
                     theme.bar_border,
                 );
                 let area = RectF::new(PAD, top + 1.0, w - 2.0 * PAD, fh - 1.0 - PAD / 2.0);
+                let cell = (area.h - 8.0).clamp(26.0, 36.0);
+                let cr = RectF::new(area.x + 2.0, area.y + (area.h - cell) / 2.0, cell, cell);
+                if cmd_hover {
+                    p.fill_round_rect(cr, 6.0, theme.hover);
+                }
+                p.glyph('\u{E700}', cr, 14.0, theme.text);
+                cmd_rect = Some(cr);
+                let label_x = cr.x + cr.w + 8.0;
                 frects =
-                    crate::footer::draw(p, area, footer, footer_hover, confirm, &theme, PAD + 10.0);
+                    crate::footer::draw(p, area, footer, footer_hover, confirm, &theme, label_x);
+                // Name of the hovered pin or button, where the footer shows labels.
+                let hovered = if cmd_hover {
+                    Some("Commands".to_string())
+                } else {
+                    pin_hover
+                        .and_then(|i| bar_pins.get(i))
+                        .map(|p| p.name.clone())
+                };
+                if let (Some(name), None) = (hovered, footer_hover) {
+                    let left_of = frects.first().map(|(r, _)| r.x).unwrap_or(area.x + area.w);
+                    p.text(
+                        &name,
+                        RectF::new(label_x, area.y, (left_of - label_x - 8.0).max(0.0), area.h),
+                        12.0,
+                        400,
+                        false,
+                        theme.text_dim,
+                    );
+                }
             }
         });
         self.row_rects = rects;
         self.footer_rects = frects;
+        self.pin_rects = prects;
+        self.cmd_rect = cmd_rect;
         ok
     }
 
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
         if self.footer_at(x, y).is_some()
-            || y >= self.size_px.1 as f32 / self.scale() - footer_h(self.footer.len())
+            || y >= self.size_px.1 as f32 / self.scale()
+                - footer_h(self.footer.len())
+                - self.pins_h()
         {
             return None;
         }
@@ -1782,7 +1940,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     < 400
             })
             .unwrap_or(false);
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && crate::popup::is_open()
+            {
+                // A Beckon menu of ours took focus; it hands it back.
+            } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
                 let _ = PostMessageW(Some(hwnd), WM_MENU_REACTIVATE, WPARAM(0), LPARAM(0));
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
                 hide();
@@ -1994,7 +2155,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = with_menu(|m| {
                 let s = m.scale();
-                let i = m.hit_row(pt.x as f32 / s, pt.y as f32 / s)?;
+                let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+                let h = m.size_px.1 as f32 / s;
+                let strip_top = h - footer_h(m.footer.len()) - m.pins_h();
+                if m.pins_shown() && y >= strip_top && y < h - footer_h(m.footer.len()) {
+                    let moved = m.scroll_pins(if delta > 0 { -1 } else { 1 });
+                    if moved {
+                        m.pin_hover = None;
+                    }
+                    return moved.then_some(());
+                }
+                let i = m.hit_row(x, y)?;
                 m.nudge_slider(i, if delta > 0 { 2 } else { -2 })
                     .then_some(())
             })
@@ -2044,7 +2215,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         m.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
                     let f = m.footer_at(x, y);
-                    let fc = std::mem::replace(&mut m.footer_hover, f) != f;
+                    let mut fc = std::mem::replace(&mut m.footer_hover, f) != f;
+                    let ph = m.pin_at(x, y);
+                    fc |= std::mem::replace(&mut m.pin_hover, ph) != ph;
+                    let ch = m.on_cmd(x, y);
+                    fc |= std::mem::replace(&mut m.cmd_hover, ch) != ch;
                     let h = m.hit(x, y);
                     (std::mem::replace(&mut m.hover, h) != h) | fc
                 });
@@ -2059,6 +2234,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 m.tracking = false;
                 m.hover = None;
                 m.footer_hover = None;
+                m.pin_hover = None;
+                m.cmd_hover = false;
             });
             paint();
             LRESULT(0)
@@ -2074,6 +2251,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             if let Some((x, y)) = dip_point(lparam) {
+                if with_menu(|m| m.on_cmd(x, y)) == Some(true) {
+                    commands_menu(hwnd);
+                    return LRESULT(0);
+                }
+                if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
+                    open_bar_pin(hwnd, i);
+                    return LRESULT(0);
+                }
                 if let Some(it) = with_menu(|m| m.footer_at(x, y)).flatten() {
                     if press_footer(it) {
                         let main = with_menu(|m| m.main);
@@ -2093,6 +2278,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 .flatten();
                 if let Some(i) = hit {
                     execute(i);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some((x, y)) = dip_point(lparam) {
+                if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
+                    pin_menu(hwnd, i);
                 }
             }
             LRESULT(0)
@@ -2164,4 +2357,191 @@ fn toggle_app_slider(i: usize) {
             a.set_muted(!a.muted());
         }
     });
+}
+
+/// After a popup of ours closes: close the menu too if the popup was dismissed
+/// by clicking another app, else give the menu its focus back. True if the
+/// menu is still open.
+fn after_popup(hwnd: HWND) -> bool {
+    if crate::popup::lost_focus() {
+        hide();
+        return false;
+    }
+    unsafe {
+        crate::winlist::activate(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    paint();
+    true
+}
+
+/// The commands button: every command in a Beckon menu.
+fn commands_menu(hwnd: HWND) {
+    use crate::popup::Item;
+    let glyph = |c: Command| match c {
+        Command::Settings => '\u{E713}',
+        Command::Mixer => '\u{E9E9}',
+        Command::TaskManager => '\u{E9D9}',
+        Command::Explorer => '\u{EC50}',
+        Command::ShowDesktop => '\u{E7F4}',
+        Command::Lock => '\u{E72E}',
+        Command::EditConfig => '\u{E70F}',
+        Command::Quit => '\u{E711}',
+    };
+    let items: Vec<Item> = COMMANDS
+        .iter()
+        .enumerate()
+        .map(|(i, (c, title, _))| {
+            let it = Item::new(i + 1, title).icon(glyph(*c));
+            if command_item(*c).is_some() {
+                it.danger()
+            } else {
+                it
+            }
+        })
+        .collect();
+    let (Some(theme), Some(anchor)) = (
+        with_menu(|m| m.theme),
+        with_menu(|m| {
+            let r = m.cmd_rect?;
+            let s = m.scale();
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(m.hwnd, &mut wr);
+            }
+            Some(POINT {
+                x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
+                y: wr.top + (r.y * s) as i32,
+            })
+        })
+        .flatten(),
+    ) else {
+        return;
+    };
+    let picked = crate::popup::show_at(items, theme, anchor);
+    if !after_popup(hwnd) {
+        return;
+    }
+    let Some(c) = picked
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| COMMANDS.get(i))
+        .map(|(c, ..)| *c)
+    else {
+        return;
+    };
+    // Risky commands (lock, quit) still need their confirming presses: they
+    // count on the matching footer icon, which shows how many are left.
+    if let Some(it) = command_item(c) {
+        if !press_footer(it) {
+            return;
+        }
+    }
+    let main = with_menu(|m| m.main);
+    hide();
+    if let Some(main) = main {
+        run_command(c, main);
+    }
+}
+
+/// Screen point at the top centre of a pin cell, for lists opened from it.
+fn pin_anchor(i: usize) -> Option<POINT> {
+    with_menu(|m| {
+        let (r, _) = m.pin_rects.iter().find(|(_, x)| *x == i)?;
+        let s = m.scale();
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(m.hwnd, &mut wr);
+        }
+        Some(POINT {
+            x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
+            y: wr.top + (r.y * s) as i32,
+        })
+    })
+    .flatten()
+}
+
+/// Opens a mirrored bar pin: launches it, or opens a folder or group's list.
+fn open_bar_pin(_hwnd: HWND, i: usize) {
+    let Some(pin) = with_menu(|m| m.bar_pins.get(i).cloned()).flatten() else {
+        return;
+    };
+    let anchor = pin_anchor(i);
+    let theme = with_menu(|m| m.theme);
+    hide();
+    if pin.is_folder() {
+        if let (Some(a), Some(t)) = (anchor, theme) {
+            crate::folders::toggle(i, &pin, a, true, t);
+        }
+    } else {
+        crate::pins::launch(&pin);
+    }
+}
+
+/// Right-click on a mirrored bar pin.
+fn pin_menu(hwnd: HWND, i: usize) {
+    use crate::popup::{icons, Image, Item};
+    const OPEN: usize = 1;
+    const UNPIN: usize = 2;
+    const LEFT: usize = 3;
+    const RIGHT: usize = 4;
+    let Some((pin, count, theme)) = with_menu(|m| {
+        m.bar_pins
+            .get(i)
+            .cloned()
+            .map(|p| (p, m.bar_pins.len(), m.theme))
+    })
+    .flatten() else {
+        return;
+    };
+    let mut items = Vec::new();
+    let open = Item::header(OPEN, &pin.name);
+    items.push(if pin.group {
+        open.icon(icons::FOLDER)
+    } else if crate::pins::is_url(&pin.target) {
+        open.icon(icons::OPEN)
+    } else {
+        open.image(Image::Target(pin.target.clone()))
+    });
+    items.push(Item::sep());
+    if i > 0 {
+        items.push(Item::new(LEFT, "Move left").icon(icons::LEFT));
+    }
+    if i + 1 < count {
+        items.push(Item::new(RIGHT, "Move right").icon(icons::RIGHT));
+    }
+    items.push(Item::new(UNPIN, "Unpin from the bar").icon(icons::UNPIN));
+    let picked = crate::popup::show(items, theme);
+    if !after_popup(hwnd) {
+        return;
+    }
+    let edit = |f: &dyn Fn(&mut Vec<crate::pins::Pin>)| {
+        let mut pins = crate::pins::Pins::load();
+        f(&mut pins.bar);
+        pins.save();
+        crate::bar::reload_pins();
+        with_menu(|m| m.bar_pins = pins.bar.clone());
+        layout_and_paint();
+    };
+    match picked {
+        Some(OPEN) => open_bar_pin(hwnd, i),
+        Some(UNPIN) => edit(&|b| {
+            if let Some(at) = b
+                .iter()
+                .position(|p| p.target == pin.target && p.name == pin.name)
+            {
+                b.remove(at);
+            }
+        }),
+        Some(LEFT) => edit(&|b| {
+            if i > 0 && i < b.len() {
+                b.swap(i - 1, i);
+            }
+        }),
+        Some(RIGHT) => edit(&|b| {
+            if i + 1 < b.len() {
+                b.swap(i, i + 1);
+            }
+        }),
+        _ => {}
+    }
 }
