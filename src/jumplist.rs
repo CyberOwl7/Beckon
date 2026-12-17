@@ -30,6 +30,20 @@ impl Entry {
     pub fn open(&self) {
         crate::apps::run(&self.target, &self.args);
     }
+
+    /// Opens a recent file in the app whose list it is (`exe`), as Windows'
+    /// jump list does, instead of the file type's default app.
+    pub fn open_with(&self, exe: &str) {
+        let lower = exe.to_lowercase();
+        let own_app = lower.ends_with(".exe")
+            && !lower.ends_with("\\applicationframehost.exe")
+            && !lower.ends_with("\\explorer.exe");
+        if own_app && self.args.is_empty() && std::path::Path::new(&self.target).exists() {
+            crate::apps::run(exe, &format!("\"{}\"", self.target));
+        } else {
+            self.open();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +69,9 @@ pub fn for_app(aumid: &str, exe: &str) -> JumpList {
         }
         if out.recent.is_empty() {
             out.recent = recent(id);
+        }
+        if !out.tasks.is_empty() && !out.recent.is_empty() {
+            break;
         }
     }
     out

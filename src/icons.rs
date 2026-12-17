@@ -15,6 +15,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Most app/file icons kept before the cache starts over.
+const MAX_BY_APP: usize = 512;
+
 struct Cache {
     /// Identity of the Gfx the bitmaps belong to; a new device invalidates them.
     gfx_id: usize,
@@ -145,6 +148,10 @@ pub fn for_target(target: &str, icon_only: bool) -> Option<ID2D1Bitmap> {
             .wic
             .as_ref()
             .and_then(|wic| load_parsing(target, icon_only, wic, &gfx));
+        // Search results can name thousands of files: keep the cache bounded.
+        if c.by_app.len() >= MAX_BY_APP {
+            c.by_app.clear();
+        }
         c.by_app.insert(key, bmp.clone());
         bmp
     })

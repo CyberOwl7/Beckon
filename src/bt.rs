@@ -47,7 +47,10 @@ pub fn set_enabled(on: bool) {
             while ENABLED.load(Ordering::SeqCst) {
                 let found = read();
                 if let Ok(mut l) = LIST.lock() {
-                    *l = found;
+                    // Turned off while reading: leave the list empty.
+                    if ENABLED.load(Ordering::SeqCst) {
+                        *l = found;
+                    }
                 }
                 for _ in 0..60 {
                     if !ENABLED.load(Ordering::SeqCst) {
@@ -57,6 +60,10 @@ pub fn set_enabled(on: bool) {
                 }
             }
             RUNNING.store(false, Ordering::SeqCst);
+            // Turned back on while we were finishing: keep going.
+            if ENABLED.load(Ordering::SeqCst) {
+                set_enabled(true);
+            }
         });
 }
 

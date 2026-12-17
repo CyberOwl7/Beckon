@@ -52,12 +52,9 @@ struct Bar {
     buttons: Vec<Btn>,
     /// Icons cut from the app's image list (our copies).
     images: Vec<isize>,
-    /// Changes whenever anything does, for the icon cache.
-    version: u64,
 }
 
 static BARS: Mutex<Option<HashMap<isize, Bar>>> = Mutex::new(None);
-static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A button as the preview draws it.
 #[derive(Clone, Debug)]
@@ -148,7 +145,6 @@ fn set_buttons(hwnd: isize, data: &[u8], add: bool) {
             flags,
         ));
     }
-    let version = VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     with(|bars| {
         let bar = bars.entry(hwnd).or_default();
         if add {
@@ -183,7 +179,6 @@ fn set_buttons(hwnd: isize, data: &[u8], add: bool) {
                 btn.flags = flags;
             }
         }
-        bar.version = version;
     });
 }
 
@@ -207,14 +202,12 @@ fn set_images(hwnd: isize, data: &[u8]) {
         }
         let _ = ImageList_Destroy(Some(list));
     }
-    let version = VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     with(|bars| {
         let bar = bars.entry(hwnd).or_default();
         for i in bar.images.drain(..) {
             destroy(i);
         }
         bar.images = icons;
-        bar.version = version;
     });
 }
 
@@ -229,8 +222,14 @@ fn copy(icon: isize) -> isize {
     }
 }
 
+/// Icon-cache key for one of our own icon handles (unique while the handle lives).
+fn key_of(icon: isize) -> u64 {
+    0x7B00_0000_0000_0000 | (icon as u64 & 0xFFFF_FFFF_FFFF)
+}
+
 fn destroy(icon: isize) {
     if icon != 0 {
+        crate::icons::forget_key(key_of(icon));
         unsafe {
             let _ = DestroyIcon(HICON(icon as *mut _));
         }
@@ -249,6 +248,21 @@ pub fn forget(hwnd: isize) {
             }
         }
     });
+}
+
+/// Forgets the buttons of windows that are gone (closed without a
+/// "window destroyed" shell message).
+pub fn prune() {
+    let dead: Vec<isize> = with(|bars| {
+        bars.keys()
+            .copied()
+            .filter(|h| unsafe { !IsWindow(Some(HWND(*h as *mut _))).as_bool() })
+            .collect()
+    })
+    .unwrap_or_default();
+    for h in dead {
+        forget(h);
+    }
 }
 
 /// The visible buttons of a window, in order.
@@ -271,10 +285,7 @@ pub fn buttons(hwnd: HWND) -> Vec<Button> {
                 Button {
                     id: b.id,
                     icon,
-                    key: (bar.version << 16)
-                        ^ ((hwnd.0 as u64) << 3)
-                        ^ b.id as u64
-                        ^ 0x7B7B_0000_0000_0000,
+                    key: key_of(icon),
                     tip: b.tip.clone(),
                     flags: b.flags,
                 }

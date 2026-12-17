@@ -220,6 +220,8 @@ struct Layout {
 
 struct Bar {
     hwnd: HWND,
+    /// Performance text this bar last painted (repaint only when it changes).
+    perf_text: String,
     monitor: Monitor,
     mode: BarMode,
     edge: Edge,
@@ -872,6 +874,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     crate::tray::appbar(ABM_NEW, &mut abd);
     let mut bar = Bar {
         hwnd,
+        perf_text: String::new(),
         monitor,
         mode,
         edge,
@@ -1233,9 +1236,7 @@ impl Bar {
             if w.is_invalid() || w == self.hwnd {
                 return None;
             }
-            let mut buf = [0u16; 32];
-            let n = GetClassNameW(w, &mut buf) as usize;
-            if String::from_utf16_lossy(&buf[..n]) != CLASS {
+            if crate::winlist::class_of(w) != CLASS {
                 return None;
             }
             let m = windows::Win32::Graphics::Gdi::MonitorFromWindow(
@@ -3032,8 +3033,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_PERF => {
             if shared(|s| s.cfg.perf_widget).unwrap_or(false) {
-                crate::perf::sample();
-                paint(hwnd);
+                let text = crate::perf::label(&crate::perf::sample());
+                let changed = with_bar(hwnd, |b| {
+                    let changed = b.perf_text != text;
+                    b.perf_text = text;
+                    changed
+                })
+                .unwrap_or(true);
+                if changed {
+                    paint(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -3277,7 +3286,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         }
         Some(n) if n >= CMD_RECENT => {
             if let Some(r) = jump.recent.get(n - CMD_RECENT) {
-                r.open();
+                r.open_with(&id.exe);
             }
         }
         Some(n) if n >= CMD_TASK => {
