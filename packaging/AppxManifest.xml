@@ -23,6 +23,7 @@
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
     <uap3:Capability Name="userNotificationListener"/>
+    <uap:Capability Name="appointments"/>
   </Capabilities>
   <Applications>
     <Application Id="Beckon" Executable="beckon.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">

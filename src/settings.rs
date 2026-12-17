@@ -111,6 +111,8 @@ enum Act {
     /// A profile's buttons (Switch, Update, Rename, Delete), by index in `profiles::list()`.
     Profile(usize),
     ProfileSave,
+    /// The weather city: Change / Clear.
+    WeatherCity,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,6 +233,7 @@ enum EditTarget {
     Start(usize),
     Bar(usize),
     Profile(usize),
+    WeatherCity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1492,6 +1495,43 @@ impl Settings {
                 ));
             }
             Page::Notifications => {
+                r.push(header("Clock panel"));
+                r.push(toggle(
+                    "Calendar",
+                    "A month calendar under your notifications (click the clock or the bell)",
+                    c.clock.calendar,
+                    &["clock", "calendar"],
+                ));
+                r.push(toggle(
+                    "Calendar events",
+                    "The selected day's events from Windows' calendar. Windows asks once for access",
+                    c.clock.events,
+                    &["clock", "events"],
+                ));
+                let city_ctl = self
+                    .editing
+                    .as_ref()
+                    .filter(|(e, _)| *e == EditTarget::WeatherCity)
+                    .map(|(_, t)| Ctl::Edit(t.to_string()))
+                    .unwrap_or_else(|| Ctl::Buttons(vec!["Change".into(), "Clear".into()]));
+                r.push(row(
+                    "Weather city",
+                    &if c.clock.weather_city.trim().is_empty() {
+                        "Not set: no weather. Type a city, e.g. Berlin or Portland, US (Open-Meteo)"
+                            .to_string()
+                    } else {
+                        format!("{} (weather from Open-Meteo)", c.clock.weather_city)
+                    },
+                    city_ctl,
+                    Act::WeatherCity,
+                ));
+                r.push(toggle(
+                    "Fahrenheit",
+                    "Off: temperatures in °C",
+                    c.clock.fahrenheit,
+                    &["clock", "fahrenheit"],
+                ));
+                r.push(header("Notifications"));
                 let identity = crate::notify::has_identity();
                 r.push(row(
                     "Package identity",
@@ -2091,6 +2131,10 @@ fn commit_edit() {
         return;
     };
     let name = text.trim();
+    if target == EditTarget::WeatherCity {
+        write_value(&path(&["clock", "weather_city"]), Some(name.into()));
+        return;
+    }
     if name.is_empty() {
         return;
     }
@@ -2104,6 +2148,7 @@ fn commit_edit() {
             }
             return;
         }
+        EditTarget::WeatherCity => return,
     };
     if let Some(p) = pin {
         p.name = name.to_string();
@@ -2358,6 +2403,22 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 (None, _) => 0,
             };
             zones::assign_preset(&m, zones::PRESETS[next].0);
+        }
+        (Act::WeatherCity, _) => {
+            if part == 1 {
+                write_value(&path(&["clock", "weather_city"]), Some("".into()));
+            } else {
+                let city = cfg.clock.weather_city.clone();
+                with_settings(|s| {
+                    s.editing = Some((
+                        EditTarget::WeatherCity,
+                        crate::textbox::TextField::new(&city),
+                    ))
+                });
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
         }
         (Act::ProfileSave, _) => {
             crate::profiles::save_current(None);

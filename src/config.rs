@@ -18,6 +18,31 @@ pub struct Config {
     pub windows_shortcuts: WindowsShortcuts,
     pub mixer: Mixer,
     pub clipboard: ClipboardCfg,
+    pub clock: ClockCfg,
+}
+
+/// The clock panel (clock or bell on the bar): calendar, events and weather.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClockCfg {
+    /// A month calendar under the notifications.
+    pub calendar: bool,
+    /// The day's events from Windows' calendar (needs access, asked once).
+    pub events: bool,
+    /// City for the weather (Open-Meteo), e.g. "Berlin" or "Portland, US". Empty: no weather.
+    pub weather_city: String,
+    pub fahrenheit: bool,
+}
+
+impl Default for ClockCfg {
+    fn default() -> Self {
+        ClockCfg {
+            calendar: true,
+            events: true,
+            weather_city: String::new(),
+            fahrenheit: false,
+        }
+    }
 }
 
 /// Clipboard history (kept in memory for this session only).

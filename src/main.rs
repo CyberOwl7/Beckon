@@ -12,6 +12,7 @@ mod apps;
 mod audio;
 mod backup;
 mod bar;
+mod calendar;
 mod clipboard;
 mod config;
 mod crash;
