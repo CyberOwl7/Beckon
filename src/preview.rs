@@ -27,6 +27,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_METER: usize = 3;
 /// Height of the audio row under a playing window's picture.
 const AUDIO_H: f32 = 30.0;
+/// Height of the app's own button row (thumbnail toolbar).
+const BTN_H: f32 = 32.0;
+const BTN_W: f32 = 36.0;
 
 static AUDIO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -273,6 +276,43 @@ struct Cell {
     tag: Option<&'static str>,
     /// Volume controls when the window's app has sound.
     audio: Option<AudioRow>,
+    /// Where the app's own buttons row goes (when it has one).
+    btn_row: Option<RectF>,
+}
+
+/// The app's buttons in a cell's row, centered: (rect, button).
+fn button_rects(row: RectF, hwnd: HWND) -> Vec<(RectF, crate::thumbbar::Button)> {
+    let list = crate::thumbbar::buttons(hwnd);
+    let total = list.len() as f32 * (BTN_W + 4.0) - 4.0;
+    let mut x = row.x + (row.w - total) / 2.0;
+    list.into_iter()
+        .map(|b| {
+            let r = RectF::new(x, row.y + (row.h - 28.0) / 2.0, BTN_W, 28.0);
+            x += BTN_W + 4.0;
+            (r, b)
+        })
+        .collect()
+}
+
+/// The app button under (x, y): (cell, button id, flags).
+fn button_hit(p: &Preview, x: f32, y: f32) -> Option<(usize, u32, u32)> {
+    p.cells.iter().enumerate().find_map(|(i, c)| {
+        let row = c.btn_row?;
+        if !row.contains(x, y) {
+            return None;
+        }
+        button_rects(row, c.hwnd)
+            .into_iter()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, b)| (i, b.id, b.flags))
+    })
+}
+
+/// Redraws the preview if it is up (an app changed its buttons).
+pub fn repaint() {
+    if is_visible() {
+        paint();
+    }
 }
 
 struct Preview {
@@ -286,6 +326,9 @@ struct Preview {
     hover: Option<(usize, bool)>,
     /// Hovered audio control.
     audio_hover: Option<(usize, Part)>,
+    /// Hovered app button: (cell, id), and its tooltip (shown as the title).
+    btn_hover: Option<(usize, u32)>,
+    btn_tip: Option<String>,
     /// The cell whose volume slider is being dragged.
     drag: Option<usize>,
     tracking: bool,
@@ -325,6 +368,8 @@ fn ensure() -> Option<HWND> {
             cells: Vec::new(),
             hover: None,
             audio_hover: None,
+            btn_hover: None,
+            btn_tip: None,
             drag: None,
             tracking: false,
             peeking: None,
@@ -445,7 +490,10 @@ fn show_pending() {
     let audio_v = audio_rows(&targets);
     let any_audio = audio_v.iter().any(Option::is_some);
     let mut audio = audio_v.into_iter();
-    let extra_h = if any_audio { AUDIO_H } else { 0.0 };
+    let any_buttons = targets
+        .iter()
+        .any(|t| !crate::thumbbar::buttons(*t).is_empty());
+    let extra_h = if any_audio { AUDIO_H } else { 0.0 } + if any_buttons { BTN_H } else { 0.0 };
     let shown = with(|p| {
         drop_thumbs(p);
         let mut cells = Vec::new();
@@ -494,6 +542,7 @@ fn show_pending() {
                 thumb_rect: RectF::new(x + PAD, TITLE_H, tw, th),
                 tag,
                 audio: audio.next().flatten(),
+                btn_row: None,
             });
             x += tw + 2.0 * PAD;
         }
@@ -518,6 +567,15 @@ fn show_pending() {
         );
         for (c, (tw, th)) in cells.iter_mut().zip(sizes) {
             c.rect.h = hd;
+            if any_buttons && !crate::thumbbar::buttons(c.hwnd).is_empty() {
+                let below = if any_audio { AUDIO_H } else { 0.0 };
+                c.btn_row = Some(RectF::new(
+                    c.rect.x + PAD,
+                    c.rect.y + c.rect.h - below - BTN_H,
+                    c.rect.w - 2.0 * PAD,
+                    BTN_H,
+                ));
+            }
             if c.thumb == 0 {
                 continue;
             }
@@ -581,6 +639,9 @@ fn paint() {
             })
             .collect();
         let audio_hover = p.audio_hover;
+        let btn_hover = p.btn_hover;
+        let btn_tip = p.btn_tip.clone();
+        let rows: Vec<Option<RectF>> = p.cells.iter().map(|c| c.btn_row).collect();
         let media_playing = crate::media::now().is_some_and(|n| n.playing);
         let hover = p.hover;
         let active = crate::winlist::active();
@@ -612,6 +673,10 @@ fn paint() {
                         pt.glyph(g, gr, 11.0, theme.accent);
                         title_right = gr.x - 2.0;
                     }
+                    let title = match (&btn_tip, btn_hover) {
+                        (Some(t), Some((bi, _))) if bi == i => t,
+                        _ => title,
+                    };
                     pt.text(
                         title,
                         RectF::new(tx, 0.0, title_right - tx, TITLE_H),
@@ -632,6 +697,40 @@ fn paint() {
                     let pictured = crate::snapshot::draw(pt, *hwnd, tr);
                     if let (true, Some(tag)) = (pictured, tag) {
                         crate::snapshot::draw_tag(pt, tag, tr);
+                    }
+                    if let Some(row) = rows[i] {
+                        for (r, b) in button_rects(row, *hwnd) {
+                            use crate::thumbbar::{
+                                THBF_DISABLED, THBF_NOBACKGROUND, THBF_NONINTERACTIVE,
+                            };
+                            let off = b.flags & THBF_DISABLED != 0;
+                            let plain = b.flags & (THBF_NOBACKGROUND | THBF_NONINTERACTIVE) != 0;
+                            if !plain && !off && btn_hover == Some((i, b.id)) {
+                                pt.fill_round_rect(r, 4.0, theme.hover);
+                            } else if !plain {
+                                pt.stroke_round_rect(r, 4.0, theme.bar_border, 1.0);
+                            }
+                            let ir = RectF::new(
+                                r.x + (r.w - 16.0) / 2.0,
+                                r.y + (r.h - 16.0) / 2.0,
+                                16.0,
+                                16.0,
+                            );
+                            let bmp = (b.icon != 0)
+                                .then(|| crate::icons::for_hicon(b.key, HICON(b.icon as *mut _)))
+                                .flatten();
+                            match bmp {
+                                Some(bm) => pt.bitmap(&bm, ir, if off { 0.4 } else { 1.0 }),
+                                None => pt.text(
+                                    &b.tip.chars().take(2).collect::<String>(),
+                                    r,
+                                    11.0,
+                                    400,
+                                    true,
+                                    if off { theme.text_dim } else { theme.text },
+                                ),
+                            }
+                        }
                     }
                     if let Some((v, m, peak, _, media)) = sound[i] {
                         let row = audio_rect(*cell);
@@ -801,6 +900,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let changed = dip(lparam).and_then(|(x, y)| {
                 with(|p| {
+                    let bh = button_hit(p, x, y)
+                        .filter(|(_, _, f)| {
+                            f & (crate::thumbbar::THBF_DISABLED
+                                | crate::thumbbar::THBF_NONINTERACTIVE)
+                                == 0
+                        })
+                        .map(|(i, id, _)| (i, id));
+                    let btn_moved = std::mem::replace(&mut p.btn_hover, bh) != bh;
+                    if btn_moved {
+                        let tip = bh.and_then(|(i, id)| {
+                            crate::thumbbar::buttons(p.cells[i].hwnd)
+                                .into_iter()
+                                .find(|b| b.id == id)
+                                .map(|b| b.tip)
+                        });
+                        p.btn_tip = tip.filter(|t| !t.is_empty());
+                    }
                     let ah = audio_hit(p, x, y);
                     let audio_moved = std::mem::replace(&mut p.audio_hover, ah) != ah;
                     if !p.tracking {
@@ -821,7 +937,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if moved {
                         peek_hover(p);
                     }
-                    moved | audio_moved
+                    moved | audio_moved | btn_moved
                 })
             });
             if changed == Some(true) {
@@ -837,6 +953,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 p.tracking = false;
                 p.hover = None;
                 p.audio_hover = None;
+                p.btn_hover = None;
+                p.btn_tip = None;
                 end_peek(p);
             });
             leave();
@@ -846,6 +964,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if with(|p| p.drag.take()).flatten().is_some() {
                 let _ = ReleaseCapture();
                 paint();
+                return LRESULT(0);
+            }
+            // The app's own buttons go to the app.
+            let btn = dip(lparam)
+                .and_then(|(x, y)| {
+                    with(|p| button_hit(p, x, y).map(|(i, id, f)| (p.cells[i].hwnd, id, f)))
+                })
+                .flatten();
+            if let Some((target, id, flags)) = btn {
+                use crate::thumbbar::{THBF_DISABLED, THBF_DISMISSONCLICK, THBF_NONINTERACTIVE};
+                if msg == WM_LBUTTONUP && flags & (THBF_DISABLED | THBF_NONINTERACTIVE) == 0 {
+                    crate::thumbbar::click(target, id);
+                    if flags & THBF_DISMISSONCLICK != 0 {
+                        hide();
+                    }
+                }
                 return LRESULT(0);
             }
             // The audio row never switches or closes windows.
