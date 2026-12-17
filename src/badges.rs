@@ -23,6 +23,16 @@ use crate::render::{RectF, Rgba};
 
 /// ITaskbarList messages (as RetroBar/ManagedShell document them).
 const TBL_SET_OVERLAY_ICON: u32 = WM_USER + 79;
+const TBL_SET_PROGRESS_VALUE: u32 = WM_USER + 64;
+const TBL_SET_PROGRESS_STATE: u32 = WM_USER + 65;
+/// ITaskbarList3 progress states (TBPFLAG).
+const TBPF_INDETERMINATE: u32 = 1;
+const TBPF_NORMAL: u32 = 2;
+const TBPF_ERROR: u32 = 4;
+const TBPF_PAUSED: u32 = 8;
+/// Explorer scales progress values to this.
+const PROGRESS_MAX: f32 = 65534.0;
+const TIMER_SPIN: usize = 2;
 const TBL_FIRST: u32 = WM_USER + 50;
 const TBL_LAST: u32 = WM_USER + 90;
 /// Our own: repaint the bars once after a burst of changes.
@@ -46,7 +56,11 @@ struct State {
     /// Whether the task band property points at us.
     taken: bool,
     badges_on: bool,
+    progress_on: bool,
     attention_on: bool,
+    /// Progress per window: state flags and value (0..=65534).
+    progress: HashMap<isize, (u32, u32)>,
+    spinning: bool,
     badges: HashMap<isize, Badge>,
     flashing: Vec<isize>,
     seq: u64,
@@ -63,14 +77,18 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 /// Applies the settings. `replacing` is true while Beckon's bars stand in for
 /// the taskbar; badges are only taken from Explorer then.
-pub fn apply(badges: bool, attention: bool, replacing: bool) {
-    let take = badges && replacing;
+pub fn apply(badges: bool, progress: bool, attention: bool, replacing: bool) {
+    let take = (badges || progress) && replacing;
     let want_window = take || attention;
     if want_window && ensure_window().is_none() {
         return;
     }
     let was_taken = with(|s| {
-        s.badges_on = take;
+        s.badges_on = badges && take;
+        s.progress_on = progress && take;
+        if !s.progress_on {
+            s.progress.clear();
+        }
         s.attention_on = attention;
         if !attention {
             s.flashing.clear();
@@ -134,11 +152,98 @@ pub fn draw(p: &crate::render::Painter, ir: RectF, windows: &[isize], ring: Rgba
     p.bitmap(&b, br, 1.0);
 }
 
-/// An orange wash behind an entry that asks for attention (as Windows does).
+/// The progress to show for an entry with these windows: state and fraction.
+/// Error beats paused beats running beats unknown length.
+fn progress_of(windows: &[isize]) -> Option<(u32, f32)> {
+    with(|s| {
+        if !s.progress_on {
+            return None;
+        }
+        let rank = |st: u32| match st {
+            TBPF_ERROR => 4,
+            TBPF_PAUSED => 3,
+            TBPF_NORMAL => 2,
+            TBPF_INDETERMINATE => 1,
+            _ => 0,
+        };
+        windows
+            .iter()
+            .filter_map(|h| s.progress.get(h))
+            .filter(|(st, _)| *st != 0)
+            .max_by_key(|(st, _)| rank(*st))
+            .map(|(st, v)| (*st, (*v as f32 / PROGRESS_MAX).clamp(0.0, 1.0)))
+    })
+}
+
+/// Behind an entry: an orange wash when it asks for attention (as Windows
+/// does), and its progress (green, yellow when paused, red on error, a moving
+/// stripe when the length is unknown).
 pub fn draw_attention(p: &crate::render::Painter, r: RectF, windows: &[isize]) {
     if attention(windows) {
         p.fill_round_rect(r, 6.0, Rgba::hex(0xF7630C, 0.45));
     }
+    let Some((state, frac)) = progress_of(windows) else {
+        return;
+    };
+    let color = match state {
+        TBPF_ERROR => Rgba::hex(0xE81123, 1.0),
+        TBPF_PAUSED => Rgba::hex(0xFCE100, 1.0),
+        _ => Rgba::hex(0x16C60C, 1.0),
+    };
+    let bar = RectF::new(r.x + 4.0, r.y + 2.0, r.w - 8.0, 3.0);
+    if state == TBPF_INDETERMINATE {
+        let t = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            % 1400) as f32
+            / 1400.0;
+        let w = bar.w * 0.3;
+        let x = bar.x - w + (bar.w + w) * t;
+        let x0 = x.max(bar.x);
+        let x1 = (x + w).min(bar.x + bar.w);
+        if x1 > x0 {
+            p.fill_round_rect(RectF::new(x0, bar.y, x1 - x0, bar.h), 1.5, color);
+        }
+    } else {
+        p.fill_round_rect(r, 6.0, color.with_alpha(0.18));
+        p.fill_round_rect(bar, 1.5, color.with_alpha(0.25));
+        p.fill_round_rect(RectF::new(bar.x, bar.y, bar.w * frac, bar.h), 1.5, color);
+    }
+}
+
+fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
+    let spin = with(|s| {
+        if !s.progress_on {
+            return None;
+        }
+        let e = s.progress.entry(target).or_insert((TBPF_NORMAL, 0));
+        if let Some(st) = state {
+            e.0 = st;
+            if st == 0 {
+                s.progress.remove(&target);
+            }
+        }
+        if let Some(v) = value {
+            if let Some(e) = s.progress.get_mut(&target) {
+                e.1 = v;
+            }
+        }
+        let any_spin = s.progress.values().any(|(st, _)| *st == TBPF_INDETERMINATE);
+        let changed = any_spin != s.spinning;
+        s.spinning = any_spin;
+        Some((changed, any_spin, s.hwnd))
+    });
+    if let Some((true, on, Some(h))) = spin {
+        unsafe {
+            if on {
+                SetTimer(Some(h), TIMER_SPIN, 50, None);
+            } else {
+                let _ = KillTimer(Some(h), TIMER_SPIN);
+            }
+        }
+    }
+    request_repaint();
 }
 
 fn ensure_window() -> Option<HWND> {
@@ -340,6 +445,8 @@ fn check() {
     let gone: Vec<Badge> = with(|s| {
         s.flashing
             .retain(|h| unsafe { IsWindow(Some(crate::util::isize_to_hwnd(*h))).as_bool() });
+        s.progress
+            .retain(|h, _| unsafe { IsWindow(Some(crate::util::isize_to_hwnd(*h))).as_bool() });
         let dead: Vec<isize> = s
             .badges
             .keys()
@@ -371,6 +478,18 @@ fn check() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let shell_msg = with(|s| s.shell_msg);
     match msg {
+        TBL_SET_PROGRESS_VALUE => {
+            set_progress(wparam.0 as isize, None, Some(lparam.0 as u32));
+            LRESULT(0)
+        }
+        TBL_SET_PROGRESS_STATE => {
+            set_progress(wparam.0 as isize, Some(lparam.0 as u32), None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SPIN => {
+            crate::bar::repaint_all();
+            LRESULT(0)
+        }
         TBL_SET_OVERLAY_ICON => {
             set_overlay(wparam.0 as isize, HICON(lparam.0 as *mut _));
             LRESULT(0)

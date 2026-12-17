@@ -275,6 +275,7 @@ impl App {
         }
         crate::badges::apply(
             self.config.bar.app_badges,
+            self.config.bar.app_progress,
             self.config.bar.attention,
             self.wants_taskbar_hidden() && crate::bar::count() > 0,
         );

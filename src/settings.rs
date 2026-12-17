@@ -965,6 +965,12 @@ impl Settings {
                     &["bar", "app_badges"],
                 ));
                 r.push(toggle(
+                    "Show progress on buttons",
+                    "Downloads, copies and installs show their progress on the app's button: green, yellow when paused, red on error",
+                    c.bar.app_progress,
+                    &["bar", "app_progress"],
+                ));
+                r.push(toggle(
                     "Highlight windows asking for attention",
                     "An orange tint on a window that flashes for attention until you switch to it",
                     c.bar.attention,
