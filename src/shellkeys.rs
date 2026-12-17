@@ -1,0 +1,328 @@
+//! Keys Explorer answers, taken over while Beckon is the shell: Win+R, Win+E,
+//! Win+I, Win+D, Win+M, Win+Shift+M, Win+P, Win+K, Win+X, Win+Shift+S and
+//! Win+PrtScn, plus the volume and media keys apps leave unhandled
+//! (HSHELL_APPCOMMAND).
+
+use std::cell::RefCell;
+
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{FOLDERID_Screenshots, SHGetKnownFolderPath, KF_FLAG_CREATE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Posted to the main window with a `ShellKey` in wParam.
+pub const WM_BECKON_SHELLKEY: u32 = WM_APP + 62;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShellKey {
+    Run = 1,
+    Files = 2,
+    Settings = 3,
+    Desktop = 4,
+    MinimizeAll = 5,
+    RestoreAll = 6,
+    Project = 7,
+    Cast = 8,
+    PowerMenu = 9,
+    Snip = 10,
+    Screenshot = 11,
+}
+
+impl ShellKey {
+    pub fn from_wparam(v: usize) -> Option<ShellKey> {
+        use ShellKey::*;
+        Some(match v {
+            1 => Run,
+            2 => Files,
+            3 => Settings,
+            4 => Desktop,
+            5 => MinimizeAll,
+            6 => RestoreAll,
+            7 => Project,
+            8 => Cast,
+            9 => PowerMenu,
+            10 => Snip,
+            11 => Screenshot,
+            _ => return None,
+        })
+    }
+}
+
+/// The shell key for `vk` pressed with the Windows key (Ctrl and Alt not held).
+pub fn key_for(vk: VIRTUAL_KEY, shift: bool) -> Option<ShellKey> {
+    use ShellKey::*;
+    Some(match (vk.0, shift) {
+        (0x52, false) => Run,      // R
+        (0x45, false) => Files,    // E
+        (0x49, false) => Settings, // I
+        (0x44, false) => Desktop,  // D
+        (0x4D, false) => MinimizeAll,
+        (0x4D, true) => RestoreAll,
+        (0x50, false) => Project, // P
+        (0x4B, false) => Cast,    // K
+        (0x58, false) => PowerMenu,
+        (0x53, true) => Snip, // Shift+S
+        (v, _) if v == VK_SNAPSHOT.0 => Screenshot,
+        _ => return None,
+    })
+}
+
+thread_local! {
+    /// Windows Win+D minimized, to bring back on the next Win+D.
+    static SHOWN_DESKTOP: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn perform(k: ShellKey) {
+    tracing::info!(?k, "shell key");
+    match k {
+        ShellKey::Run => run_dialog(),
+        ShellKey::Files => {
+            let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+            crate::apps::open(&home);
+        }
+        ShellKey::Settings => crate::apps::open("ms-settings:"),
+        ShellKey::Desktop => toggle_desktop(),
+        ShellKey::MinimizeAll => {
+            minimize_all();
+        }
+        ShellKey::RestoreAll => restore_all(),
+        ShellKey::Project => crate::apps::open("ms-settings-displays-topology:projection"),
+        ShellKey::Cast => crate::apps::open("ms-settings-connectabledevices:devicediscovery"),
+        ShellKey::Snip => crate::apps::open("ms-screenclip:"),
+        ShellKey::Screenshot => {
+            std::thread::spawn(|| {
+                if let Err(e) = screenshot() {
+                    tracing::error!("screenshot failed: {e}");
+                }
+            });
+        }
+        // Handled by the caller (opens Beckon's menu at the pointer).
+        ShellKey::PowerMenu => {}
+    }
+}
+
+// ---------- Show desktop ----------
+
+fn cloaked(h: HWND) -> bool {
+    let mut c = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut u32 as *mut _, 4).is_ok() && c != 0
+    }
+}
+
+/// Visible, unminimized app windows of other processes.
+fn app_windows() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let out = &mut *(l.0 as *mut Vec<HWND>);
+        if IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
+            && crate::winlist::is_task_window(h)
+            && !cloaked(h)
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != std::process::id() {
+                out.push(h);
+            }
+        }
+        true.into()
+    }
+    let mut out: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn minimize_all() -> Vec<isize> {
+    let list = app_windows();
+    for h in &list {
+        unsafe {
+            let _ = ShowWindowAsync(*h, SW_MINIMIZE);
+        }
+    }
+    list.into_iter().map(|h| h.0 as isize).collect()
+}
+
+fn restore_all() {
+    let list = SHOWN_DESKTOP.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    // Bottom first, so the window that was in front ends up in front again.
+    for h in list.iter().rev() {
+        let h = crate::util::isize_to_hwnd(*h);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+            }
+        }
+    }
+}
+
+/// Win+D: minimize every window, or bring back the ones it minimized.
+pub fn toggle_desktop() {
+    let pending = SHOWN_DESKTOP.with(|s| {
+        s.borrow().iter().any(|h| unsafe {
+            let h = crate::util::isize_to_hwnd(*h);
+            IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool()
+        })
+    });
+    if pending && app_windows().is_empty() {
+        restore_all();
+    } else {
+        let list = minimize_all();
+        SHOWN_DESKTOP.with(|s| *s.borrow_mut() = list);
+    }
+}
+
+// ---------- Run dialog ----------
+
+type RunFileDlgFn = unsafe extern "system" fn(HWND, HICON, PCWSTR, PCWSTR, PCWSTR, u32) -> i32;
+
+/// Windows' own Run dialog (shell32 RunFileDlg, ordinal 61), on its own thread
+/// since it runs until closed.
+pub fn run_dialog() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(m) = LoadLibraryW(w!("shell32.dll")) else {
+            return;
+        };
+        let Some(f) = GetProcAddress(m, windows::core::PCSTR(61 as *const u8)) else {
+            tracing::error!("RunFileDlg not found");
+            return;
+        };
+        let f: RunFileDlgFn = std::mem::transmute(f);
+        f(
+            HWND::default(),
+            HICON::default(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+    });
+}
+
+// ---------- Volume and media keys ----------
+
+const HSHELL_APPCOMMAND: u32 = 12;
+
+/// A key no app handled (DefWindowProc passes it to the shell). Returns true
+/// when Beckon acted on it.
+pub fn on_shell_hook(code: u32, lparam: LPARAM) -> bool {
+    if code != HSHELL_APPCOMMAND {
+        return false;
+    }
+    let cmd = ((lparam.0 as u32 >> 16) & 0x0FFF) as u16;
+    match cmd {
+        8 => crate::osd::key(crate::osd::Key::Mute), // APPCOMMAND_VOLUME_MUTE
+        9 => crate::osd::key(crate::osd::Key::Down),
+        10 => crate::osd::key(crate::osd::Key::Up),
+        11 => crate::media::command(crate::media::Cmd::Next),
+        12 => crate::media::command(crate::media::Cmd::Previous),
+        14 | 46 | 47 => crate::media::command(crate::media::Cmd::PlayPause),
+        _ => return false,
+    }
+    true
+}
+
+// ---------- Win+PrtScn ----------
+
+/// Saves the whole screen to Pictures\Screenshots, as Windows does.
+fn screenshot() -> windows::core::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp.into());
+        let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+        SelectObject(mem, old);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(
+            mem,
+            bmp,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let dir = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_CREATE, None)?;
+        let dir_s = dir.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(dir.0 as *const _));
+        let mut n = 1;
+        let path = loop {
+            let p = format!("{dir_s}\\Screenshot {}.png", stamp(n));
+            if !std::path::Path::new(&p).exists() {
+                break p;
+            }
+            n += 1;
+        };
+
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path.as_str()), GENERIC_WRITE_ACCESS)?;
+        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&stream.cast::<IStream>()?, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        frame.SetSize(w as u32, h as u32)?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WritePixels(h as u32, (w * 4) as u32, &pixels)?;
+        frame.Commit()?;
+        enc.Commit()?;
+        tracing::info!(%path, "screenshot saved");
+        Ok(())
+    }
+}
+
+const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+
+/// "2026-12-17 221530" plus a counter for several in one second.
+fn stamp(n: u32) -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let base = format!(
+        "{:04}-{:02}-{:02} {:02}{:02}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    if n == 1 {
+        base
+    } else {
+        format!("{base} ({n})")
+    }
+}

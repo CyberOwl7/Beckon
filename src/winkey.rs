@@ -159,6 +159,8 @@ pub struct Overrides {
     pub alt_tab: bool,
     /// Volume keys go to Beckon's pop-up.
     pub volume: bool,
+    /// Beckon is the shell: it also answers the Win+ keys Explorer would.
+    pub shell: bool,
 }
 
 /// Posted to the main window for a volume key: 0 up, 1 down, 2 mute.
@@ -177,7 +179,9 @@ impl Overrides {
             calendar: c.calendar,
             clipboard: c.clipboard,
             alt_tab: c.alt_tab,
-            volume: c.volume_osd,
+            // Without Explorer nobody else answers the volume keys.
+            volume: c.volume_osd || crate::shell::active(),
+            shell: crate::shell::active(),
         }
     }
 
@@ -193,6 +197,7 @@ impl Overrides {
             || self.clipboard
             || self.alt_tab
             || self.volume
+            || self.shell
     }
 }
 
@@ -200,7 +205,7 @@ thread_local! {
     static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
         start: false, notifications: false, quick_settings: false, search: false,
         numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
-        alt_tab: false, volume: false,
+        alt_tab: false, volume: false, shell: false,
     }) };
     /// Beckon's Alt+Tab switcher is up (Alt still held).
     static ALT_TABBING: Cell<bool> = const { Cell::new(false) };
@@ -421,6 +426,15 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 }
             } else if down && WIN_DOWN.with(|c| c.get()) {
                 OTHER.with(|c| c.set(true));
+                let shell_key = (o.shell && !key_held(VK_CONTROL) && !key_held(VK_MENU))
+                    .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
+                    .flatten();
+                if let Some(k) = shell_key {
+                    SWALLOWED.with(|c| c.set(vk.0));
+                    send_mask();
+                    post(crate::shellkeys::WM_BECKON_SHELLKEY, k as usize, 0);
+                    return LRESULT(1);
+                }
                 if let Some((s, n)) = shortcut_for(vk, &o) {
                     // Keep the key from Windows, and press the unassigned mask key
                     // so releasing Win doesn't open Windows Start.

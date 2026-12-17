@@ -95,6 +95,7 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 
 - **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back.
 - **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings.
+- **Keys Explorer used to answer** work as before: Win+R (Run), Win+E (your file manager, at your user folder), Win+I (Settings), Win+D (show desktop, again to bring windows back), Win+M / Win+Shift+M, Win+P, Win+K, Win+X (Beckon's menu), Win+Shift+S (snip), Win+PrtScn (screenshot to Pictures\\Screenshots), and the volume and media keys.
 - **If Beckon crashes** it restarts as the shell, at most 3 times in 5 minutes; after that Explorer comes back on its own.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
 
