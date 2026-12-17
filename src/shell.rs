@@ -129,6 +129,11 @@ fn pids_named(exe_name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// True if a program with this file name runs in this session.
+pub fn is_running(exe_name: &str) -> bool {
+    !pids_named(exe_name).is_empty()
+}
+
 /// Ends a process and waits up to `ms` for it to go.
 fn end_process(pid: u32, ms: u32) {
     unsafe {
