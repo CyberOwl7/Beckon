@@ -36,6 +36,8 @@ mod start;
 mod state;
 mod system;
 mod taskbar;
+mod textbox;
+mod textfield;
 mod theme;
 mod tray;
 mod trayui;

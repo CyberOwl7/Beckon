@@ -218,7 +218,9 @@ struct Settings {
     /// A problem to show next to a hotkey (config key, text).
     hotkey_warn: Option<(String, String)>,
     /// A pin being renamed and the text typed so far.
-    editing: Option<(EditTarget, String)>,
+    editing: Option<(EditTarget, crate::textbox::TextField)>,
+    /// The left button went down in the rename field; moving selects.
+    selecting: bool,
     size_px: (i32, i32),
 }
 
@@ -363,6 +365,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             recording: None,
             hotkey_warn: None,
             editing: None,
+            selecting: false,
             size_px: (rc.right - rc.left, rc.bottom - rc.top),
         })
     }
@@ -789,7 +792,7 @@ impl Settings {
                     self.editing
                         .as_ref()
                         .filter(|(e, _)| *e == t)
-                        .map(|(_, text)| Ctl::Edit(text.clone()))
+                        .map(|(_, text)| Ctl::Edit(text.to_string()))
                 };
                 let pin_buttons = || {
                     Ctl::Buttons(vec![
@@ -1415,6 +1418,7 @@ impl Settings {
         let rows = &self.rows;
         let scroll = self.scroll;
         let recording = self.recording.clone();
+        let edit_field = self.editing.as_ref().map(|(_, f)| f);
         let mut content_h = 0.0;
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
@@ -1559,9 +1563,17 @@ impl Settings {
                         p.fill_round_rect(cr, 5.0, field);
                         p.stroke_round_rect(cr, 5.0, theme.accent, 2.0);
                         let tr = cr.inset(10.0, 0.0);
-                        p.text(text, tr, 13.0, 400, false, theme.text);
-                        let x = (tr.x + p.measure(text, 13.0, 400) + 1.0).min(tr.x + tr.w);
-                        p.fill_round_rect(RectF::new(x, cr.y + 7.0, 1.5, cr.h - 14.0), 0.0, theme.text);
+                        let style = crate::textbox::Style {
+                            size: 13.0,
+                            weight: 400,
+                            text: theme.text,
+                            selection: crate::textbox::selection_color(theme.accent),
+                            caret: Some(theme.text),
+                        };
+                        match edit_field {
+                            Some(f) => crate::textbox::draw(p, f, tr, &style),
+                            None => p.text(text, tr, 13.0, 400, false, theme.text),
+                        }
                         hits.push((cr, Hit::Ctl(i, 0)));
                     }
                     Ctl::Zones(fracs) => {
@@ -1856,7 +1868,9 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                         EditTarget::Start(*i)
                     };
                     let name = list[*i].name.clone();
-                    with_settings(|s| s.editing = Some((target, name)));
+                    with_settings(|s| {
+                        s.editing = Some((target, crate::textbox::TextField::new(&name)))
+                    });
                     unsafe {
                         let _ = SetFocus(Some(hwnd));
                     }
@@ -1879,7 +1893,10 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 _ => {
                     let g = pins.new_group();
                     let name = pins.bar[g].name.clone();
-                    with_settings(|s| s.editing = Some((EditTarget::Bar(g), name)));
+                    with_settings(|s| {
+                        s.editing =
+                            Some((EditTarget::Bar(g), crate::textbox::TextField::new(&name)))
+                    });
                     true
                 }
             };
@@ -2204,8 +2221,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            if let Some((x, y)) = dip_point(lparam) {
+                let in_box = with_settings(|s| {
+                    let Some((_, f)) = s.editing.as_mut() else {
+                        return false;
+                    };
+                    if !crate::textbox::contains(f, x, y) {
+                        return false;
+                    }
+                    crate::textbox::mouse_down(f, x);
+                    s.selecting = true;
+                    true
+                });
+                if in_box == Some(true) {
+                    SetCapture(hwnd);
+                    paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_settings(|s| s.selecting = false);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(lparam) {
+                let selected = with_settings(|s| {
+                    if !s.selecting {
+                        return false;
+                    }
+                    if let Some((_, f)) = s.editing.as_mut() {
+                        crate::textbox::mouse_drag(f, x);
+                    }
+                    true
+                });
+                if selected == Some(true) {
+                    paint();
+                    return LRESULT(0);
+                }
                 let changed = with_settings(|s| {
                     if !s.tracking {
                         let mut tme = TRACKMOUSEEVENT {
@@ -2234,6 +2288,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with_settings(|s| std::mem::take(&mut s.selecting)) == Some(true) {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             if let Some((x, y)) = dip_point(lparam) {
                 let hit = with_settings(|s| s.hit(x, y)).flatten();
                 match hit {
@@ -2254,6 +2312,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN if with_settings(|s| s.editing.is_some()) == Some(true) => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
+            let edited = with_settings(|s| {
+                let (_, f) = s.editing.as_mut()?;
+                crate::textbox::key(f, vk, true)
+            })
+            .flatten();
+            if let Some(changed) = edited {
+                if changed {
+                    with_settings(|s| s.rebuild());
+                }
+                paint();
+                return LRESULT(0);
+            }
             if vk == VK_RETURN {
                 commit_edit();
             } else if vk == VK_ESCAPE {
@@ -2267,22 +2337,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CHAR if with_settings(|s| s.editing.is_some()) == Some(true) => {
             let ch = wparam.0 as u32;
-            with_settings(|s| {
-                if let Some((_, text)) = s.editing.as_mut() {
-                    match ch {
-                        0x08 => {
-                            text.pop();
-                        }
-                        c if c >= 0x20 && c != 0x7F => {
-                            if let Some(c) = char::from_u32(c) {
-                                text.push(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                s.rebuild();
+            let changed = with_settings(|s| {
+                s.editing
+                    .as_mut()
+                    .is_some_and(|(_, f)| crate::textbox::char_in(f, ch))
             });
+            if changed == Some(true) {
+                with_settings(|s| s.rebuild());
+            }
             paint();
             LRESULT(0)
         }
