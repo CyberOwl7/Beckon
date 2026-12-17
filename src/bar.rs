@@ -457,6 +457,21 @@ fn volume_changed() -> bool {
     seen.is_some() && crate::audio::master() != seen
 }
 
+/// Lets auto-hiding bars slide away at their next check instead of after the
+/// hide delay (everything that held them up was just closed with the Win key).
+pub fn retract_all() {
+    let long_ago = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(3600))
+        .unwrap_or_else(std::time::Instant::now);
+    BARS.with(|b| {
+        if let Ok(mut v) = b.try_borrow_mut() {
+            for bar in v.iter_mut() {
+                bar.last_inside = long_ago;
+            }
+        }
+    });
+}
+
 /// Slides auto-hidden bars back in (a menu hotkey was pressed).
 pub fn reveal_all() {
     let hwnds: Vec<HWND> = BARS.with(|b| {
