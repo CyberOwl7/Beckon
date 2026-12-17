@@ -68,6 +68,8 @@ struct Item {
     /// Cell rect in DIPs.
     rect: RectF,
     thumb: isize,
+    /// "Minimized" / "Other desktop" when no live thumbnail can show.
+    tag: Option<&'static str>,
 }
 
 struct Switcher {
@@ -317,6 +319,7 @@ fn build(all: bool, keep: Option<HWND>) {
                 title: w.title.clone(),
                 rect: RectF::new(x, y, cw, ch),
                 thumb: 0,
+                tag: crate::snapshot::tag(w.hwnd),
             });
             col += 1;
         }
@@ -374,7 +377,7 @@ fn show() {
         let s = sw.popup.dpi as f32 / 96.0;
         let host = sw.popup.hwnd;
         for it in sw.items.iter_mut() {
-            if it.thumb == 0 && !unsafe { IsIconic(it.hwnd).as_bool() } {
+            if it.thumb == 0 && it.tag.is_none() {
                 it.thumb = unsafe { DwmRegisterThumbnail(host, it.hwnd) }.unwrap_or(0);
             }
             if it.thumb == 0 {
@@ -442,6 +445,7 @@ fn paint() {
             .iter()
             .map(|i| (i.rect, i.title.clone(), i.hwnd, i.thumb == 0))
             .collect();
+        let tags: Vec<Option<&'static str>> = sw.items.iter().map(|i| i.tag).collect();
         let sel = sw.sel;
         let hover = sw.hover;
         let hover_close = sw.hover_close;
@@ -509,15 +513,23 @@ fn paint() {
                         }
                         p.glyph('\u{E8BB}', cr, 10.0, theme.text);
                     }
-                    if *no_thumb {
-                        // Minimized (or no live preview): a big icon instead.
-                        let b = thumb_box(*cell);
+                    let b = thumb_box(*cell);
+                    // The saved picture sits under a live thumbnail too, so a
+                    // window that draws nothing into DWM still shows something.
+                    let pictured = crate::snapshot::draw(p, *hwnd, b);
+                    if *no_thumb && !pictured {
+                        // No live preview and no saved picture: a big icon instead.
                         p.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         let sz = 40.0;
                         let ir = RectF::new(b.x + (b.w - sz) / 2.0, b.y + (b.h - sz) / 2.0, sz, sz);
                         match &icon {
                             Some(bm) => p.bitmap(bm, ir, 1.0),
                             None => p.glyph('\u{E737}', ir, 28.0, theme.text_dim),
+                        }
+                    }
+                    if let Some(tag) = tags[i] {
+                        if pictured || *no_thumb {
+                            crate::snapshot::draw_tag(p, tag, b);
                         }
                     }
                 }
