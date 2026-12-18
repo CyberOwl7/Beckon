@@ -695,6 +695,11 @@ pub fn tip(id: u64) -> Option<String> {
 }
 
 /// Removes icons whose owner window is gone (apps that crash never remove theirs).
+/// True if `hwnd` owns a tray icon (its closing must prune the tray).
+pub fn owns(hwnd: isize) -> bool {
+    with(|t| t.icons.iter().any(|i| i.hwnd == hwnd)).unwrap_or(false)
+}
+
 pub fn prune() -> bool {
     with(|t| {
         let before = t.icons.len();
