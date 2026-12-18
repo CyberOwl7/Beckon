@@ -790,6 +790,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if crate::winlist::refresh() {
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
+                crate::snapshot::prune();
                 crate::bar::repaint_all();
             }
             LRESULT(0)

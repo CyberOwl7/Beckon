@@ -27,23 +27,16 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible,
+    GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
 };
 
 /// Longest side of a kept picture, in pixels.
 const MAX_W: i32 = 480;
 const MAX_H: i32 = 320;
 /// At most this many pictures (about 600 KB each at most).
-const MAX_COUNT: usize = 48;
+const MAX_COUNT: usize = 24;
 /// A window is pictured at most this often.
 const MIN_GAP: Duration = Duration::from_secs(3);
-/// The focused window is pictured this often while it keeps the focus.
-const TICK: Duration = Duration::from_secs(6);
-/// How often one other visible window gets a fresh picture.
-const SWEEP: Duration = Duration::from_secs(2);
-/// A picture older than this counts as stale for the sweep.
-const STALE: Duration = Duration::from_secs(60);
 /// A newly focused window is pictured this long after it gets the focus.
 const AFTER_FOCUS: Duration = Duration::from_millis(1000);
 /// PW_RENDERFULLCONTENT: DirectX and other GPU content too.
@@ -88,6 +81,13 @@ fn worker() -> &'static Mutex<Option<Sender<Job>>> {
 }
 
 /// Snapshots on or off (off forgets every picture).
+/// Drops the pictures of windows that were closed.
+pub fn prune() {
+    if let Ok(mut s) = store().lock() {
+        s.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    }
+}
+
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if on {
@@ -108,26 +108,22 @@ fn start() {
         .spawn(move || {
             let own = std::process::id();
             let mut pending: Vec<Job> = Vec::new();
-            let mut last_fg = Instant::now() - TICK;
-            let mut last_sweep = Instant::now() - SWEEP;
-            // Windows the sweep tried lately (a failed picture isn't retried
-            // until it would be stale anyway, so one window can't hog it).
-            let mut tried: HashMap<isize, Instant> = HashMap::new();
+            // Pictures are taken only when asked (focus changes), never on a
+            // timer: with nothing pending the thread sleeps until a request.
             loop {
                 if !ENABLED.load(Ordering::Relaxed) {
                     pending.clear();
-                    match rx.recv_timeout(TICK) {
-                        Err(RecvTimeoutError::Disconnected) => break,
-                        _ => continue,
-                    }
                 }
-                let now = Instant::now();
                 let next_due = pending.iter().map(|(_, d)| *d).min();
-                let next_sweep = last_sweep + SWEEP;
-                let wake = next_due.map_or(next_sweep, |d| d.min(next_sweep));
-                match rx.recv_timeout(wake.saturating_duration_since(now)) {
+                let got = match next_due {
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
+                };
+                match got {
                     Ok(job) => {
-                        pending.push(job);
+                        if ENABLED.load(Ordering::Relaxed) {
+                            pending.push(job);
+                        }
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -137,27 +133,12 @@ fn start() {
                 let (due, later): (Vec<Job>, Vec<Job>) =
                     pending.drain(..).partition(|(_, d)| *d <= now);
                 pending = later;
+                // Never interrupt a full-screen game for a picture.
+                if full_screen_busy() {
+                    continue;
+                }
                 for (h, _) in due {
                     capture(h, own);
-                }
-                if now >= next_sweep {
-                    last_sweep = now;
-                    // Never interrupt a full-screen game for a picture.
-                    if full_screen_busy() {
-                        continue;
-                    }
-                    if now.duration_since(last_fg) >= TICK {
-                        last_fg = now;
-                        let fg = unsafe { GetForegroundWindow() };
-                        capture(fg.0 as isize, own);
-                    }
-                    // One other visible window without a recent picture, so
-                    // windows have one before they are minimized.
-                    tried.retain(|_, t: &mut Instant| t.elapsed() < STALE);
-                    if let Some(h) = stale_window(&tried) {
-                        tried.insert(h, Instant::now());
-                        capture(h, own);
-                    }
                 }
             }
         });
@@ -180,48 +161,6 @@ fn request_at(hwnd: HWND, at: Instant) {
             let _ = tx.send((hwnd.0 as isize, at));
         }
     }
-}
-
-/// A visible top-level app window whose picture is missing or old: the one
-/// with the oldest picture (missing first).
-fn stale_window(tried: &HashMap<isize, Instant>) -> Option<isize> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowLongW, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
-    };
-    unsafe extern "system" fn each(
-        h: HWND,
-        lp: windows::Win32::Foundation::LPARAM,
-    ) -> windows::core::BOOL {
-        let out = &mut *(lp.0 as *mut Vec<isize>);
-        let ok = IsWindowVisible(h).as_bool()
-            && !IsIconic(h).as_bool()
-            && GetWindow(h, GW_OWNER).map_or(true, |o| o.is_invalid())
-            && (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0
-            && !cloaked(h);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if ok && pid != std::process::id() {
-            out.push(h.0 as isize);
-        }
-        true.into()
-    }
-    let mut list: Vec<isize> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(
-            Some(each),
-            windows::Win32::Foundation::LPARAM(&mut list as *mut Vec<isize> as isize),
-        );
-    }
-    let s = store().lock().ok()?;
-    list.into_iter()
-        .filter(|h| !tried.contains_key(h))
-        .filter_map(|h| match s.get(&h) {
-            None => Some((h, Duration::MAX)),
-            Some(x) if x.taken.elapsed() >= STALE => Some((h, x.taken.elapsed())),
-            _ => None,
-        })
-        .max_by_key(|(_, age)| *age)
-        .map(|(h, _)| h)
 }
 
 thread_local! {

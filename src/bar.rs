@@ -2501,6 +2501,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             dwHoverTime: 0,
                         };
                         b.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        // The pointer just came onto the bar, often to minimize
+                        // or switch away from the focused window: refresh its
+                        // picture while it is still on screen.
+                        crate::snapshot::request(GetForegroundWindow());
                     }
                     let h = b.hit(x, y);
                     let changed = std::mem::replace(&mut b.hover, h) != h;
