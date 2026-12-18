@@ -46,7 +46,26 @@ pub fn has_identity() -> bool {
     r.0 == 122
 }
 
+/// Last access answer and when it was read: asked often (every
+/// notification check), it changes only through Windows' settings.
+static ACCESS: Mutex<Option<(std::time::Instant, Access)>> = Mutex::new(None);
+
 pub fn access() -> Access {
+    if let Some((t, a)) = *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) {
+        if t.elapsed() < std::time::Duration::from_secs(30) {
+            return a;
+        }
+    }
+    let a = read_access();
+    *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), a));
+    a
+}
+
+fn forget_access() {
+    *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn read_access() -> Access {
     if !has_identity() {
         return Access::NoIdentity;
     }
@@ -64,11 +83,13 @@ pub fn access() -> Access {
 
 /// Shows Windows' consent prompt. `notify` gets WM_BECKON_NOTES when answered.
 pub fn request_access(notify: HWND) {
+    forget_access();
     let target = notify.0 as isize;
     let r = (|| -> windows::core::Result<()> {
         let op = UserNotificationListener::Current()?.RequestAccessAsync()?;
         op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(
             move |_, _| {
+                forget_access();
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(target as *mut _)),
@@ -86,61 +107,224 @@ pub fn request_access(notify: HWND) {
     }
 }
 
-/// Reads the current notifications on a worker thread; `notify` gets WM_BECKON_NOTES.
+/// Reads the current notifications on the worker thread; `notify` gets
+/// WM_BECKON_NOTES with the list.
 pub fn fetch(notify: HWND) {
+    send(notify, true);
+}
+
+/// Like `fetch`, but `notify` hears back only if the list changed since the
+/// last read (the shell-mode pop-up check).
+pub fn check(notify: HWND) {
+    send(notify, false);
+}
+
+/// True once Windows reports changes itself (NotificationChanged): then the
+/// timed check is not needed.
+pub fn events_live() -> bool {
+    EVENTS_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static EVENTS_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Req {
+    target: isize,
+    /// Post even when nothing changed.
+    force: bool,
+}
+
+static WORKER: Mutex<Option<std::sync::mpsc::Sender<Req>>> = Mutex::new(None);
+
+fn send(notify: HWND, force: bool) {
     let target = notify.0 as isize;
-    let _ = std::thread::Builder::new()
-        .name("notifications".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            let probe = crate::stats::probe("notifications read");
-            let read = read_all();
-            drop(probe);
-            match read {
-                Ok(notes) => *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes),
-                Err(e) => tracing::warn!("reading notifications failed: {e}"),
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(target as *mut _)),
-                    WM_BECKON_NOTES,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
-}
-
-/// The newest result of `fetch`, if one arrived since the last call.
-pub fn take() -> Option<Vec<Note>> {
-    NOTES.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
-fn read_all() -> windows::core::Result<Vec<Note>> {
-    let listener = UserNotificationListener::Current()?;
-    if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
-        return Ok(Vec::new());
+    let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = w.as_ref() {
+        if tx.send(Req { target, force }).is_ok() {
+            return;
+        }
     }
-    let list = listener
-        .GetNotificationsAsync(NotificationKinds::Toast)?
-        .join()?;
-    let generic = KnownNotificationBindings::ToastGeneric()?;
-    let mut out = Vec::new();
-    for i in 0..list.Size()? {
-        let n = list.GetAt(i)?;
-        let app = n
-            .AppInfo()
-            .and_then(|a| a.DisplayInfo())
-            .and_then(|d| d.DisplayName())
+    let (tx, rx) = std::sync::mpsc::channel::<Req>();
+    let spawned = std::thread::Builder::new()
+        .name("notifications".into())
+        .spawn(move || worker(rx));
+    if spawned.is_ok() {
+        let _ = tx.send(Req { target, force });
+        *w = Some(tx);
+    }
+}
+
+/// One long-lived thread with one listener: reads the list when asked, and
+/// re-reads a notification's text only the first time it is seen.
+fn worker(rx: std::sync::mpsc::Receiver<Req>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut reader = Reader::default();
+    let mut subscribed = false;
+    while let Ok(first) = rx.recv() {
+        if !subscribed {
+            // Windows' own change event, if it lets a desktop app have it.
+            subscribed = true;
+            reader.subscribe(first.target);
+        }
+        // Requests that piled up while reading count as one.
+        let mut target = first.target;
+        let mut force = first.force;
+        while let Ok(r) = rx.try_recv() {
+            target = r.target;
+            force |= r.force;
+        }
+        let probe = crate::stats::probe("notifications read");
+        let read = reader.read();
+        drop(probe);
+        match read {
+            Ok((notes, changed)) => {
+                if !(changed || force) {
+                    continue;
+                }
+                *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
+            }
+            Err(e) => {
+                tracing::warn!("reading notifications failed: {e}");
+                if !force {
+                    continue;
+                }
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_BECKON_NOTES,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Reader {
+    listener: Option<UserNotificationListener>,
+    /// Notes already read, by id.
+    known: std::collections::HashMap<u32, Note>,
+    /// App names by app id.
+    apps: std::collections::HashMap<String, String>,
+    /// The ids of the last list, in order.
+    last_ids: Vec<u32>,
+}
+
+impl Reader {
+    fn listener(&mut self) -> windows::core::Result<UserNotificationListener> {
+        if let Some(l) = &self.listener {
+            return Ok(l.clone());
+        }
+        let l = UserNotificationListener::Current()?;
+        self.listener = Some(l.clone());
+        Ok(l)
+    }
+
+    /// Asks Windows for change events. Desktop apps are often refused; then
+    /// the shell-mode timer keeps checking.
+    /// Only once an event has really arrived does the timer stop (a refused
+    /// subscription can also look like a silent one).
+    fn subscribe(&mut self, target: isize) -> Option<i64> {
+        let l = self.listener().ok()?;
+        let handler = windows::Foundation::TypedEventHandler::new(move |_, _| {
+            if !EVENTS_LIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!("notification change events arrive; timed check off");
+            }
+            // Changes come in bursts; the worker folds queued requests.
+            send(HWND(target as *mut _), false);
+            Ok(())
+        });
+        match l.NotificationChanged(&handler) {
+            Ok(token) => {
+                tracing::info!("notification change events subscribed");
+                Some(token)
+            }
+            Err(e) => {
+                tracing::info!("notification change events unavailable ({e}); checking on a timer");
+                None
+            }
+        }
+    }
+
+    /// The current list, and whether it differs from the last one.
+    fn read(&mut self) -> windows::core::Result<(Vec<Note>, bool)> {
+        let listener = self.listener()?;
+        if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
+            let changed = !self.last_ids.is_empty();
+            self.last_ids.clear();
+            self.known.clear();
+            return Ok((Vec::new(), changed));
+        }
+        let list = listener
+            .GetNotificationsAsync(NotificationKinds::Toast)?
+            .join()?;
+        let mut ids = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..list.Size()? {
+            let n = list.GetAt(i)?;
+            let id = n.Id()?;
+            ids.push(id);
+            items.push((id, n));
+        }
+        let changed = ids != self.last_ids;
+        if !changed {
+            let notes = ids
+                .iter()
+                .filter_map(|id| self.known.get(id).cloned())
+                .collect();
+            return Ok((sorted(notes), false));
+        }
+        let generic = KnownNotificationBindings::ToastGeneric()?;
+        let mut out = Vec::new();
+        for (id, n) in items {
+            if let Some(k) = self.known.get(&id) {
+                out.push(k.clone());
+                continue;
+            }
+            let note = self.note(id, &n, &generic);
+            self.known.insert(id, note.clone());
+            out.push(note);
+        }
+        self.known.retain(|id, _| ids.contains(id));
+        self.last_ids = ids;
+        Ok((sorted(out), true))
+    }
+
+    fn note(
+        &mut self,
+        id: u32,
+        n: &windows::UI::Notifications::UserNotification,
+        generic: &windows::core::HSTRING,
+    ) -> Note {
+        let info = n.AppInfo().ok();
+        let app_id = info
+            .as_ref()
+            .and_then(|a| a.AppUserModelId().ok())
             .map(|s| s.to_string_lossy())
-            .unwrap_or_else(|_| "App".into());
+            .unwrap_or_default();
+        let app = match self.apps.get(&app_id) {
+            Some(name) if !app_id.is_empty() => name.clone(),
+            _ => {
+                let name = info
+                    .as_ref()
+                    .and_then(|a| a.DisplayInfo().ok())
+                    .and_then(|d| d.DisplayName().ok())
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_else(|| "App".into());
+                if !app_id.is_empty() {
+                    self.apps.insert(app_id, name.clone());
+                }
+                name
+            }
+        };
         let mut texts: Vec<String> = Vec::new();
         if let Ok(binding) = n
             .Notification()
             .and_then(|x| x.Visual())
-            .and_then(|v| v.GetBinding(&generic))
+            .and_then(|v| v.GetBinding(generic))
         {
             if let Ok(elems) = binding.GetTextElements() {
                 for j in 0..elems.Size().unwrap_or(0) {
@@ -160,16 +344,24 @@ fn read_all() -> windows::core::Result<Vec<Note>> {
             .cloned()
             .collect::<Vec<_>>()
             .join(" · ");
-        out.push(Note {
-            id: n.Id()?,
+        Note {
+            id,
             app,
             title,
             body,
             time: n.CreationTime().map(|t| t.universal_time).unwrap_or(0),
-        });
+        }
     }
-    out.sort_by_key(|n| std::cmp::Reverse(n.time));
-    Ok(out)
+}
+
+fn sorted(mut v: Vec<Note>) -> Vec<Note> {
+    v.sort_by_key(|n| std::cmp::Reverse(n.time));
+    v
+}
+
+/// The newest result of `fetch`, if one arrived since the last call.
+pub fn take() -> Option<Vec<Note>> {
+    NOTES.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Dismisses one notification (on a worker thread), then refreshes.
