@@ -295,6 +295,31 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
     crate::winlist::activate(hwnd);
 }
 
+/// An overflow icon changed: redraw the open flyout with the new pictures.
+/// (Its size is set when it opens, so a different icon count waits for the
+/// next open.)
+pub fn refresh_flyout() {
+    if !flyout_open() {
+        return;
+    }
+    let (_, overflow) = tray::icons();
+    let same_count = FLY.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else {
+            return false;
+        };
+        match f.as_mut() {
+            Some(f) if f.icons.len() == overflow.len() => {
+                f.icons = overflow;
+                true
+            }
+            _ => false,
+        }
+    });
+    if same_count {
+        paint_flyout();
+    }
+}
+
 pub fn close_flyout() {
     if let Some(f) = FLY.with(|f| f.borrow_mut().take()) {
         unsafe {
