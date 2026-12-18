@@ -137,6 +137,17 @@ pub(crate) fn place(
     POINT { x, y }
 }
 
+/// Shrinks a hidden popup's drawing buffers to 1x1 (memory back to the
+/// system); `ensure_surface` grows them again on the next paint.
+pub(crate) fn trim_surface(p: &mut Popup) {
+    if unsafe { IsWindowVisible(p.hwnd).as_bool() } {
+        return;
+    }
+    if let Some(s) = p.surface.as_mut() {
+        let _ = s.resize(1, 1);
+    }
+}
+
 pub(crate) fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
     let (w, h) = p.size;
     if p.surface.is_none() {

@@ -452,6 +452,7 @@ fn drop_thumbs(p: &mut Preview) {
 
 /// Closes the preview now.
 pub fn hide() {
+    crate::app::schedule_trim();
     with(|p| {
         end_peek(p);
         p.pending = None;
@@ -1050,4 +1051,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
+pub fn trim() {
+    with(|p| crate::trayui::trim_surface(&mut p.popup));
 }

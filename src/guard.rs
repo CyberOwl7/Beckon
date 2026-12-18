@@ -95,6 +95,12 @@ pub fn run(pid: u32, hwnd: isize) {
     };
     let hwnd = util::isize_to_hwnd(hwnd);
     tracing::info!(pid, "guard watching Beckon");
+    // The guard only waits and pings: hand back the pages that loading the
+    // whole exe touched (the working set settles at a megabyte or two).
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 
     let mut unanswered_since: Option<std::time::Instant> = None;
     let outcome = loop {

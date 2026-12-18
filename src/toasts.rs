@@ -199,6 +199,7 @@ fn show(note: Note, more: usize) {
 }
 
 fn hide() {
+    crate::app::schedule_trim();
     with(|t| unsafe {
         let _ = KillTimer(Some(t.popup.hwnd), TIMER_HIDE);
         let _ = ShowWindow(t.popup.hwnd, SW_HIDE);
@@ -287,4 +288,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
+pub fn trim() {
+    with(|t| crate::trayui::trim_surface(&mut t.popup));
 }

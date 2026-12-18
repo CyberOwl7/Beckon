@@ -226,6 +226,7 @@ fn show() {
 }
 
 pub fn hide() {
+    crate::app::schedule_trim();
     with(|o| {
         o.visible = false;
         o.hover = None;
@@ -453,4 +454,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
+pub fn trim() {
+    with(|o| crate::trayui::trim_surface(&mut o.popup));
 }

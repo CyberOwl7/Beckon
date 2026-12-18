@@ -170,6 +170,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
 }
 
 pub fn close() {
+    crate::app::schedule_trim();
     let m = MIXER.with(|m| m.borrow_mut().take());
     if let Some(m) = m {
         crate::bar::hold(false);
