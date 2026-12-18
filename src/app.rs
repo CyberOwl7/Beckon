@@ -1224,6 +1224,10 @@ pub fn run() -> Result<(), String> {
         schedule_trim();
         if crate::shell::active() {
             crate::shell::signal_ready();
+            // signal_ready cleared the unready-starts count on disk; clear this
+            // run's copy too, or its next save (e.g. at exit) writes the old
+            // count back and a quick restart falls back to Explorer.
+            with_app(|a| a.state.shell_unready_starts = 0);
             if crate::shell::run_startup() {
                 crate::startup::run_once_per_sign_in();
             }

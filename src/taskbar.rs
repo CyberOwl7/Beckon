@@ -38,6 +38,33 @@ pub fn is_taskbar_window(hwnd: HWND) -> bool {
     name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
 
+/// Explorer's primary taskbar window, seen from any process: skips the
+/// tray host window of a running Beckon (same class name), whichever
+/// Beckon process asks. Used by the updater, a separate process.
+pub fn explorer_primary() -> Option<HWND> {
+    let beckon = crate::app::find_running().map(|h| {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid
+    });
+    let me = std::process::id();
+    let mut after: Option<HWND> = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != me && Some(pid) != beckon {
+                return Some(h);
+            }
+            after = Some(h);
+        }
+    }
+    None
+}
+
 /// Explorer's primary taskbar window. Beckon's own tray host uses the same
 /// class name, so windows of this process are skipped.
 pub fn primary() -> Option<HWND> {

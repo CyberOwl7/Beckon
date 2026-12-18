@@ -518,7 +518,7 @@ pub fn install(quiet: bool) -> Result<(), String> {
     // Beckon running with no Explorer taskbar around: it is the shell.
     if !same_path(&me, &exe)
         && crate::app::find_running().is_some()
-        && crate::taskbar::primary().is_none()
+        && crate::taskbar::explorer_primary().is_none()
     {
         return update_shell(&me, &dir, &exe);
     }
