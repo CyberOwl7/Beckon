@@ -26,6 +26,9 @@ pub const WM_BECKON_CONFIG_CHANGED: u32 = WM_APP + 2;
 pub const WM_BECKON_PAUSE: u32 = WM_APP + 3;
 pub const WM_BECKON_REBUILD: u32 = WM_APP + 6;
 pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
+/// WPARAM of WM_BECKON_QUIT from the updater: exit for the new version, even
+/// as the shell (no hand-back to Explorer; the updater starts the new Beckon).
+pub const QUIT_FOR_UPDATE: usize = 2;
 const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
@@ -802,6 +805,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if crate::tray::prune() {
                 crate::bar::repaint_all();
             }
+            if crate::shell::active() {
+                crate::shell::hide_minimized();
+            }
             if crate::winlist::refresh() {
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
@@ -865,6 +871,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            // SPI_SETMINIMIZEDMETRICS from someone else (Explorer) in shell mode.
+            if wparam.0 == 0x002C && crate::shell::active() {
+                crate::shell::hide_minimized();
+            }
             // SPI_SETDESKWALLPAPER: a new wallpaper can mean a new accent colour.
             if wparam.0 == 0x0014
                 && with_app(|a| a.config.theme.accent.eq_ignore_ascii_case("wallpaper"))
@@ -901,7 +911,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(1)
         }
         WM_BECKON_QUIT | WM_CLOSE => {
-            if crate::shell::active() && !crate::shell::leaving() {
+            let for_update = msg == WM_BECKON_QUIT && wparam.0 == QUIT_FOR_UPDATE;
+            if for_update {
+                tracing::info!("quitting for an update");
+            }
+            if crate::shell::active() && !crate::shell::leaving() && !for_update {
                 // Quitting the shell hands it back to Explorer.
                 crate::shell::leave(hwnd, false);
                 return LRESULT(0);
@@ -1255,6 +1269,17 @@ pub fn request_restore() {
 pub fn request_quit_quiet() -> bool {
     match find_running() {
         Some(h) => unsafe { PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(0), LPARAM(0)).is_ok() },
+        None => false,
+    }
+}
+
+/// The updater: asks a running Beckon to exit for the new version. A shell
+/// Beckon then exits without bringing Explorer back.
+pub fn request_quit_for_update() -> bool {
+    match find_running() {
+        Some(h) => unsafe {
+            PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(QUIT_FOR_UPDATE), LPARAM(0)).is_ok()
+        },
         None => false,
     }
 }
