@@ -508,7 +508,7 @@ thread_local! {
     /// Auto-hiding bars that are hidden and idle: they check once a second
     /// instead of ten times, and the mouse hook wakes them at their edge.
     /// (bar window, its monitor, bottom edge)
-    static SLEEPING: RefCell<Vec<(isize, RECT, bool)>> = const { RefCell::new(Vec::new()) };
+    static SLEEPING: RefCell<Vec<(isize, Wake)>> = const { RefCell::new(Vec::new()) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
 }
@@ -522,7 +522,7 @@ fn wake(hwnd: HWND) {
         .with(|s| {
             s.try_borrow_mut().ok().map(|mut v| {
                 let n = v.len();
-                v.retain(|(h, _, _)| *h != hwnd.0 as isize);
+                v.retain(|(h, _)| *h != hwnd.0 as isize);
                 v.len() != n
             })
         })
@@ -544,24 +544,82 @@ fn wake_all() {
     }
 }
 
+/// What wakes a bar whose check has slowed down to once a second.
+#[derive(Clone, Copy)]
+enum Wake {
+    /// Hidden auto-hide bar: the pointer touches its screen edge.
+    AtEdge { m: RECT, bottom: bool },
+    /// Shown auto-hide bar with the pointer on it: the pointer leaves the
+    /// area that keeps it up (then the hide delay starts).
+    Leaves { r: RECT, m: RECT, bottom: bool },
+    /// Docked bar: the focus changes (a game may have taken it).
+    Focus,
+}
+
+/// Whether a pointer at `pt` keeps a shown auto-hide bar up: on the bar, in
+/// the strip between it and the screen edge, or anywhere on that edge.
+fn keeps_up(r: RECT, m: RECT, bottom: bool, pt: POINT) -> bool {
+    let (top, bot) = if bottom {
+        (r.top - 2, m.bottom)
+    } else {
+        (m.top, r.bottom + 2)
+    };
+    let inside = pt.x >= r.left - 2 && pt.x < r.right + 2 && pt.y >= top && pt.y < bot;
+    let at_edge = pt.x >= m.left
+        && pt.x < m.right
+        && if bottom {
+            pt.y >= m.bottom - 1 && pt.y < m.bottom
+        } else {
+            pt.y == m.top
+        };
+    inside || at_edge
+}
+
 /// From the mouse hook: the pointer moved. Wakes a sleeping bar whose screen
-/// edge the pointer touches, so edge reveal stays instant.
+/// edge the pointer touches, so edge reveal stays instant, and a shown bar the
+/// pointer just left, so its hide delay starts now.
 pub fn pointer_moved(pt: POINT) {
     let hit = SLEEPING.with(|s| {
         let v = s.try_borrow().ok()?;
         v.iter()
-            .find(|(_, m, bottom)| {
-                pt.x >= m.left
-                    && pt.x < m.right
-                    && if *bottom {
-                        pt.y >= m.bottom - 2 && pt.y < m.bottom
-                    } else {
-                        pt.y >= m.top && pt.y <= m.top + 1
-                    }
+            .find(|(_, w)| match *w {
+                Wake::AtEdge { m, bottom } => {
+                    pt.x >= m.left
+                        && pt.x < m.right
+                        && if bottom {
+                            pt.y >= m.bottom - 2 && pt.y < m.bottom
+                        } else {
+                            pt.y >= m.top && pt.y <= m.top + 1
+                        }
+                }
+                Wake::Leaves { r, m, bottom } => !keeps_up(r, m, bottom, pt),
+                Wake::Focus => false,
             })
-            .map(|x| x.0)
+            .map(|x| (x.0, matches!(x.1, Wake::Leaves { .. })))
     });
-    if let Some(h) = hit {
+    if let Some((h, left)) = hit {
+        let hwnd = HWND(h as *mut _);
+        if left {
+            // It was on the bar until this move.
+            with_bar(hwnd, |b| b.last_inside = std::time::Instant::now());
+        }
+        wake(hwnd);
+    }
+}
+
+/// The focus moved to another window: docked bars check for games now.
+pub fn focus_changed() {
+    let docked: Vec<isize> = SLEEPING
+        .with(|s| {
+            s.try_borrow().map(|v| {
+                v.iter()
+                    .filter(|(_, w)| matches!(w, Wake::Focus))
+                    .map(|x| x.0)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    for h in docked {
         wake(HWND(h as *mut _));
     }
 }
@@ -1502,31 +1560,21 @@ impl Bar {
             let _ = GetCursorPos(&mut pt);
         }
         let now = std::time::Instant::now();
-        let r = self.full_rect;
-        // The strip between the bar and the screen edge counts as inside, so
-        // a pointer parked at the very edge keeps the bar up.
         let m = self.monitor.rect;
-        let (top, bottom) = if self.edge == Edge::Bottom {
-            (r.top - 2, m.bottom)
-        } else {
-            (m.top, r.bottom + 2)
-        };
-        let inside = self.show_target > 0.0
-            && pt.x >= r.left - 2
-            && pt.x < r.right + 2
-            && pt.y >= top
-            && pt.y < bottom;
+        let bottom = self.edge == Edge::Bottom;
         let at_edge = pt.x >= m.left
             && pt.x < m.right
-            && if self.edge == Edge::Bottom {
+            && if bottom {
                 pt.y >= m.bottom - 1 && pt.y < m.bottom
             } else {
                 pt.y == m.top
             };
-        // The edge brings the bar up anywhere along it, so a pointer resting on
-        // the edge keeps it up too, even away from the (narrower) bar; otherwise
-        // the bar hid after the delay and the edge brought it straight back.
-        if inside || (at_edge && self.show_target > 0.0) || held() {
+        // The strip between the bar and the screen edge counts as inside, so
+        // a pointer parked at the very edge keeps the bar up. The edge brings
+        // the bar up anywhere along it, so a pointer resting on the edge keeps
+        // it up too, even away from the (narrower) bar; otherwise the bar hid
+        // after the delay and the edge brought it straight back.
+        if (self.show_target > 0.0 && keeps_up(self.full_rect, m, bottom, pt)) || held() {
             self.last_inside = now;
         }
         if self.show_target <= 0.0 {
@@ -1547,34 +1595,53 @@ impl Bar {
         false
     }
 
-    /// After a check: a hidden, idle auto-hiding bar slows its check down to
-    /// once a second; the mouse hook (or a reveal) speeds it up again.
+    /// After a check: a bar with nothing to watch slows its check down to once
+    /// a second, and an event speeds it up again: a hidden auto-hide bar wakes
+    /// when the pointer touches its edge, a shown one when the pointer leaves
+    /// it, a docked one when the focus changes.
     fn pace_poll(&mut self, cfg: &config::Bar) {
-        let idle = self.auto_hides(cfg)
-            && self.show_target <= 0.0
-            && !self.animating
-            && !self.forced
-            && !cfg.smart_hide
-            && crate::mouse::hook_live()
-            && PENDING_REVEAL.with(|c| c.get()).is_none()
-            && !held();
-        if !idle {
+        if self.animating || self.forced || PENDING_REVEAL.with(|c| c.get()).is_some() {
             return;
         }
-        let (h, m, bottom) = (
-            self.hwnd.0 as isize,
-            self.monitor.rect,
-            self.edge == Edge::Bottom,
-        );
+        let (m, bottom) = (self.monitor.rect, self.edge == Edge::Bottom);
+        let wake = if !self.auto_hides(cfg) {
+            Wake::Focus
+        } else if cfg.smart_hide || !crate::mouse::hook_live() {
+            return;
+        } else if self.show_target <= 0.0 {
+            if held() {
+                return;
+            }
+            Wake::AtEdge { m, bottom }
+        } else {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            if !keeps_up(self.full_rect, m, bottom, pt) {
+                // The hide delay is running: keep checking.
+                return;
+            }
+            Wake::Leaves {
+                r: self.full_rect,
+                m,
+                bottom,
+            }
+        };
+        let h = self.hwnd.0 as isize;
         let added = SLEEPING
             .with(|s| {
                 s.try_borrow_mut().ok().map(|mut v| {
-                    v.retain(|(x, _, _)| unsafe { IsWindow(Some(HWND(*x as *mut _))).as_bool() });
-                    if v.iter().any(|x| x.0 == h) {
-                        false
-                    } else {
-                        v.push((h, m, bottom));
-                        true
+                    v.retain(|(x, _)| unsafe { IsWindow(Some(HWND(*x as *mut _))).as_bool() });
+                    match v.iter_mut().find(|x| x.0 == h) {
+                        Some(e) => {
+                            e.1 = wake;
+                            false
+                        }
+                        None => {
+                            v.push((h, wake));
+                            true
+                        }
                     }
                 })
             })
