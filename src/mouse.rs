@@ -26,6 +26,7 @@ thread_local! {
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
     /// Window currently being moved or resized by the user (0 if none).
     static MOVING: Cell<isize> = const { Cell::new(0) };
+    static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
 pub struct MouseHooks {
@@ -58,7 +59,17 @@ fn post(action: Action, pt: POINT) {
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let _probe = crate::stats::probe("mouse hook");
+    // Moves arrive hundreds of times a second: count every call, but time only
+    // one in 64 (timing itself costs two system calls).
+    let n = HOOK_CALLS.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        n
+    });
+    crate::stats::count("mouse hook");
+    let _probe = n
+        .is_multiple_of(64)
+        .then(|| crate::stats::probe("mouse hook, 1 in 64 timed"));
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Input from remapping tools (and test automation) counts; only input

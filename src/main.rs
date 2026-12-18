@@ -156,6 +156,7 @@ USAGE:
 
 fn main() -> ExitCode {
     stats::begin();
+    stats::name_thread("ui");
     let mode = match parse_args() {
         Ok(m) => m,
         Err(e) => {

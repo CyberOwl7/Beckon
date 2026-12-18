@@ -663,6 +663,7 @@ fn icon_rect(id: &IconIdentifier) -> Option<RECT> {
 }
 
 fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _probe = crate::stats::probe("tray messages");
     let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
     match cds.dwData {
         COPYDATA_NOTIFY if cds.cbData >= 32 => {
