@@ -27,6 +27,11 @@ pub struct Gfx {
     dcomp: IDCompositionDevice,
     pub dwrite: IDWriteFactory,
     formats: RefCell<HashMap<(u32, u32, bool), IDWriteTextFormat>>,
+    /// One brush for all solid fills; its color is set per shape.
+    brush: RefCell<Option<ID2D1SolidColorBrush>>,
+    /// Text widths already measured, by format and text (a text layout per
+    /// measure is the most expensive part of a bar paint otherwise).
+    measured: RefCell<HashMap<(usize, String), f32>>,
 }
 
 thread_local! {
@@ -91,6 +96,8 @@ impl Gfx {
                 dcomp,
                 dwrite,
                 formats: RefCell::new(HashMap::new()),
+                brush: RefCell::new(None),
+                measured: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -156,19 +163,31 @@ impl Gfx {
 
     /// Width in DIPs of `text` in `format` (unconstrained).
     pub fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        // Formats are cached for the session, so their address names them.
+        let key = (format.as_raw() as usize, text.to_string());
+        if let Some(w) = self.measured.borrow().get(&key) {
+            return *w;
+        }
         let w: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let width = unsafe {
             match self.dwrite.CreateTextLayout(&w, format, 10_000.0, 1_000.0) {
                 Ok(layout) => {
                     let mut m = DWRITE_TEXT_METRICS::default();
                     if layout.GetMetrics(&mut m).is_ok() {
-                        return m.widthIncludingTrailingWhitespace;
+                        m.widthIncludingTrailingWhitespace
+                    } else {
+                        0.0
                     }
-                    0.0
                 }
                 Err(_) => 0.0,
             }
+        };
+        let mut cache = self.measured.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
         }
+        cache.insert(key, width);
+        width
     }
 }
 
@@ -183,6 +202,9 @@ pub struct Surface {
     content: IDCompositionVisual,
     width: u32,
     height: u32,
+    /// Direct2D's view of the back buffer, made once (and again after a
+    /// resize or DPI change) instead of every frame.
+    target: RefCell<Option<(ID2D1Bitmap1, u32)>>,
 }
 
 impl Surface {
@@ -230,6 +252,7 @@ impl Surface {
                 content,
                 width,
                 height,
+                target: RefCell::new(None),
             })
         }
     }
@@ -239,6 +262,8 @@ impl Surface {
         if (width, height) == (self.width, self.height) {
             return Ok(());
         }
+        // The buffers can only be resized once nothing refers to them.
+        *self.target.borrow_mut() = None;
         unsafe {
             self.gfx.dc.SetTarget(None);
             self.swap.ResizeBuffers(
@@ -285,28 +310,44 @@ impl Surface {
     pub fn draw(&self, dpi: f32, draw: impl FnOnce(&Painter)) -> bool {
         let dc = &self.gfx.dc;
         unsafe {
-            let surface: IDXGISurface = match self.swap.GetBuffer(0) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!("GetBuffer failed: {e}");
-                    return false;
-                }
-            };
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let bitmap = match dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!("CreateBitmapFromDxgiSurface failed: {e}");
-                    return false;
+            let cached = self
+                .target
+                .borrow()
+                .as_ref()
+                .filter(|(_, d)| *d == dpi.to_bits())
+                .map(|(b, _)| b.clone());
+            let bitmap = match cached {
+                Some(b) => b,
+                None => {
+                    // With flip presentation, buffer 0 always names the
+                    // buffer to draw next, so one bitmap serves every frame.
+                    let surface: IDXGISurface = match self.swap.GetBuffer(0) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!("GetBuffer failed: {e}");
+                            return false;
+                        }
+                    };
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: dpi,
+                        dpiY: dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    match dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
+                        Ok(b) => {
+                            *self.target.borrow_mut() = Some((b.clone(), dpi.to_bits()));
+                            b
+                        }
+                        Err(e) => {
+                            tracing::error!("CreateBitmapFromDxgiSurface failed: {e}");
+                            return false;
+                        }
+                    }
                 }
             };
             dc.SetTarget(&bitmap);
@@ -433,7 +474,14 @@ pub struct Painter<'a> {
 
 impl Painter<'_> {
     fn brush(&self, c: Rgba) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.gfx.dc.CreateSolidColorBrush(&c.d2d(), None).ok() }
+        let mut cached = self.gfx.brush.borrow_mut();
+        if let Some(b) = cached.as_ref() {
+            unsafe { b.SetColor(&c.d2d()) };
+            return Some(b.clone());
+        }
+        let b = unsafe { self.gfx.dc.CreateSolidColorBrush(&c.d2d(), None).ok()? };
+        *cached = Some(b.clone());
+        Some(b)
     }
 
     pub fn fill_round_rect(&self, r: RectF, radius: f32, c: Rgba) {
