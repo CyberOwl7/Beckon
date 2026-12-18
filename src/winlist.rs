@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -318,15 +318,25 @@ unsafe extern "system" fn event_proc(
 /// Starts tracking. `notify` receives WM_BECKON_WINDOWS_DIRTY.
 pub fn start(notify: HWND) {
     TRACKER.with(|t| t.borrow_mut().notify = notify.0 as isize);
-    let ranges = [
+    // Windows created, closed, shown, hidden, renamed or moved to another
+    // monitor come from the shell hook, which (like Explorer's taskbar) only
+    // hears about taskbar windows. The global WinEvent hooks for those fired
+    // for every control and the pointer in every app, thousands a minute.
+    let shell = start_shell_hook();
+    let mut ranges = vec![
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
-        (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
-        (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
+    if !shell {
+        tracing::warn!("shell hook unavailable: watching all window events");
+        ranges.extend([
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ]);
+    }
     let hooks: Vec<HWINEVENTHOOK> = ranges
         .iter()
         .map(|(a, b)| unsafe {
@@ -346,7 +356,97 @@ pub fn start(notify: HWND) {
     refresh();
 }
 
+// ---------- Shell hook ----------
+
+const SHELL_CLASS: &str = "Beckon.WindowWatch";
+
+thread_local! {
+    static SHELL: std::cell::Cell<(isize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Creates a hidden window that receives shell hook messages. False if
+/// Windows refused (then the WinEvent hooks cover everything, as before).
+fn start_shell_hook() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    if SHELL.with(|s| s.get().0) != 0 {
+        return true;
+    }
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return false;
+        };
+        let name = util::wide(SHELL_CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(shell_proc),
+            hInstance: instance.into(),
+            lpszClassName: util::pcwstr(&name),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(h) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            util::pcwstr(&name),
+            w!("Beckon window watch"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return false;
+        };
+        let msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+        // Elevated apps' windows must reach us too.
+        let _ = ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, None);
+        if msg == 0 || !RegisterShellHookWindow(h).as_bool() {
+            let _ = DestroyWindow(h);
+            return false;
+        }
+        SHELL.with(|s| s.set((h.0 as isize, msg)));
+        true
+    }
+}
+
+fn stop_shell_hook() {
+    let (h, _) = SHELL.with(|s| s.replace((0, 0)));
+    if h != 0 {
+        unsafe {
+            let h = HWND(h as *mut _);
+            let _ = DeregisterShellHookWindow(h);
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+unsafe extern "system" fn shell_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let shell_msg = SHELL.with(|s| s.get().1);
+    if msg != 0 && msg == shell_msg {
+        let _probe = crate::stats::probe("shell hook");
+        // HSHELL_ codes: 1 created (or shown), 2 destroyed (or hidden),
+        // 4 activated, 6 redraw (title or icon), 13/14 replaced/replacing,
+        // 16 monitor changed, 0x8004 rude activation.
+        if matches!(wparam.0 as u32, 1 | 2 | 4 | 6 | 13 | 14 | 16 | 0x8004) {
+            let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
+            let _ = PostMessageW(Some(target), WM_BECKON_WINDOWS_DIRTY, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 pub fn stop() {
+    stop_shell_hook();
     let hooks = TRACKER.with(|t| std::mem::take(&mut t.borrow_mut().hooks));
     for h in hooks {
         unsafe {

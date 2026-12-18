@@ -186,6 +186,7 @@ pub fn start(notify: HWND, pinned: &[String], show_all: bool) {
             return;
         }
     };
+    TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
     TRAY.with(|t| {
         *t.borrow_mut() = Some(Tray {
             hwnd,
@@ -207,8 +208,96 @@ pub fn start(notify: HWND, pinned: &[String], show_all: bool) {
     crate::taskbar::broadcast_taskbar_created();
 }
 
+// ---------- Owner exit ----------
+//
+// An app that quits or crashes without removing its icons leaves them behind.
+// Beckon used to notice by watching every window destroyed system-wide; now it
+// waits on each icon owner's process instead.
+
+/// Posted to the tray window when a watched icon owner's process ended (wparam = pid).
+const WM_TRAY_OWNER_GONE: u32 = WM_APP + 72;
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Watched processes: (pid, wait handle, process handle).
+static OWNERS: std::sync::Mutex<Vec<(u32, isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn owner_exited(ctx: *mut core::ffi::c_void, _timed_out: u8) {
+    let h = TRAY_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        let _ = PostMessageW(
+            Some(HWND(h as *mut _)),
+            WM_TRAY_OWNER_GONE,
+            WPARAM(ctx as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Starts waiting for the process that owns `hwnd` to end (once per process).
+fn watch_owner(hwnd: isize) {
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, RegisterWaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, WT_EXECUTEONLYONCE,
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(util::isize_to_hwnd(hwnd), Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let Ok(mut owners) = OWNERS.lock() else {
+        return;
+    };
+    if owners.iter().any(|o| o.0 == pid) {
+        return;
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        let mut wait = HANDLE::default();
+        if RegisterWaitForSingleObject(
+            &mut wait,
+            process,
+            Some(owner_exited),
+            Some(pid as usize as *const _),
+            INFINITE,
+            WT_EXECUTEONLYONCE,
+        )
+        .is_ok()
+            && wait != INVALID_HANDLE_VALUE
+        {
+            owners.push((pid, wait.0 as isize, process.0 as isize));
+        } else {
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+        }
+    }
+}
+
+/// Stops waiting for `pid` (or for every process when None).
+fn unwatch(pid: Option<u32>) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::UnregisterWait;
+    let gone: Vec<(u32, isize, isize)> = match OWNERS.lock() {
+        Ok(mut o) => {
+            let (gone, keep) = o.drain(..).partition(|x| pid.is_none_or(|p| x.0 == p));
+            *o = keep;
+            gone
+        }
+        Err(_) => return,
+    };
+    for (_, wait, process) in gone {
+        unsafe {
+            let _ = UnregisterWait(HANDLE(wait as *mut _));
+            let _ = CloseHandle(HANDLE(process as *mut _));
+        }
+    }
+}
+
 /// Stops hosting. Explorer already has every icon, because all messages were forwarded.
 pub fn stop() {
+    unwatch(None);
+    TRAY_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
     let tray = TRAY.with(|t| t.borrow_mut().take());
     if let Some(t) = tray {
         for i in &t.icons {
@@ -522,6 +611,7 @@ fn apply_inner(
             };
             *picture = update(&mut icon, nid);
             t.icons.push(icon);
+            watch_owner(hwnd);
             true
         }
         NIM_MODIFY => match pos {
@@ -727,6 +817,20 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => on_copydata(wparam, lparam),
+        WM_TRAY_OWNER_GONE => {
+            unwatch(Some(wparam.0 as u32));
+            if prune() {
+                if let Some(notify) = with(|t| t.notify) {
+                    let _ = PostMessageW(
+                        Some(notify),
+                        WM_BECKON_TRAY_CHANGED,
+                        WPARAM(CHANGED_BAR | CHANGED_FLYOUT),
+                        LPARAM(0),
+                    );
+                }
+            }
+            LRESULT(0)
+        }
         // Shell components (Win+N, the notification center and others) talk to
         // "the" taskbar window with private messages; pass them to Explorer's.
         m if m >= WM_USER || m == WM_COMMAND || m == WM_HOTKEY => match explorer() {
