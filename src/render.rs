@@ -205,6 +205,13 @@ pub struct Surface {
     /// Direct2D's view of the back buffer, made once (and again after a
     /// resize or DPI change) instead of every frame.
     target: RefCell<Option<(ID2D1Bitmap1, u32)>>,
+    /// Set by `defer_present`: `draw` leaves the frame for `present`.
+    defer: std::cell::Cell<bool>,
+    /// A frame is drawn and waits for `present`.
+    pending: std::cell::Cell<bool>,
+    /// A full frame was shown since the buffers were made or resized (a
+    /// partial present is only valid after one).
+    full_shown: std::cell::Cell<bool>,
 }
 
 impl Surface {
@@ -253,6 +260,9 @@ impl Surface {
                 width,
                 height,
                 target: RefCell::new(None),
+                defer: std::cell::Cell::new(false),
+                pending: std::cell::Cell::new(false),
+                full_shown: std::cell::Cell::new(false),
             })
         }
     }
@@ -264,6 +274,7 @@ impl Surface {
         }
         // The buffers can only be resized once nothing refers to them.
         *self.target.borrow_mut() = None;
+        self.full_shown.set(false);
         unsafe {
             self.gfx.dc.SetTarget(None);
             self.swap.ResizeBuffers(
@@ -366,11 +377,59 @@ impl Surface {
                 tracing::error!("EndDraw failed: {e}");
                 return false;
             }
-            let hr = self.swap.Present(1, DXGI_PRESENT(0));
-            if hr.is_err() {
-                tracing::error!("Present failed: {hr:?}");
-                return false;
+            if self.defer.get() {
+                self.pending.set(true);
+                return true;
             }
+        }
+        self.present_frame(None)
+    }
+
+    /// Makes `draw` keep its frame until `present` (for callers that only know
+    /// what changed after drawing).
+    pub fn defer_present(&self, on: bool) {
+        self.defer.set(on);
+    }
+
+    /// Shows the frame `draw` left (if any). `dirty`, in pixels, tells the
+    /// compositor that only that part changed; the whole frame is drawn either way.
+    pub fn present(&self, dirty: Option<windows::Win32::Foundation::RECT>) -> bool {
+        if !self.pending.replace(false) {
+            return true;
+        }
+        self.present_frame(dirty)
+    }
+
+    fn present_frame(&self, dirty: Option<windows::Win32::Foundation::RECT>) -> bool {
+        let dirty = dirty
+            .filter(|_| self.full_shown.get())
+            .map(|r| windows::Win32::Foundation::RECT {
+                left: r.left.clamp(0, self.width as i32),
+                top: r.top.clamp(0, self.height as i32),
+                right: r.right.clamp(0, self.width as i32),
+                bottom: r.bottom.clamp(0, self.height as i32),
+            })
+            .filter(|r| r.right > r.left && r.bottom > r.top);
+        let hr = unsafe {
+            match dirty.as_ref() {
+                Some(r) => {
+                    let params = DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: 1,
+                        pDirtyRects: r as *const _ as *mut _,
+                        pScrollRect: std::ptr::null_mut(),
+                        pScrollOffset: std::ptr::null_mut(),
+                    };
+                    self.swap.Present1(1, DXGI_PRESENT(0), &params)
+                }
+                None => self.swap.Present(1, DXGI_PRESENT(0)),
+            }
+        };
+        if hr.is_err() {
+            tracing::error!("Present failed: {hr:?}");
+            return false;
+        }
+        if dirty.is_none() {
+            self.full_shown.set(true);
         }
         true
     }
