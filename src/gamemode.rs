@@ -67,6 +67,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Forgets the cached answer (the focused window just moved or resized).
+pub fn invalidate() {
+    CACHED_AT.store(0, Ordering::Relaxed);
+}
+
 /// The monitor the focused full-screen window covers, cached briefly so the
 /// mouse hook and the 100 ms bar poll stay cheap.
 fn game_monitor() -> Option<isize> {

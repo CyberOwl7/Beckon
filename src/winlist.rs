@@ -294,6 +294,8 @@ unsafe extern "system" fn event_proc(
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         crate::snapshot::on_foreground(hwnd);
+        follow_focus(hwnd);
+        fullscreen_check();
         crate::bar::focus_changed();
     }
     if event != EVENT_SYSTEM_FOREGROUND {
@@ -354,6 +356,81 @@ pub fn start(notify: HWND) {
         .collect();
     TRACKER.with(|t| t.borrow_mut().hooks = hooks);
     refresh();
+}
+
+// ---------- Full screen ----------
+//
+// A focused window can go full screen without the focus changing (F11 in a
+// browser, a video player's full-screen button, a borderless game). Instead
+// of checking every second, Beckon watches moves of the focused app only.
+
+thread_local! {
+    /// The move hook on the focused app: (hook, process id).
+    static FG_HOOK: std::cell::Cell<(isize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Moves the move hook to the process of the newly focused window.
+fn follow_focus(hwnd: HWND) {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let (old, old_pid) = FG_HOOK.with(|c| c.get());
+    if pid == old_pid && old != 0 {
+        return;
+    }
+    if old != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(old as *mut _));
+        }
+    }
+    let hook = if pid == 0 || pid == std::process::id() {
+        0
+    } else {
+        unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(focus_moved),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        }
+        .0 as isize
+    };
+    FG_HOOK.with(|c| c.set((hook, if hook != 0 { pid } else { 0 })));
+}
+
+unsafe extern "system" fn focus_moved(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd != GetForegroundWindow() {
+        return;
+    }
+    let _probe = crate::stats::probe("focused window moved");
+    fullscreen_check();
+}
+
+/// Re-checks whether the focused window is full screen; on a change, tells
+/// other apps' app bars (as the shell) and wakes docked bars.
+fn fullscreen_check() {
+    crate::gamemode::invalidate();
+    let now = crate::gamemode::fullscreen_now();
+    if FULLSCREEN.with(|c| c.replace(now)) != now {
+        if crate::shell::active() {
+            crate::appbars::tick();
+        }
+        crate::bar::focus_changed();
+    }
 }
 
 // ---------- Shell hook ----------
@@ -447,6 +524,12 @@ unsafe extern "system" fn shell_proc(
 
 pub fn stop() {
     stop_shell_hook();
+    let (fg, _) = FG_HOOK.with(|c| c.replace((0, 0)));
+    if fg != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(fg as *mut _));
+        }
+    }
     let hooks = TRACKER.with(|t| std::mem::take(&mut t.borrow_mut().hooks));
     for h in hooks {
         unsafe {

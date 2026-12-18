@@ -160,12 +160,23 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut reader = Reader::default();
+    // Windows' own change event, if it lets a desktop app have it. Right after
+    // sign-in (Beckon as the shell) the notification service may not be up
+    // yet and the subscription fails; then try again after 30 s, 2 min and
+    // every 10 min, so the 3-second checks stop once it works.
     let mut subscribed = false;
+    let mut next_try = std::time::Instant::now();
+    let mut tries = 0usize;
     while let Ok(first) = rx.recv() {
-        if !subscribed {
-            // Windows' own change event, if it lets a desktop app have it.
-            subscribed = true;
-            reader.subscribe(first.target);
+        if !subscribed && std::time::Instant::now() >= next_try {
+            subscribed = reader.subscribe(first.target).is_some();
+            if !subscribed {
+                // A listener from before the service was up may be broken.
+                reader.listener = None;
+                let wait = [30, 120, 600][tries.min(2)];
+                tries += 1;
+                next_try = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+            }
         }
         // Requests that piled up while reading count as one.
         let mut target = first.target;
@@ -243,7 +254,9 @@ impl Reader {
                 Some(token)
             }
             Err(e) => {
-                tracing::info!("notification change events unavailable ({e}); checking on a timer");
+                tracing::info!(
+                    "notification change events unavailable ({e}); checking on a timer, will retry"
+                );
                 None
             }
         }

@@ -1132,7 +1132,9 @@ pub fn run() -> Result<(), String> {
     if crate::shell::active() {
         crate::shell::setup(hwnd);
         unsafe {
-            let _ = SetTimer(Some(hwnd), TIMER_SHELL, 1000, None);
+            // Full-screen changes are seen through focus and window-move
+            // events (winlist); this check is only a safety net.
+            let _ = SetTimer(Some(hwnd), TIMER_SHELL, 10_000, None);
             let _ = SetTimer(Some(hwnd), TIMER_TOASTS, crate::toasts::POLL_MS, None);
         }
     }
