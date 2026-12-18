@@ -99,8 +99,9 @@ fn windows_banner_visible() -> bool {
 
 /// Called every POLL_MS in shell mode: asks for the current notifications.
 pub fn tick(main: HWND) {
-    if needed() {
-        crate::notify::fetch(main);
+    // With Windows' change events the worker hears about new notes itself.
+    if needed() && !crate::notify::events_live() {
+        crate::notify::check(main);
     }
 }
 
