@@ -627,6 +627,16 @@ fn alt_down() -> bool {
     }
 }
 
+/// Something audio changed (volume, mute, devices, apps' sessions): repaint
+/// if the volume icon or an app's mute mark now looks different.
+pub fn on_audio_changed() {
+    let vol = shared(|s| s.cfg.volume_icon).unwrap_or(false) && volume_changed();
+    let muted = crate::audio::muted_changed();
+    if vol || muted {
+        repaint_all();
+    }
+}
+
 fn volume_changed() -> bool {
     let seen = VOLUME_SEEN.with(|c| c.get());
     seen.is_some() && crate::audio::master() != seen
@@ -2870,8 +2880,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
                     paint(hwnd);
-                } else if (cfg.volume_icon && volume_changed())
-                    || crate::audio::muted_changed()
+                } else if (!crate::audiowatch::live()
+                    && ((cfg.volume_icon && volume_changed()) || crate::audio::muted_changed()))
                     || crate::privacy::take_changed()
                 {
                     repaint_all();

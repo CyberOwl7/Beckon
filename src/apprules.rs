@@ -83,6 +83,8 @@ thread_local! {
     /// Processes already seen, so a rule applies once per process.
     static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     static PRIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Session generation at the last scan.
+    static TICK_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub fn rules() -> Vec<Rule> {
@@ -170,6 +172,15 @@ pub fn tick() {
         // that moment are only recorded, so the rule hits new processes only.
         PRIMED.with(|p| p.set(false));
         SEEN.with(|s| s.borrow_mut().clear());
+        return;
+    }
+    // New processes only show up as new audio sessions: with change
+    // notifications, skip the device scan while no session appeared.
+    let gen = crate::audiowatch::sessions_gen();
+    if crate::audiowatch::live()
+        && PRIMED.with(|p| p.get())
+        && TICK_GEN.with(|g| g.replace(gen)) == gen
+    {
         return;
     }
     let first = !PRIMED.with(|p| p.replace(true));

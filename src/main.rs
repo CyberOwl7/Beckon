@@ -11,6 +11,7 @@ mod appgroup;
 mod apprules;
 mod apps;
 mod audio;
+mod audiowatch;
 mod backup;
 mod badges;
 mod bar;
