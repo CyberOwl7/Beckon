@@ -71,6 +71,9 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         ) {
             crate::system::note_press(injected);
         }
+        if wparam.0 as u32 == WM_MOUSEMOVE {
+            crate::bar::pointer_moved(info.pt);
+        }
         if !ours {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
@@ -168,13 +171,24 @@ impl MouseHooks {
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
+            HOOK_LIVE.with(|c| c.set(true));
             Ok(MouseHooks { ll, movesize })
         }
     }
 }
 
+thread_local! {
+    static HOOK_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while the low-level mouse hook is installed on this thread.
+pub fn hook_live() -> bool {
+    HOOK_LIVE.with(|c| c.get())
+}
+
 impl Drop for MouseHooks {
     fn drop(&mut self) {
+        HOOK_LIVE.with(|c| c.set(false));
         unsafe {
             let _ = UnhookWindowsHookEx(self.ll);
             if !self.movesize.is_invalid() {
