@@ -1467,9 +1467,6 @@ impl Bar {
             && pt.x < r.right + 2
             && pt.y >= top
             && pt.y < bottom;
-        if inside || held() {
-            self.last_inside = now;
-        }
         let at_edge = pt.x >= m.left
             && pt.x < m.right
             && if self.edge == Edge::Bottom {
@@ -1477,6 +1474,12 @@ impl Bar {
             } else {
                 pt.y == m.top
             };
+        // The edge brings the bar up anywhere along it, so a pointer resting on
+        // the edge keeps it up too, even away from the (narrower) bar; otherwise
+        // the bar hid after the delay and the edge brought it straight back.
+        if inside || (at_edge && self.show_target > 0.0) || held() {
+            self.last_inside = now;
+        }
         if self.show_target <= 0.0 {
             let reveal = at_edge || (cfg.smart_hide && !self.overlapped());
             if reveal {
