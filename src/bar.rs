@@ -189,7 +189,7 @@ fn desktops_shown(cfg: &crate::config::Bar) -> Option<(usize, usize)> {
     (all.len() > 1).then_some((all.len(), cur))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 struct Layout {
     beckon: RectF,
     clock: RectF,
@@ -231,6 +231,9 @@ struct Bar {
     hwnd: HWND,
     /// What the bar shows; None after a change, rebuilt on the next paint.
     model: Option<std::rc::Rc<Model>>,
+    /// Hover, pressed, dragging and open folder as last shown (to tell the
+    /// compositor which buttons changed).
+    painted: (Option<Hit>, Option<Hit>, bool, Option<usize>),
     /// Performance text this bar last painted (repaint only when it changes).
     perf_text: String,
     monitor: Monitor,
@@ -938,6 +941,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         visible: true,
         stale: false,
         model: None,
+        painted: (None, None, false, None),
     };
     bar.position(cfg);
     if bar.auto_hides(cfg) {
@@ -2444,8 +2448,57 @@ impl Bar {
     }
 
     /// Screen point on the bar's inner edge, centered on `hit`; popups open from here.
-    fn anchor_for(&self, hit: Hit) -> POINT {
-        let r = match hit {
+    /// Draws the bar and shows it. When only hover or press state changed
+    /// (same content, same layout), tells the compositor that only those
+    /// buttons changed, so it doesn't recompose the whole bar.
+    fn render_and_present(&mut self) -> bool {
+        let light = self.model.is_some();
+        let before = light.then(|| self.layout.clone());
+        if let Some(s) = self.surface.as_ref() {
+            s.defer_present(true);
+        }
+        let ok = self.render();
+        let Some(s) = self.surface.as_ref() else {
+            return ok;
+        };
+        s.defer_present(false);
+        if !ok {
+            return false;
+        }
+        let now = (
+            self.hover,
+            self.pressed,
+            self.drag.is_some_and(|d| d.active),
+            crate::folders::open_pin(),
+        );
+        let was = std::mem::replace(&mut self.painted, now);
+        let dirty = match before {
+            Some(old) if old == self.layout && !now.2 && !was.2 && now.3 == was.3 => {
+                [was.0, was.1, now.0, now.1]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| self.hit_rect(h))
+                    .reduce(|a, b| {
+                        let (l, t) = (a.x.min(b.x), a.y.min(b.y));
+                        let (r, bt) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+                        RectF::new(l, t, r - l, bt - t)
+                    })
+            }
+            _ => None,
+        };
+        let sc = self.scale();
+        let px = dirty.map(|r| RECT {
+            left: ((r.x - 2.0) * sc).floor() as i32,
+            top: ((r.y - 2.0) * sc).floor() as i32,
+            right: ((r.x + r.w + 2.0) * sc).ceil() as i32,
+            bottom: ((r.y + r.h + 2.0) * sc).ceil() as i32,
+        });
+        s.present(px)
+    }
+
+    /// Where a button is drawn, in DIPs inside the bar.
+    fn hit_rect(&self, hit: Hit) -> Option<RectF> {
+        match hit {
             Hit::Tray(id) => self
                 .layout
                 .tray
@@ -2476,7 +2529,10 @@ impl Bar {
                 .find(|(_, i)| *i == h)
                 .map(|(r, _)| *r),
         }
-        .unwrap_or_default();
+    }
+
+    fn anchor_for(&self, hit: Hit) -> POINT {
+        let r = self.hit_rect(hit).unwrap_or_default();
         let s = self.scale();
         let y = if self.edge == Edge::Bottom {
             self.full_rect.top
@@ -2580,7 +2636,7 @@ fn paint_light(hwnd: HWND) {
 
 fn paint_now(hwnd: HWND) {
     let _probe = crate::stats::probe("bar paint");
-    let ok = with_bar(hwnd, |b| b.render()).unwrap_or(true);
+    let ok = with_bar(hwnd, |b| b.render_and_present()).unwrap_or(true);
     if !ok {
         // Device lost (driver update, GPU reset): rebuild everything from scratch.
         crate::render::reset_gfx();
