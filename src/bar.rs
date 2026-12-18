@@ -1229,25 +1229,7 @@ impl Bar {
             }
         };
         self.full_rect = rect;
-        // Sliding moves the drawing inside the window, never the window: a
-        // window pushed past the screen edge shows on the monitor next to it,
-        // and window regions don't clip composition content.
-        let mut off = 0;
-        if self.mode != BarMode::Docked && self.shown < 1.0 {
-            // Slide toward (and past) the screen edge.
-            let travel = rect.bottom - rect.top
-                + if self.edge == Edge::Bottom {
-                    m.bottom - rect.bottom
-                } else {
-                    rect.top - m.top
-                };
-            let t = 1.0 - self.shown;
-            let eased = t * t * (3.0 - 2.0 * t);
-            off = (eased * travel as f32).round() as i32;
-            if self.edge != Edge::Bottom {
-                off = -off;
-            }
-        }
+        let off = self.slide_offset(rect);
         self.rect = rect;
         if let Some(surface) = self.surface.as_ref() {
             surface.set_offset(0.0, off as f32);
@@ -1262,6 +1244,32 @@ impl Bar {
                 rect.bottom - rect.top,
                 SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// How far the drawing is slid toward the screen edge, in pixels.
+    /// Sliding moves the drawing inside the window, never the window: a
+    /// window pushed past the screen edge shows on the monitor next to it,
+    /// and window regions don't clip composition content.
+    fn slide_offset(&self, rect: RECT) -> i32 {
+        if self.mode == BarMode::Docked || self.shown >= 1.0 {
+            return 0;
+        }
+        let m = self.monitor.rect;
+        // Slide toward (and past) the screen edge.
+        let travel = rect.bottom - rect.top
+            + if self.edge == Edge::Bottom {
+                m.bottom - rect.bottom
+            } else {
+                rect.top - m.top
+            };
+        let t = 1.0 - self.shown;
+        let eased = t * t * (3.0 - 2.0 * t);
+        let off = (eased * travel as f32).round() as i32;
+        if self.edge != Edge::Bottom {
+            -off
+        } else {
+            off
         }
     }
 
@@ -1316,6 +1324,19 @@ impl Bar {
         wake(self.hwnd);
         if !self.animating {
             self.animating = true;
+            // Slide frames only move the drawing, so raise the bar above other
+            // topmost windows once, here (frames used to do it every time).
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_ANIM, 15, None);
             }
@@ -1373,9 +1394,11 @@ impl Bar {
         }
     }
 
-    /// One animation frame. Returns false once everything has settled.
-    fn anim_step(&mut self, cfg: &config::Bar) -> bool {
+    /// One animation frame. Returns (still moving, width changed): only a
+    /// width change needs a redraw; a slide just moves the drawing.
+    fn anim_step(&mut self, cfg: &config::Bar) -> (bool, bool) {
         let mut busy = false;
+        let w0 = self.cur_w;
         let dw = self.want_w - self.cur_w;
         if dw.abs() > 0.5 {
             self.cur_w += dw * 0.35;
@@ -1394,7 +1417,12 @@ impl Bar {
             self.shown = (self.shown - STEP).max(self.show_target);
             busy = true;
         }
-        self.place(cfg);
+        let resized = self.cur_w != w0;
+        if resized {
+            self.place(cfg);
+        } else if let Some(surface) = self.surface.as_ref() {
+            surface.set_offset(0.0, self.slide_offset(self.full_rect) as f32);
+        }
         if self.shown <= 0.0 && self.show_target <= 0.0 && self.visible {
             self.visible = false;
             unsafe {
@@ -1407,7 +1435,7 @@ impl Bar {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
             }
         }
-        busy
+        (busy, resized)
     }
 
     /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
@@ -3092,9 +3120,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_ANIM => {
             let _probe = crate::stats::probe("bar slide");
-            if let Some(cfg) = shared(|s| s.cfg.clone()) {
-                with_bar(hwnd, |b| b.anim_step(&cfg));
-                paint(hwnd);
+            {
+                let resized = shared(|s| with_bar(hwnd, |b| b.anim_step(&s.cfg).1)).flatten();
+                // A slide only moves the drawing; the frame itself is unchanged
+                // (anything that changed while hidden repaints on reveal).
+                if resized != Some(false) {
+                    paint(hwnd);
+                }
             }
             LRESULT(0)
         }
