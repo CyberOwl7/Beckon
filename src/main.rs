@@ -238,6 +238,9 @@ fn main() -> ExitCode {
         }
         Mode::Normal | Mode::Shell { .. } => {
             let _log = logging::init("beckon");
+            if install::running_installed() {
+                install::remove_old_copies();
+            }
             if let Mode::Shell { session } = mode {
                 tracing::info!(session, "starting as the shell");
                 if !session && !shell::sign_in_check() {
