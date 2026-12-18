@@ -44,6 +44,17 @@ pub fn windows() -> Vec<WindowInfo> {
     TRACKER.with(|t| t.borrow().windows.clone())
 }
 
+/// The title of one tracked window (without copying the whole list).
+pub fn title_of(hwnd: HWND) -> Option<String> {
+    TRACKER.with(|t| {
+        t.borrow()
+            .windows
+            .iter()
+            .find(|w| w.hwnd == hwnd)
+            .map(|w| w.title.clone())
+    })
+}
+
 /// Windows ordered by most recent activation (the active window first).
 pub fn windows_mru() -> Vec<WindowInfo> {
     TRACKER.with(|t| {
