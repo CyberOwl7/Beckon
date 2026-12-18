@@ -109,6 +109,11 @@ pub fn tick(main: HWND) {
 /// what is already there; later ones pop up whatever is new.
 pub fn on_list(notes: &[Note]) {
     if !needed() {
+        tracing::debug!(
+            shell = crate::shell::active(),
+            access = ?crate::notify::access(),
+            "toast: list ignored (pop-ups not needed)"
+        );
         return;
     }
     let fresh: Vec<Note> = SEEN.with(|s| {
@@ -127,7 +132,18 @@ pub fn on_list(notes: &[Note]) {
         new
     });
     if let Some(newest) = fresh.iter().max_by_key(|n| n.time).cloned() {
-        if !crate::gamemode::fullscreen_now() && crate::toggles::dnd() != Some(true) {
+        let fullscreen = crate::gamemode::fullscreen_now();
+        let dnd = crate::toggles::dnd();
+        tracing::info!(
+            new = fresh.len(),
+            app = %newest.app,
+            fullscreen,
+            ?dnd,
+            "toast: new notification"
+        );
+        if fullscreen || dnd == Some(true) {
+            tracing::info!("toast: not shown (full screen or do not disturb)");
+        } else {
             // Give Windows a moment to draw its own banner first.
             let more = fresh.len() - 1;
             if let Some(h) = ensure() {
@@ -135,6 +151,8 @@ pub fn on_list(notes: &[Note]) {
                 unsafe {
                     SetTimer(Some(h), TIMER_CHECK, CHECK_MS, None);
                 }
+            } else {
+                tracing::warn!("toast: could not create the pop-up window");
             }
         }
     }
@@ -258,8 +276,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = KillTimer(Some(hwnd), TIMER_CHECK);
             if let Some((note, more)) = with(|t| t.pending.take()).flatten() {
                 if windows_banner_visible() {
-                    tracing::info!("Windows showed its own banner");
+                    tracing::info!("toast: Windows showed its own banner");
                 } else {
+                    tracing::info!("toast: shown");
                     show(note, more);
                 }
             }
