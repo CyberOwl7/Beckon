@@ -33,14 +33,38 @@ static STATE: Mutex<Option<InUse>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
+/// Window told about changes (Beckon's main window).
+static NOTIFY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Posted to the main window when what's in use changed.
+pub const WM_BECKON_PRIVACY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 71;
+
+/// Marks a change and tells the main window, so the bars repaint now.
+fn changed() {
+    CHANGED.store(true, Ordering::SeqCst);
+    let h = NOTIFY.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(h as *mut _)),
+                WM_BECKON_PRIVACY,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
 
 /// Starts or stops watching.
 pub fn set_enabled(on: bool) {
+    let main = crate::app::main_hwnd();
+    if !main.is_invalid() {
+        NOTIFY.store(main.0 as isize, Ordering::Relaxed);
+    }
     ENABLED.store(on, Ordering::SeqCst);
     if !on {
         if let Ok(mut s) = STATE.lock() {
             if s.take().is_some_and(|u| u.any()) {
-                CHANGED.store(true, Ordering::SeqCst);
+                changed();
             }
         }
         return;
@@ -105,8 +129,8 @@ pub fn set_enabled(on: bool) {
                 };
                 if let Ok(mut s) = STATE.lock() {
                     if s.as_ref() != Some(&now) {
-                        CHANGED.store(true, Ordering::SeqCst);
                         *s = Some(now);
+                        changed();
                     }
                 }
                 drop(probe);

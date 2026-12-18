@@ -288,6 +288,7 @@ unsafe extern "system" fn event_proc(
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         crate::snapshot::on_foreground(hwnd);
+        crate::bar::focus_changed();
     }
     if event != EVENT_SYSTEM_FOREGROUND {
         // Apps create, show, hide and rename windows all the time (tooltips,
