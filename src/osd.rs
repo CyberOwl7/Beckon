@@ -86,8 +86,11 @@ pub fn set_options(enabled: bool, theme: crate::config::ThemeMode) {
     if enabled {
         if let Some(h) = ensure() {
             with(|o| o.last = current());
-            unsafe {
-                SetTimer(Some(h), TIMER_POLL, POLL_MS, None);
+            // With audio change notifications there is nothing to poll.
+            if !crate::audiowatch::live() {
+                unsafe {
+                    SetTimer(Some(h), TIMER_POLL, POLL_MS, None);
+                }
             }
         }
     } else if let Some(h) = with(|o| o.popup.hwnd) {
@@ -104,7 +107,7 @@ pub fn note_own_change() {
 }
 
 fn current() -> Option<(u32, bool)> {
-    Some((crate::system::volume()?, crate::system::muted()))
+    crate::system::volume_and_mute()
 }
 
 /// A volume key was pressed.
@@ -339,6 +342,11 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
 }
 
 /// Checks for volume changes made outside Beckon.
+/// The volume or mute may have changed (audio change notification).
+pub fn on_audio_changed() {
+    poll();
+}
+
 fn poll() {
     if !OPTIONS.with(|o| o.get().enabled) {
         return;

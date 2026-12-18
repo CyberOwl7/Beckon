@@ -487,6 +487,7 @@ impl App {
         crate::osd::hide();
         crate::snapshot::set_enabled(false);
         crate::winlist::stop();
+        crate::audiowatch::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
         self.mouse = None;
@@ -640,6 +641,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         crate::appbars::WM_BECKON_WORK_AREA => {
             crate::appbars::update_work_area();
+            LRESULT(0)
+        }
+        crate::audiowatch::WM_BECKON_AUDIO => {
+            if crate::audiowatch::on_message() {
+                crate::osd::on_audio_changed();
+                crate::bar::on_audio_changed();
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TOASTS => {
@@ -1107,6 +1115,8 @@ pub fn run() -> Result<(), String> {
     }
 
     crate::clipboard::listen(hwnd);
+    // Before the bars and the volume pop-up, so they can skip polling.
+    crate::audiowatch::start(hwnd);
     let mouse = MouseHooks::install(hwnd)
         .map_err(|e| tracing::error!("mouse hook failed: {e}"))
         .ok();

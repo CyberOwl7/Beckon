@@ -21,6 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // ---------- Volume ----------
 
 fn endpoint() -> Option<IAudioEndpointVolume> {
+    // The main thread keeps the default output open (and follows changes).
+    if let Some(ep) = crate::audiowatch::default_endpoint() {
+        return Some(ep);
+    }
     unsafe {
         let e: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -33,6 +37,16 @@ fn endpoint() -> Option<IAudioEndpointVolume> {
 pub fn volume() -> Option<u32> {
     let v = unsafe { endpoint()?.GetMasterVolumeLevelScalar().ok()? };
     Some((v * 100.0).round() as u32)
+}
+
+/// Volume and mute with one device lookup.
+pub fn volume_and_mute() -> Option<(u32, bool)> {
+    let ep = endpoint()?;
+    unsafe {
+        let v = ep.GetMasterVolumeLevelScalar().ok()?;
+        let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        Some(((v * 100.0).round() as u32, m))
+    }
 }
 
 pub fn set_volume(percent: u32) {
