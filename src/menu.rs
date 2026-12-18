@@ -466,6 +466,7 @@ pub fn history_changed() {
 }
 
 pub fn hide() {
+    crate::app::schedule_trim();
     // Re-read installed apps next time, to pick up installs and uninstalls.
     apps::invalidate();
     crate::preview::hide();
@@ -3054,4 +3055,17 @@ fn pin_menu(hwnd: HWND, i: usize) {
         }),
         _ => {}
     }
+}
+
+/// Frees the hidden panel's drawing buffers (see `app::schedule_trim`); the
+/// next paint grows them back.
+pub fn trim() {
+    with_menu(|m| {
+        if unsafe { IsWindowVisible(m.hwnd).as_bool() } {
+            return;
+        }
+        if let Some(s) = m.surface.as_mut() {
+            let _ = s.resize(1, 1);
+        }
+    });
 }
