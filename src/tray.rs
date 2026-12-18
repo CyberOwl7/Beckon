@@ -37,7 +37,13 @@ const NIN_SELECT: u32 = WM_USER;
 
 const TIMER_RAISE: usize = 1;
 
+/// Posted to Beckon's main window after a tray change; WPARAM holds the
+/// `CHANGED_*` bits saying what has to be drawn again.
 pub const WM_BECKON_TRAY_CHANGED: u32 = WM_APP + 10;
+/// An icon the bars show changed (added, removed, new picture, shown/hidden).
+pub const CHANGED_BAR: usize = 1;
+/// An icon in the overflow flyout changed.
+pub const CHANGED_FLYOUT: usize = 2;
 
 /// NOTIFYICONDATAW as sent between processes: handles are always 32 bits.
 #[repr(C)]
@@ -89,6 +95,9 @@ pub struct TrayIcon {
     pub icon: isize,
     /// Bumped whenever the icon image changes (bitmap cache key).
     pub icon_rev: u64,
+    /// Hash of the icon's pixels, so an app setting the same picture again
+    /// (many do, every second) costs no repaint.
+    icon_hash: u64,
     pub tip: String,
     pub version: u32,
     pub hidden: bool,
@@ -438,9 +447,54 @@ fn is_promoted(promoted: &[(String, Option<u32>)], pinned: &[String], exe: &str,
             .any(|(file, u)| file == exe && u.is_none_or(|u| u == uid))
 }
 
-/// Applies one Shell_NotifyIcon call. Returns the result the app sees.
-fn apply(t: &mut Tray, message: u32, nid: &NotifyIconData32) -> bool {
+/// Where an icon is drawn: 0 nowhere, CHANGED_BAR on the bars, CHANGED_FLYOUT
+/// in the overflow flyout (the same split as `icons`).
+fn place_of(show_all: bool, i: &TrayIcon) -> usize {
+    if i.hidden || i.icon == 0 {
+        0
+    } else if show_all || i.promoted {
+        CHANGED_BAR
+    } else {
+        CHANGED_FLYOUT
+    }
+}
+
+/// Applies one Shell_NotifyIcon call. Returns the result the app sees and the
+/// `CHANGED_*` bits for what must be drawn again (0 for a tooltip-only change
+/// or a picture identical to the old one).
+fn apply(t: &mut Tray, message: u32, nid: &NotifyIconData32) -> (bool, usize) {
     let pos = t.icons.iter().position(|i| same_icon(i, nid));
+    let before = pos.map_or(0, |p| place_of(t.show_all, &t.icons[p]));
+    let id = pos.map(|p| t.icons[p].id);
+    let mut picture = false;
+    let ok = apply_inner(t, message, nid, pos, &mut picture);
+    let after = match id {
+        Some(id) => t
+            .icons
+            .iter()
+            .find(|i| i.id == id)
+            .map_or(0, |i| place_of(t.show_all, i)),
+        // Added: the new icon is last.
+        None if ok && message == NIM_ADD => t.icons.last().map_or(0, |i| place_of(t.show_all, i)),
+        None => 0,
+    };
+    let changed = if before != after {
+        before | after
+    } else if picture {
+        after
+    } else {
+        0
+    };
+    (ok, changed)
+}
+
+fn apply_inner(
+    t: &mut Tray,
+    message: u32,
+    nid: &NotifyIconData32,
+    pos: Option<usize>,
+    picture: &mut bool,
+) -> bool {
     match message {
         NIM_ADD => {
             if pos.is_some() {
@@ -459,19 +513,20 @@ fn apply(t: &mut Tray, message: u32, nid: &NotifyIconData32) -> bool {
                 callback: 0,
                 icon: 0,
                 icon_rev: 0,
+                icon_hash: 0,
                 tip: String::new(),
                 version: 0,
                 hidden: false,
                 exe,
                 promoted,
             };
-            update(&mut icon, nid);
+            *picture = update(&mut icon, nid);
             t.icons.push(icon);
             true
         }
         NIM_MODIFY => match pos {
             Some(p) => {
-                update(&mut t.icons[p], nid);
+                *picture = update(&mut t.icons[p], nid);
                 true
             }
             None => false,
@@ -500,12 +555,88 @@ fn apply(t: &mut Tray, message: u32, nid: &NotifyIconData32) -> bool {
     }
 }
 
-fn update(i: &mut TrayIcon, nid: &NotifyIconData32) {
+/// Applies NIM_ADD/NIM_MODIFY fields. Returns true if the picture changed.
+fn update(i: &mut TrayIcon, nid: &NotifyIconData32) -> bool {
+    let mut picture = false;
     if nid.flags & NIF_MESSAGE != 0 {
         i.callback = nid.callback;
     }
     if nid.flags & NIF_ICON != 0 {
         let new = copy_icon(nid.icon);
+        let hash = icon_hash(new);
+        if new != 0 && i.icon != 0 && hash != 0 && hash == i.icon_hash {
+            // The same picture again: keep the old copy (and its cached bitmap).
+            unsafe {
+                let _ = DestroyIcon(HICON(new as *mut _));
+            }
+        } else {
+            picture = true;
+            i.icon_hash = hash;
+            replace_icon(i, new);
+        }
+    }
+    if nid.flags & NIF_TIP != 0 {
+        i.tip = wide_str(&nid.tip);
+    }
+    if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
+        i.hidden = nid.state & NIS_HIDDEN != 0;
+    }
+    picture
+}
+
+/// FNV-1a over the icon's mask and color bitmaps; 0 if they can't be read.
+fn icon_hash(h: isize) -> u64 {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits, GetObjectW, BITMAP};
+    if h == 0 {
+        return 0;
+    }
+    let mut info = ICONINFO::default();
+    if unsafe { GetIconInfo(HICON(h as *mut _), &mut info) }.is_err() {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut ok = true;
+    for bmp in [info.hbmMask, info.hbmColor] {
+        if bmp.is_invalid() {
+            continue;
+        }
+        let mut b = BITMAP::default();
+        let n = unsafe {
+            GetObjectW(
+                bmp.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut b as *mut _ as *mut _),
+            )
+        };
+        let len = (b.bmWidthBytes as usize) * (b.bmHeight.unsigned_abs() as usize);
+        if n == 0 || len == 0 || len > 4 << 20 {
+            ok = false;
+        } else {
+            let mut buf = vec![0u8; len];
+            let got = unsafe { GetBitmapBits(bmp, len as i32, buf.as_mut_ptr() as *mut _) };
+            if got <= 0 {
+                ok = false;
+            }
+            for &x in &buf[..got.max(0) as usize] {
+                hash ^= x as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= ((b.bmWidth as u64) << 32) | b.bmHeight as u32 as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        unsafe {
+            let _ = DeleteObject(bmp.into());
+        }
+    }
+    if ok && hash != 0 {
+        hash
+    } else {
+        0
+    }
+}
+
+fn replace_icon(i: &mut TrayIcon, new: isize) {
+    {
         if i.icon != 0 {
             crate::icons::forget_key(i.cache_key());
             unsafe {
@@ -514,12 +645,6 @@ fn update(i: &mut TrayIcon, nid: &NotifyIconData32) {
         }
         i.icon = new;
         i.icon_rev += 1;
-    }
-    if nid.flags & NIF_TIP != 0 {
-        i.tip = wide_str(&nid.tip);
-    }
-    if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
-        i.hidden = nid.state & NIS_HIDDEN != 0;
     }
 }
 
@@ -555,10 +680,17 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if data.signature != SIGNATURE {
                 return LRESULT(0);
             }
-            let (ok, notify) = with(|t| (apply(t, data.message, &data.nid), t.notify))
-                .unwrap_or((false, HWND::default()));
-            unsafe {
-                let _ = PostMessageW(Some(notify), WM_BECKON_TRAY_CHANGED, WPARAM(0), LPARAM(0));
+            let ((ok, changed), notify) = with(|t| (apply(t, data.message, &data.nid), t.notify))
+                .unwrap_or(((false, 0), HWND::default()));
+            if changed != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(notify),
+                        WM_BECKON_TRAY_CHANGED,
+                        WPARAM(changed),
+                        LPARAM(0),
+                    );
+                }
             }
             LRESULT(ok as isize)
         }

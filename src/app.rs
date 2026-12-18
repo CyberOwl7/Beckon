@@ -45,6 +45,11 @@ const TIMER_TOASTS: usize = 10;
 /// A minute after the last panel closed: give memory back.
 const TIMER_TRIM: usize = 20;
 
+thread_local! {
+    /// `tray::CHANGED_*` bits gathered until the tray debounce timer fires.
+    static TRAY_DIRTY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuSection {
@@ -831,13 +836,20 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::tray::WM_BECKON_TRAY_CHANGED => {
+            TRAY_DIRTY.with(|d| d.set(d.get() | wparam.0));
             let _ = SetTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE, 40, None);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TRAY_DEBOUNCE => {
             let _probe = crate::stats::probe("tray repaint");
             let _ = KillTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE);
-            crate::bar::repaint_all();
+            let dirty = TRAY_DIRTY.with(|d| d.replace(0));
+            if dirty & crate::tray::CHANGED_BAR != 0 {
+                crate::bar::repaint_all();
+            }
+            if dirty & crate::tray::CHANGED_FLYOUT != 0 {
+                crate::trayui::refresh_flyout();
+            }
             LRESULT(0)
         }
         WM_BECKON_REBUILD | WM_DISPLAYCHANGE => {

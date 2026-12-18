@@ -31,6 +31,8 @@ use crate::util;
 
 const CLASS: &str = "Beckon.Bar";
 const WM_BAR_APPBAR: u32 = WM_APP + 20;
+/// Posted when a bar is shown again: paint it if it skipped paints while hidden.
+const WM_BAR_SHOWN: u32 = WM_APP + 21;
 const TIMER_CLOCK: usize = 1;
 /// Slide and resize animation frames.
 const TIMER_ANIM: usize = 2;
@@ -247,6 +249,8 @@ struct Bar {
     visible: bool,
     /// A pin or task button being pressed or dragged.
     drag: Option<Drag>,
+    /// A paint was skipped while the window was hidden; paint when it shows.
+    stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -792,7 +796,7 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
             Ok(bar) => {
                 let hwnd = bar.hwnd;
                 BARS.with(|b| b.borrow_mut().push(bar));
-                paint(hwnd);
+                paint_now(hwnd);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -916,6 +920,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         animating: false,
         drag: None,
         visible: true,
+        stale: false,
     };
     bar.position(cfg);
     if bar.auto_hides(cfg) {
@@ -2521,7 +2526,18 @@ fn post_action_at(action: Action, p: POINT) {
     }
 }
 
+/// Paints the bar, or, while its window is hidden (auto-hidden, or out of the
+/// way of a full-screen app or game), only notes that it needs a paint; the
+/// paint happens when the window shows again.
 fn paint(hwnd: HWND) {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        with_bar(hwnd, |b| b.stale = true);
+        return;
+    }
+    paint_now(hwnd);
+}
+
+fn paint_now(hwnd: HWND) {
     let _probe = crate::stats::probe("bar paint");
     let ok = with_bar(hwnd, |b| b.render()).unwrap_or(true);
     if !ok {
@@ -3055,6 +3071,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Geometry changed: let the main loop rebuild all bars.
             let main = shared(|s| s.main).unwrap_or_default();
             let _ = PostMessageW(Some(main), WM_BECKON_REBUILD, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGED => {
+            let pos = &*(lparam.0 as *const WINDOWPOS);
+            if pos.flags.contains(SWP_SHOWWINDOW) {
+                // Shown again (often from inside a bar update, so not here and now).
+                let _ = PostMessageW(Some(hwnd), WM_BAR_SHOWN, WPARAM(0), LPARAM(0));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_BAR_SHOWN => {
+            if with_bar(hwnd, |b| std::mem::take(&mut b.stale)) == Some(true) {
+                paint(hwnd);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
