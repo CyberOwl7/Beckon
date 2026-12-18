@@ -241,7 +241,11 @@ fn ps_quote(p: &Path) -> String {
 
 /// Asks a running Beckon to quit and waits until it has.
 fn stop_running() {
-    let was_running = crate::app::request_quit_quiet();
+    wait_stopped(crate::app::request_quit_quiet());
+}
+
+/// Waits (up to 15 s) for a Beckon that was asked to quit to be gone.
+fn wait_stopped(was_running: bool) {
     if !was_running {
         return;
     }
@@ -334,12 +338,18 @@ fn package_script(dir: &Path) -> Option<String> {
 /// process that runs with its identity, which can include this installer
 /// (when it is a copy that was registered before), so the work must not
 /// depend on this process staying alive.
-fn register_and_start(dir: &Path, exe: &Path) -> bool {
+fn register_and_start(dir: &Path, exe: &Path, args: &[&str]) -> bool {
     let Some(script) = package_script(dir) else {
         return false;
     };
+    let arg_list = if args.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
+        format!(" -ArgumentList {}", quoted.join(","))
+    };
     let full = format!(
-        "Start-Sleep -Milliseconds 500; {script}; Start-Process -FilePath {}",
+        "Start-Sleep -Milliseconds 500; {script}; Start-Process -FilePath {}{arg_list}",
         ps_quote(exe)
     );
     let mut state = crate::state::State::load();
@@ -360,40 +370,12 @@ fn register_and_start(dir: &Path, exe: &Path) -> bool {
         .is_ok()
 }
 
-// ---------- Install / uninstall ----------
-
-/// Installs (or updates) this exe for the current user and starts it.
-/// `quiet` skips the closing message (the first-run offer already asked).
-pub fn install(quiet: bool) -> Result<(), String> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = install_dir();
-    let exe = installed_exe();
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    stop_running();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    if !same_path(&me, &exe) {
-        // The old exe can stay locked for a moment after it exits.
-        let mut tries = 0;
-        loop {
-            match std::fs::copy(&me, &exe) {
-                Ok(_) => break,
-                // Up to 15 s: as long as the guard gives Beckon to exit.
-                Err(e) if tries < 60 => {
-                    tries += 1;
-                    tracing::warn!("copy failed, retrying: {e}");
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Err(e) => return Err(format!("could not copy Beckon to {}: {e}", exe.display())),
-            }
-        }
-    }
-
+/// Apps & features entry, Start menu shortcut and autostart for the installed
+/// exe. Returns whether Beckon starts at sign-in.
+fn register_entries(dir: &Path, exe: &Path) -> bool {
     // Apps & features.
     let exe_s = exe.display().to_string();
-    let size_kb = std::fs::metadata(&exe)
+    let size_kb = std::fs::metadata(exe)
         .map(|m| (m.len() / 1024) as u32)
         .unwrap_or(0);
     set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayName", "Beckon");
@@ -427,7 +409,7 @@ pub fn install(quiet: bool) -> Result<(), String> {
     set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "NoRepair", 1);
     set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "EstimatedSize", size_kb);
 
-    if let Err(e) = create_shortcut(&start_menu_shortcut(), &exe) {
+    if let Err(e) = create_shortcut(&start_menu_shortcut(), exe) {
         tracing::warn!("start menu shortcut not created: {e}");
     }
 
@@ -443,12 +425,130 @@ pub fn install(quiet: bool) -> Result<(), String> {
             &format!("\"{exe_s}\""),
         );
     }
+    autostart
+}
+
+/// The update while Beckon is the shell. The running exe can't be overwritten,
+/// and Windows may restart the shell (from the same path) the moment it exits,
+/// so: move the running exe aside (allowed for a running exe), put the new one
+/// in its place, then ask the running Beckon to exit for the update, which it
+/// does without bringing Explorer back. Whichever starts the shell next, the
+/// updater or Windows, starts the new version. The moved-aside copy is deleted
+/// at the next start.
+fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
+    tracing::info!("updating while Beckon is the shell");
+    let old = dir.join(format!("beckon.old-{}.exe", std::process::id()));
+    let moved = exe.exists();
+    if moved {
+        std::fs::rename(exe, &old)
+            .map_err(|e| format!("could not move the running Beckon aside: {e}"))?;
+    }
+    if let Err(e) = std::fs::copy(me, exe) {
+        if moved {
+            let _ = std::fs::rename(&old, exe);
+        }
+        return Err(format!("could not copy Beckon to {}: {e}", exe.display()));
+    }
+    register_entries(dir, exe);
+
+    wait_stopped(crate::app::request_quit_for_update());
+    if crate::app::find_running().is_some() {
+        // Still there after 15 s: the new exe is in place, so it is the next one
+        // that starts; leave this one running rather than end the shell.
+        return Err("Beckon did not quit; the update applies the next time it starts".into());
+    }
+    const SHELL_ARGS: [&str; 2] = ["--shell", "--session"];
+    if developer_mode() && !package_current(dir) && register_and_start(dir, exe, &SHELL_ARGS) {
+        tracing::info!("package helper starts the new shell Beckon");
+        return Ok(());
+    }
+    // Windows may restart the shell by itself; give it a moment, then start it
+    // here. If both start, the second one sees the first and exits.
+    let up = {
+        let start = Instant::now();
+        loop {
+            if crate::app::find_running().is_some() {
+                break true;
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    if up {
+        tracing::info!("Windows restarted the shell (new version)");
+    } else {
+        std::process::Command::new(exe)
+            .args(SHELL_ARGS)
+            .spawn()
+            .map_err(|e| format!("updated, but could not start Beckon: {e}"))?;
+        tracing::info!("started the new Beckon as the shell");
+    }
+    Ok(())
+}
+
+/// Deletes copies an update moved aside while Beckon was the shell.
+pub fn remove_old_copies() {
+    let Ok(entries) = std::fs::read_dir(install_dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("beckon.old-") && name.ends_with(".exe") {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => tracing::info!(file = %name, "removed the pre-update copy"),
+                Err(err) => tracing::debug!(file = %name, "pre-update copy still in use: {err}"),
+            }
+        }
+    }
+}
+
+// ---------- Install / uninstall ----------
+
+/// Installs (or updates) this exe for the current user and starts it.
+/// `quiet` skips the closing message (the first-run offer already asked).
+pub fn install(quiet: bool) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = install_dir();
+    let exe = installed_exe();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    // Beckon running with no Explorer taskbar around: it is the shell.
+    if !same_path(&me, &exe)
+        && crate::app::find_running().is_some()
+        && crate::taskbar::primary().is_none()
+    {
+        return update_shell(&me, &dir, &exe);
+    }
+    stop_running();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    if !same_path(&me, &exe) {
+        // The old exe can stay locked for a moment after it exits.
+        let mut tries = 0;
+        loop {
+            match std::fs::copy(&me, &exe) {
+                Ok(_) => break,
+                // Up to 15 s: as long as the guard gives Beckon to exit.
+                Err(e) if tries < 60 => {
+                    tries += 1;
+                    tracing::warn!("copy failed, retrying: {e}");
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(format!("could not copy Beckon to {}: {e}", exe.display())),
+            }
+        }
+    }
+
+    let autostart = register_entries(&dir, &exe);
 
     // Notification access needs the package registered for the installed path.
     // Re-registering ends processes with the package's identity (maybe this
     // one), so when it is needed a detached helper does it and starts Beckon.
     let package = developer_mode();
-    let helper = package && !package_current(&dir) && register_and_start(&dir, &exe);
+    let helper = package && !package_current(&dir) && register_and_start(&dir, &exe, &[]);
     tracing::info!(path = %exe.display(), package, helper, "installed");
     if !helper {
         std::process::Command::new(&exe)

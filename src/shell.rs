@@ -218,24 +218,8 @@ pub fn setup(main: HWND) {
         }
     }
     // Minimized windows go nowhere instead of piling up as title bars in a corner.
+    hide_minimized();
     unsafe {
-        let mut mm = MINIMIZEDMETRICS {
-            cbSize: std::mem::size_of::<MINIMIZEDMETRICS>() as u32,
-            ..Default::default()
-        };
-        let _ = SystemParametersInfoW(
-            SPI_GETMINIMIZEDMETRICS,
-            mm.cbSize,
-            Some(&mut mm as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        mm.iArrange = MINIMIZEDMETRICS_ARRANGE(ARW_HIDE);
-        let _ = SystemParametersInfoW(
-            SPI_SETMINIMIZEDMETRICS,
-            mm.cbSize,
-            Some(&mut mm as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
         if RegisterHotKey(
             Some(main),
             HOTKEY_EXPLORER,
@@ -248,6 +232,41 @@ pub fn setup(main: HWND) {
         }
     }
     crate::appbars::update_work_area();
+}
+
+/// Makes sure minimized windows are hidden (Explorer does this when it is the
+/// shell). An Explorer that starts and exits while Beckon is the shell, as a
+/// folder window or a stray shell, puts the default back on its way out, and
+/// minimized windows then show as title bars in the bottom-left corner. Called
+/// at setup and after window changes in shell mode; cheap when nothing is
+/// wrong. Returns true if the setting had to be put back.
+pub fn hide_minimized() -> bool {
+    unsafe {
+        let mut mm = MINIMIZEDMETRICS {
+            cbSize: std::mem::size_of::<MINIMIZEDMETRICS>() as u32,
+            ..Default::default()
+        };
+        let _ = SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            mm.cbSize,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if mm.iArrange.0 & ARW_HIDE != 0 {
+            return false;
+        }
+        mm.iArrange = MINIMIZEDMETRICS_ARRANGE(mm.iArrange.0 | ARW_HIDE);
+        let _ = SystemParametersInfoW(
+            SPI_SETMINIMIZEDMETRICS,
+            mm.cbSize,
+            Some(&mut mm as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        // Windows minimized meanwhile sit in the corner: move them away too.
+        ArrangeIconicWindows(GetDesktopWindow());
+    }
+    tracing::info!("minimized windows were set to show again (Explorer?); hidden again");
+    true
 }
 
 /// At sign-in as the shell: if the last two sign-ins never got Beckon ready,
