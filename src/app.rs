@@ -643,10 +643,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TOASTS => {
+            let _probe = crate::stats::probe("shell toasts tick");
             crate::toasts::tick(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SHELL => {
+            let _probe = crate::stats::probe("shell appbars tick");
             crate::appbars::tick();
             LRESULT(0)
         }
@@ -772,6 +774,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_WINDOWS_DEBOUNCE => {
+            let _probe = crate::stats::probe("window list refresh");
             let _ = KillTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE);
             if crate::tray::prune() {
                 crate::bar::repaint_all();
@@ -788,6 +791,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::notify::WM_BECKON_NOTES => {
+            let _probe = crate::stats::probe("notifications arrived");
             if crate::notes::on_notes() {
                 crate::bar::repaint_all();
             }
@@ -799,6 +803,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_APP_RULES => {
+            let _probe = crate::stats::probe("app rules");
             crate::apprules::tick();
             LRESULT(0)
         }
@@ -811,6 +816,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TRAY_DEBOUNCE => {
+            let _probe = crate::stats::probe("tray repaint");
             let _ = KillTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE);
             crate::bar::repaint_all();
             LRESULT(0)

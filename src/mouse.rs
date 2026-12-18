@@ -58,6 +58,7 @@ fn post(action: Action, pt: POINT) {
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _probe = crate::stats::probe("mouse hook");
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Input from remapping tools (and test automation) counts; only input

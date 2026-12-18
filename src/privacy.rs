@@ -58,6 +58,7 @@ pub fn set_enabled(on: bool) {
                 );
             }
             while ENABLED.load(Ordering::SeqCst) {
+                let probe = crate::stats::probe("mic/camera scan");
                 // Windows' record can stop updating (seen on a real PC), so
                 // active recording sessions count too.
                 let mut mic = in_use("microphone");
@@ -77,6 +78,7 @@ pub fn set_enabled(on: bool) {
                         *s = Some(now);
                     }
                 }
+                drop(probe);
                 std::thread::sleep(Duration::from_secs(2));
             }
             RUNNING.store(false, Ordering::SeqCst);

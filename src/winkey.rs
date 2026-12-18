@@ -353,6 +353,7 @@ fn post(msg: u32, w: usize, l: isize) {
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _probe = crate::stats::probe("keyboard hook");
     if code >= 0 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;

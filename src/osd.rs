@@ -359,6 +359,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if wparam.0 == TIMER_POLL => {
+            let _probe = crate::stats::probe("volume pop-up poll");
             poll();
             LRESULT(0)
         }
