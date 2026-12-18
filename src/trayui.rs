@@ -23,7 +23,7 @@ use crate::util;
 
 const TIP_CLASS: &str = "Beckon.Tip";
 const FLY_CLASS: &str = "Beckon.TrayFlyout";
-const CELL: f32 = 36.0;
+const CELL: f32 = 30.0;
 const COLS: usize = 6;
 const PAD: f32 = 8.0;
 /// Line under the icons naming the hovered one.
