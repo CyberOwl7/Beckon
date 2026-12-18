@@ -213,8 +213,24 @@ struct Layout {
     pin_windows: Vec<Vec<isize>>,
 }
 
+/// What a bar shows, gathered once per real change and reused by repaints
+/// that only change hover or press state (gathering it means copying the
+/// window list, grouping windows by app and copying pins and tray icons).
+struct Model {
+    cfg: config::Bar,
+    theme: Theme,
+    tasks: Vec<crate::winlist::WindowInfo>,
+    members: Vec<(isize, Vec<isize>)>,
+    pin_windows: Vec<Vec<isize>>,
+    tray_shown: Vec<crate::tray::TrayIcon>,
+    tray_hidden: Vec<crate::tray::TrayIcon>,
+    pins: Vec<crate::pins::Pin>,
+}
+
 struct Bar {
     hwnd: HWND,
+    /// What the bar shows; None after a change, rebuilt on the next paint.
+    model: Option<std::rc::Rc<Model>>,
     /// Performance text this bar last painted (repaint only when it changes).
     perf_text: String,
     monitor: Monitor,
@@ -921,6 +937,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         drag: None,
         visible: true,
         stale: false,
+        model: None,
     };
     bar.position(cfg);
     if bar.auto_hides(cfg) {
@@ -1626,14 +1643,50 @@ impl Bar {
     }
 
     /// Lays out and draws the bar. Returns false on GPU device loss.
+    /// What the bar shows, from the last change (see `Model`).
+    fn model(&mut self) -> Option<std::rc::Rc<Model>> {
+        if let Some(m) = &self.model {
+            return Some(m.clone());
+        }
+        let (cfg, theme) = shared(|s| {
+            (
+                s.cfg.for_monitor(self.monitor.number, self.is_main()),
+                s.theme,
+            )
+        })?;
+        let (tasks, members, pin_windows) = self.grouped(&cfg);
+        let (tray_shown, tray_hidden) = if !cfg.hide_tray {
+            crate::tray::icons()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let pins = if cfg.hide_pins {
+            Vec::new()
+        } else {
+            shared(|s| s.pins.clone()).unwrap_or_default()
+        };
+        let m = std::rc::Rc::new(Model {
+            cfg,
+            theme,
+            tasks,
+            members,
+            pin_windows,
+            tray_shown,
+            tray_hidden,
+            pins,
+        });
+        self.model = Some(m.clone());
+        Some(m)
+    }
+
     fn render(&mut self) -> bool {
         if self.mode == BarMode::Centered {
             return self.render_centered();
         }
-        let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
+        let Some(m) = self.model() else {
             return true;
         };
-        let cfg = cfg.for_monitor(self.monitor.number, self.is_main());
+        let (cfg, theme) = (&m.cfg, m.theme);
         let (w, h) = self.size_dips();
         let floating = self.mode == BarMode::Floating;
         let pad = 4.0;
@@ -1653,13 +1706,9 @@ impl Bar {
         };
 
         // Center: task buttons for this monitor's windows.
-        let (tasks, members, pin_windows) = self.grouped(&cfg);
+        let (tasks, members, pin_windows) = (&m.tasks, &m.members, &m.pin_windows);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = if !cfg.hide_tray {
-            crate::tray::icons()
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (tray_shown, tray_hidden) = (&m.tray_shown, &m.tray_hidden);
         let has_tray = crate::tray::is_running();
         let origin = (self.rect.left, self.rect.top);
         let scale = self.scale();
@@ -1677,19 +1726,15 @@ impl Bar {
         let mut bell = RectF::default();
         let mut volume_rect = None;
         let mut privacy_rect = None;
-        let privacy = privacy_shown(&cfg);
-        let bar_pins = if cfg.hide_pins {
-            Vec::new()
-        } else {
-            shared(|s| s.pins.clone()).unwrap_or_default()
-        };
+        let privacy = privacy_shown(cfg);
+        let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
-        let desk = desktops_shown(&cfg);
+        let desk = desktops_shown(cfg);
         let mut desk_rect: Option<RectF> = None;
-        let player = player_shown(&cfg);
+        let player = player_shown(cfg);
         let mut player_rects: Option<(RectF, RectF)> = None;
-        let perf = perf_shown(&cfg);
+        let perf = perf_shown(cfg);
         let mut perf_rect: Option<RectF> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
@@ -1860,7 +1905,7 @@ impl Bar {
                     break; // out of room
                 }
                 let hit = Hit::Task(t.hwnd.0 as isize);
-                let grp = group_of(&members, t.hwnd);
+                let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
@@ -1943,8 +1988,8 @@ impl Bar {
             perf: perf_rect,
             privacy: privacy_rect,
             task_hidden: Vec::new(),
-            members,
-            pin_windows,
+            members: members.clone(),
+            pin_windows: pin_windows.clone(),
         };
         ok
     }
@@ -1952,23 +1997,19 @@ impl Bar {
     /// The centered pill: everything as icons in one group in the middle of the
     /// edge, as wide as its contents (up to a share of the monitor).
     fn render_centered(&mut self) -> bool {
-        let Some((cfg, theme)) = shared(|s| (s.cfg.clone(), s.theme)) else {
+        let Some(m) = self.model() else {
             return true;
         };
-        let cfg = cfg.for_monitor(self.monitor.number, self.is_main());
+        let (cfg, theme) = (&m.cfg, m.theme);
         let s = self.scale();
         let h = cfg.clamped_height() as f32;
         let pad = 4.0;
         let cell = (h - 2.0 * pad).clamp(20.0, 56.0);
         let clock_size = 12.5 * ui_k().min(1.4);
 
-        let (tasks, members, pin_windows) = self.grouped(&cfg);
+        let (tasks, members, pin_windows) = (&m.tasks, &m.members, &m.pin_windows);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = if !cfg.hide_tray {
-            crate::tray::icons()
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (tray_shown, tray_hidden) = (&m.tray_shown, &m.tray_hidden);
         let has_overflow = crate::tray::is_running() && !tray_hidden.is_empty();
         let clock_w = if cfg.hide_clock {
             0.0
@@ -1984,33 +2025,29 @@ impl Bar {
         };
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
-        let privacy = privacy_shown(&cfg);
+        let privacy = privacy_shown(cfg);
         let right_cells = tray_shown.len()
             + has_overflow as usize
             + 1
             + cfg.volume_icon as usize
             + privacy.is_some() as usize;
         let divider = 9.0;
-        let bar_pins = if cfg.hide_pins {
-            Vec::new()
-        } else {
-            shared(|s| s.pins.clone()).unwrap_or_default()
-        };
+        let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
         let pins_w = if bar_pins.is_empty() {
             0.0
         } else {
             bar_pins.len() as f32 * cell + 4.0
         };
-        let desk = desktops_shown(&cfg);
+        let desk = desktops_shown(cfg);
         let desk_w = if desk.is_some() { cell + 4.0 } else { 0.0 };
-        let player = player_shown(&cfg);
+        let player = player_shown(cfg);
         let player_w = if player.is_some() {
             PLAYER_W + 6.0
         } else {
             0.0
         };
-        let perf = perf_shown(&cfg);
+        let perf = perf_shown(cfg);
         let perf_w = perf
             .as_ref()
             .and_then(|t| {
@@ -2055,7 +2092,7 @@ impl Bar {
             self.placed = true;
             self.cur_w = want;
             self.want_w = want;
-            self.place(&cfg);
+            self.place(cfg);
         } else if (want - self.want_w).abs() > 0.5 {
             self.want_w = want;
             self.start_anim();
@@ -2126,7 +2163,7 @@ impl Bar {
                 let r = RectF::new(x + 1.0, pad, task_w - 2.0, cell);
                 x += task_w;
                 let hit = Hit::Task(t.hwnd.0 as isize);
-                let grp = group_of(&members, t.hwnd);
+                let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
@@ -2163,7 +2200,7 @@ impl Bar {
                 layout.task_more = Some(r);
                 layout.task_hidden = tasks[shown_n..]
                     .iter()
-                    .flat_map(|t| group_of(&members, t.hwnd).to_vec())
+                    .flat_map(|t| group_of(members, t.hwnd).to_vec())
                     .collect();
             }
             if let Some(np) = &player {
@@ -2191,7 +2228,7 @@ impl Bar {
                 draw_privacy(p, r, u, hover, &theme);
                 layout.privacy = Some(r);
             }
-            for icon in &tray_shown {
+            for icon in tray_shown {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 fill_state(Hit::Tray(icon.id), r);
@@ -2251,8 +2288,8 @@ impl Bar {
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
-        layout.members = members;
-        layout.pin_windows = pin_windows;
+        layout.members = members.clone();
+        layout.pin_windows = pin_windows.clone();
         self.layout = layout;
         ok
     }
@@ -2260,13 +2297,7 @@ impl Bar {
     /// Hover text for a bar item, if it has one (tray icons have their own).
     fn tip_text(&self, hit: Hit) -> Option<String> {
         match hit {
-            Hit::Task(h) => {
-                let hwnd = util::isize_to_hwnd(h);
-                crate::winlist::windows()
-                    .into_iter()
-                    .find(|t| t.hwnd == hwnd)
-                    .map(|t| t.title)
-            }
+            Hit::Task(h) => crate::winlist::title_of(util::isize_to_hwnd(h)),
             Hit::Clock if self.mode == BarMode::Centered => Some(self.date.clone()),
             Hit::Beckon => Some("Beckon".into()),
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
@@ -2532,7 +2563,14 @@ fn post_action_at(action: Action, p: POINT) {
 /// Paints the bar, or, while its window is hidden (auto-hidden, or out of the
 /// way of a full-screen app or game), only notes that it needs a paint; the
 /// paint happens when the window shows again.
+/// Repaints after something the bar shows may have changed.
 fn paint(hwnd: HWND) {
+    with_bar(hwnd, |b| b.model = None);
+    paint_light(hwnd);
+}
+
+/// Repaints after only hover, press or drag state changed: reuses the model.
+fn paint_light(hwnd: HWND) {
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         with_bar(hwnd, |b| b.stale = true);
         return;
@@ -2614,7 +2652,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         _ => crate::trayui::hide_tip(),
                     }
-                    paint(hwnd);
+                    paint_light(hwnd);
                     return LRESULT(0);
                 }
                 let changed = with_bar(hwnd, |b| {
@@ -2720,7 +2758,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         crate::preview::leave();
                     }
                     if changed {
-                        paint(hwnd);
+                        paint_light(hwnd);
                     }
                 }
             }
@@ -2734,7 +2772,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 b.hover = None;
                 b.pressed = None;
             });
-            paint(hwnd);
+            paint_light(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -2752,7 +2790,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(Some((id, anchor))) = hit {
                     crate::tray::click(id, crate::tray::Click::Double, anchor);
                 }
-                paint(hwnd);
+                paint_light(hwnd);
             }
             LRESULT(0)
         }
@@ -2777,7 +2815,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if capture == Some(true) {
                     windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                 }
-                paint(hwnd);
+                paint_light(hwnd);
             }
             LRESULT(0)
         }
@@ -2786,7 +2824,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let had = with_bar(hwnd, |b| b.drag.take().is_some_and(|d| d.active));
             if had == Some(true) {
                 crate::trayui::hide_tip();
-                paint(hwnd);
+                paint_light(hwnd);
             }
             LRESULT(0)
         }
