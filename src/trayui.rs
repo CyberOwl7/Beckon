@@ -43,6 +43,9 @@ const SETTLE_MS: u32 = 600;
 const WATCH_MS: u32 = 3000;
 /// Losing focus this soon after an icon click is the app reacting to it.
 const CLICK_GRACE: Duration = Duration::from_secs(2);
+/// After an icon's menu is dismissed (Esc, click elsewhere), Windows may
+/// bring some other window to the front; that is not the click's doing.
+const DISMISS_GRACE: Duration = Duration::from_millis(1000);
 
 pub(crate) struct Popup {
     pub hwnd: HWND,
@@ -70,6 +73,49 @@ struct Watch {
     menus: u32,
     menu_rect: Option<RECT>,
     last_click: Option<Instant>,
+    /// The app (process id) whose icon was just right-clicked, and when:
+    /// while its menu comes up the app may take focus or bring its own
+    /// window forward, which does not mean the click opened something.
+    right_click: Option<(Instant, u32)>,
+    /// When the icon's menu last ended without a pick.
+    dismissed: Option<Instant>,
+}
+
+impl Watch {
+    /// True while focus changes are the menu's doing, not a window the
+    /// click opened: an icon menu is open, one was just dismissed, or a
+    /// right-click is fresh and `pid` is the app that was right-clicked.
+    fn menu_phase(&self, pid: u32) -> bool {
+        self.menus > 0
+            || self.dismissed.is_some_and(|t| t.elapsed() < DISMISS_GRACE)
+            || self
+                .right_click
+                .is_some_and(|(t, p)| p == pid && t.elapsed() < CLICK_GRACE)
+    }
+}
+
+fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// In the menu phase (see `Watch::menu_phase`) for this window's app.
+fn in_menu_phase(hwnd: HWND) -> bool {
+    let pid = pid_of(hwnd);
+    WATCH.with(|w| w.try_borrow().is_ok_and(|w| w.menu_phase(pid)))
+}
+
+/// A popup with no caption that is a tool or topmost window: how menus
+/// that are not Win32 menus look (WinForms, Qt, Chromium/Electron).
+fn is_menu_like(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    style & WS_POPUP.0 != 0
+        && style & WS_CAPTION.0 != WS_CAPTION.0
+        && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0
 }
 
 thread_local! {
@@ -437,14 +483,14 @@ fn stop_watch() {
 
 /// Watches the clicked icon's app for a few seconds: a window it shows
 /// (its main window, its own flyout) means the click did something.
-fn watch_app(fly: HWND, icon_hwnd: isize) {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(util::isize_to_hwnd(icon_hwnd), Some(&mut pid));
-    }
+fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
+    let pid = pid_of(util::isize_to_hwnd(icon_hwnd));
     let old = WATCH.with(|w| {
         let mut w = w.borrow_mut();
-        w.last_click = Some(Instant::now());
+        let now = Instant::now();
+        w.last_click = Some(now);
+        w.right_click = right.then_some((now, pid));
+        w.dismissed = None;
         w.show.take()
     });
     if let Some(h) = old {
@@ -509,7 +555,8 @@ fn is_real_window(hwnd: HWND) -> bool {
     if matches!(
         class.as_str(),
         "#32768" | "tooltips_class32" | "SysShadow" | TIP_CLASS
-    ) {
+    ) || is_menu_like(hwnd)
+    {
         return false;
     }
     let mut r = RECT::default();
@@ -569,7 +616,14 @@ unsafe extern "system" fn watch_proc(
                 let _ = GetCursorPos(&mut p);
                 // Esc closes a menu without an action even with the pointer on it.
                 let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                Some(!esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+                let picked =
+                    !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+                // Set here, not when the posted message arrives: the
+                // foreground change Windows makes next is handled first.
+                if !picked {
+                    w.dismissed = Some(Instant::now());
+                }
+                Some(picked)
             });
             if let Some(picked) = picked {
                 let _ = PostMessageW(
@@ -588,7 +642,7 @@ unsafe extern "system" fn watch_proc(
             {
                 return;
             }
-            if is_real_window(hwnd) {
+            if is_real_window(hwnd) && !in_menu_phase(hwnd) {
                 let _ = PostMessageW(Some(fly), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
@@ -607,7 +661,18 @@ fn settle(fly: HWND) {
     if fg == fly {
         return;
     }
-    if is_real_window(fg) {
+    // A menu that is not a Win32 menu is up (it sends no menu events):
+    // look again later rather than take focus, which would close it.
+    if unsafe { IsWindowVisible(fg).as_bool() } && is_menu_like(fg) {
+        unsafe {
+            SetTimer(Some(fly), TIMER_SETTLE, SETTLE_MS, None);
+        }
+        return;
+    }
+    // The menu was just dismissed: whatever Windows put in front, the
+    // flyout takes focus back.
+    let dismissed = WATCH.with(|w| w.borrow_mut().dismissed.take().is_some());
+    if !dismissed && is_real_window(fg) && !in_menu_phase(fg) {
         close_flyout();
     } else {
         crate::winlist::activate(fly);
@@ -729,7 +794,8 @@ unsafe extern "system" fn fly_proc(
                 let w = w.borrow();
                 w.menus > 0 || w.last_click.is_some_and(|t| t.elapsed() < CLICK_GRACE)
             });
-            if !reacting || is_real_window(GetForegroundWindow()) {
+            let fg = GetForegroundWindow();
+            if !reacting || (is_real_window(fg) && !in_menu_phase(fg)) {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
@@ -826,7 +892,7 @@ unsafe extern "system" fn fly_proc(
                         .map(|i| i.hwnd)
                 });
                 if let Some(owner) = owner {
-                    watch_app(hwnd, owner);
+                    watch_app(hwnd, owner, kind == Click::Right);
                 }
                 tray::click(id, kind, center);
             }
