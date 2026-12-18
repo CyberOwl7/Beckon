@@ -79,9 +79,10 @@ fn end_peek(p: &mut Preview) {
 }
 
 /// The window to peek at: the hovered picture's, unless the pointer is on its
-/// close button or one of its thumbnail toolbar buttons.
+/// close button, one of its thumbnail toolbar buttons or its volume row, or a
+/// volume slider is being dragged.
 fn peek_target(p: &Preview) -> Option<HWND> {
-    if p.btn_hover.is_some() {
+    if p.btn_hover.is_some() || p.audio_hover.is_some() || p.drag.is_some() {
         return None;
     }
     p.hover
@@ -850,6 +851,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     with(|p| match audio_hit(p, x, y) {
                         Some((i, Part::Slider)) => {
                             p.drag = Some(i);
+                            end_peek(p);
                             let v = slider_value(&p.cells[i], x);
                             if let Some(a) = p.cells[i].audio.as_ref() {
                                 a.set_volume(v);
@@ -940,7 +942,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .position(|c| c.rect.contains(x, y))
                         .map(|i| (i, p.cells[i].close.contains(x, y)));
                     let moved = std::mem::replace(&mut p.hover, on) != on;
-                    if moved || btn_moved {
+                    if moved || btn_moved || audio_moved {
                         peek_hover(p);
                     }
                     moved | audio_moved | btn_moved
@@ -969,6 +971,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP | WM_MBUTTONUP => {
             if with(|p| p.drag.take()).flatten().is_some() {
                 let _ = ReleaseCapture();
+                // Peek resumes from wherever the pointer is now.
+                with(peek_hover);
                 paint();
                 return LRESULT(0);
             }
