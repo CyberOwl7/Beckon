@@ -1319,6 +1319,7 @@ fn trim_memory() {
     crate::preview::trim();
     crate::osd::trim();
     crate::toasts::trim();
+    crate::trayui::trim_tip();
     crate::snapshot::prune();
     unsafe {
         use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
