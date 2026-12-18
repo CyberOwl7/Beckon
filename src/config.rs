@@ -159,8 +159,10 @@ pub struct WindowsShortcuts {
     /// Beckon's Alt+Tab lists windows from every virtual desktop by default.
     pub alt_tab_all_desktops: bool,
     /// Where the Windows key opens the start menu (and brings up the bar):
-    /// "focused" (the focused window's monitor), "pointer_monitor" (the
-    /// pointer's monitor, centered) or "pointer" (right at the pointer).
+    /// "pointer_monitor" (the default: the pointer's monitor, whatever has
+    /// focus), "focused" (the focused window's monitor) or "pointer" (right
+    /// at the pointer). Only written to config.toml when picked in Settings,
+    /// so a file without it follows this default.
     pub start_position: String,
     /// The volume keys show Beckon's volume pop-up instead of Windows'.
     pub volume_osd: bool,
@@ -180,7 +182,7 @@ impl Default for WindowsShortcuts {
             clipboard: false,
             alt_tab: true,
             alt_tab_all_desktops: false,
-            start_position: "focused".into(),
+            start_position: "pointer_monitor".into(),
             volume_osd: true,
         }
     }
@@ -732,6 +734,21 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.hotkeys.windows, "Alt+Shift+W");
         assert!(back.mouse.wheel_double_click);
+    }
+
+    #[test]
+    fn start_opens_on_pointer_monitor_by_default() {
+        assert_eq!(
+            Config::default().windows_shortcuts.start_position,
+            "pointer_monitor"
+        );
+        // A config written before the setting existed has no key: it follows the default.
+        let cfg: Config = toml::from_str("[windows_shortcuts]\nstart = true\n").unwrap();
+        assert_eq!(cfg.windows_shortcuts.start_position, "pointer_monitor");
+        // A value picked in Settings is kept.
+        let cfg: Config =
+            toml::from_str("[windows_shortcuts]\nstart_position = \"focused\"\n").unwrap();
+        assert_eq!(cfg.windows_shortcuts.start_position, "focused");
     }
 
     #[test]

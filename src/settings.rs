@@ -1469,8 +1469,8 @@ impl Settings {
                     "Windows key opens Start",
                     "Where the start menu and the bar come up when you press the Windows key",
                     &[
-                        ("focused", "Focused window's monitor"),
                         ("pointer_monitor", "Pointer's monitor"),
+                        ("focused", "Focused window's monitor"),
                         ("pointer", "At the pointer"),
                     ],
                     &c.windows_shortcuts.start_position,
