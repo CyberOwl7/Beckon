@@ -1,8 +1,8 @@
 //! Keys Explorer answers, taken over while Beckon is the shell (Win+M and
 //! Win+Shift+M also while Explorer runs, since its undo needs its taskbar): Win+R, Win+E,
-//! Win+I, Win+D, Win+M, Win+Shift+M, Win+P, Win+K, Win+X, Win+Shift+S and
-//! Win+PrtScn, plus the volume and media keys apps leave unhandled
-//! (HSHELL_APPCOMMAND).
+//! Win+I, Win+D, Win+M, Win+Shift+M, Win+P, Win+K, Win+X, Win+Shift+S,
+//! Win+PrtScn, Win+Arrows and Win+Shift+Left/Right/Up, plus the volume and
+//! media keys apps leave unhandled (HSHELL_APPCOMMAND).
 
 use std::cell::RefCell;
 
@@ -37,6 +37,9 @@ pub enum ShellKey {
     SnapRight = 13,
     SnapUp = 14,
     SnapDown = 15,
+    MonitorPrev = 16,
+    MonitorNext = 17,
+    StretchUp = 18,
 }
 
 impl ShellKey {
@@ -58,6 +61,9 @@ impl ShellKey {
             13 => SnapRight,
             14 => SnapUp,
             15 => SnapDown,
+            16 => MonitorPrev,
+            17 => MonitorNext,
+            18 => StretchUp,
             _ => return None,
         })
     }
@@ -82,6 +88,9 @@ pub fn key_for(vk: VIRTUAL_KEY, shift: bool) -> Option<ShellKey> {
         (v, false) if v == VK_RIGHT.0 => SnapRight,
         (v, false) if v == VK_UP.0 => SnapUp,
         (v, false) if v == VK_DOWN.0 => SnapDown,
+        (v, true) if v == VK_LEFT.0 => MonitorPrev,
+        (v, true) if v == VK_RIGHT.0 => MonitorNext,
+        (v, true) if v == VK_UP.0 => StretchUp,
         _ => return None,
     })
 }
@@ -136,6 +145,9 @@ pub fn perform(k: ShellKey) {
                 );
             }
         },
+        ShellKey::MonitorPrev => move_monitor(-1),
+        ShellKey::MonitorNext => move_monitor(1),
+        ShellKey::StretchUp => stretch_up(),
         // Handled by the caller (opens Beckon's menu at the pointer).
         ShellKey::PowerMenu => {}
     }
@@ -241,6 +253,57 @@ fn snap_step(dir: i32) {
     if let Some(t) = target {
         crate::layout::place_rect(h, t);
     }
+}
+
+/// Win+Shift+Left / Win+Shift+Right: the window to the monitor before or
+/// after its own (monitors ordered left to right, then top to bottom;
+/// wrapping), keeping its place, size and maximized state, as Windows does.
+fn move_monitor(dir: i32) {
+    let Some(h) = snap_target() else { return };
+    let mut monitors = crate::monitors::all();
+    if monitors.len() < 2 {
+        return;
+    }
+    monitors.sort_by_key(|m| (m.rect.left, m.rect.top));
+    let current = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            h,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    let i = monitors
+        .iter()
+        .position(|m| m.handle == current)
+        .unwrap_or(0) as i32;
+    let n = monitors.len() as i32;
+    let j = (i + dir).rem_euclid(n) as usize;
+    crate::winlist::move_to_monitor(h, monitors[j].handle);
+}
+
+/// Win+Shift+Up: stretch the window to the full height of its monitor's
+/// work area, keeping its left edge and width.
+fn stretch_up() {
+    let Some(h) = snap_target() else { return };
+    if unsafe { IsZoomed(h).as_bool() } {
+        return;
+    }
+    let frame = visible_frame(h);
+    let cx = (frame.left + frame.right) / 2;
+    let cy = (frame.top + frame.bottom) / 2;
+    let Some(m) = crate::monitors::all().into_iter().find(|m| {
+        cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom
+    }) else {
+        return;
+    };
+    crate::layout::place_rect(
+        h,
+        RECT {
+            left: frame.left,
+            top: m.work.top,
+            right: frame.right,
+            bottom: m.work.bottom,
+        },
+    );
 }
 
 // ---------- Show desktop ----------
