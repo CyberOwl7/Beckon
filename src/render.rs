@@ -274,6 +274,12 @@ impl Surface {
         }
     }
 
+    /// False once the graphics device this surface was made on has been
+    /// replaced (device lost): the surface must be made again.
+    pub fn is_current(&self) -> bool {
+        gfx().is_some_and(|g| std::rc::Rc::ptr_eq(&g, &self.gfx))
+    }
+
     /// Draws one frame. `dpi` scales DIPs to pixels, so `draw` works in DIPs.
     /// Returns false when the GPU device was lost and everything must be recreated.
     pub fn draw(&self, dpi: f32, draw: impl FnOnce(&Painter)) -> bool {

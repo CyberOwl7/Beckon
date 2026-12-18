@@ -47,7 +47,7 @@ struct Flyout {
 }
 
 thread_local! {
-    static TIP: RefCell<Option<(Popup, String)>> = const { RefCell::new(None) };
+    static TIP: RefCell<Option<(Popup, Option<String>)>> = const { RefCell::new(None) };
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
 
@@ -150,6 +150,10 @@ pub(crate) fn trim_surface(p: &mut Popup) {
 
 pub(crate) fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
     let (w, h) = p.size;
+    if p.surface.as_ref().is_some_and(|s| !s.is_current()) {
+        // Made on a graphics device that has since been replaced.
+        p.surface = None;
+    }
     if p.surface.is_none() {
         p.surface = Surface::new(p.hwnd, w as u32, h as u32).ok();
     } else if let Some(s) = p.surface.as_mut() {
@@ -170,16 +174,34 @@ pub(crate) fn panel(theme: &Theme) -> Rgba {
 
 /// Shows `text` near `anchor` (screen pixels), above it when `above`.
 pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
-    if TIP.with(|t| t.borrow().as_ref().is_some_and(|(_, s)| s == text)) {
+    let _probe = crate::stats::probe("tooltip");
+    // One tooltip window lives for the whole session: shown, moved, redrawn and
+    // hidden, never re-created (a new window plus GPU surface per hover cost
+    // more than everything else on hover together).
+    let same = TIP.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|(_, s)| s.as_deref() == Some(text))
+    });
+    if same {
         return;
     }
-    hide_tip();
-    if register(TIP_CLASS, Some(tip_proc)).is_err() {
-        return;
+    if TIP.with(|t| t.borrow().is_none()) {
+        if register(TIP_CLASS, Some(tip_proc)).is_err() {
+            return;
+        }
+        let Ok(hwnd) = create(TIP_CLASS, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) else {
+            return;
+        };
+        let p = Popup {
+            hwnd,
+            surface: None,
+            dpi: 96,
+            size: (1, 1),
+            theme,
+        };
+        TIP.with(|t| *t.borrow_mut() = Some((p, None)));
     }
-    let Ok(hwnd) = create(TIP_CLASS, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) else {
-        return;
-    };
     let (_, dpi) = monitor_at(anchor);
     let s = dpi as f32 / 96.0;
     let lines: Vec<&str> = text.lines().take(6).collect();
@@ -197,41 +219,69 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
         .min(420.0);
     let (wd, hd) = (tw.ceil() + 20.0, lines.len().max(1) as f32 * 17.0 + 12.0);
     let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
-    place(hwnd, anchor, above, w, h, (10.0 * s) as i32, SWP_SHOWWINDOW);
-    let mut p = Popup {
-        hwnd,
-        surface: None,
-        dpi,
-        size: (w, h),
-        theme,
-    };
-    let theme = p.theme;
-    if let Some(surf) = ensure_surface(&mut p) {
-        surf.draw(dpi as f32, |pt| {
-            let r = RectF::new(0.0, 0.0, wd, hd);
-            pt.fill_round_rect(r, 6.0, panel(&theme));
-            pt.stroke_round_rect(r, 6.0, theme.bar_border, 1.0);
-            for (i, l) in lines.iter().enumerate() {
-                pt.text(
-                    l,
-                    RectF::new(10.0, 6.0 + i as f32 * 17.0, wd - 20.0, 17.0),
-                    12.0,
-                    400,
-                    false,
-                    theme.text,
-                );
-            }
-        });
-    }
-    TIP.with(|t| *t.borrow_mut() = Some((p, text.to_string())));
+    TIP.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some((p, shown)) = t.as_mut() else {
+            return;
+        };
+        p.dpi = dpi;
+        p.size = (w, h);
+        p.theme = theme;
+        // Draw first, then move and show: the window never shows the old text
+        // at the new place.
+        if let Some(surf) = ensure_surface(p) {
+            surf.draw(dpi as f32, |pt| {
+                let r = RectF::new(0.0, 0.0, wd, hd);
+                pt.fill_round_rect(r, 6.0, panel(&theme));
+                pt.stroke_round_rect(r, 6.0, theme.bar_border, 1.0);
+                for (i, l) in lines.iter().enumerate() {
+                    pt.text(
+                        l,
+                        RectF::new(10.0, 6.0 + i as f32 * 17.0, wd - 20.0, 17.0),
+                        12.0,
+                        400,
+                        false,
+                        theme.text,
+                    );
+                }
+            });
+        }
+        place(
+            p.hwnd,
+            anchor,
+            above,
+            w,
+            h,
+            (10.0 * s) as i32,
+            SWP_SHOWWINDOW,
+        );
+        *shown = Some(text.to_string());
+    });
 }
 
 pub fn hide_tip() {
-    if let Some((p, _)) = TIP.with(|t| t.borrow_mut().take()) {
-        unsafe {
-            let _ = DestroyWindow(p.hwnd);
+    TIP.with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            if let Some((p, shown)) = t.as_mut() {
+                if shown.take().is_some() {
+                    unsafe {
+                        let _ = ShowWindow(p.hwnd, SW_HIDE);
+                    }
+                }
+            }
         }
-    }
+    });
+}
+
+/// Gives a hidden tooltip's drawing buffers back (from the memory trim).
+pub fn trim_tip() {
+    TIP.with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            if let Some((p, _)) = t.as_mut() {
+                trim_surface(p);
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn tip_proc(
