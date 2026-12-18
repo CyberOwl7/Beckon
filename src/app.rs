@@ -449,13 +449,16 @@ impl App {
                             at_pointer = true;
                             at
                         }
-                        // The pointer's monitor, above its bar.
-                        "pointer_monitor" => crate::bar::start_anchor(at).unwrap_or(at),
                         // The monitor of the window you're working in.
-                        _ => {
+                        "focused" => {
                             let on = focused_monitor_point().unwrap_or(at);
                             crate::bar::start_anchor(on).unwrap_or(on)
                         }
+                        // The default ("pointer_monitor", or anything unknown): the
+                        // pointer's monitor, above its bar. The point is the cursor
+                        // when Win was released, so focus (or none, e.g. the desktop
+                        // in shell mode) doesn't matter.
+                        _ => crate::bar::start_anchor(at).unwrap_or(at),
                     }
                 } else {
                     at
