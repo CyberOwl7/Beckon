@@ -278,11 +278,19 @@ unsafe extern "system" fn event_proc(
     if event == EVENT_SYSTEM_FOREGROUND {
         crate::snapshot::on_foreground(hwnd);
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_NAMECHANGE {
-        // Very frequent: only tracked windows can change what we show.
+    if event != EVENT_SYSTEM_FOREGROUND {
+        // Apps create, show, hide and rename windows all the time (tooltips,
+        // popups, browser internals). Only a tracked window, or one that now
+        // qualifies for the bar, can change what we show; anything else would
+        // cost a full re-scan for nothing.
         let tracked = TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == hwnd));
         if !tracked {
-            return;
+            // Moves are the most frequent of all: tracked windows only.
+            // A closing tray-icon window still matters: its icon must go.
+            let tray_gone = event == EVENT_OBJECT_DESTROY && crate::tray::owns(hwnd.0 as isize);
+            if !tray_gone && (event == EVENT_OBJECT_LOCATIONCHANGE || !is_task_window(hwnd)) {
+                return;
+            }
         }
     }
     let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
