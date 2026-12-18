@@ -384,6 +384,7 @@ pub fn on_apps_ready() {
 
 /// Opens the menu at `at` (screen pixels), or closes it if it is already open on the same section.
 pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main: HWND) {
+    crate::bt::refresh_soon();
     if with_menu(|m| m.visible && m.section == section) == Some(true) {
         hide();
         return;
