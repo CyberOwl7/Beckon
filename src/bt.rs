@@ -30,9 +30,46 @@ static LIST: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Set to read again now (the mixer or quick settings opened); paired with
+/// a condvar so the thread sleeps between reads instead of ticking.
+static WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Between reads while nothing shows the batteries.
+const IDLE_READ: Duration = Duration::from_secs(300);
+/// Reads at most this often, even when asked.
+const MIN_GAP: Duration = Duration::from_secs(20);
+
+/// The mixer or quick settings opened: read the batteries again soon.
+pub fn refresh_soon() {
+    if let Ok(mut w) = WAKE.0.lock() {
+        *w = true;
+        WAKE.1.notify_all();
+    }
+}
+
+fn sleep_until_wanted() {
+    let Ok(mut w) = WAKE.0.lock() else {
+        std::thread::sleep(IDLE_READ);
+        return;
+    };
+    let start = std::time::Instant::now();
+    while !*w && ENABLED.load(Ordering::SeqCst) {
+        let left = IDLE_READ.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        match WAKE.1.wait_timeout(w, left) {
+            Ok((g, _)) => w = g,
+            Err(_) => return,
+        }
+    }
+    *w = false;
+}
+
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
     if !on {
+        refresh_soon();
         if let Ok(mut l) = LIST.lock() {
             l.clear();
         }
@@ -55,11 +92,12 @@ pub fn set_enabled(on: bool) {
                         *l = found;
                     }
                 }
-                for _ in 0..60 {
-                    if !ENABLED.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
+                let read_at = std::time::Instant::now();
+                sleep_until_wanted();
+                // Asked again right after a read: wait out the minimum gap.
+                let since = read_at.elapsed();
+                if since < MIN_GAP && ENABLED.load(Ordering::SeqCst) {
+                    std::thread::sleep(MIN_GAP - since);
                 }
             }
             RUNNING.store(false, Ordering::SeqCst);

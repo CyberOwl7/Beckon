@@ -91,6 +91,7 @@ fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
 /// Opens the mixer from `anchor` (a point on a bar's inner edge, or the
 /// pointer), above it when `above`. Closes it if it is open.
 pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
+    crate::bt::refresh_soon();
     if is_open() {
         close();
         return;

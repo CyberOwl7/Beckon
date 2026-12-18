@@ -57,7 +57,38 @@ pub fn set_enabled(on: bool) {
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
                 );
             }
+            let watch = KeyWatch::new();
+            let mut capture_seen = 0u64;
+            let mut last_full = std::time::Instant::now();
+            let mut first = true;
             while ENABLED.load(Ordering::SeqCst) {
+                // Wait for a change instead of reading everything every 2 s:
+                // Windows signals the privacy keys, and the audio watcher counts
+                // recording-session changes. Without either, read every 2 s
+                // as before; and a full read once a minute just in case.
+                if !first {
+                    let keys = watch.as_ref().map(|w| w.wait(2000));
+                    let capture = crate::audiowatch::capture_gen();
+                    let audio_live = crate::audiowatch::live();
+                    let due = match keys {
+                        None => true,
+                        Some(signalled) => {
+                            signalled
+                                || !audio_live
+                                || capture != capture_seen
+                                || last_full.elapsed() >= Duration::from_secs(60)
+                        }
+                    };
+                    if !due {
+                        continue;
+                    }
+                    if watch.is_none() {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+                first = false;
+                capture_seen = crate::audiowatch::capture_gen();
+                last_full = std::time::Instant::now();
                 let probe = crate::stats::probe("mic/camera scan");
                 // Windows' record can stop updating (seen on a real PC), so
                 // active recording sessions count too.
@@ -79,7 +110,6 @@ pub fn set_enabled(on: bool) {
                     }
                 }
                 drop(probe);
-                std::thread::sleep(Duration::from_secs(2));
             }
             RUNNING.store(false, Ordering::SeqCst);
             // Turned back on while we were finishing: keep going.
@@ -201,4 +231,92 @@ fn exe_name(key: &str) -> String {
 fn package_name(key: &str) -> String {
     let name = key.split('_').next().unwrap_or(key);
     name.rsplit('.').next().unwrap_or(name).to_string()
+}
+
+/// Change notifications on the microphone and camera consent keys.
+struct KeyWatch {
+    keys: Vec<HKEY>,
+    events: Vec<windows::Win32::Foundation::HANDLE>,
+}
+
+impl KeyWatch {
+    fn new() -> Option<KeyWatch> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let mut w = KeyWatch {
+            keys: Vec::new(),
+            events: Vec::new(),
+        };
+        for cap in ["microphone", "webcam"] {
+            let path = format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}"
+            );
+            let mut key = HKEY::default();
+            unsafe {
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    &HSTRING::from(path),
+                    None,
+                    KEY_NOTIFY,
+                    &mut key,
+                ) != ERROR_SUCCESS
+                {
+                    continue;
+                }
+                let Ok(ev) = CreateEventW(None, false, false, None) else {
+                    let _ = RegCloseKey(key);
+                    continue;
+                };
+                w.keys.push(key);
+                w.events.push(ev);
+            }
+        }
+        if w.keys.is_empty() {
+            return None;
+        }
+        for i in 0..w.keys.len() {
+            if !w.arm(i) {
+                return None;
+            }
+        }
+        Some(w)
+    }
+
+    fn arm(&self, i: usize) -> bool {
+        unsafe {
+            RegNotifyChangeKeyValue(
+                self.keys[i],
+                true,
+                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                Some(self.events[i]),
+                true,
+            ) == ERROR_SUCCESS
+        }
+    }
+
+    /// Waits up to `ms`; true if a key changed (and re-arms it).
+    fn wait(&self, ms: u32) -> bool {
+        use windows::Win32::Foundation::{WAIT_EVENT, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForMultipleObjects;
+        let r: WAIT_EVENT = unsafe { WaitForMultipleObjects(&self.events, false, ms) };
+        let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if i < self.events.len() {
+            self.arm(i);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for KeyWatch {
+    fn drop(&mut self) {
+        unsafe {
+            for k in &self.keys {
+                let _ = RegCloseKey(*k);
+            }
+            for e in &self.events {
+                let _ = windows::Win32::Foundation::CloseHandle(*e);
+            }
+        }
+    }
 }
