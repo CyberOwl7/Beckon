@@ -482,8 +482,65 @@ thread_local! {
     static VOLUME_SEEN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
     /// A point whose monitor's bar should come up once the bar list is free.
     static PENDING_REVEAL: Cell<Option<POINT>> = const { Cell::new(None) };
+    /// Auto-hiding bars that are hidden and idle: they check once a second
+    /// instead of ten times, and the mouse hook wakes them at their edge.
+    /// (bar window, its monitor, bottom edge)
+    static SLEEPING: RefCell<Vec<(isize, RECT, bool)>> = const { RefCell::new(Vec::new()) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+}
+
+const POLL_FAST_MS: u32 = 100;
+const POLL_SLOW_MS: u32 = 1000;
+
+/// Puts a sleeping bar back on the fast check.
+fn wake(hwnd: HWND) {
+    let was = SLEEPING
+        .with(|s| {
+            s.try_borrow_mut().ok().map(|mut v| {
+                let n = v.len();
+                v.retain(|(h, _, _)| *h != hwnd.0 as isize);
+                v.len() != n
+            })
+        })
+        .unwrap_or(false);
+    if was {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
+        }
+    }
+}
+
+/// Wakes every sleeping bar (a reveal is pending for one of them).
+fn wake_all() {
+    let all: Vec<isize> = SLEEPING
+        .with(|s| s.try_borrow().map(|v| v.iter().map(|x| x.0).collect()))
+        .unwrap_or_default();
+    for h in all {
+        wake(HWND(h as *mut _));
+    }
+}
+
+/// From the mouse hook: the pointer moved. Wakes a sleeping bar whose screen
+/// edge the pointer touches, so edge reveal stays instant.
+pub fn pointer_moved(pt: POINT) {
+    let hit = SLEEPING.with(|s| {
+        let v = s.try_borrow().ok()?;
+        v.iter()
+            .find(|(_, m, bottom)| {
+                pt.x >= m.left
+                    && pt.x < m.right
+                    && if *bottom {
+                        pt.y >= m.bottom - 2 && pt.y < m.bottom
+                    } else {
+                        pt.y >= m.top && pt.y <= m.top + 1
+                    }
+            })
+            .map(|x| x.0)
+    });
+    if let Some(h) = hit {
+        wake(HWND(h as *mut _));
+    }
 }
 
 /// Keeps auto-hiding bars shown while a popup opened from them is up.
@@ -508,7 +565,10 @@ pub fn reveal_at(pt: POINT) {
     });
     match hwnd {
         Some(h) => paint(h),
-        None => PENDING_REVEAL.with(|c| c.set(Some(pt))),
+        None => {
+            PENDING_REVEAL.with(|c| c.set(Some(pt)));
+            wake_all();
+        }
     }
 }
 
@@ -687,6 +747,11 @@ pub fn count() -> usize {
 
 /// Destroys every bar and releases the screen space they reserved.
 pub fn destroy_all() {
+    SLEEPING.with(|s| {
+        if let Ok(mut v) = s.try_borrow_mut() {
+            v.clear();
+        }
+    });
     let bars = BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     for bar in bars {
         unregister_appbar(bar.hwnd);
@@ -855,7 +920,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     bar.position(cfg);
     if bar.auto_hides(cfg) {
         unsafe {
-            SetTimer(Some(hwnd), TIMER_POLL, 100, None);
+            SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
         }
     }
     let (w, h) = (
@@ -1222,6 +1287,7 @@ impl Bar {
     }
 
     fn start_anim(&mut self) {
+        wake(self.hwnd);
         if !self.animating {
             self.animating = true;
             unsafe {
@@ -1253,6 +1319,7 @@ impl Bar {
     /// Brings the bar up for a menu opened by key or gesture, even over a
     /// fullscreen app, and keeps it on top while the menu is open.
     fn force_reveal(&mut self) {
+        wake(self.hwnd);
         self.last_inside = std::time::Instant::now();
         if self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = false;
@@ -1421,6 +1488,45 @@ impl Bar {
             return true;
         }
         false
+    }
+
+    /// After a check: a hidden, idle auto-hiding bar slows its check down to
+    /// once a second; the mouse hook (or a reveal) speeds it up again.
+    fn pace_poll(&mut self, cfg: &config::Bar) {
+        let idle = self.auto_hides(cfg)
+            && self.show_target <= 0.0
+            && !self.animating
+            && !self.forced
+            && !cfg.smart_hide
+            && crate::mouse::hook_live()
+            && PENDING_REVEAL.with(|c| c.get()).is_none()
+            && !held();
+        if !idle {
+            return;
+        }
+        let (h, m, bottom) = (
+            self.hwnd.0 as isize,
+            self.monitor.rect,
+            self.edge == Edge::Bottom,
+        );
+        let added = SLEEPING
+            .with(|s| {
+                s.try_borrow_mut().ok().map(|mut v| {
+                    v.retain(|(x, _, _)| unsafe { IsWindow(Some(HWND(*x as *mut _))).as_bool() });
+                    if v.iter().any(|x| x.0 == h) {
+                        false
+                    } else {
+                        v.push((h, m, bottom));
+                        true
+                    }
+                })
+            })
+            .unwrap_or(false);
+        if added {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_POLL, POLL_SLOW_MS, None);
+            }
+        }
     }
 
     /// Smart hide: does any app window on this monitor cover the bar's spot?
@@ -2882,7 +2988,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TIMER_POLL => {
             let _probe = crate::stats::probe("bar poll");
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
-                if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
+                let changed = with_bar(hwnd, |b| b.poll(&cfg));
+                with_bar(hwnd, |b| b.pace_poll(&cfg));
+                if changed == Some(true) {
                     paint(hwnd);
                 } else if (!crate::audiowatch::live()
                     && ((cfg.volume_icon && volume_changed()) || crate::audio::muted_changed()))
@@ -3602,6 +3710,7 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         }
         None => {
             PENDING_REVEAL.with(|c| c.set(Some(pt)));
+            wake_all();
             None
         }
     }
