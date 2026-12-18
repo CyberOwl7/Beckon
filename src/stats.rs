@@ -77,7 +77,7 @@ pub fn log_memory() {
         crate::snapshot::count().1,
         elapsed_ms() / 60_000
     );
-    tracing::info!("cpu counters:\n{}", counters());
+    tracing::info!("cpu counters:\n{}\n{}", counters(), threads());
 }
 
 /// A plain-text report for "Copy report".
@@ -102,6 +102,7 @@ pub fn report() -> String {
         elapsed_ms() / 60_000
     ));
     s.push_str(&counters());
+    s.push_str(&threads());
     s
 }
 
@@ -228,5 +229,166 @@ pub fn counters() -> String {
             t.wall_us / 1000
         ));
     }
+    s
+}
+
+// ---------- Per-thread CPU ----------
+//
+// The probes above only see the work Beckon wraps itself. Per-thread times show
+// everything else: window messages nobody probes, and the threads that system
+// libraries start inside Beckon (graphics driver, composition, COM, audio).
+
+/// Names the calling thread, so the per-thread list shows it.
+pub fn name_thread(name: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+    unsafe {
+        let _ = SetThreadDescription(GetCurrentThread(), &HSTRING::from(name));
+    }
+}
+
+/// The module a thread started in (for threads without a name), like "d3d11.dll".
+fn start_module(thread: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    type QueryFn = unsafe extern "system" fn(
+        windows::Win32::Foundation::HANDLE,
+        u32,
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> i32;
+    const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let f: QueryFn =
+            std::mem::transmute(GetProcAddress(ntdll, s!("NtQueryInformationThread"))?);
+        let mut addr: usize = 0;
+        let status = f(
+            thread,
+            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+            &mut addr as *mut usize as *mut _,
+            std::mem::size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        );
+        if status < 0 || addr == 0 {
+            return None;
+        }
+        let mut module = HMODULE::default();
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            windows::core::PCWSTR(addr as *const u16),
+            &mut module,
+        )
+        .ok()?;
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        let path = String::from_utf16_lossy(&buf[..n]);
+        path.rsplit('\\').next().map(str::to_lowercase)
+    }
+}
+
+/// CPU time of each live thread, grouped by name (or start module), busiest first.
+pub fn threads() -> String {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    let pid = unsafe { GetCurrentProcessId() };
+    let me = unsafe { GetCurrentThreadId() };
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+    let mut groups: Vec<(String, u64, u32)> = Vec::new();
+    let mut live_ms = 0u64;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
+            return String::new();
+        };
+        let mut e = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Thread32First(snap, &mut e).is_ok();
+        while ok {
+            if e.th32OwnerProcessID == pid {
+                if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                    let (mut a, mut b, mut k, mut u) = (
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                    );
+                    if GetThreadTimes(h, &mut a, &mut b, &mut k, &mut u).is_ok() {
+                        let ms = ft(k) + ft(u);
+                        live_ms += ms;
+                        let named = GetThreadDescription(h)
+                            .ok()
+                            .and_then(|p| {
+                                let s = p.to_string().ok();
+                                let _ = windows::Win32::Foundation::LocalFree(Some(
+                                    windows::Win32::Foundation::HLOCAL(p.0 as *mut _),
+                                ));
+                                s
+                            })
+                            .filter(|s| !s.is_empty());
+                        let name = match named {
+                            Some(n) => n,
+                            None if e.th32ThreadID == me => "(this report's thread)".into(),
+                            None => format!(
+                                "unnamed, from {}",
+                                start_module(h).unwrap_or_else(|| "?".into())
+                            ),
+                        };
+                        match groups.iter_mut().find(|g| g.0 == name) {
+                            Some(g) => {
+                                g.1 += ms;
+                                g.2 += 1;
+                            }
+                            None => groups.push((name, ms, 1)),
+                        }
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+            ok = Thread32Next(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.1));
+    let up_ms = elapsed_ms().max(1) as f64;
+    let total = process_cpu_ms();
+    let mut s = format!(
+        "Threads ({} live):\n",
+        groups.iter().map(|g| g.2).sum::<u32>()
+    );
+    for (name, ms, n) in groups.iter().take(16) {
+        s.push_str(&format!(
+            "  {name}{}: {ms} ms ({:.3}% of a core)\n",
+            if *n > 1 {
+                format!(" x{n}")
+            } else {
+                String::new()
+            },
+            *ms as f64 / up_ms * 100.0
+        ));
+    }
+    if groups.len() > 16 {
+        let rest: u64 = groups.iter().skip(16).map(|g| g.1).sum();
+        s.push_str(&format!(
+            "  {} more threads: {rest} ms\n",
+            groups.len() - 16
+        ));
+    }
+    s.push_str(&format!(
+        "  threads that already ended: {} ms\n",
+        total.saturating_sub(live_ms)
+    ));
     s
 }
