@@ -468,9 +468,16 @@ fn ui_k() -> f32 {
     (crate::render::bar_icon() / 16.0).clamp(1.0, 2.0)
 }
 
-/// Tray icons are small bitmaps: they grow with the bar only so far.
+/// Tray icons are drawn smaller than app icons (at least 4 DIPs, 14 to 20)
+/// so the two read as different kinds of things.
 fn tray_icon() -> f32 {
-    crate::render::bar_icon().min(24.0)
+    (crate::render::bar_icon() - 4.0).clamp(14.0, 20.0)
+}
+
+/// Width of one tray icon's slot: the icon plus a little room, so tray icons
+/// sit closer together than app buttons.
+fn tray_slot() -> f32 {
+    tray_icon() + 8.0
 }
 
 /// Draws a bar pin's icon in `r`.
@@ -1931,9 +1938,10 @@ impl Bar {
                 draw_privacy(p, r, u, hover, &theme);
                 privacy_rect = Some(r);
             }
+            let tw = tray_slot();
             for icon in tray_shown.iter().rev() {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
+                let r = RectF::new(x - tw, pad, tw, h - 2.0 * pad);
+                x -= tw;
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
@@ -2125,11 +2133,8 @@ impl Bar {
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
         let privacy = privacy_shown(cfg);
-        let right_cells = tray_shown.len()
-            + has_overflow as usize
-            + 1
-            + cfg.volume_icon as usize
-            + privacy.is_some() as usize;
+        let right_cells =
+            has_overflow as usize + 1 + cfg.volume_icon as usize + privacy.is_some() as usize;
         let divider = 9.0;
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
@@ -2164,6 +2169,7 @@ impl Bar {
             + perf_w
             + divider
             + right_cells as f32 * cell
+            + tray_shown.len() as f32 * tray_slot()
             + 2.0
             + clock_w
             + pad;
@@ -2327,9 +2333,10 @@ impl Bar {
                 draw_privacy(p, r, u, hover, &theme);
                 layout.privacy = Some(r);
             }
+            let tw = tray_slot();
             for icon in tray_shown {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
+                let r = RectF::new(x, pad, tw, cell);
+                x += tw;
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
