@@ -299,6 +299,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
 }
 
 pub fn hide() {
+    crate::app::schedule_trim();
     let hwnd = with_start(|m| {
         let was = m.visible;
         m.visible = false;
@@ -1984,4 +1985,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Frees the hidden panel's drawing buffers (see `app::schedule_trim`); the
+/// next paint grows them back.
+pub fn trim() {
+    with_start(|m| {
+        if unsafe { IsWindowVisible(m.hwnd).as_bool() } {
+            return;
+        }
+        if let Some(s) = m.surface.as_mut() {
+            let _ = s.resize(1, 1);
+        }
+    });
 }

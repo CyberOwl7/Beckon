@@ -42,6 +42,8 @@ const TIMER_STATS: usize = 8;
 const TIMER_SHELL: usize = 9;
 /// Shell mode: look for new notifications to pop up (fallback toasts).
 const TIMER_TOASTS: usize = 10;
+/// A minute after the last panel closed: give memory back.
+const TIMER_TRIM: usize = 20;
 
 /// Which part of the cursor menu a trigger opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +655,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_TRIM => {
+            let _ = KillTimer(Some(hwnd), TIMER_TRIM);
+            trim_memory();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_TOASTS => {
             let _probe = crate::stats::probe("shell toasts tick");
             crate::toasts::tick(hwnd);
@@ -1177,6 +1184,9 @@ pub fn run() -> Result<(), String> {
     unsafe {
         let mut msg = MSG::default();
         crate::stats::mark("ready");
+        // Starting up touches a lot once (fonts, icons, apps list): give it
+        // back a minute later.
+        schedule_trim();
         if crate::shell::active() {
             crate::shell::signal_ready();
             if crate::shell::run_startup() {
@@ -1245,4 +1255,48 @@ pub fn request_quit() {
         },
         None => println!("Beckon is not running."),
     }
+}
+
+/// A panel closed: a minute from now (if nothing else closes meanwhile),
+/// hidden panels free their drawing buffers and the process gives unused
+/// memory back.
+pub fn schedule_trim() {
+    let h = main_hwnd();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = SetTimer(Some(h), TIMER_TRIM, 60_000, None);
+        }
+    }
+}
+
+fn trim_memory() {
+    let _probe = crate::stats::probe("memory trim");
+    // Something is open again: its buffers are in use, try again later.
+    if crate::start::is_visible() || crate::menu::is_visible() || crate::mixer::is_open() {
+        schedule_trim();
+        return;
+    }
+    crate::start::trim();
+    crate::menu::trim();
+    crate::alttab::trim();
+    crate::preview::trim();
+    crate::osd::trim();
+    crate::toasts::trim();
+    crate::snapshot::prune();
+    unsafe {
+        use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        // Pages not touched since are written out of the working set; what
+        // Beckon still uses comes back on its own.
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+    let m = crate::stats::memory();
+    tracing::debug!(
+        "memory trimmed: working set {:.1} MB, private {:.1} MB",
+        m.working_mb,
+        m.private_mb
+    );
 }

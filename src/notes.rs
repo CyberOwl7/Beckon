@@ -202,6 +202,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
 }
 
 pub fn close() {
+    crate::app::schedule_trim();
     if let Some(p) = PANEL.with(|p| p.borrow_mut().take()) {
         unsafe {
             let _ = DestroyWindow(p.hwnd);
