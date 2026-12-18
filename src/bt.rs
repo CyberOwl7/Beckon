@@ -45,7 +45,10 @@ pub fn set_enabled(on: bool) {
         .name("bt-battery".into())
         .spawn(|| {
             while ENABLED.load(Ordering::SeqCst) {
-                let found = read();
+                let found = {
+                    let _probe = crate::stats::probe("bluetooth battery scan");
+                    read()
+                };
                 if let Ok(mut l) = LIST.lock() {
                     // Turned off while reading: leave the list empty.
                     if ENABLED.load(Ordering::SeqCst) {

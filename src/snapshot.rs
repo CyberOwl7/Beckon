@@ -265,6 +265,7 @@ fn cloaked(hwnd: HWND) -> bool {
 }
 
 fn capture(h: isize, own_pid: u32) {
+    let _probe = crate::stats::probe("window picture");
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }

@@ -270,6 +270,7 @@ unsafe extern "system" fn event_proc(
     _thread: u32,
     _time: u32,
 ) {
+    crate::stats::count("window events");
     // Only whole top-level windows matter, never their child objects.
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
         return;

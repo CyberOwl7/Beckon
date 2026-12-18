@@ -530,6 +530,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_CHECK => {
+            let _probe = crate::stats::probe("badges check");
             check();
             LRESULT(0)
         }

@@ -2406,6 +2406,7 @@ fn post_action_at(action: Action, p: POINT) {
 }
 
 fn paint(hwnd: HWND) {
+    let _probe = crate::stats::probe("bar paint");
     let ok = with_bar(hwnd, |b| b.render()).unwrap_or(true);
     if !ok {
         // Device lost (driver update, GPU reset): rebuild everything from scratch.
@@ -2857,6 +2858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_ANIM => {
+            let _probe = crate::stats::probe("bar slide");
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 with_bar(hwnd, |b| b.anim_step(&cfg));
                 paint(hwnd);
@@ -2864,6 +2866,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_POLL => {
+            let _probe = crate::stats::probe("bar poll");
             if let Some(cfg) = shared(|s| s.cfg.clone()) {
                 if with_bar(hwnd, |b| b.poll(&cfg)) == Some(true) {
                     paint(hwnd);
@@ -2877,6 +2880,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_PERF => {
+            let _probe = crate::stats::probe("bar perf widget");
             if shared(|s| s.cfg.perf_widget).unwrap_or(false) {
                 let text = crate::perf::label(&crate::perf::sample());
                 let changed = with_bar(hwnd, |b| {
@@ -2892,6 +2896,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_CLOCK => {
+            let _probe = crate::stats::probe("bar clock");
             with_bar(hwnd, |b| b.update_clock());
             paint(hwnd);
             LRESULT(0)
