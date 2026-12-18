@@ -1,6 +1,7 @@
 //! Small popups for the tray: a tooltip and the overflow flyout.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -29,6 +31,18 @@ const PAD: f32 = 8.0;
 /// Line under the icons naming the hovered one.
 const FOOTER: f32 = 26.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Posted to the flyout when the last open menu closes; wParam 1 = an item
+/// was picked (the pointer was inside the menu).
+const WM_FLY_MENU_END: u32 = WM_APP + 1;
+/// A moment after an icon is used (or its menu is dismissed): if nothing came
+/// up, the flyout takes focus back so a click outside still closes it.
+const TIMER_SETTLE: usize = 1;
+/// Stop watching the clicked app for new windows.
+const TIMER_WATCH_END: usize = 2;
+const SETTLE_MS: u32 = 600;
+const WATCH_MS: u32 = 3000;
+/// Losing focus this soon after an icon click is the app reacting to it.
+const CLICK_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) struct Popup {
     pub hwnd: HWND,
@@ -46,7 +60,21 @@ struct Flyout {
     tracking: bool,
 }
 
+/// What the open flyout watches to decide whether a click "did something":
+/// another window coming to the front or showing, or a menu item being picked.
+#[derive(Default)]
+struct Watch {
+    hooks: Vec<HWINEVENTHOOK>,
+    /// New windows of the app whose icon was just clicked.
+    show: Option<HWINEVENTHOOK>,
+    menus: u32,
+    menu_rect: Option<RECT>,
+    last_click: Option<Instant>,
+}
+
 thread_local! {
+    static FLY_HWND: Cell<isize> = const { Cell::new(0) };
+    static WATCH: RefCell<Watch> = RefCell::new(Watch::default());
     static TIP: RefCell<Option<(Popup, Option<String>)>> = const { RefCell::new(None) };
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
@@ -342,6 +370,7 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
         })
     });
     paint_flyout();
+    start_watch(hwnd);
     crate::winlist::activate(hwnd);
 }
 
@@ -371,10 +400,217 @@ pub fn refresh_flyout() {
 }
 
 pub fn close_flyout() {
+    stop_watch();
     if let Some(f) = FLY.with(|f| f.borrow_mut().take()) {
         unsafe {
             let _ = DestroyWindow(f.popup.hwnd);
         }
+    }
+}
+
+fn start_watch(fly: HWND) {
+    stop_watch();
+    FLY_HWND.with(|h| h.set(fly.0 as isize));
+    let ranges = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
+    ];
+    let hooks = ranges
+        .iter()
+        .map(|(a, b)| unsafe {
+            SetWinEventHook(*a, *b, None, Some(watch_proc), 0, 0, WINEVENT_OUTOFCONTEXT)
+        })
+        .filter(|h| !h.is_invalid())
+        .collect();
+    WATCH.with(|w| w.borrow_mut().hooks = hooks);
+}
+
+fn stop_watch() {
+    FLY_HWND.with(|h| h.set(0));
+    let w = WATCH.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for h in w.hooks.into_iter().chain(w.show) {
+        unsafe {
+            let _ = UnhookWinEvent(h);
+        }
+    }
+}
+
+/// Watches the clicked icon's app for a few seconds: a window it shows
+/// (its main window, its own flyout) means the click did something.
+fn watch_app(fly: HWND, icon_hwnd: isize) {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(util::isize_to_hwnd(icon_hwnd), Some(&mut pid));
+    }
+    let old = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        w.last_click = Some(Instant::now());
+        w.show.take()
+    });
+    if let Some(h) = old {
+        unsafe {
+            let _ = UnhookWinEvent(h);
+        }
+    }
+    if pid != 0 {
+        let h = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(watch_proc),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if !h.is_invalid() {
+            WATCH.with(|w| w.borrow_mut().show = Some(h));
+        }
+    }
+    unsafe {
+        SetTimer(Some(fly), TIMER_WATCH_END, WATCH_MS, None);
+        SetTimer(Some(fly), TIMER_SETTLE, SETTLE_MS, None);
+    }
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// A window a person would see as "something opened": visible, not cloaked,
+/// not a menu, tooltip or shadow, and not tiny.
+fn is_real_window(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    if hwnd.is_invalid() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let fly = util::isize_to_hwnd(FLY_HWND.with(|h| h.get()));
+    if hwnd == fly {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    let is_cloaked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    };
+    if is_cloaked {
+        return false;
+    }
+    let class = class_of(hwnd);
+    if matches!(
+        class.as_str(),
+        "#32768" | "tooltips_class32" | "SysShadow" | TIP_CLASS
+    ) {
+        return false;
+    }
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    r.right - r.left >= 48 && r.bottom - r.top >= 48
+}
+
+unsafe extern "system" fn watch_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let fly = util::isize_to_hwnd(FLY_HWND.with(|h| h.get()));
+    if fly.is_invalid() || hwnd.is_invalid() || hwnd == fly {
+        return;
+    }
+    match event {
+        EVENT_SYSTEM_MENUPOPUPSTART => {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            WATCH.with(|w| {
+                let Ok(mut w) = w.try_borrow_mut() else {
+                    return;
+                };
+                w.menus += 1;
+                w.menu_rect = Some(match w.menu_rect {
+                    Some(u) => RECT {
+                        left: u.left.min(r.left),
+                        top: u.top.min(r.top),
+                        right: u.right.max(r.right),
+                        bottom: u.bottom.max(r.bottom),
+                    },
+                    None => r,
+                });
+            });
+        }
+        EVENT_SYSTEM_MENUPOPUPEND => {
+            let picked = WATCH.with(|w| {
+                let Ok(mut w) = w.try_borrow_mut() else {
+                    return None;
+                };
+                if w.menus == 0 {
+                    return None;
+                }
+                w.menus -= 1;
+                if w.menus > 0 {
+                    return None;
+                }
+                let r = w.menu_rect.take()?;
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                // Esc closes a menu without an action even with the pointer on it.
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                Some(!esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+            });
+            if let Some(picked) = picked {
+                let _ = PostMessageW(
+                    Some(fly),
+                    WM_FLY_MENU_END,
+                    WPARAM(picked as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW => {
+            if event == EVENT_OBJECT_SHOW
+                && (id_object != OBJID_WINDOW.0
+                    || id_child != 0
+                    || GetAncestor(hwnd, GA_ROOT) != hwnd)
+            {
+                return;
+            }
+            if is_real_window(hwnd) {
+                let _ = PostMessageW(Some(fly), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Nothing visible came up after an icon was used: take focus back, so a
+/// click elsewhere or Esc still closes the flyout. A real window in front
+/// means the click opened something, and the flyout goes.
+fn settle(fly: HWND) {
+    if WATCH.with(|w| w.borrow().menus) > 0 {
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == fly {
+        return;
+    }
+    if is_real_window(fg) {
+        close_flyout();
+    } else {
+        crate::winlist::activate(fly);
     }
 }
 
@@ -486,7 +722,36 @@ unsafe extern "system" fn fly_proc(
 ) -> LRESULT {
     match msg {
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            // Right after an icon click the app takes focus to react (often a
+            // hidden window, then a menu): stay up and let the watch decide.
+            // Any other focus loss closes the flyout, as before.
+            let reacting = WATCH.with(|w| {
+                let w = w.borrow();
+                w.menus > 0 || w.last_click.is_some_and(|t| t.elapsed() < CLICK_GRACE)
+            });
+            if !reacting || is_real_window(GetForegroundWindow()) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_FLY_MENU_END => {
+            if wparam.0 == 1 {
+                close_flyout();
+            } else {
+                let _ = SetTimer(Some(hwnd), TIMER_SETTLE, SETTLE_MS / 2, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SETTLE => {
+            let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
+            settle(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_WATCH_END => {
+            let _ = KillTimer(Some(hwnd), TIMER_WATCH_END);
+            if let Some(h) = WATCH.with(|w| w.borrow_mut().show.take()) {
+                let _ = UnhookWinEvent(h);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -550,8 +815,19 @@ unsafe extern "system" fn fly_proc(
                     WM_LBUTTONDBLCLK => Click::Double,
                     _ => Click::Left,
                 };
-                // Like Windows: the flyout closes once an icon is used.
-                close_flyout();
+                // The flyout stays up: it closes only once the click opens a
+                // window or runs a menu item (see `watch_app`).
+                let owner = FLY.with(|f| {
+                    let f = f.try_borrow().ok()?;
+                    f.as_ref()?
+                        .icons
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| i.hwnd)
+                });
+                if let Some(owner) = owner {
+                    watch_app(hwnd, owner);
+                }
                 tray::click(id, kind, center);
             }
             LRESULT(0)
