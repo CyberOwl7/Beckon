@@ -841,6 +841,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::notes::poll(hwnd);
             LRESULT(0)
         }
+        crate::privacy::WM_BECKON_PRIVACY => {
+            if crate::privacy::take_changed() {
+                crate::bar::repaint_all();
+            }
+            LRESULT(0)
+        }
         crate::tray::WM_BECKON_TRAY_CHANGED => {
             TRAY_DIRTY.with(|d| d.set(d.get() | wparam.0));
             let _ = SetTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE, 40, None);
