@@ -426,9 +426,13 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 }
             } else if down && WIN_DOWN.with(|c| c.get()) {
                 OTHER.with(|c| c.set(true));
-                let shell_key = (o.shell && !key_held(VK_CONTROL) && !key_held(VK_MENU))
-                    .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
-                    .flatten();
+                // As the shell Beckon answers every Win+ key Explorer would.
+                // Win+M / Win+Shift+M always: Explorer's undo (Win+Shift+M)
+                // does nothing while its taskbar is hidden.
+                let shell_key =
+                    ((o.shell || vk.0 == 0x4D) && !key_held(VK_CONTROL) && !key_held(VK_MENU))
+                        .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
+                        .flatten();
                 if let Some(k) = shell_key {
                     SWALLOWED.with(|c| c.set(vk.0));
                     send_mask();
