@@ -95,7 +95,10 @@ pub fn fetch(notify: HWND) {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            match read_all() {
+            let probe = crate::stats::probe("notifications read");
+            let read = read_all();
+            drop(probe);
+            match read {
                 Ok(notes) => *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes),
                 Err(e) => tracing::warn!("reading notifications failed: {e}"),
             }

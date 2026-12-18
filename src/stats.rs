@@ -77,6 +77,7 @@ pub fn log_memory() {
         crate::snapshot::count().1,
         elapsed_ms() / 60_000
     );
+    tracing::info!("cpu counters:\n{}", counters());
 }
 
 /// A plain-text report for "Copy report".
@@ -100,6 +101,7 @@ pub fn report() -> String {
         crate::snapshot::count().1,
         elapsed_ms() / 60_000
     ));
+    s.push_str(&counters());
     s
 }
 
@@ -111,4 +113,120 @@ pub fn ready_ms() -> Option<u128> {
         .iter()
         .find(|(n, _)| *n == "ready")
         .map(|(_, ms)| *ms)
+}
+
+// ---------- Per-part CPU counters ----------
+//
+// Each background check wraps its work in `probe("name")`. The guard adds the
+// calling thread's CPU cycles and the wall time to that name's totals, which are
+// logged with the memory line and shown in "Copy report". Cheap enough to
+// leave on: two QueryThreadCycleTime calls and a short lock per call.
+
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    calls: u64,
+    cycles: u64,
+    wall_us: u64,
+}
+
+static TALLIES: Mutex<Vec<(&'static str, Tally)>> = Mutex::new(Vec::new());
+
+fn thread_cycles() -> u64 {
+    use windows::Win32::System::Threading::GetCurrentThread;
+    use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    unsafe {
+        let _ = QueryThreadCycleTime(GetCurrentThread(), &mut c);
+    }
+    c
+}
+
+/// Counts one call of `name`; the work done until the guard drops is billed to it.
+pub struct Probe {
+    name: &'static str,
+    cycles: u64,
+    start: Instant,
+}
+
+pub fn probe(name: &'static str) -> Probe {
+    Probe {
+        name,
+        cycles: thread_cycles(),
+        start: Instant::now(),
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let cycles = thread_cycles().saturating_sub(self.cycles);
+        let wall_us = self.start.elapsed().as_micros() as u64;
+        add(self.name, 1, cycles, wall_us);
+    }
+}
+
+/// Counts an event that does no measurable work itself (hook calls).
+pub fn count(name: &'static str) {
+    add(name, 1, 0, 0);
+}
+
+fn add(name: &'static str, calls: u64, cycles: u64, wall_us: u64) {
+    if let Ok(mut t) = TALLIES.lock() {
+        let i = match t.iter().position(|(n, _)| *n == name) {
+            Some(i) => i,
+            None => {
+                t.push((name, Tally::default()));
+                t.len() - 1
+            }
+        };
+        let e = &mut t[i].1;
+        e.calls += calls;
+        e.cycles += cycles;
+        e.wall_us += wall_us;
+    }
+}
+
+/// Process CPU time (user + kernel) in ms since start.
+fn process_cpu_ms() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut a, mut b, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).is_err() {
+            return 0;
+        }
+    }
+    ft(k) + ft(u)
+}
+
+/// The counters as text lines, busiest first.
+pub fn counters() -> String {
+    let up_ms = elapsed_ms().max(1) as f64;
+    let cpu = process_cpu_ms() as f64;
+    let mut s = format!(
+        "CPU: {:.0} ms in {:.0} min = {:.2}% of one core on average\n",
+        cpu,
+        up_ms / 60_000.0,
+        cpu / up_ms * 100.0
+    );
+    let mut list: Vec<(&'static str, Tally)> =
+        TALLIES.lock().map(|t| t.clone()).unwrap_or_default();
+    list.sort_by_key(|(_, t)| std::cmp::Reverse(t.cycles));
+    let up_min = (up_ms / 60_000.0).max(1.0 / 60.0);
+    for (name, t) in list {
+        s.push_str(&format!(
+            "  {name}: {} calls ({:.1}/min), {:.1} M cycles ({:.2} M/min), {} ms wall\n",
+            t.calls,
+            t.calls as f64 / up_min,
+            t.cycles as f64 / 1e6,
+            t.cycles as f64 / 1e6 / up_min,
+            t.wall_us / 1000
+        ));
+    }
+    s
 }

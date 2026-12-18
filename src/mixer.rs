@@ -869,10 +869,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_METER => {
+            let _probe = crate::stats::probe("mixer meters");
             paint();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_RELOAD => {
+            let _probe = crate::stats::probe("mixer reload");
             if with(|m| m.dragging.is_none()) == Some(true) {
                 reload_and_paint();
             }
