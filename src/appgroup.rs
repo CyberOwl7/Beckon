@@ -55,12 +55,18 @@ impl AppId {
 }
 
 thread_local! {
-    static WINDOWS: RefCell<HashMap<isize, (AppId, Instant)>> = RefCell::new(HashMap::new());
+    /// Window identities: (id, when the window was first seen, when read).
+    static WINDOWS: RefCell<HashMap<isize, (AppId, Instant, Instant)>> = RefCell::new(HashMap::new());
     static PINS: RefCell<HashMap<String, AppId>> = RefCell::new(HashMap::new());
 }
 
-/// Window identities are re-read after this long (apps may set their ID late).
-const WINDOW_TTL: Duration = Duration::from_secs(5);
+/// Apps may set a window's ID a little after creating it: during this long
+/// after a window is first seen, its identity is re-read every `YOUNG_TTL`.
+/// After that it is read once more and then kept until the window closes or
+/// its title changes (reading it means opening the process and the window's
+/// property store, which used to happen on most bar paints).
+const SETTLE: Duration = Duration::from_secs(10);
+const YOUNG_TTL: Duration = Duration::from_secs(1);
 
 fn take_pwstr(p: PWSTR) -> String {
     if p.is_null() {
@@ -107,14 +113,19 @@ fn window_aumid(hwnd: HWND) -> String {
 /// The app a window belongs to.
 pub fn of_window(hwnd: HWND) -> AppId {
     let key = hwnd.0 as isize;
-    if let Some(id) = WINDOWS.with(|w| {
-        w.borrow()
-            .get(&key)
-            .filter(|(_, at)| at.elapsed() < WINDOW_TTL)
-            .map(|(id, _)| id.clone())
-    }) {
-        return id;
-    }
+    let now = Instant::now();
+    let cached = WINDOWS.with(|w| {
+        w.borrow().get(&key).map(|(id, first, read)| {
+            let settled = read.duration_since(*first) >= SETTLE;
+            let fresh = settled || read.elapsed() < YOUNG_TTL;
+            (id.clone(), *first, fresh)
+        })
+    });
+    let first = match cached {
+        Some((id, _, true)) => return id,
+        Some((_, first, false)) => first,
+        None => now,
+    };
     let id = AppId {
         aumid: window_aumid(hwnd).to_lowercase(),
         exe: crate::icons::exe_path(hwnd)
@@ -126,9 +137,30 @@ pub fn of_window(hwnd: HWND) -> AppId {
         if w.len() > 512 {
             w.clear();
         }
-        w.insert(key, (id.clone(), Instant::now()));
+        w.insert(key, (id.clone(), first, now));
     });
     id
+}
+
+/// Reads a window's identity again next time (its title changed).
+pub fn forget_window(hwnd: HWND) {
+    WINDOWS.with(|w| {
+        if let Ok(mut w) = w.try_borrow_mut() {
+            if let Some(e) = w.get_mut(&(hwnd.0 as isize)) {
+                // Re-read once; it stays settled if the window is old enough.
+                e.2 = e.1;
+            }
+        }
+    });
+}
+
+/// Drops identities of windows that are gone.
+pub fn retain_windows(alive: &[HWND]) {
+    WINDOWS.with(|w| {
+        if let Ok(mut w) = w.try_borrow_mut() {
+            w.retain(|k, _| alive.iter().any(|h| h.0 as isize == *k));
+        }
+    });
 }
 
 /// The app a pin starts (empty for groups, folders, web links and documents).
