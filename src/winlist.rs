@@ -243,7 +243,13 @@ pub fn refresh() -> bool {
             }
         }
         for w in t.windows.iter_mut() {
-            w.title = text_of(w.hwnd);
+            let title = text_of(w.hwnd);
+            if title != w.title {
+                // Apps often switch identity with the title (browser profiles,
+                // web apps): read it again.
+                crate::appgroup::forget_window(w.hwnd);
+                w.title = title;
+            }
             w.monitor = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) };
             w.minimized = unsafe { IsIconic(w.hwnd).as_bool() };
         }
