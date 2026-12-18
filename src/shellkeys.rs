@@ -1,4 +1,5 @@
-//! Keys Explorer answers, taken over while Beckon is the shell: Win+R, Win+E,
+//! Keys Explorer answers, taken over while Beckon is the shell (Win+M and
+//! Win+Shift+M also while Explorer runs, since its undo needs its taskbar): Win+R, Win+E,
 //! Win+I, Win+D, Win+M, Win+Shift+M, Win+P, Win+K, Win+X, Win+Shift+S and
 //! Win+PrtScn, plus the volume and media keys apps leave unhandled
 //! (HSHELL_APPCOMMAND).
