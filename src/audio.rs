@@ -154,7 +154,9 @@ impl App {
 }
 
 fn enumerator() -> Option<IMMDeviceEnumerator> {
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
+    // The main thread keeps one; other threads make their own.
+    crate::audiowatch::enumerator()
+        .or_else(|| unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() })
 }
 
 fn device_id(dev: &IMMDevice) -> Option<String> {
@@ -323,11 +325,13 @@ pub fn devices(all: bool) -> Vec<Device> {
 // ---------- The default device's level, for the bar icon ----------
 
 thread_local! {
-    static CACHE: Cell<Option<(std::time::Instant, u32, bool)>> = const { Cell::new(None) };
+    /// When it was read, the volume-change generation then, volume, mute.
+    static CACHE: Cell<Option<(std::time::Instant, u64, u32, bool)>> = const { Cell::new(None) };
 }
 
 fn invalidate() {
     CACHE.with(|c| c.set(None));
+    crate::audiowatch::bump_volume();
     // Every volume change Beckon makes passes here: no pop-up for those.
     crate::osd::note_own_change();
 }
@@ -337,16 +341,22 @@ pub fn forget_cached() {
     invalidate();
 }
 
-/// The default output's volume (0..=100) and mute, cached for half a second.
+/// The default output's volume (0..=100) and mute. Cached until Windows
+/// reports a change (or for half a second without change notifications).
 pub fn master() -> Option<(u32, bool)> {
-    if let Some((t, v, m)) = CACHE.with(|c| c.get()) {
-        if t.elapsed().as_millis() < 500 {
+    let gen = crate::audiowatch::volume_gen();
+    if let Some((t, g, v, m)) = CACHE.with(|c| c.get()) {
+        let fresh = if crate::audiowatch::live() {
+            g == gen
+        } else {
+            t.elapsed().as_millis() < 500
+        };
+        if fresh {
             return Some((v, m));
         }
     }
-    let v = crate::system::volume()?;
-    let m = crate::system::muted();
-    CACHE.with(|c| c.set(Some((std::time::Instant::now(), v, m))));
+    let (v, m) = crate::system::volume_and_mute()?;
+    CACHE.with(|c| c.set(Some((std::time::Instant::now(), gen, v, m))));
     Some((v, m))
 }
 
@@ -664,13 +674,22 @@ pub fn toggle_app_mute(key: &str) -> Option<AppLevel> {
     })
 }
 
-/// Whether the app with `key` is muted, from a list refreshed every 1.5 s.
+thread_local! {
+    static MUTED_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Whether the app with `key` is muted, from a list refreshed when sessions change.
 pub fn app_muted(key: &str) -> bool {
-    let stale = MUTED.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_none_or(|(t, _)| t.elapsed().as_millis() >= 1500)
-    });
+    // With change notifications the list is re-read only after a session
+    // changed (and once a minute just in case); without them every 1.5 s.
+    let gen = crate::audiowatch::sessions_gen();
+    let live = crate::audiowatch::live();
+    let stale = MUTED_GEN.with(|g| g.get()) != gen && live
+        || MUTED.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_none_or(|(t, _)| t.elapsed().as_millis() >= if live { 60_000 } else { 1500 })
+        });
     if stale {
         let mut keys = Vec::new();
         for d in devices(true) {
@@ -681,6 +700,7 @@ pub fn app_muted(key: &str) -> bool {
             }
         }
         MUTED.with(|c| *c.borrow_mut() = Some((std::time::Instant::now(), keys)));
+        MUTED_GEN.with(|g| g.set(gen));
     }
     MUTED.with(|c| {
         c.borrow()
