@@ -298,8 +298,8 @@ impl App {
         if crate::shell::active()
             || (t.enabled && self.wants_taskbar_hidden() && crate::bar::count() > 0)
         {
-            crate::tray::start(self.hwnd, &t.pinned, t.show_all);
-            crate::tray::set_options(&t.pinned, t.show_all);
+            crate::tray::start(self.hwnd, &t.pinned, &t.hidden, t.show_all);
+            crate::tray::set_options(&t.pinned, &t.hidden, t.show_all);
         } else {
             crate::trayui::close_flyout();
             crate::tray::stop();

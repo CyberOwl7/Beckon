@@ -121,6 +121,8 @@ struct Tray {
     icons: Vec<TrayIcon>,
     next_id: u64,
     pinned: Vec<String>,
+    /// Programs kept behind the ^ button even if Windows Settings promoted them.
+    unpinned: Vec<String>,
     show_all: bool,
     /// Where each icon was last drawn (screen pixels), for Shell_NotifyIconGetRect.
     rects: Vec<(u64, RECT)>,
@@ -147,22 +149,112 @@ pub fn icons() -> (Vec<TrayIcon>, Vec<TrayIcon>) {
             .filter(|i| !i.hidden && i.icon != 0)
             .cloned()
             .collect();
-        let (shown, overflow): (Vec<_>, Vec<_>) =
+        let (mut shown, overflow): (Vec<_>, Vec<_>) =
             visible.into_iter().partition(|i| t.show_all || i.promoted);
+        // Icons kept on the bar show in the order they were dragged into;
+        // the rest (promoted in Windows Settings) follow in arrival order.
+        shown.sort_by_key(|i| {
+            t.pinned
+                .iter()
+                .position(|p| *p == i.exe.to_lowercase())
+                .unwrap_or(usize::MAX)
+        });
         (shown, overflow)
     })
     .unwrap_or_default()
 }
 
-pub fn set_options(pinned: &[String], show_all: bool) {
+pub fn set_options(pinned: &[String], unpinned: &[String], show_all: bool) {
     with(|t| {
         t.pinned = pinned.iter().map(|p| p.to_lowercase()).collect();
+        t.unpinned = unpinned.iter().map(|p| p.to_lowercase()).collect();
         t.show_all = show_all;
         let promoted = promoted_set();
         for i in t.icons.iter_mut() {
-            i.promoted = is_promoted(&promoted, &t.pinned, &i.exe, i.uid);
+            i.promoted = is_promoted(&promoted, &t.pinned, &t.unpinned, &i.exe, i.uid);
         }
     });
+}
+
+/// Whether icons can be dragged between the bar and the ^ flyout: off with
+/// "Show every icon" (no flyout) and for icons whose program is unknown.
+pub fn can_move(id: u64) -> bool {
+    with(|t| !t.show_all && t.icons.iter().any(|i| i.id == id && !i.exe.is_empty()))
+        .unwrap_or(false)
+}
+
+/// Keeps an icon's program on the bar. `order` is the bar's icons, left to
+/// right, as they should be after the drop (including `id`). Saved to config.toml.
+pub fn keep_on_bar(id: u64, order: &[u64]) {
+    let lists = with(|t| {
+        let exe_of_id = |id: u64| {
+            t.icons
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.exe.to_lowercase())
+                .filter(|e| !e.is_empty())
+        };
+        let moved = exe_of_id(id)?;
+        let mut pinned: Vec<String> = Vec::new();
+        for e in order.iter().filter_map(|i| exe_of_id(*i)) {
+            if !pinned.contains(&e) {
+                pinned.push(e);
+            }
+        }
+        if !pinned.contains(&moved) {
+            pinned.push(moved.clone());
+        }
+        // Programs kept on the bar that aren't running keep their place at the end.
+        for p in &t.pinned {
+            if !pinned.contains(p) {
+                pinned.push(p.clone());
+            }
+        }
+        let unpinned: Vec<String> = t
+            .unpinned
+            .iter()
+            .filter(|u| **u != moved)
+            .cloned()
+            .collect();
+        tracing::info!(exe = %moved, "tray icon kept on the bar by dragging");
+        Some((pinned, unpinned))
+    })
+    .flatten();
+    if let Some((pinned, unpinned)) = lists {
+        save(pinned, unpinned);
+    }
+}
+
+/// Sends an icon's program back behind the ^ button. Saved to config.toml.
+pub fn move_to_hidden(id: u64) {
+    let lists = with(|t| {
+        let moved = t
+            .icons
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.exe.to_lowercase())
+            .filter(|e| !e.is_empty())?;
+        let pinned: Vec<String> = t.pinned.iter().filter(|p| **p != moved).cloned().collect();
+        let mut unpinned = t.unpinned.clone();
+        if !unpinned.contains(&moved) {
+            unpinned.push(moved.clone());
+        }
+        tracing::info!(exe = %moved, "tray icon moved to hidden icons by dragging");
+        Some((pinned, unpinned))
+    })
+    .flatten();
+    if let Some((pinned, unpinned)) = lists {
+        save(pinned, unpinned);
+    }
+}
+
+/// Applies new lists right away (the bars redraw now) and writes them to
+/// config.toml (the reload that follows finds nothing new to apply).
+fn save(pinned: Vec<String>, unpinned: Vec<String>) {
+    let show_all = with(|t| t.show_all).unwrap_or(false);
+    set_options(&pinned, &unpinned, show_all);
+    crate::settings::save_tray_lists(&pinned, &unpinned);
+    crate::bar::repaint_all();
 }
 
 /// Records where an icon was drawn, in screen pixels.
@@ -174,7 +266,7 @@ pub fn set_rect(id: u64, r: RECT) {
 }
 
 /// Starts hosting the tray. Apps are asked to re-add their icons.
-pub fn start(notify: HWND, pinned: &[String], show_all: bool) {
+pub fn start(notify: HWND, pinned: &[String], unpinned: &[String], show_all: bool) {
     if TRAY.with(|t| t.borrow().is_some()) {
         raise();
         return;
@@ -194,11 +286,12 @@ pub fn start(notify: HWND, pinned: &[String], show_all: bool) {
             icons: Vec::new(),
             next_id: 1,
             pinned: Vec::new(),
+            unpinned: Vec::new(),
             show_all,
             rects: Vec::new(),
         })
     });
-    set_options(pinned, show_all);
+    set_options(pinned, unpinned, show_all);
     raise();
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_RAISE, 2000, None);
@@ -526,8 +619,14 @@ fn promoted_set() -> Vec<(String, Option<u32>)> {
     out
 }
 
-fn is_promoted(promoted: &[(String, Option<u32>)], pinned: &[String], exe: &str, uid: u32) -> bool {
-    if exe.is_empty() {
+fn is_promoted(
+    promoted: &[(String, Option<u32>)],
+    pinned: &[String],
+    unpinned: &[String],
+    exe: &str,
+    uid: u32,
+) -> bool {
+    if exe.is_empty() || unpinned.iter().any(|p| p == exe) {
         return false;
     }
     pinned.iter().any(|p| p == exe)
@@ -591,7 +690,7 @@ fn apply_inner(
             }
             let hwnd = nid.hwnd as i32 as isize;
             let exe = exe_of(hwnd);
-            let promoted = is_promoted(&promoted_set(), &t.pinned, &exe, nid.uid);
+            let promoted = is_promoted(&promoted_set(), &t.pinned, &t.unpinned, &exe, nid.uid);
             let id = t.next_id;
             t.next_id += 1;
             let mut icon = TrayIcon {
