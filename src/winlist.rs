@@ -543,7 +543,7 @@ pub fn activate(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            show(hwnd, SW_RESTORE, SC_RESTORE);
         }
         if SetForegroundWindow(hwnd).as_bool() {
             return;
@@ -556,30 +556,61 @@ pub fn activate(hwnd: HWND) {
         let attached =
             fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        let raised = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        if !raised {
+            // What Alt+Tab uses; it works on windows Beckon may not touch directly.
+            SwitchToThisWindow(hwnd, true);
+            if GetForegroundWindow() != hwnd {
+                tracing::warn!(
+                    hwnd = hwnd.0 as isize,
+                    attached,
+                    "activate: window did not come to the front"
+                );
+            }
         }
     }
 }
 
 pub fn minimize(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        show(hwnd, SW_MINIMIZE, SC_MINIMIZE);
     }
 }
 
 pub fn toggle_maximize(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(
-            hwnd,
-            if IsZoomed(hwnd).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_MAXIMIZE
-            },
-        );
+        if IsZoomed(hwnd).as_bool() {
+            show(hwnd, SW_RESTORE, SC_RESTORE);
+        } else {
+            show(hwnd, SW_MAXIMIZE, SC_MAXIMIZE);
+        }
     }
+}
+
+/// ShowWindow, falling back to posting the matching WM_SYSCOMMAND when Windows
+/// refuses it. Windows of apps running as admin reject ShowWindow from Beckon
+/// (UIPI, "access denied"), but take the same system command Explorer's taskbar
+/// posts to them.
+unsafe fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, sc: u32) {
+    use windows::Win32::Foundation::{
+        GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
+    };
+    SetLastError(WIN32_ERROR(0));
+    let _ = ShowWindow(hwnd, cmd);
+    let err = GetLastError();
+    if err != ERROR_ACCESS_DENIED {
+        return;
+    }
+    let posted = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
+    tracing::info!(
+        hwnd = hwnd.0 as isize,
+        cmd = cmd.0,
+        posted = posted.is_ok(),
+        "ShowWindow refused (admin window?); posted the system command instead"
+    );
 }
 
 pub fn close(hwnd: HWND) {
