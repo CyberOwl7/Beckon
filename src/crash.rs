@@ -3,12 +3,16 @@
 //!
 //! Every crash writes one line to `logs\crashes.log` straight away (the normal
 //! log goes through a background writer that dies with the process, so its
-//! last lines can be lost). A native crash also leaves a small minidump in
-//! `%LOCALAPPDATA%\Beckon\crashes` (the newest few are kept).
+//! last lines can be lost). A crash also leaves a small minidump in
+//! `%LOCALAPPDATA%\Beckon\crashes` (the newest few are kept); a panic also
+//! logs its stack as module+offset lines, to look up in the build's PDB.
 //!
 //! A panic on any thread ends the process: a half-dead Beckon (a worker gone,
 //! the stock taskbar back on top of the bar) is worse than the guard's clean
-//! restart.
+//! restart. It ends with `TerminateProcess`, not `abort`: abort is a fail-fast
+//! that hands the process to Windows Error Reporting, which can spend many
+//! seconds writing a full dump while the frozen shell holds up the tray, every
+//! program talking to it, and the guard's restart.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +22,8 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-    MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE,
+    RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW,
@@ -27,7 +31,7 @@ use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, TerminateProcess,
 };
 
 static RESTORING: AtomicBool = AtomicBool::new(false);
@@ -36,6 +40,11 @@ static DUMPING: AtomicBool = AtomicBool::new(false);
 /// How many minidumps to keep.
 const KEEP_DUMPS: usize = 3;
 const STACK_OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+/// Exit code of a process ended by a panic (the guard goes by the saved
+/// clean-exit flag, not this; it is for Task Manager and event logs).
+const PANIC_EXIT: u32 = 0xBEC1;
+/// Most stack frames a panic logs.
+const PANIC_FRAMES: usize = 48;
 
 fn restore_once() {
     if !RESTORING.swap(true, Ordering::SeqCst) {
@@ -107,8 +116,20 @@ type MiniDumpWriteDumpFn = unsafe extern "system" fn(
     *const core::ffi::c_void,
 ) -> windows::core::BOOL;
 
-/// Writes a minidump of this process for the exception in `info`. dbghelp is
-/// loaded from System32 only, never from Beckon's own folder.
+/// The calling thread's stack as "beckon.exe+0x1a2b3c" lines, innermost
+/// first, skipping `skip` frames (the crash handler's own).
+fn stack(skip: u32) -> Vec<String> {
+    let mut frames = [std::ptr::null_mut(); PANIC_FRAMES];
+    let n = unsafe { RtlCaptureStackBackTrace(skip, &mut frames, None) } as usize;
+    frames[..n.min(PANIC_FRAMES)]
+        .iter()
+        .map(|&f| locate(f as usize))
+        .collect()
+}
+
+/// Writes a minidump of this process, for the exception in `info` or, when it
+/// is null (a panic), for the calling thread as it is. dbghelp is loaded from
+/// System32 only, never from Beckon's own folder.
 fn write_dump(info: *const EXCEPTION_POINTERS) -> Option<std::path::PathBuf> {
     if DUMPING.swap(true, Ordering::SeqCst) {
         return None;
@@ -144,7 +165,11 @@ fn write_dump(info: *const EXCEPTION_POINTERS) -> Option<std::path::PathBuf> {
             GetCurrentProcessId(),
             file,
             kind,
-            &ex,
+            if info.is_null() {
+                std::ptr::null()
+            } else {
+                &ex
+            },
             std::ptr::null(),
             std::ptr::null(),
         )
@@ -209,11 +234,22 @@ pub fn install() {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
         tracing::error!(thread = name, "panic: {info}");
-        record(&format!("panic thread={name}: {info}"));
+        let frames = stack(1);
+        let dump = write_dump(std::ptr::null());
+        record(&format!(
+            "panic thread={name}: {info}\n  dump={}\n  stack:\n    {}",
+            dump.as_ref()
+                .map_or("none".into(), |p| p.display().to_string()),
+            frames.join("\n    "),
+        ));
         restore_once();
         previous(info);
         // End the whole process, whichever thread panicked: the guard then
         // restarts Beckon cleanly (or hands the shell back after repeats).
+        // TerminateProcess, not abort: see the module notes.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), PANIC_EXIT);
+        }
         std::process::abort();
     }));
     unsafe {
