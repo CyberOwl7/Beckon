@@ -497,7 +497,7 @@ fn paint() {
                     } else if hover == Some(i) {
                         p.fill_round_rect(*cell, 8.0, theme.hover.fade(0.6));
                     }
-                    let icon = crate::icons::for_window(*hwnd);
+                    let icon = crate::icons::for_window(*hwnd, p.px(16.0));
                     let mut tx = cell.x + 10.0;
                     if let Some(b) = &icon {
                         p.bitmap(b, RectF::new(tx, cell.y + 6.0, 16.0, 16.0), 1.0);

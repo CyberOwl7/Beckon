@@ -669,7 +669,7 @@ fn paint() {
                     } else if many && active == Some(*hwnd) {
                         pt.fill_round_rect(cell.inset(2.0, 2.0), 6.0, theme.hover.fade(0.5));
                     }
-                    let icon = crate::icons::for_window(*hwnd);
+                    let icon = crate::icons::for_window(*hwnd, pt.px(16.0));
                     let mut tx = cell.x + PAD + 2.0;
                     if let Some(b) = &icon {
                         pt.bitmap(b, RectF::new(tx, (TITLE_H - 16.0) / 2.0, 16.0, 16.0), 1.0);
@@ -727,7 +727,13 @@ fn paint() {
                                 16.0,
                             );
                             let bmp = (b.icon != 0)
-                                .then(|| crate::icons::for_hicon(b.key, HICON(b.icon as *mut _)))
+                                .then(|| {
+                                    crate::icons::for_hicon(
+                                        b.key,
+                                        HICON(b.icon as *mut _),
+                                        pt.px(ir.w),
+                                    )
+                                })
                                 .flatten();
                             match bmp {
                                 Some(bm) => pt.bitmap(&bm, ir, if off { 0.4 } else { 1.0 }),

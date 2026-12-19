@@ -610,8 +610,10 @@ fn paint(hwnd: HWND) {
                 let isz = if header { 20.0 } else { 16.0 };
                 let ir = RectF::new(rr.x + 10.0, rr.y + (rr.h - isz) / 2.0, isz, isz);
                 let bmp = match &it.image {
-                    Some(Image::Target(t)) => crate::icons::for_target(t, true),
-                    Some(Image::Window(h)) => crate::icons::for_window(util::isize_to_hwnd(*h)),
+                    Some(Image::Target(t)) => crate::icons::for_target(t, true, p.px(isz)),
+                    Some(Image::Window(h)) => {
+                        crate::icons::for_window(util::isize_to_hwnd(*h), p.px(isz))
+                    }
                     None => None,
                 };
                 match (bmp, it.icon) {

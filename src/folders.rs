@@ -397,7 +397,7 @@ fn paint(hwnd: HWND) {
                     if e.items.is_some() || e.target.is_empty() || crate::pins::is_url(&e.target) {
                         None
                     } else {
-                        crate::icons::for_target(&e.target, true)
+                        crate::icons::for_target(&e.target, true, p.px(ir.w))
                     };
                 match bmp {
                     Some(b) => p.bitmap(&b, ir, 1.0),
