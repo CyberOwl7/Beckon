@@ -497,7 +497,7 @@ fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme:
     let bmp = if pin.group || crate::pins::is_url(&pin.target) {
         None
     } else {
-        crate::icons::for_target(&pin.target, true)
+        crate::icons::for_target(&pin.target, true, p.px(ir.w))
     };
     match bmp {
         Some(b) => p.bitmap(&b, ir, 1.0),
@@ -1997,7 +1997,7 @@ impl Bar {
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
-                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
                     p.bitmap(&b, ir, 1.0);
                 }
                 crate::tray::set_rect(
@@ -2079,7 +2079,7 @@ impl Bar {
                 };
                 let iy = r.y + (r.h - icon) / 2.0;
                 let opacity = if t.minimized { 0.6 } else { 1.0 };
-                match crate::icons::for_window(t.hwnd) {
+                match crate::icons::for_window(t.hwnd, p.px(icon)) {
                     Some(b) => p.bitmap(&b, RectF::new(ix, iy, icon, icon), opacity),
                     None => p.fill_round_rect(
                         RectF::new(ix, iy, icon, icon),
@@ -2335,7 +2335,7 @@ impl Bar {
                     icon,
                 );
                 let opacity = if t.minimized { 0.6 } else { 1.0 };
-                match crate::icons::for_window(t.hwnd) {
+                match crate::icons::for_window(t.hwnd, p.px(icon)) {
                     Some(b) => p.bitmap(&b, ir, opacity),
                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
                 }
@@ -2392,7 +2392,7 @@ impl Bar {
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
-                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
                     p.bitmap(&b, ir, 1.0);
                 }
                 crate::tray::set_rect(

@@ -668,16 +668,53 @@ impl Painter<'_> {
         }
     }
 
+    /// Device pixels per DIP on the target being drawn.
+    fn scale(&self) -> f32 {
+        let (mut x, mut y) = (96.0f32, 96.0f32);
+        unsafe { self.gfx.dc.GetDpi(&mut x, &mut y) };
+        (x / 96.0).max(0.25)
+    }
+
+    /// How many device pixels `dip` DIPs cover here: the size to load an
+    /// icon at so it is drawn 1:1.
+    pub fn px(&self, dip: f32) -> u32 {
+        (dip * self.scale()).round().max(1.0) as u32
+    }
+
+    /// Draws `b` in `r`. Lands on whole device pixels (when the transform is
+    /// a plain offset), and an icon loaded at the drawn size is copied 1:1
+    /// instead of being resampled, so it stays sharp.
     pub fn bitmap(&self, b: &ID2D1Bitmap, r: RectF, opacity: f32) {
+        let s = self.scale();
+        let mut m = windows_numerics::Matrix3x2::default();
+        unsafe { self.gfx.dc.GetTransform(&mut m) };
+        let plain = m.m11 == 1.0 && m.m22 == 1.0 && m.m12 == 0.0 && m.m21 == 0.0;
+        let (mut dest, mut mode) = (r, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        if plain {
+            let (wp, hp) = ((r.w * s).round(), (r.h * s).round());
+            // Center the rounded size on the original rect, then snap.
+            let xp = ((r.x + m.m31) * s + (r.w * s - wp) / 2.0).round();
+            let yp = ((r.y + m.m32) * s + (r.h * s - hp) / 2.0).round();
+            dest = RectF::new(xp / s - m.m31, yp / s - m.m32, wp / s, hp / s);
+            let size = unsafe { b.GetPixelSize() };
+            if size.width as f32 == wp && size.height as f32 == hp {
+                mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+            } else if (size.width as f32) < wp && (size.height as f32) < hp {
+                // A smaller icon (16 px tray icon in a 20 px slot): draw it at
+                // its own size, centered, rather than blur it up.
+                let (bw, bh) = (size.width as f32, size.height as f32);
+                if bw >= wp * 0.75 {
+                    let x = (xp + (wp - bw) / 2.0).round();
+                    let y = (yp + (hp - bh) / 2.0).round();
+                    dest = RectF::new(x / s - m.m31, y / s - m.m32, bw / s, bh / s);
+                    mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                }
+            }
+        }
         unsafe {
-            self.gfx.dc.DrawBitmap(
-                b,
-                Some(&r.d2d()),
-                opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                None,
-                None,
-            );
+            self.gfx
+                .dc
+                .DrawBitmap(b, Some(&dest.d2d()), opacity, mode, None, None);
         }
     }
 

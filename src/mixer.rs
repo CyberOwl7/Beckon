@@ -553,7 +553,7 @@ fn paint() {
                 };
                 let ir = RectF::new(name_r.x + 6.0, y + (h - isz) / 2.0, isz, isz);
                 match icon {
-                    Ok(exe) => match crate::icons::for_target(&exe, true) {
+                    Ok(exe) => match crate::icons::for_target(&exe, true, p.px(isz)) {
                         Some(b) => p.bitmap(&b, ir, if muted { 0.5 } else { 1.0 }),
                         None => p.glyph('\u{E7F3}', ir, 15.0, theme.text),
                     },

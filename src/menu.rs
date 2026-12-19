@@ -1397,13 +1397,15 @@ impl Menu {
                 let ix = r.x + 12.0;
                 let iy = r.y + (r.h - icon) / 2.0;
                 let bmp = match &row.kind {
-                    Kind::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw)),
-                    Kind::App(a) => crate::icons::for_app(&a.id),
+                    Kind::Window(hw) => {
+                        crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(icon))
+                    }
+                    Kind::App(a) => crate::icons::for_app(&a.id, p.px(icon)),
                     Kind::Found(crate::find::Found::File { path, .. }) => {
-                        crate::icons::for_target(path, true)
+                        crate::icons::for_target(path, true, p.px(icon))
                     }
                     Kind::Found(crate::find::Found::Tab { hwnd, .. }) => {
-                        crate::icons::for_window(util::isize_to_hwnd(*hwnd))
+                        crate::icons::for_window(util::isize_to_hwnd(*hwnd), p.px(icon))
                     }
                     _ => None,
                 };
@@ -1523,7 +1525,7 @@ impl Menu {
                     if pin.group {
                         p.glyph('\u{E8B7}', ir, 20.0, theme.text);
                     } else {
-                        match crate::icons::for_target(&pin.target, true) {
+                        match crate::icons::for_target(&pin.target, true, p.px(ir.w)) {
                             Some(b) => p.bitmap(&b, ir, 1.0),
                             None => p.glyph('\u{E8A7}', ir, 18.0, theme.text),
                         }
@@ -1823,7 +1825,7 @@ fn draw_slider(
     match app {
         Some((exe, muted, playing)) => {
             let ir = RectF::new(gr.x + 2.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0);
-            match exe.and_then(|e| crate::icons::for_target(&e, true)) {
+            match exe.and_then(|e| crate::icons::for_target(&e, true, p.px(ir.w))) {
                 Some(b) => p.bitmap(&b, ir, if muted { 0.45 } else { 1.0 }),
                 None => p.glyph('\u{E7F3}', ir, 15.0, theme.text),
             }

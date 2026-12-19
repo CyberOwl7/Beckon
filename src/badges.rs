@@ -146,10 +146,10 @@ pub fn draw(p: &crate::render::Painter, ir: RectF, windows: &[isize], ring: Rgba
     let Some((key, icon)) = overlay(windows) else {
         return;
     };
-    let Some(b) = crate::icons::for_hicon(key, icon) else {
+    let d = (ir.w * 0.62).max(10.0);
+    let Some(b) = crate::icons::for_hicon(key, icon, p.px(d)) else {
         return;
     };
-    let d = (ir.w * 0.62).max(10.0);
     let br = RectF::new(ir.x + ir.w - d * 0.7, ir.y - d * 0.3, d, d);
     p.fill_round_rect(br.inset(-1.5, -1.5), d / 2.0 + 1.5, ring.with_alpha(1.0));
     p.bitmap(&b, br, 1.0);
