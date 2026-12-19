@@ -524,6 +524,8 @@ thread_local! {
     static SLEEPING: RefCell<Vec<(isize, Wake)>> = const { RefCell::new(Vec::new()) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+    /// The thread timer of a deferred `repaint_all`, 0 when none is pending.
+    static REPAINT_TIMER: Cell<usize> = const { Cell::new(0) };
 }
 
 const POLL_FAST_MS: u32 = 100;
@@ -897,12 +899,48 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
     tracing::info!(bars = count(), "bars built");
 }
 
-/// Repaints every bar (the window list or active window changed).
+/// Repaints every bar (the window list or active window changed). Called
+/// while the bar list is borrowed (from a nested message loop), it repaints
+/// shortly after instead.
 pub fn repaint_all() {
-    let hwnds: Vec<HWND> = BARS.with(|b| b.borrow().iter().map(|x| x.hwnd).collect());
+    let Ok(hwnds) = BARS.with(|b| {
+        b.try_borrow()
+            .map(|v| v.iter().map(|x| x.hwnd).collect::<Vec<HWND>>())
+    }) else {
+        repaint_soon();
+        return;
+    };
     for h in hwnds {
         paint(h);
     }
+}
+
+/// Whether the bar list is borrowed right now (a bar call is under way
+/// further up the stack, and a nested message loop brought us here).
+pub fn busy() -> bool {
+    BARS.with(|b| b.try_borrow_mut().is_err())
+}
+
+/// Repaints every bar once the bar list is free, on a thread timer (a timer
+/// rather than a posted message: it fires at most every few ms while a
+/// nested loop keeps the list borrowed, instead of spinning).
+fn repaint_soon() {
+    if REPAINT_TIMER.with(|t| t.get()) != 0 {
+        return;
+    }
+    let id = unsafe { SetTimer(None, 0, 30, Some(repaint_timer)) };
+    REPAINT_TIMER.with(|t| t.set(id));
+}
+
+unsafe extern "system" fn repaint_timer(_: HWND, _: u32, _: usize, _: u32) {
+    if busy() {
+        return; // still borrowed: try again on the next tick
+    }
+    let id = REPAINT_TIMER.with(|t| t.replace(0));
+    if id != 0 {
+        let _ = unsafe { KillTimer(None, id) };
+    }
+    repaint_all();
 }
 
 fn register_class() -> windows::core::Result<()> {
@@ -2511,93 +2549,17 @@ impl Bar {
         list.into_iter().map(util::isize_to_hwnd).collect()
     }
 
-    fn on_click(&self, hit: Hit) {
-        match hit {
-            Hit::Task(_) => {
-                let wins: Vec<isize> = self.windows_of(hit).iter().map(|h| h.0 as isize).collect();
-                crate::appgroup::click(&wins);
-            }
-            Hit::Beckon => {
-                post_action_at(Action::Start, self.anchor_for(Hit::Beckon));
-            }
-            Hit::Pin(i) => {
-                let Some((pin, theme)) =
-                    shared(|s| s.pins.get(i).cloned().map(|p| (p, s.theme))).flatten()
-                else {
-                    return;
-                };
-                crate::trayui::hide_tip();
-                let running: Vec<isize> =
-                    self.windows_of(hit).iter().map(|h| h.0 as isize).collect();
-                if !running.is_empty() {
-                    crate::preview::hide();
-                    crate::appgroup::click(&running);
-                } else if pin.is_folder() {
-                    crate::folders::toggle(
-                        i,
-                        &pin,
-                        self.anchor_for(Hit::Pin(i)),
-                        self.edge == Edge::Bottom,
-                        theme,
-                    );
-                } else {
-                    crate::pins::launch(&pin);
-                }
-            }
-            Hit::TaskMore | Hit::Desktops => {} // handled by the caller, outside the bar borrow
-            Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
-            Hit::Perf => crate::apps::open("taskmgr.exe"),
-            Hit::Privacy => {
-                if crate::privacy::current().mic.is_empty() {
-                    crate::apps::open("ms-settings:privacy-webcam");
-                } else {
-                    let muted = crate::audio::mic_muted() == Some(true);
-                    crate::audio::set_mic_muted(!muted);
-                    repaint_all();
-                }
-            }
-            Hit::MediaInfo => {
-                if let Some(np) = crate::media::now() {
-                    crate::media::open_app(&np.app);
-                }
-            }
-            Hit::Tray(id) => {
-                crate::trayui::hide_tip();
-                crate::tray::click(id, crate::tray::Click::Left, self.anchor_for(Hit::Tray(id)));
-            }
-            Hit::Overflow => {
-                let theme = shared(|s| s.theme);
-                if let Some(theme) = theme {
-                    crate::trayui::toggle_flyout(
-                        self.anchor_for(Hit::Overflow),
-                        self.edge == Edge::Bottom,
-                        theme,
-                    );
-                }
-            }
-            // Windows' own notification center and calendar don't open while its
-            // taskbar is hidden, so the clock opens Beckon's panel like the bell.
-            Hit::Volume => {
-                if let Some(theme) = shared(|s| s.theme) {
-                    crate::trayui::hide_tip();
-                    crate::mixer::toggle(
-                        self.anchor_for(hit),
-                        self.edge == Edge::Bottom,
-                        theme,
-                        MIXER_ALL.with(|c| c.get()),
-                    );
-                }
-            }
-            Hit::Clock | Hit::Bell => {
-                if let Some((theme, main)) = shared(|s| (s.theme, s.main)) {
-                    crate::notes::toggle(
-                        self.anchor_for(hit),
-                        self.edge == Edge::Bottom,
-                        theme,
-                        main,
-                    );
-                }
-            }
+    /// What a click on `hit` needs from this bar, read while the bar list is
+    /// borrowed. The click itself runs later, in [`run_click`], after the
+    /// borrow ends: launching a program, opening a menu or a panel can run a
+    /// nested message loop, and a timer or message handled there that repaints
+    /// the bars would find the list still borrowed (a panic before this split).
+    fn click_plan(&self, hit: Hit) -> ClickPlan {
+        ClickPlan {
+            hit,
+            windows: self.windows_of(hit).iter().map(|h| h.0 as isize).collect(),
+            anchor: self.anchor_for(hit),
+            above: self.edge == Edge::Bottom,
         }
     }
 
@@ -2755,6 +2717,88 @@ fn post_action(action: Action) {
         let _ = GetCursorPos(&mut p);
     }
     post_action_at(action, p);
+}
+
+/// A bar click, captured by [`Bar::click_plan`] and carried out by [`run_click`].
+#[derive(Debug, Clone)]
+struct ClickPlan {
+    hit: Hit,
+    /// The windows behind a task or pin button.
+    windows: Vec<isize>,
+    /// Where popups opened by the click come from.
+    anchor: POINT,
+    /// The bar is at the bottom: popups open above it.
+    above: bool,
+}
+
+/// Carries out a click. Must run with no borrow of the bar list held (see
+/// [`Bar::click_plan`]).
+fn run_click(plan: ClickPlan) {
+    let ClickPlan {
+        hit,
+        windows,
+        anchor,
+        above,
+    } = plan;
+    match hit {
+        Hit::Task(_) => crate::appgroup::click(&windows),
+        Hit::Beckon => post_action_at(Action::Start, anchor),
+        Hit::Pin(i) => {
+            let Some((pin, theme)) =
+                shared(|s| s.pins.get(i).cloned().map(|p| (p, s.theme))).flatten()
+            else {
+                return;
+            };
+            crate::trayui::hide_tip();
+            if !windows.is_empty() {
+                crate::preview::hide();
+                crate::appgroup::click(&windows);
+            } else if pin.is_folder() {
+                crate::folders::toggle(i, &pin, anchor, above, theme);
+            } else {
+                crate::pins::launch(&pin);
+            }
+        }
+        Hit::TaskMore | Hit::Desktops => {} // menus opened by the caller
+        Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
+        Hit::Perf => crate::apps::open("taskmgr.exe"),
+        Hit::Privacy => {
+            if crate::privacy::current().mic.is_empty() {
+                crate::apps::open("ms-settings:privacy-webcam");
+            } else {
+                let muted = crate::audio::mic_muted() == Some(true);
+                crate::audio::set_mic_muted(!muted);
+                repaint_all();
+            }
+        }
+        Hit::MediaInfo => {
+            if let Some(np) = crate::media::now() {
+                crate::media::open_app(&np.app);
+            }
+        }
+        Hit::Tray(id) => {
+            crate::trayui::hide_tip();
+            crate::tray::click(id, crate::tray::Click::Left, anchor);
+        }
+        Hit::Overflow => {
+            if let Some(theme) = shared(|s| s.theme) {
+                crate::trayui::toggle_flyout(anchor, above, theme);
+            }
+        }
+        Hit::Volume => {
+            if let Some(theme) = shared(|s| s.theme) {
+                crate::trayui::hide_tip();
+                crate::mixer::toggle(anchor, above, theme, MIXER_ALL.with(|c| c.get()));
+            }
+        }
+        // Windows' own notification center and calendar don't open while its
+        // taskbar is hidden, so the clock opens Beckon's panel like the bell.
+        Hit::Clock | Hit::Bell => {
+            if let Some((theme, main)) = shared(|s| (s.theme, s.main)) {
+                crate::notes::toggle(anchor, above, theme, main);
+            }
+        }
+    }
 }
 
 fn post_action_at(action: Action, p: POINT) {
@@ -3062,18 +3106,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let hit = b.hit(x, y);
                     let pressed = b.pressed.take();
                     let hit = hit.filter(|h| Some(*h) == pressed);
-                    if let Some(h) = hit {
-                        b.on_click(h);
-                    }
-                    if matches!(hit, Some(Hit::Task(_))) {
-                        crate::preview::hide();
-                    }
                     (
+                        hit.map(|h| b.click_plan(h)),
                         (hit == Some(Hit::TaskMore)).then(|| b.layout.task_hidden.clone()),
                         hit == Some(Hit::Desktops),
                     )
                 });
-                if let Some((more, desks)) = clicked {
+                if let Some((plan, more, desks)) = clicked {
+                    // Outside the bar borrow: see `Bar::click_plan`.
+                    if let Some(plan) = plan {
+                        let task = matches!(plan.hit, Hit::Task(_));
+                        run_click(plan);
+                        if task {
+                            crate::preview::hide();
+                        }
+                    }
                     paint(hwnd);
                     if let Some(list) = more {
                         crate::trayui::hide_tip();
@@ -4158,20 +4205,28 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
     };
     match sc {
         Shortcut::Notifications => {
-            with_bar(hwnd, |b| b.on_click(Hit::Bell));
+            if let Some(plan) = with_bar(hwnd, |b| b.click_plan(Hit::Bell)) {
+                run_click(plan);
+            }
         }
         Shortcut::Calendar => {
-            with_bar(hwnd, |b| b.on_click(Hit::Clock));
+            if let Some(plan) = with_bar(hwnd, |b| b.click_plan(Hit::Clock)) {
+                run_click(plan);
+            }
         }
         Shortcut::Tray => {
-            with_bar(hwnd, |b| {
-                if b.layout.overflow.is_some() {
-                    b.on_click(Hit::Overflow);
-                }
+            let plan = with_bar(hwnd, |b| {
+                b.layout
+                    .overflow
+                    .is_some()
+                    .then(|| b.click_plan(Hit::Overflow))
             });
+            if let Some(Some(plan)) = plan {
+                run_click(plan);
+            }
         }
         Shortcut::Number => {
-            with_bar(hwnd, |b| {
+            let plan = with_bar(hwnd, |b| {
                 let mut items: Vec<(f32, Hit)> = b
                     .layout
                     .pins
@@ -4180,10 +4235,11 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
                     .chain(b.layout.tasks.iter().map(|(r, h)| (r.x, Hit::Task(*h))))
                     .collect();
                 items.sort_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((_, hit)) = items.get(n) {
-                    b.on_click(*hit);
-                }
+                items.get(n).map(|(_, hit)| b.click_plan(*hit))
             });
+            if let Some(Some(plan)) = plan {
+                run_click(plan);
+            }
         }
         Shortcut::TaskStep => {
             let prev = STEP.with(|c| c.get()).map(|(h, _)| h);

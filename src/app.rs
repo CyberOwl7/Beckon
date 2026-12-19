@@ -872,6 +872,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_REBUILD_DEBOUNCE => {
+            if crate::bar::busy() {
+                // A nested message loop inside a bar call: rebuilding now would
+                // take the bar list out from under it. Keep the timer and retry.
+                let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 50, None);
+                return LRESULT(0);
+            }
             let _ = KillTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE);
             crate::theme::apply_menu_mode();
             with_app(|a| a.apply_bars());
