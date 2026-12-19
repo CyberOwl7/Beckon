@@ -260,6 +260,10 @@ struct Bar {
     show_target: f32,
     /// Last time the pointer was on the bar (or something held it open).
     last_inside: std::time::Instant,
+    /// Another monitor touches this bar's edge (see `SHARED_EDGE_PX`).
+    shared_edge: bool,
+    /// Shared edge: since when the pointer has rested near it.
+    edge_since: Option<std::time::Instant>,
     /// Where the bar sits when fully shown, in pixels.
     full_rect: RECT,
     placed: bool,
@@ -529,6 +533,11 @@ thread_local! {
 }
 
 const POLL_FAST_MS: u32 = 100;
+/// An auto-hide edge shared with another monitor: the pointer can't stop at
+/// it, so the bar comes up when the pointer rests this close to the edge...
+const SHARED_EDGE_PX: i32 = 3;
+/// ...for this long. Crossing to the other monitor doesn't rest there.
+const SHARED_EDGE_REST_MS: u128 = 300;
 const POLL_SLOW_MS: u32 = 1000;
 
 /// Puts a sleeping bar back on the fast check.
@@ -563,7 +572,7 @@ fn wake_all() {
 #[derive(Clone, Copy)]
 enum Wake {
     /// Hidden auto-hide bar: the pointer touches its screen edge.
-    AtEdge { m: RECT, bottom: bool },
+    AtEdge { m: RECT, bottom: bool, shared: bool },
     /// Shown auto-hide bar with the pointer on it: the pointer leaves the
     /// area that keeps it up (then the hide delay starts).
     Leaves { r: RECT, m: RECT, bottom: bool },
@@ -590,6 +599,31 @@ fn keeps_up(r: RECT, m: RECT, bottom: bool, pt: POINT) -> bool {
     inside || at_edge
 }
 
+/// Whether `pt` is within `px` pixels of the bar's screen edge.
+fn in_edge_strip(m: RECT, bottom: bool, px: i32, pt: POINT) -> bool {
+    pt.x >= m.left
+        && pt.x < m.right
+        && if bottom {
+            pt.y >= m.bottom - px && pt.y < m.bottom
+        } else {
+            pt.y >= m.top && pt.y < m.top + px
+        }
+}
+
+/// Whether another monitor touches this monitor's bottom (or top) edge, so
+/// the pointer passes over that edge instead of stopping at it.
+fn edge_shared(m: RECT, bottom: bool) -> bool {
+    crate::monitors::all().iter().any(|o| {
+        let r = o.rect;
+        let touches = if bottom {
+            r.top == m.bottom
+        } else {
+            r.bottom == m.top
+        };
+        touches && r.left < m.right && r.right > m.left
+    })
+}
+
 /// From the mouse hook: the pointer moved. Wakes a sleeping bar whose screen
 /// edge the pointer touches, so edge reveal stays instant, and a shown bar the
 /// pointer just left, so its hide delay starts now.
@@ -598,14 +632,9 @@ pub fn pointer_moved(pt: POINT) {
         let v = s.try_borrow().ok()?;
         v.iter()
             .find(|(_, w)| match *w {
-                Wake::AtEdge { m, bottom } => {
-                    pt.x >= m.left
-                        && pt.x < m.right
-                        && if bottom {
-                            pt.y >= m.bottom - 2 && pt.y < m.bottom
-                        } else {
-                            pt.y >= m.top && pt.y <= m.top + 1
-                        }
+                Wake::AtEdge { m, bottom, shared } => {
+                    let px = if shared { SHARED_EDGE_PX } else { 2 };
+                    in_edge_strip(m, bottom, px, pt)
                 }
                 Wake::Leaves { r, m, bottom } => !keeps_up(r, m, bottom, pt),
                 Wake::Focus => false,
@@ -1021,6 +1050,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     // only docked bars reserve screen space.
     let mut abd = appbar_data(hwnd);
     crate::tray::appbar(ABM_NEW, &mut abd);
+    let shared_edge = edge_shared(monitor.rect, edge == Edge::Bottom);
     let mut bar = Bar {
         hwnd,
         perf_text: String::new(),
@@ -1043,6 +1073,8 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         shown: 1.0,
         show_target: 1.0,
         last_inside: std::time::Instant::now(),
+        shared_edge,
+        edge_since: None,
         full_rect: RECT::default(),
         placed: false,
         animating: false,
@@ -1659,13 +1691,18 @@ impl Bar {
         let now = std::time::Instant::now();
         let m = self.monitor.rect;
         let bottom = self.edge == Edge::Bottom;
-        let at_edge = pt.x >= m.left
-            && pt.x < m.right
-            && if bottom {
-                pt.y >= m.bottom - 1 && pt.y < m.bottom
+        let at_edge = if self.shared_edge {
+            // The pointer only passes over this edge: wait for it to rest.
+            if in_edge_strip(m, bottom, SHARED_EDGE_PX, pt) {
+                let since = *self.edge_since.get_or_insert(now);
+                now.duration_since(since).as_millis() >= SHARED_EDGE_REST_MS
             } else {
-                pt.y == m.top
-            };
+                self.edge_since = None;
+                false
+            }
+        } else {
+            in_edge_strip(m, bottom, 1, pt)
+        };
         // The strip between the bar and the screen edge counts as inside, so
         // a pointer parked at the very edge keeps the bar up. The edge brings
         // the bar up anywhere along it, so a pointer resting on the edge keeps
@@ -1677,6 +1714,7 @@ impl Bar {
         if self.show_target <= 0.0 {
             let reveal = at_edge || (cfg.smart_hide && !self.overlapped());
             if reveal {
+                self.edge_since = None;
                 self.last_inside = now;
                 return self.reveal();
             }
@@ -1706,10 +1744,15 @@ impl Bar {
         } else if cfg.smart_hide || !crate::mouse::hook_live() {
             return;
         } else if self.show_target <= 0.0 {
-            if held() {
+            if held() || self.edge_since.is_some() {
+                // Held open, or the pointer is resting at a shared edge.
                 return;
             }
-            Wake::AtEdge { m, bottom }
+            Wake::AtEdge {
+                m,
+                bottom,
+                shared: self.shared_edge,
+            }
         } else {
             let mut pt = POINT::default();
             unsafe {
