@@ -276,6 +276,8 @@ struct Bar {
 enum DragItem {
     Pin(usize),
     Task(isize),
+    /// A tray icon, by tray id: from this bar, or from the ^ flyout.
+    Tray(u64),
 }
 
 /// Where a drag would drop if released now.
@@ -293,6 +295,10 @@ enum DropAt {
     Unpin,
     /// Onto another monitor's bar: move the windows there.
     Monitor(isize),
+    /// Into the tray icons, before this index (keep the icon on the bar).
+    Tray(usize),
+    /// Onto the ^ button, into the open flyout or off the bar: hide the icon.
+    HideTray,
     Nowhere,
 }
 
@@ -1136,6 +1142,24 @@ fn enable_accent_blur(hwnd: HWND) {
 impl Bar {
     /// Works out where the dragged item would land at (x, y) in DIPs.
     fn drop_at(&self, item: DragItem, x: f32, y: f32) -> (DropAt, Option<f32>) {
+        if matches!(item, DragItem::Tray(_)) {
+            let (_, bh) = self.size_dips();
+            let s = self.scale();
+            let screen = POINT {
+                x: self.rect.left + (x * s) as i32,
+                y: self.rect.top + (y * s) as i32,
+            };
+            let on_flyout = crate::trayui::flyout_rect().is_some_and(|r| {
+                screen.x >= r.left && screen.x < r.right && screen.y >= r.top && screen.y < r.bottom
+            });
+            let on_chevron = self.layout.overflow.is_some_and(|r| {
+                x >= r.x - 4.0 && x <= r.x + r.w + 4.0 && y >= -8.0 && y <= bh + 8.0
+            });
+            if on_flyout || on_chevron || y < -30.0 || y > bh + 30.0 {
+                return (DropAt::HideTray, None);
+            }
+            return self.tray_slot_at(x);
+        }
         if let Some(m) = self.other_bar_monitor(x, y) {
             return (DropAt::Monitor(m), None);
         }
@@ -1144,7 +1168,7 @@ impl Bar {
         if off_bar {
             return match item {
                 DragItem::Pin(_) => (DropAt::Unpin, None),
-                DragItem::Task(_) => (DropAt::Nowhere, None),
+                DragItem::Task(_) | DragItem::Tray(_) => (DropAt::Nowhere, None),
             };
         }
         let pins = &self.layout.pins;
@@ -1179,6 +1203,34 @@ impl Bar {
             .map(|(r, _)| r.x)
             .unwrap_or_else(|| tasks.last().map(|(r, _)| r.x + r.w).unwrap_or(x));
         (DropAt::Tasks(slot), Some(line))
+    }
+
+    /// Where a tray icon dropped at x (DIPs) would go among this bar's tray
+    /// icons, and where to draw the insertion line. Nowhere if the bar shows
+    /// no tray.
+    fn tray_slot_at(&self, x: f32) -> (DropAt, Option<f32>) {
+        let mut icons: Vec<RectF> = self.layout.tray.iter().map(|(r, _)| *r).collect();
+        icons.sort_by(|a, b| a.x.total_cmp(&b.x));
+        if icons.is_empty() {
+            // Every icon is hidden: drop next to the ^ button, on the side the
+            // icons go (right of it on a docked bar, left on a centered one).
+            return match self.layout.overflow {
+                Some(r) if self.mode == BarMode::Centered => (DropAt::Tray(0), Some(r.x - 1.0)),
+                Some(r) => (DropAt::Tray(0), Some(r.x + r.w + 1.0)),
+                None => (DropAt::Nowhere, None),
+            };
+        }
+        let slot = icons.iter().filter(|r| r.x + r.w / 2.0 < x).count();
+        let line = icons
+            .get(slot)
+            .map(|r| r.x)
+            .unwrap_or_else(|| icons.last().map(|r| r.x + r.w).unwrap_or(x));
+        (DropAt::Tray(slot), Some(line))
+    }
+
+    /// Whether this bar shows the tray (its icons or the ^ button).
+    fn shows_tray(&self) -> bool {
+        !self.layout.tray.is_empty() || self.layout.overflow.is_some()
     }
 
     /// This bar's task buttons (one per app, or per window with grouping off),
@@ -2789,6 +2841,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let anchor = b.anchor_for(match d.item {
                         DragItem::Pin(i) => Hit::Pin(i),
                         DragItem::Task(h) => Hit::Task(h),
+                        DragItem::Tray(id) => Hit::Tray(id),
                     });
                     Some((at, anchor, b.edge == Edge::Bottom))
                 })
@@ -2807,6 +2860,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         (DropAt::Monitor(_), Some(theme)) => {
                             crate::trayui::show_tip("Move to this monitor", anchor, above, theme)
+                        }
+                        (DropAt::HideTray, Some(theme)) => {
+                            crate::trayui::show_tip("Move to hidden icons", anchor, above, theme)
                         }
                         _ => crate::trayui::hide_tip(),
                     }
@@ -2959,6 +3015,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let item = match b.pressed {
                         Some(Hit::Pin(i)) => Some(DragItem::Pin(i)),
                         Some(Hit::Task(h)) => Some(DragItem::Task(h)),
+                        Some(Hit::Tray(id)) if crate::tray::can_move(id) => {
+                            Some(DragItem::Tray(id))
+                        }
                         _ => None,
                     };
                     b.drag = item.map(|item| Drag {
@@ -3558,8 +3617,124 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
     }
 }
 
+/// Keeps a tray icon on the bar at `slot` (an index into the bar's tray icons
+/// as they are drawn now, left to right, which may include the icon itself).
+fn keep_tray_icon(id: u64, slot: usize) {
+    let (shown, _) = crate::tray::icons();
+    let mut order: Vec<u64> = shown.iter().map(|i| i.id).collect();
+    let slot = match order.iter().position(|i| *i == id) {
+        Some(from) => {
+            order.remove(from);
+            if slot > from {
+                slot - 1
+            } else {
+                slot
+            }
+        }
+        None => slot,
+    };
+    order.insert(slot.min(order.len()), id);
+    crate::tray::keep_on_bar(id, &order);
+}
+
+/// A tray icon dragged out of the ^ flyout is over `pt` (screen pixels), or
+/// the drag ended (None). The bar under the pointer shows where it would land.
+/// Returns whether releasing here keeps it on the bar.
+pub fn tray_drag_over(id: u64, pt: Option<POINT>) -> bool {
+    let mut changed: Vec<HWND> = Vec::new();
+    let mut ok = false;
+    BARS.with(|b| {
+        let Ok(mut bars) = b.try_borrow_mut() else {
+            return;
+        };
+        for bar in bars.iter_mut() {
+            let at = pt.and_then(|pt| bar.external_tray_at(pt));
+            let old = bar.drag;
+            bar.drag = match at {
+                Some((at @ DropAt::Tray(_), line)) => {
+                    ok = true;
+                    Some(Drag {
+                        item: DragItem::Tray(id),
+                        start: (0.0, 0.0),
+                        active: true,
+                        at,
+                        line_x: line,
+                    })
+                }
+                // Only clear this flyout drag, never a drag the bar runs itself.
+                _ if old.is_some_and(|d| d.item == DragItem::Tray(id) && !bar.has_capture()) => {
+                    None
+                }
+                _ => old,
+            };
+            if bar.drag.map(|d| (d.at, d.line_x)) != old.map(|d| (d.at, d.line_x)) {
+                changed.push(bar.hwnd);
+            }
+        }
+    });
+    for h in changed {
+        paint_light(h);
+    }
+    ok
+}
+
+/// A tray icon dragged out of the ^ flyout was released at `pt`. Returns
+/// whether it was dropped onto a bar's tray (and is now kept there).
+pub fn tray_drop(id: u64, pt: POINT) -> bool {
+    let slot = BARS.with(|b| {
+        let bars = b.try_borrow().ok()?;
+        bars.iter().find_map(|bar| match bar.external_tray_at(pt) {
+            Some((DropAt::Tray(slot), _)) => Some(slot),
+            _ => None,
+        })
+    });
+    tray_drag_over(id, None);
+    match slot {
+        Some(slot) => {
+            keep_tray_icon(id, slot);
+            true
+        }
+        None => false,
+    }
+}
+
+impl Bar {
+    /// Where a tray icon from the flyout would land at `pt` (screen pixels),
+    /// if the pointer is on this bar (or just past its edge) and it shows the tray.
+    fn external_tray_at(&self, pt: POINT) -> Option<(DropAt, Option<f32>)> {
+        if !self.visible || !self.shows_tray() {
+            return None;
+        }
+        let s = self.scale();
+        let slack = (12.0 * s) as i32;
+        let r = self.rect;
+        let inside =
+            pt.x >= r.left && pt.x < r.right && pt.y >= r.top - slack && pt.y < r.bottom + slack;
+        if !inside {
+            return None;
+        }
+        let x = (pt.x - r.left) as f32 / s;
+        Some(self.tray_slot_at(x))
+    }
+
+    fn has_capture(&self) -> bool {
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd }
+    }
+}
+
 /// Applies a finished drag: reorder, pin, unpin or add to a group.
 fn finish_drag(d: Drag) {
+    if let DragItem::Tray(id) = d.item {
+        match d.at {
+            DropAt::Tray(slot) => keep_tray_icon(id, slot),
+            DropAt::HideTray => {
+                crate::tray::move_to_hidden(id);
+                crate::trayui::reopen_flyout();
+            }
+            _ => {}
+        }
+        return;
+    }
     if let DropAt::Monitor(m) = d.at {
         // Every window the dragged button stands for.
         let wins: Vec<isize> = BARS.with(|b| {
@@ -3583,6 +3758,7 @@ fn finish_drag(d: Drag) {
                             .get(i)
                             .filter(|w| !w.is_empty())
                             .cloned(),
+                        DragItem::Tray(_) => None,
                     })
                 })
                 .unwrap_or_default()

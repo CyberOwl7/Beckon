@@ -34,6 +34,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted to the flyout when the last open menu closes; wParam 1 = an item
 /// was picked (the pointer was inside the menu).
 const WM_FLY_MENU_END: u32 = WM_APP + 1;
+/// Posted after an icon was dragged out of (or onto) the flyout: reopen it
+/// with the new set of icons.
+const WM_FLY_REOPEN: u32 = WM_APP + 2;
+/// Pointer travel (DIPs) before a press on an icon becomes a drag.
+const DRAG_START: f32 = 6.0;
 /// A moment after an icon is used (or its menu is dismissed): if nothing came
 /// up, the flyout takes focus back so a click outside still closes it.
 const TIMER_SETTLE: usize = 1;
@@ -61,6 +66,12 @@ struct Flyout {
     origin: POINT,
     hover: Option<usize>,
     tracking: bool,
+    /// Where it was opened from, to reopen it after a drag changes its icons.
+    anchor: POINT,
+    above: bool,
+    /// An icon pressed (id, screen point); `dragging` once it moved far enough.
+    press: Option<(u64, POINT)>,
+    dragging: bool,
 }
 
 /// What the open flyout watches to decide whether a click "did something":
@@ -413,6 +424,10 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
             origin,
             hover: None,
             tracking: false,
+            anchor,
+            above,
+            press: None,
+            dragging: false,
         })
     });
     paint_flyout();
@@ -443,6 +458,29 @@ pub fn refresh_flyout() {
     if same_count {
         paint_flyout();
     }
+}
+
+/// The open flyout's window rectangle, in screen pixels.
+pub fn flyout_rect() -> Option<RECT> {
+    let hwnd = FLY.with(|f| f.try_borrow().ok()?.as_ref().map(|f| f.popup.hwnd))?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(r)
+}
+
+/// Its icons changed (one was dragged onto or off the bar): reopen it in place
+/// with the new set, or leave it closed if no hidden icons are left.
+pub fn reopen_flyout() {
+    let Some((anchor, above, theme)) = FLY.with(|f| {
+        f.try_borrow()
+            .ok()?
+            .as_ref()
+            .map(|f| (f.anchor, f.above, f.popup.theme))
+    }) else {
+        return;
+    };
+    close_flyout();
+    toggle_flyout(anchor, above, theme);
 }
 
 pub fn close_flyout() {
@@ -757,6 +795,22 @@ fn paint_flyout() {
     });
 }
 
+/// The pointer position of a flyout mouse message, in screen pixels.
+fn fly_screen_point(lparam: LPARAM) -> POINT {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let origin = FLY.with(|f| {
+        f.try_borrow()
+            .ok()
+            .and_then(|f| f.as_ref().map(|f| f.origin))
+    });
+    let o = origin.unwrap_or_default();
+    POINT {
+        x: o.x + x,
+        y: o.y + y,
+    }
+}
+
 fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -827,6 +881,103 @@ unsafe extern "system" fn fly_proc(
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
             close_flyout();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Some((id, _, _)) = fly_hit(lparam) {
+                if tray::can_move(id) {
+                    let pt = fly_screen_point(lparam);
+                    FLY.with(|f| {
+                        if let Ok(mut f) = f.try_borrow_mut() {
+                            if let Some(f) = f.as_mut() {
+                                f.press = Some((id, pt));
+                                f.dragging = false;
+                            }
+                        }
+                    });
+                    SetCapture(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture lost mid-drag (Esc, another window): cancel the drag.
+            let was = FLY.with(|f| {
+                let mut f = f.try_borrow_mut().ok()?;
+                let f = f.as_mut()?;
+                let id = f.press.take().map(|(id, _)| id);
+                std::mem::take(&mut f.dragging).then_some(id).flatten()
+            });
+            if let Some(id) = was {
+                crate::bar::tray_drag_over(id, None);
+                hide_tip();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE
+            if FLY.with(|f| {
+                f.try_borrow()
+                    .map(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
+                    .unwrap_or(false)
+            }) =>
+        {
+            let pt = fly_screen_point(lparam);
+            let drag = FLY.with(|f| {
+                let mut f = f.try_borrow_mut().ok()?;
+                let f = f.as_mut()?;
+                let (id, start) = f.press?;
+                if !f.dragging {
+                    let s = f.popup.dpi as f32 / 96.0;
+                    let far = ((pt.x - start.x).abs() as f32).max((pt.y - start.y).abs() as f32);
+                    if far < DRAG_START * s {
+                        return None;
+                    }
+                    f.dragging = true;
+                    f.hover = None;
+                }
+                Some((id, f.popup.theme))
+            });
+            if let Some((id, theme)) = drag {
+                if crate::bar::tray_drag_over(id, Some(pt)) {
+                    show_tip("Keep on the bar", pt, true, theme);
+                } else {
+                    hide_tip();
+                }
+                paint_flyout();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP
+            if FLY.with(|f| {
+                f.try_borrow()
+                    .map(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
+                    .unwrap_or(false)
+            }) =>
+        {
+            let pt = fly_screen_point(lparam);
+            let pressed = FLY.with(|f| {
+                let mut f = f.try_borrow_mut().ok()?;
+                let f = f.as_mut()?;
+                let (id, _) = f.press.take()?;
+                Some((id, std::mem::take(&mut f.dragging)))
+            });
+            let _ = ReleaseCapture();
+            match pressed {
+                Some((id, true)) => {
+                    hide_tip();
+                    if crate::bar::tray_drop(id, pt) {
+                        let _ = PostMessageW(Some(hwnd), WM_FLY_REOPEN, WPARAM(0), LPARAM(0));
+                    } else {
+                        paint_flyout();
+                    }
+                    LRESULT(0)
+                }
+                // Not moved: an ordinary click.
+                _ => fly_proc(hwnd, WM_LBUTTONUP, wparam, lparam),
+            }
+        }
+        WM_FLY_REOPEN => {
+            reopen_flyout();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

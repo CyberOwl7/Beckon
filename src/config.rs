@@ -249,6 +249,9 @@ pub struct Tray {
     /// Programs whose icons always show on the bar, by file name, e.g. ["discord.exe"].
     /// Icons you promoted in Windows Settings show too; the rest go behind the ^ button.
     pub pinned: Vec<String>,
+    /// Programs whose icons always go behind the ^ button, even if Windows
+    /// Settings shows them on the taskbar. Dragging an icon onto ^ adds it here.
+    pub hidden: Vec<String>,
     /// Show every icon on the bar instead of using the ^ flyout.
     pub show_all: bool,
 }
@@ -258,6 +261,7 @@ impl Default for Tray {
         Tray {
             enabled: true,
             pinned: Vec::new(),
+            hidden: Vec::new(),
             show_all: false,
         }
     }
