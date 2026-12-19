@@ -24,6 +24,8 @@ pub struct Release {
     pub version: String,
     pub url: String,
     pub exe_url: Option<String>,
+    /// The asset's SHA-256 as GitHub publishes it ("sha256:<hex>"), lowercase hex.
+    pub exe_sha256: Option<String>,
 }
 
 static AVAILABLE: Mutex<Option<Release>> = Mutex::new(None);
@@ -124,20 +126,24 @@ fn latest() -> Result<Release, String> {
     }
     let url = v["html_url"].as_str().unwrap_or_default().to_string();
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let exe_url = assets
+    let exe = assets
         .iter()
         .filter_map(|a| {
             let name = a["name"].as_str()?.to_lowercase();
             let link = a["browser_download_url"].as_str()?;
+            let digest = a["digest"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|d| d.to_ascii_lowercase());
             name.ends_with(".exe")
-                .then(|| (name.contains("beckon"), link.to_string()))
+                .then(|| (name.contains("beckon"), link.to_string(), digest))
         })
-        .max_by_key(|(named, _)| *named)
-        .map(|(_, l)| l);
+        .max_by_key(|(named, _, _)| *named);
     Ok(Release {
         version,
         url,
-        exe_url,
+        exe_url: exe.as_ref().map(|(_, l, _)| l.clone()),
+        exe_sha256: exe.and_then(|(_, _, d)| d),
     })
 }
 
@@ -227,6 +233,37 @@ pub(crate) fn https_get(path: &str, host: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Hosts an update may be downloaded from: GitHub's release links and the
+/// storage they redirect to.
+const DOWNLOAD_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Lowercase hex SHA-256 of `bytes` (Windows' CNG).
+fn sha256_hex(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) };
+    status
+        .is_ok()
+        .then(|| out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Checks a downloaded update against the release's published checksum.
+fn verify(bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
+    if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
+        return Err("the download isn't a Windows program".into());
+    }
+    let expected = expected.ok_or("the release has no checksum, so it can't be checked")?;
+    let actual = sha256_hex(bytes).ok_or("could not compute the download's checksum")?;
+    if actual != expected {
+        return Err("the download doesn't match the release's checksum".into());
+    }
+    Ok(())
+}
+
 /// Splits "https://host/path" into (host, path).
 fn split_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("https://")?;
@@ -246,11 +283,12 @@ pub fn install(r: Release) {
                     return Ok(());
                 };
                 let (host, path) = split_url(&url).ok_or("bad download link")?;
-                let bytes = https_get(&path, &host)?;
-                if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
-                    return Err("the download isn't a Windows program".into());
+                if !DOWNLOAD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+                    return Err(format!("the download link points outside GitHub ({host})"));
                 }
-                let dir = std::env::temp_dir().join("Beckon-update");
+                let bytes = https_get(&path, &host)?;
+                verify(&bytes, r.exe_sha256.as_deref())?;
+                let dir = crate::paths::data_dir().join("update");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let exe = dir.join("beckon.exe");
                 std::fs::write(&exe, &bytes).map_err(|e| e.to_string())?;
@@ -265,4 +303,26 @@ pub fn install(r: Release) {
                 crate::install::show_message(&format!("Beckon could not update: {e}"));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            super::sha256_hex(b"abc").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
+    fn verify_needs_a_matching_checksum() {
+        let mut exe = vec![0u8; 100_000];
+        exe[..2].copy_from_slice(b"MZ");
+        let good = super::sha256_hex(&exe).unwrap();
+        assert!(super::verify(&exe, Some(&good)).is_ok());
+        assert!(super::verify(&exe, None).is_err());
+        assert!(super::verify(&exe, Some(&"0".repeat(64))).is_err());
+        assert!(super::verify(b"MZ", Some(&good)).is_err());
+    }
 }

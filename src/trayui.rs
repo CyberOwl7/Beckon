@@ -313,7 +313,11 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
     let (wd, hd) = (tw.ceil() + 20.0, lines.len().max(1) as f32 * 17.0 + 12.0);
     let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
     TIP.with(|t| {
-        let mut t = t.borrow_mut();
+        // Showing the tip sends messages back to this thread: never panic
+        // if one of them finds the tip busy.
+        let Ok(mut t) = t.try_borrow_mut() else {
+            return;
+        };
         let Some((p, shown)) = t.as_mut() else {
             return;
         };

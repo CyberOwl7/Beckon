@@ -165,6 +165,11 @@ fn main() -> ExitCode {
         }
     };
 
+    // Take the current folder out of the DLL search order (Beckon is often
+    // started from wherever the user was).
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDllDirectoryW(windows::core::w!(""));
+    }
     util::enable_per_monitor_dpi();
 
     match mode {

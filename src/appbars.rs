@@ -326,7 +326,10 @@ pub fn on_copydata(cds: &COPYDATASTRUCT) -> isize {
     if matches!(m.message, ABM_QUERYPOS | ABM_SETPOS | ABM_GETTASKBARPOS) && m.shared != 0 {
         unsafe {
             let p = SHLockShared(HANDLE(m.shared as usize as *mut _), m.pid) as *mut AppBarData3264;
-            if !p.is_null() {
+            if !p.is_null() && !view_holds::<AppBarData3264>(p as *const _) {
+                // The caller's block is too small for the answer: don't write past it.
+                let _ = SHUnlockShared(p as *const _);
+            } else if !p.is_null() {
                 let mut out = std::ptr::read_unaligned(p);
                 out.rc = abd.rc;
                 out.edge = abd.uEdge;
@@ -336,6 +339,25 @@ pub fn on_copydata(cds: &COPYDATASTRUCT) -> isize {
         }
     }
     r as isize
+}
+
+/// Whether the mapped view at `p` has room for a `T` (the caller chose its size).
+fn view_holds<T>(p: *const std::ffi::c_void) -> bool {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe {
+        VirtualQuery(
+            Some(p),
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if n == 0 {
+        return false;
+    }
+    let start = mbi.BaseAddress as usize;
+    let end = start.saturating_add(mbi.RegionSize);
+    (p as usize).saturating_add(std::mem::size_of::<T>()) <= end
 }
 
 /// Called about once a second: tells app bars when a full-screen app opens or closes.

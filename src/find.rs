@@ -117,9 +117,10 @@ impl Found {
 
 fn shorten_home(p: &str) -> String {
     match std::env::var("USERPROFILE") {
-        Ok(home) if p.len() >= home.len() && p[..home.len()].eq_ignore_ascii_case(&home) => {
-            format!("~{}", &p[home.len()..])
-        }
+        Ok(home) if !home.is_empty() => match crate::util::strip_prefix_ci(p, &home) {
+            Some(rest) => format!("~{rest}"),
+            None => p.to_string(),
+        },
         _ => p.to_string(),
     }
 }

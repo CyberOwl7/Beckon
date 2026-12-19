@@ -256,7 +256,9 @@ fn open(theme: Theme) {
 
 fn save() {
     STATE.with(|s| {
-        let mut s = s.borrow_mut();
+        let Ok(mut s) = s.try_borrow_mut() else {
+            return;
+        };
         let Some(st) = s.as_mut() else { return };
         if !st.dirty || READ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
