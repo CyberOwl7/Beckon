@@ -647,6 +647,10 @@ fn place_of(show_all: bool, i: &TrayIcon) -> usize {
     }
 }
 
+/// Most tray icons kept at once (Explorer has no visible limit, but no PC needs
+/// anywhere near this many).
+const MAX_ICONS: usize = 512;
+
 /// Applies one Shell_NotifyIcon call. Returns the result the app sees and the
 /// `CHANGED_*` bits for what must be drawn again (0 for a tooltip-only change
 /// or a picture identical to the old one).
@@ -686,6 +690,12 @@ fn apply_inner(
     match message {
         NIM_ADD => {
             if pos.is_some() {
+                return false;
+            }
+            if t.icons.len() >= MAX_ICONS {
+                // Any process may send these (sandboxed ones too): don't let
+                // one grow the tray without bound.
+                tracing::warn!(count = t.icons.len(), "tray full; icon refused");
                 return false;
             }
             let hwnd = nid.hwnd as i32 as isize;

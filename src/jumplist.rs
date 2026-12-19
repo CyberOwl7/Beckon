@@ -95,33 +95,23 @@ fn app_ids(aumid: &str, exe: &str) -> Vec<String> {
             "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}",
         ),
     ];
-    let lower = exe.to_lowercase();
+    use crate::util::strip_prefix_ci;
     for (var, guid) in folders {
         if let Ok(dir) = std::env::var(var) {
-            let d = dir.to_lowercase();
-            if !d.is_empty() && lower.starts_with(&d) {
-                ids.push(format!("{guid}{}", &exe[dir.len()..]));
+            if let Some(rest) = strip_prefix_ci(exe, &dir).filter(|_| !dir.is_empty()) {
+                ids.push(format!("{guid}{rest}"));
             }
         }
     }
     if let Ok(win) = std::env::var("SystemRoot") {
-        let sys = format!("{}\\system32", win.to_lowercase());
-        let wow = format!("{}\\syswow64", win.to_lowercase());
-        if lower.starts_with(&sys) {
-            ids.push(format!(
-                "{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}{}",
-                &exe[sys.len()..]
-            ));
-        } else if lower.starts_with(&wow) {
-            ids.push(format!(
-                "{{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}}{}",
-                &exe[wow.len()..]
-            ));
-        } else if lower.starts_with(&win.to_lowercase()) {
-            ids.push(format!(
-                "{{F38BF404-1D43-42F2-9305-67DE0B28FC23}}{}",
-                &exe[win.len()..]
-            ));
+        let sys = format!("{win}\\system32");
+        let wow = format!("{win}\\syswow64");
+        if let Some(rest) = strip_prefix_ci(exe, &sys) {
+            ids.push(format!("{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}{rest}"));
+        } else if let Some(rest) = strip_prefix_ci(exe, &wow) {
+            ids.push(format!("{{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}}{rest}"));
+        } else if let Some(rest) = strip_prefix_ci(exe, &win) {
+            ids.push(format!("{{F38BF404-1D43-42F2-9305-67DE0B28FC23}}{rest}"));
         }
     }
     ids.push(exe.to_string());
