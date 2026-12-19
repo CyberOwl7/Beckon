@@ -49,3 +49,29 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)
 }
+
+/// `s` without `prefix` (ASCII case ignored), or None. Never panics on
+/// multi-byte text, unlike slicing at `prefix.len()`.
+pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::strip_prefix_ci;
+
+    #[test]
+    fn strips_ignoring_case_and_never_panics() {
+        assert_eq!(
+            strip_prefix_ci(r"C:\USERS\yae\x", r"C:\Users\Yae"),
+            Some(r"\x")
+        );
+        assert_eq!(strip_prefix_ci(r"C:\Users\Yaël", r"C:\Users\Yae"), None);
+        // 'é' straddles byte 12: slicing there would panic.
+        assert_eq!(strip_prefix_ci(r"C:\Users\Yaé", r"C:\Users\Yae"), None);
+        assert_eq!(strip_prefix_ci("ab", "abc"), None);
+        assert_eq!(strip_prefix_ci("", ""), Some(""));
+    }
+}

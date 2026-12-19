@@ -244,7 +244,8 @@ fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
     unsafe {
         let mut size = 0usize;
         let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
-        let mut buf = vec![0u8; size.max(64)];
+        // Pointer-aligned storage: the list holds pointers.
+        let mut buf = vec![0usize; size.max(64).div_ceil(std::mem::size_of::<usize>())];
         let list = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr() as *mut _);
         let with_policy = InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)
             .and_then(|()| {
