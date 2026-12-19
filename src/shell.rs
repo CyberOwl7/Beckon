@@ -166,6 +166,7 @@ pub fn prepare() {
         return;
     }
     if pids_named("ShellAppRuntime.exe").is_empty() {
+        mark_startup_ran();
         match std::process::Command::new(&exe).spawn() {
             Ok(c) => tracing::info!(pid = c.id(), "ShellAppRuntime started"),
             Err(e) => {
@@ -178,6 +179,60 @@ pub fn prepare() {
         tracing::info!("ShellAppRuntime owns the shell window");
     } else {
         tracing::warn!("ShellAppRuntime did not create a shell window within 5 s");
+    }
+}
+
+/// ShellAppRuntime, like Explorer, runs the Run keys once per sign-in unless
+/// `Explorer\SessionInfo\<session>\RunStuffHasBeenRun` exists, and its run
+/// ignores the on/off switches in Task Manager. Beckon runs the startup apps
+/// itself (see `startup`), so it sets that marker first and stays the only
+/// launcher. The key is volatile: it goes away at sign-out, as Explorer's does.
+fn mark_startup_ran() {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_CREATED_NEW_KEY,
+        REG_CREATE_KEY_DISPOSITION, REG_OPTION_VOLATILE,
+    };
+    let mut session = 0u32;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_err() {
+        tracing::warn!("startup marker: no session id; ShellAppRuntime may run startup apps too");
+        return;
+    }
+    let path = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}\RunStuffHasBeenRun"
+    );
+    let mut key = HKEY::default();
+    let mut disp = REG_CREATE_KEY_DISPOSITION(0);
+    let r = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(path.as_str()),
+            None,
+            None,
+            REG_OPTION_VOLATILE,
+            KEY_READ,
+            None,
+            &mut key,
+            Some(&mut disp),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        tracing::warn!(
+            "startup marker not written ({r:?}); ShellAppRuntime may run startup apps too"
+        );
+        return;
+    }
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if disp == REG_CREATED_NEW_KEY {
+        tracing::info!(
+            session,
+            "startup marker written; ShellAppRuntime won't run startup apps"
+        );
+    } else {
+        tracing::info!(session, "startup marker already there");
     }
 }
 
