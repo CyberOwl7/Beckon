@@ -415,8 +415,14 @@ fn panel(theme: &Theme) -> Rgba {
 
 fn paint() {
     MIXER.with(|m| {
-        let Ok(m) = m.try_borrow() else { return };
-        let Some(m) = m.as_ref() else { return };
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return;
+        };
+        let Some(m) = m.as_mut() else { return };
+        if m.surface.as_ref().is_some_and(|s| !s.is_current()) {
+            // Made on a graphics device that has since been replaced.
+            m.surface = Surface::new(m.hwnd, m.size.0 as u32, m.size.1 as u32).ok();
+        }
         let Some(surf) = m.surface.as_ref() else {
             return;
         };

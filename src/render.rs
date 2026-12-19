@@ -52,9 +52,35 @@ pub fn gfx() -> Option<std::rc::Rc<Gfx>> {
     })
 }
 
-/// Drops the shared objects (after device loss); the next `gfx()` recreates them.
+/// Drops the shared objects after a device loss; the next `gfx()` recreates
+/// them. Every window calls this when its own drawing fails, so it only acts
+/// when the current device is really gone: a window still drawing on an older,
+/// already-replaced device must not throw away the fresh one (that made the
+/// windows take turns resetting each other after a GPU reset).
 pub fn reset_gfx() {
-    GFX.with(|g| *g.borrow_mut() = None);
+    GFX.with(|g| {
+        let mut g = g.borrow_mut();
+        let gone = g.as_ref().is_some_and(|x| {
+            LOST.with(|l| l.replace(false)) || unsafe { x.d3d.GetDeviceRemovedReason() }.is_err()
+        });
+        if gone {
+            tracing::warn!("graphics device lost; making a new one");
+            *g = None;
+        }
+    });
+}
+
+thread_local! {
+    /// Set when drawing on the current device failed in a way that needs a new
+    /// device, even if Direct3D doesn't report it removed.
+    static LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Errors after which the whole device has to be made again.
+fn is_device_loss(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == windows::Win32::Foundation::D2DERR_RECREATE_TARGET
 }
 
 fn create_d3d(kind: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
@@ -319,6 +345,11 @@ impl Surface {
     /// Draws one frame. `dpi` scales DIPs to pixels, so `draw` works in DIPs.
     /// Returns false when the GPU device was lost and everything must be recreated.
     pub fn draw(&self, dpi: f32, draw: impl FnOnce(&Painter)) -> bool {
+        if !self.is_current() {
+            // Made on a device that has been replaced: drawing on it would mix
+            // old and new resources. The owner makes a new surface.
+            return false;
+        }
         let dc = &self.gfx.dc;
         unsafe {
             let cached = self
@@ -356,6 +387,7 @@ impl Surface {
                         }
                         Err(e) => {
                             tracing::error!("CreateBitmapFromDxgiSurface failed: {e}");
+                            self.note_failure(e.code());
                             return false;
                         }
                     }
@@ -375,6 +407,7 @@ impl Surface {
             dc.SetTarget(None);
             if let Err(e) = end {
                 tracing::error!("EndDraw failed: {e}");
+                self.note_failure(e.code());
                 return false;
             }
             if self.defer.get() {
@@ -383,6 +416,13 @@ impl Surface {
             }
         }
         self.present_frame(None)
+    }
+
+    /// Remembers a device loss seen on the current device, for `reset_gfx`.
+    fn note_failure(&self, code: windows::core::HRESULT) {
+        if is_device_loss(code) && self.is_current() {
+            LOST.with(|l| l.set(true));
+        }
     }
 
     /// Makes `draw` keep its frame until `present` (for callers that only know
@@ -426,6 +466,7 @@ impl Surface {
         };
         if hr.is_err() {
             tracing::error!("Present failed: {hr:?}");
+            self.note_failure(hr);
             return false;
         }
         if dirty.is_none() {
