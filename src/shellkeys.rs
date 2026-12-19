@@ -290,9 +290,10 @@ fn stretch_up() {
     let frame = visible_frame(h);
     let cx = (frame.left + frame.right) / 2;
     let cy = (frame.top + frame.bottom) / 2;
-    let Some(m) = crate::monitors::all().into_iter().find(|m| {
-        cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom
-    }) else {
+    let Some(m) = crate::monitors::all()
+        .into_iter()
+        .find(|m| cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom)
+    else {
         return;
     };
     crate::layout::place_rect(
