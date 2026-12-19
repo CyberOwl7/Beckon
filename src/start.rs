@@ -846,14 +846,14 @@ impl Start {
                     }
                     let ir = RectF::new(r.x + 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
                     let bmp = match res {
-                        Res::Pin(j) => self.pins.start.get(*j).and_then(pin_icon),
-                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_app(&a.id)),
-                        Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw)),
+                        Res::Pin(j) => self.pins.start.get(*j).and_then(|pin| pin_icon(pin, p.px(ir.w))),
+                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_app(&a.id, p.px(ir.w))),
+                        Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(ir.w)),
                         Res::Command(_) => None,
                         Res::Found(j) => match self.found.get(*j) {
-                            Some(crate::find::Found::File { path, .. }) => crate::icons::for_target(path, true),
+                            Some(crate::find::Found::File { path, .. }) => crate::icons::for_target(path, true, p.px(ir.w)),
                             Some(crate::find::Found::Tab { hwnd, .. }) => {
-                                crate::icons::for_window(util::isize_to_hwnd(*hwnd))
+                                crate::icons::for_window(util::isize_to_hwnd(*hwnd), p.px(ir.w))
                             }
                             _ => None,
                         },
@@ -931,7 +931,7 @@ impl Start {
                     if pin.group {
                         draw_folder_icon(p, ir, pin, &theme);
                     } else {
-                        match pin_icon(pin) {
+                        match pin_icon(pin, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph(
                             if pins::is_url(&pin.target) { '\u{E774}' } else { '\u{E8A5}' },
@@ -999,7 +999,7 @@ impl Start {
                                 let a = &self.apps[*i];
                                 state(Hit::App(*i), r);
                                 let ir = RectF::new(r.x + 10.0, r.y + (rh - 22.0) / 2.0, 22.0, 22.0);
-                                match crate::icons::for_app(&a.id) {
+                                match crate::icons::for_app(&a.id, p.px(ir.w)) {
                                     Some(b) => p.bitmap(&b, ir, 1.0),
                                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.3)),
                                 }
@@ -1066,7 +1066,7 @@ impl Start {
                 let ur = RectF::new(PAD - 4.0, cy, 240.0, cell);
                 state(Hit::User, ur);
                 let pic = RectF::new(ur.x + 6.0, ur.y + 6.0, 28.0, 28.0);
-                match self.user_pic.as_deref().and_then(|f| crate::icons::for_target(f, false)) {
+                match self.user_pic.as_deref().and_then(|f| crate::icons::for_target(f, false, p.px(pic.w))) {
                     Some(b) => p.bitmap(&b, pic, 1.0),
                     None => {
                         p.fill_circle(pic.x + 14.0, pic.y + 14.0, 14.0, theme.text_dim.with_alpha(0.25));
@@ -1110,7 +1110,7 @@ impl Start {
                         state(Hit::FolderItem(j), r);
                     }
                     let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
-                    match pin_icon(it) {
+                    match pin_icon(it, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph('\u{E8A5}', ir, 24.0, theme.text),
                     }
@@ -1160,18 +1160,18 @@ fn draw_folder_icon(p: &crate::render::Painter, ir: RectF, pin: &Pin, theme: &Th
             half,
             half,
         );
-        match pin_icon(it) {
+        match pin_icon(it, p.px(r.w)) {
             Some(b) => p.bitmap(&b, r, 1.0),
             None => p.fill_round_rect(r, 3.0, theme.text_dim.fade(0.4)),
         }
     }
 }
 
-fn pin_icon(pin: &Pin) -> Option<ID2D1Bitmap> {
+fn pin_icon(pin: &Pin, px: u32) -> Option<ID2D1Bitmap> {
     if pins::is_url(&pin.target) {
         return None;
     }
-    crate::icons::for_target(&pin.target, true)
+    crate::icons::for_target(&pin.target, true, px)
 }
 
 fn paint() {

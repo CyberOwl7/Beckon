@@ -841,7 +841,8 @@ fn paint_flyout() {
                     16.0,
                     16.0,
                 );
-                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon()) {
+                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(16.0))
+                {
                     p.bitmap(&b, ir, 1.0);
                 }
                 tray::set_rect(
