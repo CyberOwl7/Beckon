@@ -50,7 +50,7 @@ const WATCH_MS: u32 = 3000;
 const CLICK_GRACE: Duration = Duration::from_secs(2);
 /// After an icon's menu is dismissed (Esc, click elsewhere), Windows may
 /// bring some other window to the front; that is not the click's doing.
-const DISMISS_GRACE: Duration = Duration::from_millis(1000);
+const DISMISS_GRACE: Duration = Duration::from_millis(1500);
 
 pub(crate) struct Popup {
     pub hwnd: HWND,
@@ -90,15 +90,23 @@ struct Watch {
     right_click: Option<(Instant, u32)>,
     /// When the icon's menu last ended without a pick.
     dismissed: Option<Instant>,
+    /// An open menu of the right-clicked app that is not a Win32 menu
+    /// (WinForms, Qt): it sends no menu events, so its window is watched.
+    custom_menu: Option<(isize, RECT)>,
 }
 
 impl Watch {
+    fn just_dismissed(&self) -> bool {
+        self.dismissed.is_some_and(|t| t.elapsed() < DISMISS_GRACE)
+    }
+
     /// True while focus changes are the menu's doing, not a window the
     /// click opened: an icon menu is open, one was just dismissed, or a
     /// right-click is fresh and `pid` is the app that was right-clicked.
     fn menu_phase(&self, pid: u32) -> bool {
         self.menus > 0
-            || self.dismissed.is_some_and(|t| t.elapsed() < DISMISS_GRACE)
+            || self.custom_menu.is_some()
+            || self.just_dismissed()
             || self
                 .right_click
                 .is_some_and(|(t, p)| p == pid && t.elapsed() < CLICK_GRACE)
@@ -529,6 +537,7 @@ fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
         w.last_click = Some(now);
         w.right_click = right.then_some((now, pid));
         w.dismissed = None;
+        w.custom_menu = None;
         w.show.take()
     });
     if let Some(h) = old {
@@ -540,7 +549,7 @@ fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
         let h = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_HIDE,
                 None,
                 Some(watch_proc),
                 pid,
@@ -672,12 +681,59 @@ unsafe extern "system" fn watch_proc(
                 );
             }
         }
+        EVENT_OBJECT_HIDE => {
+            // The right-clicked app's own (non-Win32) menu went away.
+            if id_object != OBJID_WINDOW.0 || id_child != 0 {
+                return;
+            }
+            let picked = WATCH.with(|w| {
+                let Ok(mut w) = w.try_borrow_mut() else {
+                    return None;
+                };
+                let (h, r) = w.custom_menu?;
+                if h != hwnd.0 as isize {
+                    return None;
+                }
+                w.custom_menu = None;
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                let picked =
+                    !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+                if !picked {
+                    w.dismissed = Some(Instant::now());
+                }
+                Some(picked)
+            });
+            if let Some(picked) = picked {
+                let _ = PostMessageW(
+                    Some(fly),
+                    WM_FLY_MENU_END,
+                    WPARAM(picked as usize),
+                    LPARAM(0),
+                );
+            }
+        }
         EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW => {
             if event == EVENT_OBJECT_SHOW
                 && (id_object != OBJID_WINDOW.0
                     || id_child != 0
                     || GetAncestor(hwnd, GA_ROOT) != hwnd)
             {
+                return;
+            }
+            if event == EVENT_OBJECT_SHOW && is_menu_like(hwnd) {
+                // Only the right-clicked app's windows reach here as SHOW.
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let pid = pid_of(hwnd);
+                WATCH.with(|w| {
+                    if let Ok(mut w) = w.try_borrow_mut() {
+                        if w.right_click.is_some_and(|(_, p)| p == pid) {
+                            w.custom_menu = Some((hwnd.0 as isize, r));
+                        }
+                    }
+                });
                 return;
             }
             if is_real_window(hwnd) && !in_menu_phase(hwnd) {
@@ -692,7 +748,10 @@ unsafe extern "system" fn watch_proc(
 /// click elsewhere or Esc still closes the flyout. A real window in front
 /// means the click opened something, and the flyout goes.
 fn settle(fly: HWND) {
-    if WATCH.with(|w| w.borrow().menus) > 0 {
+    if WATCH.with(|w| {
+        let w = w.borrow();
+        w.menus > 0 || w.custom_menu.is_some()
+    }) {
         return;
     }
     let fg = unsafe { GetForegroundWindow() };
@@ -709,7 +768,7 @@ fn settle(fly: HWND) {
     }
     // The menu was just dismissed: whatever Windows put in front, the
     // flyout takes focus back.
-    let dismissed = WATCH.with(|w| w.borrow_mut().dismissed.take().is_some());
+    let dismissed = WATCH.with(|w| w.borrow().just_dismissed());
     if !dismissed && is_real_window(fg) && !in_menu_phase(fg) {
         close_flyout();
     } else {
@@ -844,12 +903,26 @@ unsafe extern "system" fn fly_proc(
             // Right after an icon click the app takes focus to react (often a
             // hidden window, then a menu): stay up and let the watch decide.
             // Any other focus loss closes the flyout, as before.
-            let reacting = WATCH.with(|w| {
+            let (reacting, dismissed) = WATCH.with(|w| {
                 let w = w.borrow();
-                w.menus > 0 || w.last_click.is_some_and(|t| t.elapsed() < CLICK_GRACE)
+                (
+                    w.menus > 0
+                        || w.custom_menu.is_some()
+                        || w.last_click.is_some_and(|t| t.elapsed() < CLICK_GRACE),
+                    w.just_dismissed(),
+                )
             });
             let fg = GetForegroundWindow();
-            if !reacting || (is_real_window(fg) && !in_menu_phase(fg)) {
+            // Just after an icon's menu was dismissed Windows hands focus to
+            // some window on its own (often a moment later than the flyout
+            // took it back): take it back again. A button held down means the
+            // user clicked somewhere, which closes the flyout as usual.
+            let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+                .iter()
+                .any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0);
+            if dismissed && !pressed {
+                let _ = SetTimer(Some(hwnd), TIMER_SETTLE, 50, None);
+            } else if !reacting || (is_real_window(fg) && !in_menu_phase(fg)) {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
