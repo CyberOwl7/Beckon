@@ -1077,19 +1077,7 @@ fn open_setting(uri: &str) {
         Some((e, a)) => (e, a),
         None => (uri, ""),
     };
-    let r = unsafe {
-        ShellExecuteW(
-            None,
-            &HSTRING::from("open"),
-            &HSTRING::from(exe),
-            &HSTRING::from(args),
-            None,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        )
-    };
-    if (r.0 as isize) <= 32 {
-        tracing::error!(uri, code = r.0 as isize, "tool open failed");
-    }
+    crate::apps::run(exe, args);
 }
 
 /// Matches a name (full weight) and its extra words (a bit less, and not for
