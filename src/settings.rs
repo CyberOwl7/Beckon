@@ -554,6 +554,12 @@ fn list_value(cfg: &Config, p: &[String]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Saves which tray programs stay on the bar and which stay behind ^.
+pub(crate) fn save_tray_lists(pinned: &[String], hidden: &[String]) {
+    write_value(&path(&["tray", "pinned"]), Some(str_array(pinned)));
+    write_value(&path(&["tray", "hidden"]), Some(str_array(hidden)));
+}
+
 fn str_array(list: &[String]) -> toml_edit::Value {
     let mut a = toml_edit::Array::new();
     for s in list {
@@ -1575,7 +1581,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "Show every icon",
-                    "Off: only the icons below that are on, the rest behind the ^ button",
+                    "Off: only the icons below that are on, the rest behind the ^ button. You can also drag icons between the bar and the ^ pop-up",
                     c.tray.show_all,
                     &["tray", "show_all"],
                 ));
@@ -2689,13 +2695,17 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::TrayPin(exe), Ctl::Toggle(on)) => {
             let mut list = cfg.tray.pinned.clone();
+            let mut hidden = cfg.tray.hidden.clone();
             let lower = exe.to_lowercase();
+            list.retain(|p| p.to_lowercase() != lower);
+            hidden.retain(|p| p.to_lowercase() != lower);
+            // Off also hides icons Windows Settings promoted.
             if *on {
-                list.retain(|p| p.to_lowercase() != lower);
+                hidden.push(lower);
             } else {
                 list.push(exe.clone());
             }
-            write_value(&path(&["tray", "pinned"]), Some(str_array(&list)));
+            save_tray_lists(&list, &hidden);
         }
         (Act::ZoneMonitor(n), _) => {
             let Some(m) = monitors::all().into_iter().find(|m| m.number == *n) else {
