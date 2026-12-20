@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Storage::EnhancedStorage::{
-    PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_Link_Arguments,
+    PKEY_Link_TargetParsingPath,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -38,6 +39,8 @@ pub struct AppId {
     pub exe: String,
     /// The program that started `exe` from its own folder (windows only; empty if none).
     pub launcher: String,
+    /// The program in the window's relaunch command (windows only; empty if none).
+    pub relaunch: String,
 }
 
 impl AppId {
@@ -52,12 +55,26 @@ impl AppId {
         }
     }
 
-    /// Whether the window `other` belongs to this pin's app.
+    /// Whether the window `other` belongs to this pin's app: by ID when both
+    /// have one, else by program. A window's program counts as its own, its
+    /// launcher's, or the one its relaunch command names (Steam's window,
+    /// "Valve.Steam.Client" in steamwebhelper.exe, relaunches steam.exe).
     fn matches(&self, other: &AppId) -> bool {
-        if !self.aumid.is_empty() && !other.aumid.is_empty() {
-            return self.aumid == other.aumid;
+        if !self.aumid.is_empty() && !other.aumid.is_empty() && self.aumid == other.aumid {
+            return true;
         }
-        !self.exe.is_empty() && (self.exe == other.exe || self.exe == other.launcher)
+        if self.exe.is_empty() {
+            return false;
+        }
+        if !self.aumid.is_empty() && !other.aumid.is_empty() {
+            // Different IDs: only a launcher or relaunch link joins them.
+            return [&other.launcher, &other.relaunch]
+                .iter()
+                .any(|e| same_program(&self.exe, e));
+        }
+        [&other.exe, &other.launcher, &other.relaunch]
+            .iter()
+            .any(|e| same_program(&self.exe, e))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -65,10 +82,34 @@ impl AppId {
     }
 }
 
+/// Whether two lowercase program paths are the same app. Squirrel installs
+/// (Discord, Firebot) run `<root>\\app-<version>\\app.exe` from a stub
+/// `<root>\\app.exe`: both count as one.
+fn same_program(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a == b || squirrel_stub(a) == squirrel_stub(b))
+}
+
+/// `<root>\\app-1.2.3\\x.exe` -> `<root>\\x.exe`; other paths unchanged.
+fn squirrel_stub(exe: &str) -> std::borrow::Cow<'_, str> {
+    let parts: Vec<&str> = exe.split('\\').collect();
+    if parts.len() >= 3 {
+        let dir = parts[parts.len() - 2];
+        if let Some(v) = dir.strip_prefix("app-") {
+            if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                let mut out: Vec<&str> = parts[..parts.len() - 2].to_vec();
+                out.push(parts[parts.len() - 1]);
+                return out.join("\\").into();
+            }
+        }
+    }
+    exe.into()
+}
+
 thread_local! {
     /// Window identities: (id, when the window was first seen, when read).
     static WINDOWS: RefCell<HashMap<isize, (AppId, Instant, Instant)>> = RefCell::new(HashMap::new());
-    static PINS: RefCell<HashMap<String, AppId>> = RefCell::new(HashMap::new());
+    /// Pin identities, with when resolving failed (it is tried again later).
+    static PINS: RefCell<HashMap<String, (AppId, Option<Instant>)>> = RefCell::new(HashMap::new());
 }
 
 /// Apps may set a window's ID a little after creating it: during this long
@@ -86,6 +127,43 @@ fn take_pwstr(p: PWSTR) -> String {
     let s = unsafe { p.to_string() }.unwrap_or_default();
     unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
     s
+}
+
+/// The program a window's relaunch command starts, lowercase ("" if none).
+fn window_relaunch(hwnd: HWND) -> String {
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else {
+            return String::new();
+        };
+        let Ok(v) = store.GetValue(&PKEY_AppUserModel_RelaunchCommand) else {
+            return String::new();
+        };
+        let Ok(p) = PropVariantToStringAlloc(&v) else {
+            return String::new();
+        };
+        relaunch_program(&take_pwstr(p))
+    }
+}
+
+/// The program of a relaunch command line, if it names an .exe by full path.
+/// Unquoted paths with spaces ("C:\\Program Files (x86)\\Steam\\steam.exe") count.
+fn relaunch_program(cmd: &str) -> String {
+    let cmd = cmd.trim().to_lowercase();
+    let exe = if let Some(rest) = cmd.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else {
+        // Up to the first ".exe" that ends a word.
+        cmd.match_indices(".exe")
+            .map(|(i, _)| i + 4)
+            .find(|&end| cmd[end..].is_empty() || cmd[end..].starts_with(' '))
+            .map(|end| cmd[..end].to_string())
+            .unwrap_or_default()
+    };
+    if exe.ends_with(".exe") && exe.contains(":\\") {
+        exe
+    } else {
+        String::new()
+    }
 }
 
 fn window_aumid(hwnd: HWND) -> String {
@@ -228,7 +306,9 @@ fn window_launcher(hwnd: HWND, exe: &str) -> String {
         let mut chain = Vec::new();
         let mut cur = pid;
         for _ in 0..LAUNCHER_DEPTH {
-            let parent = *parents_of.get(&cur)?;
+            let Some(&parent) = parents_of.get(&cur) else {
+                break;
+            };
             if parent == 0 || parent == cur {
                 break;
             }
@@ -247,9 +327,14 @@ fn window_launcher(hwnd: HWND, exe: &str) -> String {
         let windir = std::env::var("SystemRoot")
             .map(|w| format!("{}\\", w.trim_end_matches('\\').to_lowercase()))
             .unwrap_or_default();
-        Some(pick_launcher(exe, &chain, &windir))
+        let launcher = pick_launcher(exe, &chain, &windir);
+        tracing::info!(pid, exe, ?chain, launcher, "window program's parents");
+        Some(launcher)
     })()
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+        tracing::info!(pid, exe, "window program's parents not readable");
+        String::new()
+    });
     LAUNCHERS.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() > 256 {
@@ -280,15 +365,17 @@ pub fn of_window(hwnd: HWND) -> AppId {
     let exe = crate::icons::exe_path(hwnd)
         .unwrap_or_default()
         .to_lowercase();
-    let launcher = if aumid.is_empty() && !exe.is_empty() {
-        window_launcher(hwnd, &exe)
-    } else {
+    // Even a window with its own ID (Steam's) may need its launcher to find its pin.
+    let launcher = if exe.is_empty() {
         String::new()
+    } else {
+        window_launcher(hwnd, &exe)
     };
     let id = AppId {
         aumid,
         exe,
         launcher,
+        relaunch: window_relaunch(hwnd),
     };
     WINDOWS.with(|w| {
         let mut w = w.borrow_mut();
@@ -326,13 +413,26 @@ pub fn of_pin(pin: &crate::pins::Pin) -> AppId {
     if pin.group || pin.target.is_empty() || crate::pins::is_url(&pin.target) {
         return AppId::default();
     }
-    if let Some(id) = PINS.with(|p| p.borrow().get(&pin.target).cloned()) {
-        return id;
+    if let Some((id, failed)) = PINS.with(|p| p.borrow().get(&pin.target).cloned()) {
+        if failed.is_none_or(|t| t.elapsed() < PIN_RETRY) {
+            return id;
+        }
     }
-    let id = resolve_target(&pin.target);
-    PINS.with(|p| p.borrow_mut().insert(pin.target.clone(), id.clone()));
+    let (id, ok) = match resolve_target(&pin.target) {
+        Some(id) => (id, true),
+        None => (AppId::default(), false),
+    };
+    tracing::info!(target = %pin.target, aumid = %id.aumid, exe = %id.exe, ok, "pin's app");
+    let failed = (!ok).then(Instant::now);
+    PINS.with(|p| {
+        p.borrow_mut()
+            .insert(pin.target.clone(), (id.clone(), failed))
+    });
     id
 }
+
+/// How soon a pin the shell couldn't read (early in sign-in) is read again.
+const PIN_RETRY: Duration = Duration::from_secs(20);
 
 /// Splits a command line into arguments, keeping "quoted parts" together.
 fn split_args(s: &str) -> Vec<String> {
@@ -356,22 +456,30 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-fn resolve_target(target: &str) -> AppId {
+/// A pin's app, or None if the shell couldn't read the pin's target.
+fn resolve_target(target: &str) -> Option<AppId> {
     let lower = target.to_lowercase();
     if lower.ends_with(".exe") && !lower.starts_with("shell:") {
-        return AppId {
-            aumid: String::new(),
+        return Some(AppId {
             exe: lower,
-            launcher: String::new(),
-        };
+            ..Default::default()
+        });
+    }
+    // An unpackaged program in the apps folder (shell:AppsFolder\{known
+    // folder}\path\app.exe) is its program path: no need for the shell.
+    if let Some(exe) = lower
+        .strip_prefix("shell:appsfolder\\")
+        .and_then(implied_id_path)
+    {
+        return Some(AppId {
+            exe,
+            ..Default::default()
+        });
     }
     let mut id = AppId::default();
     unsafe {
-        let Ok(item) =
-            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None)
-        else {
-            return id;
-        };
+        let item =
+            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None).ok()?;
         if let Ok(p) = item.GetString(&PKEY_AppUserModel_ID) {
             id.aumid = take_pwstr(p).to_lowercase();
         }
@@ -398,26 +506,24 @@ fn resolve_target(target: &str) -> AppId {
     // Unpackaged programs listed in the apps folder without a shortcut carry
     // an implied ID, "{known folder}\path\app.exe". Their windows report
     // none, so the program path is what matches.
-    if let Some(exe) = implied_id_path(&id.aumid).or_else(|| {
-        lower
-            .strip_prefix("shell:appsfolder\\")
-            .and_then(implied_id_path)
-    }) {
+    if let Some(exe) = implied_id_path(&id.aumid) {
         id.aumid.clear();
         if id.exe.is_empty() {
             id.exe = exe;
         }
-        return id;
+        return Some(id);
     }
-    // A shell:AppsFolder entry is named by its ID.
+    // A shell:AppsFolder entry is named by its ID, or by its program's path.
     if id.aumid.is_empty() {
         if let Some(rest) = lower.strip_prefix("shell:appsfolder\\") {
             if !rest.ends_with(".exe") {
                 id.aumid = rest.to_string();
+            } else if id.exe.is_empty() && rest.contains(":\\") {
+                id.exe = rest.to_string();
             }
         }
     }
-    id
+    Some(id)
 }
 
 /// The program path of an implied app ID "{known folder GUID}\rel\app.exe", lowercase.
@@ -497,7 +603,12 @@ pub fn build(
         if id.is_empty() {
             continue;
         }
-        if let Some(i) = pin_ids.iter().position(|p| !p.is_empty() && p.matches(&id)) {
+        // A pin with the window's own ID first, then one of its program.
+        let exact = (!id.aumid.is_empty())
+            .then(|| pin_ids.iter().position(|p| p.aumid == id.aumid))
+            .flatten();
+        let found = exact.or_else(|| pin_ids.iter().position(|p| !p.is_empty() && p.matches(&id)));
+        if let Some(i) = found {
             pinned[i].push(w.hwnd.0 as isize);
             taken.push(w.hwnd.0 as isize);
         }
@@ -538,6 +649,42 @@ pub fn build(
         }
     }
     Grouping { tasks, pinned }
+}
+
+/// A plain-text account of each bar pin's app and each open window's app,
+/// and which pin each window goes to (`beckon --apps`).
+pub fn explain() -> String {
+    use std::fmt::Write;
+    crate::winlist::refresh();
+    let pins = crate::pins::Pins::load().bar;
+    let all = crate::winlist::windows();
+    let mut s = String::from("Pins:\n");
+    for (i, p) in pins.iter().enumerate() {
+        let id = of_pin(p);
+        let _ = writeln!(
+            s,
+            "  [{i}] {} | target={} | aumid={} | exe={}",
+            p.name, p.target, id.aumid, id.exe
+        );
+    }
+    let g = build(&all, &all, &pins, true);
+    s.push_str("\nWindows:\n");
+    for w in &all {
+        let h = w.hwnd.0 as isize;
+        let id = of_window(w.hwnd);
+        let pin = g
+            .pinned
+            .iter()
+            .position(|m| m.contains(&h))
+            .map(|i| format!("pin [{i}]"))
+            .unwrap_or_else(|| "own button".into());
+        let _ = writeln!(
+            s,
+            "  {h:#x} {} | aumid={} | exe={} | launcher={} | relaunch={} -> {pin}",
+            w.title, id.aumid, id.exe, id.launcher, id.relaunch
+        );
+    }
+    s
 }
 
 /// Click on an entry with these windows (most recent first): with one window,
@@ -641,6 +788,73 @@ mod tests {
         };
         assert!(pin.matches(&helper));
         assert_eq!(helper.key(), pin.key());
+    }
+
+    #[test]
+    fn steam_window_with_its_own_id_matches_by_relaunch_or_launcher() {
+        let pin = AppId {
+            exe: "c:\\steam\\steam.exe".into(),
+            ..Default::default()
+        };
+        let mut w = AppId {
+            aumid: "valve.steam.client".into(),
+            exe: "c:\\steam\\bin\\steamwebhelper.exe".into(),
+            relaunch: "c:\\steam\\steam.exe".into(),
+            ..Default::default()
+        };
+        assert!(pin.matches(&w));
+        w.relaunch.clear();
+        assert!(!pin.matches(&w));
+        w.launcher = "c:\\steam\\steam.exe".into();
+        assert!(pin.matches(&w));
+    }
+
+    #[test]
+    fn different_ids_need_a_link() {
+        let pin = AppId {
+            aumid: "a".into(),
+            exe: "c:\\x\\x.exe".into(),
+            ..Default::default()
+        };
+        let w = AppId {
+            aumid: "b".into(),
+            exe: "c:\\x\\x.exe".into(),
+            ..Default::default()
+        };
+        assert!(!pin.matches(&w));
+    }
+
+    #[test]
+    fn squirrel_versions_match_their_stub() {
+        let pin = AppId {
+            aumid: "com.squirrel.firebot.firebotv5".into(),
+            exe: "c:\\users\\y\\appdata\\local\\firebot\\firebot v5.exe".into(),
+            ..Default::default()
+        };
+        let w = AppId {
+            exe: "c:\\users\\y\\appdata\\local\\firebot\\app-5.67.0\\firebot v5.exe".into(),
+            ..Default::default()
+        };
+        assert!(pin.matches(&w));
+        assert!(!same_program("c:\\a\\app-x\\a.exe", "c:\\a\\a.exe"));
+    }
+
+    #[test]
+    fn relaunch_program_needs_a_full_exe_path() {
+        assert_eq!(
+            relaunch_program("\"C:\\Program Files (x86)\\Steam\\steam.exe\""),
+            "c:\\program files (x86)\\steam\\steam.exe"
+        );
+        assert_eq!(
+            relaunch_program("C:\\Program Files (x86)\\Steam\\steam.exe"),
+            "c:\\program files (x86)\\steam\\steam.exe"
+        );
+        assert_eq!(
+            relaunch_program("C:\\A b\\x.exe --flag C:\\y.exe"),
+            "c:\\a b\\x.exe"
+        );
+        assert_eq!(relaunch_program("steam.exe -silent"), "");
+        assert_eq!(relaunch_program(""), "");
     }
 
     #[test]
