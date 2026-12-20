@@ -441,6 +441,16 @@ pub fn is_visible() -> bool {
     with(|p| p.shown.is_some()).unwrap_or(false)
 }
 
+/// True if the shown preview covers this screen point.
+pub fn contains(pt: POINT) -> bool {
+    let Some(Some(hwnd)) = with(|p| p.shown.is_some().then_some(p.popup.hwnd)) else {
+        return false;
+    };
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let got = unsafe { GetWindowRect(hwnd, &mut r).is_ok() };
+    got && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
 fn drop_thumbs(p: &mut Preview) {
     for c in p.cells.drain(..) {
         if c.thumb != 0 {

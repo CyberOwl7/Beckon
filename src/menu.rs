@@ -32,6 +32,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MENU_REACTIVATE: u32 = WM_APP + 30;
 /// The radio states (Wi-Fi, Bluetooth) were read in the background.
 const WM_MENU_RADIOS: u32 = WM_APP + 31;
+/// A mouse button went down outside the menu (seen by the mouse hook).
+const WM_MENU_CLICKAWAY: u32 = WM_APP + 32;
+/// A press closed the menu this recently (ms): the button or gesture that opens
+/// the menu, released after that press, must not open it again.
+const CLICKAWAY_GRACE_MS: u64 = 500;
 
 /// The menu window, for the radio worker thread to post to.
 static MENU_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -336,6 +341,46 @@ pub fn is_visible() -> bool {
     with_menu(|m| m.visible).unwrap_or(false)
 }
 
+thread_local! {
+    /// The menu window while it is shown, else 0. Read by the mouse hook,
+    /// which must not borrow `MENU` (it can run while the menu code holds it).
+    static SHOWN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// When a click outside last closed the menu (GetTickCount64), else 0.
+    static CLICKED_AWAY_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn now_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Called by the low-level mouse hook for every button press. A press outside
+/// the menu closes it, wherever it lands: on another app, on a Beckon bar
+/// (which never takes focus), or anywhere while the menu never got focus. The
+/// press itself still goes through. Must stay cheap: it runs in the hook.
+pub fn pointer_pressed(pt: POINT) {
+    let h = SHOWN.with(|c| c.get());
+    if h == 0 || crate::popup::is_open() {
+        return;
+    }
+    let hwnd = util::isize_to_hwnd(h);
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok()
+            && pt.x >= r.left
+            && pt.x < r.right
+            && pt.y >= r.top
+            && pt.y < r.bottom
+        {
+            return;
+        }
+        // The window previews the menu's pins open belong to the menu.
+        if crate::preview::contains(pt) {
+            return;
+        }
+        let _ = PostMessageW(Some(hwnd), WM_MENU_CLICKAWAY, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// Called when monitor brightness values arrive from the worker thread.
 pub fn on_brightness() {
     system::take_brightness();
@@ -387,6 +432,12 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     crate::bt::refresh_soon();
     if with_menu(|m| m.visible && m.section == section) == Some(true) {
         hide();
+        return;
+    }
+    // The press on the bar button (or the double middle-click) that asked for
+    // this already closed the open menu: that was the toggle, so stay closed.
+    let away = CLICKED_AWAY_AT.with(|c| c.replace(0));
+    if away != 0 && now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {
         return;
     }
     if MENU.with(|m| m.borrow().is_none()) {
@@ -448,6 +499,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.visible = true;
         m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     });
+    SHOWN.with(|c| c.set(hwnd.0 as isize));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
@@ -470,6 +522,7 @@ pub fn hide() {
     // Re-read installed apps next time, to pick up installs and uninstalls.
     apps::invalidate();
     crate::preview::hide();
+    SHOWN.with(|c| c.set(0));
     let hwnd = with_menu(|m| {
         m.visible = false;
         m.hwnd
@@ -2273,6 +2326,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
                 let _ = PostMessageW(Some(hwnd), WM_MENU_REACTIVATE, WPARAM(0), LPARAM(0));
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
+                hide();
+            }
+            LRESULT(0)
+        }
+        WM_MENU_CLICKAWAY => {
+            if is_visible() && !crate::popup::is_open() {
+                CLICKED_AWAY_AT.with(|c| c.set(now_ms()));
                 hide();
             }
             LRESULT(0)
