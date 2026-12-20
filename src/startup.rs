@@ -160,38 +160,10 @@ fn run_command(line: &str) {
     if line.is_empty() {
         return;
     }
-    let mut cmd: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-    let si = windows::Win32::System::Threading::STARTUPINFOW {
-        cb: std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut pi = windows::Win32::System::Threading::PROCESS_INFORMATION::default();
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let dir = HSTRING::from(home.as_str());
-    let ok = unsafe {
-        windows::Win32::System::Threading::CreateProcessW(
-            PCWSTR::null(),
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            false,
-            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(0),
-            None,
-            if home.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(dir.as_ptr())
-            },
-            &si,
-            &mut pi,
-        )
-    };
+    // Outside Beckon's package, as Explorer would start it.
+    let ok = crate::apps::spawn_outside_package(&line);
     match ok {
-        Ok(()) => unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
-            let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
-            tracing::info!(%line, "startup app started");
-        },
+        Ok(()) => tracing::info!(%line, "startup app started"),
         Err(e) => {
             // Some entries are documents or URLs rather than programs.
             tracing::warn!(%line, "CreateProcess failed ({e}); trying the shell");
