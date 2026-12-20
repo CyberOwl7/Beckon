@@ -171,6 +171,20 @@ pub fn items(names: &[String]) -> Vec<Item> {
     names.iter().filter_map(|n| Item::from_name(n)).collect()
 }
 
+/// The item that always stays on the row or in the ☰ menu: the way back to Settings.
+pub const KEEP: &str = "settings";
+
+/// The bottom row and the ☰ list as configured, with Beckon settings added to
+/// the ☰ list when it is in neither (so a menu can't lose every way back).
+pub fn lists(f: &crate::config::Footer) -> (Vec<String>, Vec<String>) {
+    let row = f.items.clone();
+    let mut popup = f.popup.clone();
+    if !row.iter().chain(popup.iter()).any(|n| n == KEEP) {
+        popup.push(KEEP.to_string());
+    }
+    (row, popup)
+}
+
 thread_local! {
     static PRESSES: Cell<u32> = const { Cell::new(3) };
 }
