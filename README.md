@@ -74,6 +74,16 @@ Beckon is a Windows app, so neither it nor anything it starts opens a console wi
 
 `beckon --uninstall` (or Uninstall in Apps & features) quits Beckon, brings the Windows taskbar back, removes autostart, the Start menu shortcut and the notification package, and asks whether to keep your settings.
 
+### Update from source in one step
+
+From a clone of this repository, double-click `update.cmd` (or run it in a terminal). It fetches the latest `main`, builds it, backs up your settings to `%LOCALAPPDATA%\Beckon\backups`, installs with `beckon --update` (`--install` the first time), and then checks that the new build is installed, that Beckon is running again and, if Beckon is your shell, that it is still the shell with Explorer closed. A failed build leaves the installed Beckon as it is.
+
+- `update.cmd -Ref <branch>` installs another branch instead of `main`.
+- `update.cmd -SkipPull` builds and installs what is checked out now.
+- `update.cmd -Force` doesn't stop to ask when Windows has a restart pending.
+
+The clone needs no uncommitted changes, and is left on a detached checkout of the version it installed. If the window was opened from inside Beckon's app package (Beckon re-registers that package when it updates, which closes everything in it), the script continues in a new window outside the package.
+
 To try a build without installing it, run `.\target\release\beckon.exe` directly. A build inside the source folder never asks to install and never changes autostart.
 
 Command line:
