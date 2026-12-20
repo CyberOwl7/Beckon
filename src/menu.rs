@@ -468,8 +468,9 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.col = 0;
         m.hover = None;
         m.confirm.clear();
-        m.footer = crate::footer::items(&cfg.footer.items);
-        m.popup = crate::footer::items(&cfg.footer.popup);
+        let (row, popup) = crate::footer::lists(&cfg.footer);
+        m.footer = crate::footer::items(&row);
+        m.popup = crate::footer::items(&popup);
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();

@@ -270,8 +270,9 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.scroll = 0.0;
         m.jump = false;
         m.confirm.clear();
-        m.footer = crate::footer::items(&cfg.footer.items);
-        m.popup = crate::footer::items(&cfg.footer.popup);
+        let (row, popup) = crate::footer::lists(&cfg.footer);
+        m.footer = crate::footer::items(&row);
+        m.popup = crate::footer::items(&popup);
         m.opts = cfg.start.clone();
         m.search = cfg.search.clone();
         m.found.clear();
