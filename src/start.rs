@@ -90,6 +90,8 @@ enum Hit {
     Result(usize),
     User,
     Footer(crate::footer::Item),
+    /// The ☰ button beside the footer icons.
+    Menu,
     /// The now-playing strip: open the player app, or a media button.
     MediaApp,
     Media(crate::media::Cmd),
@@ -160,6 +162,8 @@ struct Start {
     jump: bool,
     confirm: crate::footer::Confirm,
     footer: Vec<crate::footer::Item>,
+    /// Items in the ☰ pop-up; no ☰ button when empty.
+    popup: Vec<crate::footer::Item>,
     opts: crate::config::Start,
     rename: Option<(usize, crate::textbox::TextField)>,
     /// The left button went down in the text box; moving selects.
@@ -267,6 +271,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.jump = false;
         m.confirm.clear();
         m.footer = crate::footer::items(&cfg.footer.items);
+        m.popup = crate::footer::items(&cfg.footer.popup);
         m.opts = cfg.start.clone();
         m.search = cfg.search.clone();
         m.found.clear();
@@ -392,6 +397,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             jump: false,
             confirm: crate::footer::Confirm::default(),
             footer: Vec::new(),
+            popup: Vec::new(),
             opts: crate::config::Start::default(),
             rename: None,
             selecting: false,
@@ -1061,7 +1067,13 @@ impl Start {
                 Some(Hit::Footer(it)) => Some(it),
                 _ => None,
             };
-            let labelled = crate::footer::has_label(&self.footer, footer_hover, &self.confirm);
+            let menu = (!self.popup.is_empty()).then_some(hover == Some(Hit::Menu));
+            let labelled = crate::footer::has_label(
+                &self.footer,
+                footer_hover,
+                &self.confirm,
+                menu == Some(true),
+            );
             if self.opts.show_user && !labelled {
                 let ur = RectF::new(PAD - 4.0, cy, 240.0, cell);
                 state(Hit::User, ur);
@@ -1077,8 +1089,13 @@ impl Start {
                 rects.items.push((ur, Hit::User));
             }
             let area = RectF::new(PAD, fr.y, w - 2.0 * PAD, FOOTER_H);
-            for (r, it) in crate::footer::draw(p, area, &self.footer, footer_hover, &self.confirm, &theme, PAD + 4.0) {
+            let (icons, menu_rect) =
+                crate::footer::draw(p, area, &self.footer, footer_hover, &self.confirm, &theme, PAD + 4.0, menu);
+            for (r, it) in icons {
                 rects.items.push((r, Hit::Footer(it)));
+            }
+            if let Some(r) = menu_rect {
+                rects.items.push((r, Hit::Menu));
             }
 
             // An open pin folder: a panel over the menu with its shortcuts.
@@ -1287,26 +1304,64 @@ fn activate(hit: Hit) {
                 crate::media::open_app(&app);
             }
         }
-        Hit::Footer(it) => {
-            let press = with_start(|m| m.confirm.press(crate::footer::key(it), it.risky()));
-            match press {
-                Some(crate::footer::Press::Run) => {
-                    let main = with_start(|m| m.main).unwrap_or_default();
-                    hide();
-                    it.run(main);
-                }
-                Some(crate::footer::Press::Armed) => {
-                    paint();
-                    // Repaint when the confirmation lapses.
-                    if let Some(h) = with_start(|m| m.hwnd) {
-                        unsafe {
-                            SetTimer(Some(h), TIMER_LAPSE, 3100, None);
-                        }
-                    }
-                }
-                _ => {}
+        Hit::Menu => {
+            if let Some(it) = popup_menu() {
+                press_footer(it);
             }
         }
+        Hit::Footer(it) => press_footer(it),
+    }
+}
+
+/// The ☰ button's pop-up. Returns the picked item once the start menu has focus again.
+fn popup_menu() -> Option<crate::footer::Item> {
+    let (hwnd, theme, items, r, s) = with_start(|m| {
+        let r = m.rects.items.iter().find(|(_, h)| *h == Hit::Menu)?.0;
+        Some((m.hwnd, m.theme, m.popup.clone(), r, m.scale()))
+    })
+    .flatten()?;
+    let mut wr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut wr);
+    }
+    let at = POINT {
+        x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
+        y: wr.top + (r.y * s) as i32,
+    };
+    let picked = crate::footer::popup(&items, theme, at);
+    // The pop-up took focus from the start menu: give it back, or close the
+    // start menu too if the pop-up was dismissed by clicking another app.
+    if crate::popup::lost_focus() {
+        hide();
+        return None;
+    }
+    unsafe {
+        crate::winlist::activate(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    paint();
+    picked
+}
+
+/// A press on a footer icon or pop-up item: risky ones need their confirming presses.
+fn press_footer(it: crate::footer::Item) {
+    let press = with_start(|m| m.confirm.press(crate::footer::key(it), it.risky()));
+    match press {
+        Some(crate::footer::Press::Run) => {
+            let main = with_start(|m| m.main).unwrap_or_default();
+            hide();
+            it.run(main);
+        }
+        Some(crate::footer::Press::Armed) => {
+            paint();
+            // Repaint when the confirmation lapses.
+            if let Some(h) = with_start(|m| m.hwnd) {
+                unsafe {
+                    SetTimer(Some(h), TIMER_LAPSE, 3100, None);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

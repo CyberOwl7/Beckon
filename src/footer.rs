@@ -1,11 +1,13 @@
 //! The row of small icons at the bottom of the start menu and the cursor menu
-//! (lock, sleep, sign out, restart, shut down, settings, quit), and the
-//! multi-press confirmation that guards the risky ones.
+//! (lock, sleep, sign out, restart, shut down, settings, quit), the ☰ pop-up
+//! beside it, and the multi-press confirmation that guards the risky ones.
+//! Every item can go on the row, in the pop-up, in both or nowhere.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_COMMAND};
 
 use crate::render::{Painter, RectF};
 use crate::theme::Theme;
@@ -25,9 +27,14 @@ pub enum Item {
     Settings,
     WindowsSettings,
     Quit,
+    Notes,
+    Mixer,
+    TaskManager,
+    Explorer,
+    ShowDesktop,
 }
 
-pub const ALL: [(Item, &str); 8] = [
+pub const ALL: [(Item, &str); 13] = [
     (Item::Lock, "lock"),
     (Item::Sleep, "sleep"),
     (Item::SignOut, "sign_out"),
@@ -36,6 +43,11 @@ pub const ALL: [(Item, &str); 8] = [
     (Item::Settings, "settings"),
     (Item::WindowsSettings, "windows_settings"),
     (Item::Quit, "quit"),
+    (Item::Notes, "notes"),
+    (Item::Mixer, "mixer"),
+    (Item::TaskManager, "task_manager"),
+    (Item::Explorer, "explorer"),
+    (Item::ShowDesktop, "show_desktop"),
 ];
 
 impl Item {
@@ -53,6 +65,11 @@ impl Item {
             Item::Settings => '\u{E771}',
             Item::WindowsSettings => '\u{E713}',
             Item::Quit => '\u{E711}',
+            Item::Notes => '\u{E70B}',
+            Item::Mixer => '\u{E9E9}',
+            Item::TaskManager => '\u{E9D9}',
+            Item::Explorer => '\u{EC50}',
+            Item::ShowDesktop => '\u{E7F4}',
         }
     }
 
@@ -66,6 +83,11 @@ impl Item {
             Item::Settings => "Beckon settings",
             Item::WindowsSettings => "Windows Settings",
             Item::Quit => "Quit Beckon",
+            Item::Notes => "Quick notes",
+            Item::Mixer => "Volume mixer",
+            Item::TaskManager => "Task Manager",
+            Item::Explorer => "File Explorer",
+            Item::ShowDesktop => "Show desktop",
         }
     }
 
@@ -88,8 +110,60 @@ impl Item {
             Item::Settings => crate::app::open_settings(main),
             Item::WindowsSettings => crate::apps::open("ms-settings:"),
             Item::Quit => crate::system::quit(main),
+            Item::Notes => post_action(main, crate::app::Action::Notes, 0),
+            Item::Mixer => {
+                // The mixer opens at the pointer.
+                let mut p = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut p);
+                }
+                let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
+                post_action(main, crate::app::Action::Mixer, packed as isize);
+            }
+            Item::TaskManager => crate::apps::open("taskmgr.exe"),
+            Item::Explorer => crate::apps::open("explorer.exe"),
+            Item::ShowDesktop if crate::shell::active() => crate::shellkeys::toggle_desktop(),
+            Item::ShowDesktop => {
+                // The classic "minimize all" command of the (hidden) Explorer taskbar.
+                if let Some(tray) = crate::taskbar::taskbar_windows().first() {
+                    unsafe {
+                        let _ = PostMessageW(Some(*tray), WM_COMMAND, WPARAM(419), LPARAM(0));
+                    }
+                }
+            }
         }
     }
+}
+
+fn post_action(main: HWND, a: crate::app::Action, l: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(main),
+            crate::app::WM_BECKON_ACTION,
+            WPARAM(a.to_wparam()),
+            LPARAM(l),
+        );
+    }
+}
+
+/// Shows the ☰ pop-up with `items` above `at`. Returns the picked item.
+pub fn popup(items: &[Item], theme: Theme, at: POINT) -> Option<Item> {
+    use crate::popup::Item as P;
+    let list: Vec<P> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let p = P::new(i + 1, it.label()).icon(it.glyph());
+            if it.risky() {
+                p.danger()
+            } else {
+                p
+            }
+        })
+        .collect();
+    crate::popup::show_at(list, theme, at)
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| items.get(i).copied())
 }
 
 /// The configured items, in order.
@@ -171,8 +245,13 @@ pub fn key(item: Item) -> u32 {
     item as u32 + 1000
 }
 
+/// Glyph of the ☰ button that opens the pop-up.
+pub const MENU_GLYPH: char = '\u{E700}';
+
 /// Draws the icons right-aligned in `area`, with the hovered label or the
-/// confirmation prompt to their left. Returns each icon's rect.
+/// confirmation prompt to their left. With `menu` (Some(hovered)), a ☰ button
+/// comes first in the group; its rect is returned too. Returns each icon's rect.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &Painter,
     area: RectF,
@@ -181,12 +260,26 @@ pub fn draw(
     confirm: &Confirm,
     theme: &Theme,
     label_from: f32,
-) -> Vec<(RectF, Item)> {
+    menu: Option<bool>,
+) -> (Vec<(RectF, Item)>, Option<RectF>) {
     let cell = (area.h - 8.0).clamp(26.0, 36.0);
-    let mut x = area.x + area.w - items.len() as f32 * (cell + 2.0);
+    let cells = items.len() + usize::from(menu.is_some());
+    let group_x = area.x + area.w - cells as f32 * (cell + 2.0);
+    let mut x = group_x;
     let y = area.y + (area.h - cell) / 2.0;
     let mut out = Vec::new();
+    let mut menu_rect = None;
     let mut label: Option<(String, bool)> = None;
+    if let Some(hovered) = menu {
+        let r = RectF::new(x, y, cell, cell);
+        x += cell + 2.0;
+        if hovered {
+            p.fill_round_rect(r, 6.0, theme.hover);
+            label = Some(("More".to_string(), false));
+        }
+        p.glyph(MENU_GLYPH, r, 14.0, theme.text);
+        menu_rect = Some(r);
+    }
     for &it in items {
         let r = RectF::new(x, y, cell, cell);
         x += cell + 2.0;
@@ -200,13 +293,13 @@ pub fn draw(
         p.glyph(it.glyph(), r, 13.0, theme.text);
         if let Some(n) = armed {
             label = Some((prompt(it.label(), n), true));
-        } else if hover == Some(it) && label.is_none() {
+        } else if hover == Some(it) && !label.as_ref().is_some_and(|l| l.1) {
             label = Some((it.label().to_string(), false));
         }
         out.push((r, it));
     }
     if let Some((text, strong)) = label {
-        let left = area.x + area.w - items.len() as f32 * (cell + 2.0) - 8.0;
+        let left = group_x - 8.0;
         let lr = RectF::new(label_from, area.y, (left - label_from).max(0.0), area.h);
         p.text(
             &text,
@@ -217,12 +310,13 @@ pub fn draw(
             if strong { theme.text } else { theme.text_dim },
         );
     }
-    out
+    (out, menu_rect)
 }
 
 /// Whether `draw` will show a label (so callers can keep that space clear).
-pub fn has_label(items: &[Item], hover: Option<Item>, confirm: &Confirm) -> bool {
-    items
-        .iter()
-        .any(|it| confirm.remaining(key(*it)).is_some() || hover == Some(*it))
+pub fn has_label(items: &[Item], hover: Option<Item>, confirm: &Confirm, menu_hover: bool) -> bool {
+    menu_hover
+        || items
+            .iter()
+            .any(|it| confirm.remaining(key(*it)).is_some() || hover == Some(*it))
 }
