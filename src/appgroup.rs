@@ -68,7 +68,8 @@ impl AppId {
 thread_local! {
     /// Window identities: (id, when the window was first seen, when read).
     static WINDOWS: RefCell<HashMap<isize, (AppId, Instant, Instant)>> = RefCell::new(HashMap::new());
-    static PINS: RefCell<HashMap<String, AppId>> = RefCell::new(HashMap::new());
+    /// Pin identities, with when resolving failed (it is tried again later).
+    static PINS: RefCell<HashMap<String, (AppId, Option<Instant>)>> = RefCell::new(HashMap::new());
 }
 
 /// Apps may set a window's ID a little after creating it: during this long
@@ -228,7 +229,9 @@ fn window_launcher(hwnd: HWND, exe: &str) -> String {
         let mut chain = Vec::new();
         let mut cur = pid;
         for _ in 0..LAUNCHER_DEPTH {
-            let parent = *parents_of.get(&cur)?;
+            let Some(&parent) = parents_of.get(&cur) else {
+                break;
+            };
             if parent == 0 || parent == cur {
                 break;
             }
@@ -247,9 +250,14 @@ fn window_launcher(hwnd: HWND, exe: &str) -> String {
         let windir = std::env::var("SystemRoot")
             .map(|w| format!("{}\\", w.trim_end_matches('\\').to_lowercase()))
             .unwrap_or_default();
-        Some(pick_launcher(exe, &chain, &windir))
+        let launcher = pick_launcher(exe, &chain, &windir);
+        tracing::info!(pid, exe, ?chain, launcher, "window program's parents");
+        Some(launcher)
     })()
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+        tracing::info!(pid, exe, "window program's parents not readable");
+        String::new()
+    });
     LAUNCHERS.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() > 256 {
@@ -326,13 +334,26 @@ pub fn of_pin(pin: &crate::pins::Pin) -> AppId {
     if pin.group || pin.target.is_empty() || crate::pins::is_url(&pin.target) {
         return AppId::default();
     }
-    if let Some(id) = PINS.with(|p| p.borrow().get(&pin.target).cloned()) {
-        return id;
+    if let Some((id, failed)) = PINS.with(|p| p.borrow().get(&pin.target).cloned()) {
+        if failed.is_none_or(|t| t.elapsed() < PIN_RETRY) {
+            return id;
+        }
     }
-    let id = resolve_target(&pin.target);
-    PINS.with(|p| p.borrow_mut().insert(pin.target.clone(), id.clone()));
+    let (id, ok) = match resolve_target(&pin.target) {
+        Some(id) => (id, true),
+        None => (AppId::default(), false),
+    };
+    tracing::info!(target = %pin.target, aumid = %id.aumid, exe = %id.exe, ok, "pin's app");
+    let failed = (!ok).then(Instant::now);
+    PINS.with(|p| {
+        p.borrow_mut()
+            .insert(pin.target.clone(), (id.clone(), failed))
+    });
     id
 }
+
+/// How soon a pin the shell couldn't read (early in sign-in) is read again.
+const PIN_RETRY: Duration = Duration::from_secs(20);
 
 /// Splits a command line into arguments, keeping "quoted parts" together.
 fn split_args(s: &str) -> Vec<String> {
@@ -356,22 +377,30 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-fn resolve_target(target: &str) -> AppId {
+/// A pin's app, or None if the shell couldn't read the pin's target.
+fn resolve_target(target: &str) -> Option<AppId> {
     let lower = target.to_lowercase();
     if lower.ends_with(".exe") && !lower.starts_with("shell:") {
-        return AppId {
-            aumid: String::new(),
+        return Some(AppId {
             exe: lower,
-            launcher: String::new(),
-        };
+            ..Default::default()
+        });
+    }
+    // An unpackaged program in the apps folder (shell:AppsFolder\{known
+    // folder}\path\app.exe) is its program path: no need for the shell.
+    if let Some(exe) = lower
+        .strip_prefix("shell:appsfolder\\")
+        .and_then(implied_id_path)
+    {
+        return Some(AppId {
+            exe,
+            ..Default::default()
+        });
     }
     let mut id = AppId::default();
     unsafe {
-        let Ok(item) =
-            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None)
-        else {
-            return id;
-        };
+        let item =
+            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None).ok()?;
         if let Ok(p) = item.GetString(&PKEY_AppUserModel_ID) {
             id.aumid = take_pwstr(p).to_lowercase();
         }
@@ -398,26 +427,24 @@ fn resolve_target(target: &str) -> AppId {
     // Unpackaged programs listed in the apps folder without a shortcut carry
     // an implied ID, "{known folder}\path\app.exe". Their windows report
     // none, so the program path is what matches.
-    if let Some(exe) = implied_id_path(&id.aumid).or_else(|| {
-        lower
-            .strip_prefix("shell:appsfolder\\")
-            .and_then(implied_id_path)
-    }) {
+    if let Some(exe) = implied_id_path(&id.aumid) {
         id.aumid.clear();
         if id.exe.is_empty() {
             id.exe = exe;
         }
-        return id;
+        return Some(id);
     }
-    // A shell:AppsFolder entry is named by its ID.
+    // A shell:AppsFolder entry is named by its ID, or by its program's path.
     if id.aumid.is_empty() {
         if let Some(rest) = lower.strip_prefix("shell:appsfolder\\") {
             if !rest.ends_with(".exe") {
                 id.aumid = rest.to_string();
+            } else if id.exe.is_empty() && rest.contains(":\\") {
+                id.exe = rest.to_string();
             }
         }
     }
-    id
+    Some(id)
 }
 
 /// The program path of an implied app ID "{known folder GUID}\rel\app.exe", lowercase.
@@ -538,6 +565,42 @@ pub fn build(
         }
     }
     Grouping { tasks, pinned }
+}
+
+/// A plain-text account of each bar pin's app and each open window's app,
+/// and which pin each window goes to (`beckon --apps`).
+pub fn explain() -> String {
+    use std::fmt::Write;
+    crate::winlist::refresh();
+    let pins = crate::pins::Pins::load().bar;
+    let all = crate::winlist::windows();
+    let mut s = String::from("Pins:\n");
+    for (i, p) in pins.iter().enumerate() {
+        let id = of_pin(p);
+        let _ = writeln!(
+            s,
+            "  [{i}] {} | target={} | aumid={} | exe={}",
+            p.name, p.target, id.aumid, id.exe
+        );
+    }
+    let g = build(&all, &all, &pins, true);
+    s.push_str("\nWindows:\n");
+    for w in &all {
+        let h = w.hwnd.0 as isize;
+        let id = of_window(w.hwnd);
+        let pin = g
+            .pinned
+            .iter()
+            .position(|m| m.contains(&h))
+            .map(|i| format!("pin [{i}]"))
+            .unwrap_or_else(|| "own button".into());
+        let _ = writeln!(
+            s,
+            "  {h:#x} {} | aumid={} | exe={} | launcher={} -> {pin}",
+            w.title, id.aumid, id.exe, id.launcher
+        );
+    }
+    s
 }
 
 /// Click on an entry with these windows (most recent first): with one window,

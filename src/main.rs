@@ -94,6 +94,7 @@ enum Mode {
     Install,
     Update,
     Uninstall,
+    Apps { out: Option<String> },
     Help,
 }
 
@@ -133,6 +134,9 @@ fn parse_args() -> Result<Mode, String> {
         Some("--install") => Ok(Mode::Install),
         Some("--update") => Ok(Mode::Update),
         Some("--uninstall") => Ok(Mode::Uninstall),
+        Some("--apps") => Ok(Mode::Apps {
+            out: args.get(1).cloned(),
+        }),
         Some("--help") | Some("-h") | Some("/?") => Ok(Mode::Help),
         Some(other) => Err(format!("unknown argument: {other}")),
     }
@@ -152,6 +156,8 @@ USAGE:
   beckon --shell-on  Start Beckon instead of Explorer at every sign-in
   beckon --shell-off Go back to Explorer at sign-in
   beckon --shell     Run as the shell (what Windows starts at sign-in in shell mode)
+  beckon --apps [file]  Write which app each pin and open window belongs to
+                     (default beckon-apps.txt in the current folder)
 ";
 
 fn main() -> ExitCode {
@@ -173,6 +179,19 @@ fn main() -> ExitCode {
     util::enable_per_monitor_dpi();
 
     match mode {
+        Mode::Apps { out } => {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+            let path = out.unwrap_or_else(|| "beckon-apps.txt".into());
+            match std::fs::write(&path, appgroup::explain()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
         Mode::Help => {
             println!("{HELP}");
             ExitCode::SUCCESS
