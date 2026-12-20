@@ -167,9 +167,8 @@ pub fn prepare() {
     }
     if pids_named("ShellAppRuntime.exe").is_empty() {
         mark_startup_ran();
-        // Outside Beckon's package: it starts Store-style apps for everyone.
-        match crate::apps::spawn_outside_package(&format!("\"{}\"", exe.display())) {
-            Ok(()) => tracing::info!("ShellAppRuntime started"),
+        match std::process::Command::new(&exe).spawn() {
+            Ok(c) => tracing::info!(pid = c.id(), "ShellAppRuntime started"),
             Err(e) => {
                 tracing::error!("could not start ShellAppRuntime: {e}");
                 return;
@@ -493,8 +492,7 @@ pub fn start_explorer() -> bool {
         end_process(pid, 3000);
     }
     let exe = windows_dir().join("explorer.exe");
-    // Outside Beckon's package, or every app Explorer starts would inherit it.
-    match crate::apps::spawn_outside_package(&format!("\"{}\"", exe.display())) {
+    match std::process::Command::new(&exe).spawn() {
         Ok(_) => {
             tracing::info!("Explorer started");
             true
