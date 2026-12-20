@@ -426,6 +426,7 @@ fn fullscreen_check() {
     crate::gamemode::invalidate();
     let now = crate::gamemode::fullscreen_now();
     if FULLSCREEN.with(|c| c.replace(now)) != now {
+        crate::quiet::fullscreen_changed(now);
         if crate::shell::active() {
             crate::appbars::tick();
         }

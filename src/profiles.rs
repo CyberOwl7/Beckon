@@ -166,6 +166,10 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
         "middle_click_in_games".into(),
         toml::Value::Boolean(cfg.general.middle_click_in_games),
     );
+    general.insert(
+        "quiet_while_gaming".into(),
+        toml::Value::Boolean(cfg.general.quiet_while_gaming),
+    );
     table.insert("general".into(), toml::Value::Table(general));
     // A [theme] section, when there is one, goes along as written.
     if let Ok(raw) = std::fs::read_to_string(crate::paths::config_file()) {
