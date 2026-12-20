@@ -157,21 +157,13 @@ pub fn run(file: &str, args: &str) {
     }
 }
 
-/// Opens `file` through the shell with Windows' error pop-up off.
-///
-/// Beckon runs with package identity (for notifications), and every process
-/// it starts directly would inherit it. An app running inside Beckon's package
-/// gets that package's view of per-app storage (WebView2 and WinRT credential
-/// stores, for one), so it can look signed out; Windows also refuses to
-/// elevate it. So with identity, every launch goes through a helper started
-/// outside the package, which opens it the way Explorer would.
+/// Opens `file` through the shell with Windows' error pop-up off. Beckon runs
+/// with package identity (for notifications), which every process it starts
+/// inherits, and Windows refuses to elevate such a process: admin tools like
+/// eventvwr.msc (mmc.exe) then fail with "access denied". On that failure the
+/// launch is handed to a helper started outside the package, which opens it
+/// the way Explorer would, UAC prompt included.
 fn shell_open(file: &str, args: &str) -> windows::core::Result<()> {
-    if crate::notify::has_identity() {
-        match open_unpackaged(file, args) {
-            Ok(()) => return Ok(()),
-            Err(e) => tracing::warn!(file, "unpackaged open failed ({e}); opening directly"),
-        }
-    }
     let verb = HSTRING::from("open");
     let hfile = HSTRING::from(file);
     let hargs = HSTRING::from(args);
@@ -231,27 +223,16 @@ fn helper_command(rundll32: &str, file: &str, args: &str) -> String {
     line
 }
 
-/// Starts rundll32's ShellExec_RunDLL outside Beckon's package, so it (and
-/// what it opens) runs without Beckon's package identity.
+/// Starts rundll32's ShellExec_RunDLL with the desktop-app breakaway policy,
+/// so it (and what it opens) runs without Beckon's package identity.
 fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let line = helper_command(&format!(r"{root}\System32\rundll32.exe"), file, args);
-    spawn_outside_package(&line)?;
-    tracing::info!(%line, "opened outside the package");
-    Ok(())
-}
-
-/// Starts command line `line` in the user's profile folder with the
-/// desktop-app breakaway policy, so the process (and its own children) runs
-/// without Beckon's package identity. Outside a package the policy is
-/// refused, and a plain CreateProcess is used.
-pub fn spawn_outside_package(line: &str) -> windows::core::Result<()> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::*;
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
     // PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE | _OVERRIDE:
     // the child runs outside the package, and so do its own children.
     const BREAKAWAY: u32 = 0x01 | 0x04;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let line = helper_command(&format!(r"{root}\System32\rundll32.exe"), file, args);
     let mut cmd: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let dir = HSTRING::from(home.as_str());
@@ -261,9 +242,6 @@ pub fn spawn_outside_package(line: &str) -> windows::core::Result<()> {
         windows::core::PCWSTR(dir.as_ptr())
     };
     unsafe {
-        // The app is opened by a helper, not by us: let it take the foreground
-        // as a direct launch would.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut size = 0usize;
         let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
         // Pointer-aligned storage: the list holds pointers.
@@ -307,7 +285,6 @@ pub fn spawn_outside_package(line: &str) -> windows::core::Result<()> {
             // Not inside a desktop-app container: the policy is refused, but a
             // fresh plain process is the best we can do then.
             tracing::warn!("breakaway policy refused: {:?}; plain retry", r);
-            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             r = CreateProcessW(
                 windows::core::PCWSTR::null(),
                 Some(windows::core::PWSTR(cmd.as_mut_ptr())),
@@ -328,6 +305,7 @@ pub fn spawn_outside_package(line: &str) -> windows::core::Result<()> {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
+    tracing::info!(%line, "opened outside the package");
     Ok(())
 }
 
