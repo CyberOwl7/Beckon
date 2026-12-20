@@ -146,13 +146,24 @@ fn window_relaunch(hwnd: HWND) -> String {
 }
 
 /// The program of a relaunch command line, if it names an .exe by full path.
+/// Unquoted paths with spaces ("C:\\Program Files (x86)\\Steam\\steam.exe") count.
 fn relaunch_program(cmd: &str) -> String {
-    split_args(cmd)
-        .into_iter()
-        .next()
-        .map(|a| a.to_lowercase())
-        .filter(|a| a.ends_with(".exe") && a.contains(":\\"))
-        .unwrap_or_default()
+    let cmd = cmd.trim().to_lowercase();
+    let exe = if let Some(rest) = cmd.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else {
+        // Up to the first ".exe" that ends a word.
+        cmd.match_indices(".exe")
+            .map(|(i, _)| i + 4)
+            .find(|&end| cmd[end..].is_empty() || cmd[end..].starts_with(' '))
+            .map(|end| cmd[..end].to_string())
+            .unwrap_or_default()
+    };
+    if exe.ends_with(".exe") && exe.contains(":\\") {
+        exe
+    } else {
+        String::new()
+    }
 }
 
 fn window_aumid(hwnd: HWND) -> String {
@@ -833,6 +844,14 @@ mod tests {
         assert_eq!(
             relaunch_program("\"C:\\Program Files (x86)\\Steam\\steam.exe\""),
             "c:\\program files (x86)\\steam\\steam.exe"
+        );
+        assert_eq!(
+            relaunch_program("C:\\Program Files (x86)\\Steam\\steam.exe"),
+            "c:\\program files (x86)\\steam\\steam.exe"
+        );
+        assert_eq!(
+            relaunch_program("C:\\A b\\x.exe --flag C:\\y.exe"),
+            "c:\\a b\\x.exe"
         );
         assert_eq!(relaunch_program("steam.exe -silent"), "");
         assert_eq!(relaunch_program(""), "");
