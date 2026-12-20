@@ -111,6 +111,10 @@ enum Act {
     GoTo(usize),
     /// Remove app sound rule i.
     RuleRemove(usize),
+    /// Take this program off the "quiet while gaming" list.
+    QuietRemove(String),
+    /// Add a program to that list: from running apps, or by browsing.
+    QuietAdd,
     /// A profile's buttons (Switch, Update, Rename, Delete), by index in `profiles::list()`.
     Profile(usize),
     ProfileSave,
@@ -172,6 +176,10 @@ fn keywords(r: &Row) -> String {
         ("pin", "pinned shortcut"),
         ("monitor", "display screen"),
         ("full-screen", "fullscreen game gaming"),
+        (
+            "quiet",
+            "efficiency mode ecoqos priority background game gaming performance",
+        ),
         ("volume", "sound audio"),
         ("accent", "theme color colour wallpaper highlight"),
         ("colour", "color hex accent theme"),
@@ -674,6 +682,61 @@ fn list_value(cfg: &Config, p: &[String]) -> Vec<String> {
 pub(crate) fn save_tray_lists(pinned: &[String], hidden: &[String]) {
     write_value(&path(&["tray", "pinned"]), Some(str_array(pinned)));
     write_value(&path(&["tray", "hidden"]), Some(str_array(hidden)));
+}
+
+/// Adds `exe` to (or takes it off) the "quiet while gaming" list.
+pub fn set_quiet_app(exe: &str, on: bool) {
+    let cfg = Config::load().unwrap_or_default();
+    let k = crate::quiet::key(exe);
+    let mut list = cfg.general.quiet_apps.clone();
+    let had = list.iter().any(|a| crate::quiet::key(a) == k);
+    if on == had {
+        return;
+    }
+    if on {
+        list.push(k);
+    } else {
+        list.retain(|a| crate::quiet::key(a) != k);
+    }
+    write_value(&path(&["general", "quiet_apps"]), Some(str_array(&list)));
+}
+
+/// A menu of running apps (windows and tray icons) not on the quiet list yet.
+fn pick_running_app(cfg: &Config) -> Option<String> {
+    let listed: Vec<String> = cfg
+        .general
+        .quiet_apps
+        .iter()
+        .map(|a| crate::quiet::key(a))
+        .collect();
+    let (shown, hidden) = crate::tray::icons();
+    let mut names: Vec<String> = crate::winlist::windows()
+        .into_iter()
+        .map(|w| crate::quiet::key(&w.exe))
+        .chain(
+            shown
+                .iter()
+                .chain(hidden.iter())
+                .map(|t| crate::quiet::key(&t.exe)),
+        )
+        .filter(|k| crate::quiet::allowed(k) && !listed.contains(k))
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        crate::install::show_message(
+            "Every running app is already on the list. Use Browse… to add another program.",
+        );
+        return None;
+    }
+    let items = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| crate::popup::Item::new(i + 1, n))
+        .collect();
+    let theme = Theme::current(cfg.bar.theme, false);
+    let i = crate::popup::show(items, theme)?;
+    names.get(i.checked_sub(1)?).cloned()
 }
 
 fn str_array(list: &[String]) -> toml_edit::Value {
@@ -2022,6 +2085,47 @@ impl Settings {
                     c.general.middle_click_in_games,
                     &["general", "middle_click_in_games"],
                 ));
+                r.push(header("Quiet background apps while gaming"));
+                r.push(toggle(
+                    "Quiet these apps while gaming",
+                    "While a game or other full-screen app has the focus, the apps below run in efficiency mode (like Task Manager's leaf): slower CPU, lower priority. They're back to normal 15 seconds after the game",
+                    c.general.quiet_while_gaming,
+                    &["general", "quiet_while_gaming"],
+                ));
+                r.push(toggle(
+                    "Strong",
+                    "Idle priority, exactly like Task Manager's efficiency mode. Off: Below normal priority",
+                    c.general.quiet_strong,
+                    &["general", "quiet_strong"],
+                ));
+                let admin = crate::quiet::needs_admin();
+                for exe in &c.general.quiet_apps {
+                    let k = crate::quiet::key(exe);
+                    let desc = if !crate::quiet::allowed(&k) {
+                        "A Windows program: never changed".to_string()
+                    } else if admin.contains(&k) {
+                        "Runs as admin, so Beckon can't change it".to_string()
+                    } else {
+                        String::new()
+                    };
+                    r.push(row(
+                        exe,
+                        &desc,
+                        Ctl::Buttons(vec!["Remove".into()]),
+                        Act::QuietRemove(exe.clone()),
+                    ));
+                }
+                let n = crate::quiet::quieted_count();
+                r.push(row(
+                    "Add an app",
+                    &if n > 0 {
+                        format!("Quiet right now: {n} processes")
+                    } else {
+                        "Pick a running app, or browse for its program. Voice chat apps can stutter when quieted".to_string()
+                    },
+                    Ctl::Buttons(vec!["Running apps…".into(), "Browse…".into()]),
+                    Act::QuietAdd,
+                ));
                 r.push(header("Performance"));
                 let m = crate::stats::memory();
                 r.push(row(
@@ -2919,6 +3023,24 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             crate::apps::open(&p.display().to_string());
         }
         (Act::RuleRemove(i), _) => crate::apprules::remove(*i),
+        (Act::QuietRemove(exe), _) => set_quiet_app(exe, false),
+        (Act::QuietAdd, _) => {
+            let picked = if part == 0 {
+                pick_running_app(cfg)
+            } else {
+                pick(hwnd, false)
+            };
+            if let Some(p) = picked {
+                let k = crate::quiet::key(&p);
+                if crate::quiet::allowed(&k) {
+                    set_quiet_app(&k, true);
+                } else {
+                    crate::install::show_message(&format!(
+                        "{k} is part of Windows or Beckon, so it can't be quieted."
+                    ));
+                }
+            }
+        }
         (Act::NotifyAccess, Ctl::Buttons(labels)) => {
             match labels.get(part as usize).map(String::as_str) {
                 Some("Allow access") | Some("Ask again") => crate::notify::request_access(main),

@@ -359,6 +359,11 @@ impl App {
             self.config.general.hide_in_fullscreen,
             self.config.general.middle_click_in_games,
         );
+        crate::quiet::set_options(
+            self.config.general.quiet_while_gaming && !self.paused,
+            self.config.general.quiet_strong,
+            &self.config.general.quiet_apps,
+        );
         crate::mouse::set_options(
             self.config.mouse.wheel_double_click,
             self.config.mouse.zone_right_click,
@@ -493,6 +498,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        crate::quiet::restore_all();
         crate::trayui::close_flyout();
         crate::tray::stop();
         crate::badges::stop();

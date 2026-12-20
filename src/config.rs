@@ -344,6 +344,13 @@ pub struct General {
     pub hide_in_fullscreen: bool,
     /// Let the double middle-click open the menu even in a full-screen game.
     pub middle_click_in_games: bool,
+    /// Put the apps in `quiet_apps` into efficiency mode while a game or other
+    /// full-screen app has the focus.
+    pub quiet_while_gaming: bool,
+    /// Program file names (e.g. "steamwebhelper.exe") to quiet while gaming.
+    pub quiet_apps: Vec<String>,
+    /// Idle priority (like Task Manager's efficiency mode) instead of Below normal.
+    pub quiet_strong: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,6 +692,9 @@ impl Default for General {
             text_scale: 100,
             hide_in_fullscreen: true,
             middle_click_in_games: false,
+            quiet_while_gaming: true,
+            quiet_apps: Vec::new(),
+            quiet_strong: false,
         }
     }
 }

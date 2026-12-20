@@ -462,6 +462,23 @@ the bar hides again when you close what they opened. Settings > General >
 Games has "Stay hidden in full-screen apps and games" (on) and "Double
 middle-click works in games" (off).
 
+### Quiet background apps while gaming
+
+Apps you list (Settings > General > "Quiet background apps while gaming",
+or right-click an app's button on the bar > "Quiet while gaming") run in
+Windows' efficiency mode while a game or other full-screen app has the focus:
+EcoQoS (the CPU runs them slowly and efficiently), Below normal priority
+("Strong": Idle, exactly like Task Manager's leaf) and low memory priority.
+New processes of those apps are caught every two seconds. The app in focus is
+never quieted, and one you switch to gets its settings back right away.
+Everything goes back 15 seconds after the game leaves full screen, when Beckon
+is paused, and when it closes; what each process had is kept in
+`%LOCALAPPDATA%\Beckon\quiet.toml` meanwhile, so a crash restart puts it back
+too. Beckon runs without admin rights, so apps running as admin are skipped
+(Settings says which), and Windows' own programs can't be added. In
+config.toml: `quiet_while_gaming`, `quiet_apps` and `quiet_strong` under
+`[general]`. Profiles keep whether it's on.
+
 ## Zones
 
 Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.

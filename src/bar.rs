@@ -3479,6 +3479,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     const CMD_CLOSE_ALL: usize = 8;
     const CMD_TOPMOST: usize = 9;
     const CMD_ALL_DESKS: usize = 10;
+    const CMD_QUIET: usize = 11;
     const CMD_OPACITY: usize = 20;
     const CMD_DESK: usize = 100;
     const CMD_WIN: usize = 200;
@@ -3576,6 +3577,21 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         }
     }
     items.push(Item::sub("Window", extras).icon(icons::WINDOW));
+    // Efficiency mode for this app while a game is full screen.
+    let quiet_key = exe.as_deref().map(crate::quiet::key);
+    let quiet_on = quiet_key.as_ref().is_some_and(|k| {
+        crate::config::Config::load()
+            .map(|c| {
+                c.general
+                    .quiet_apps
+                    .iter()
+                    .any(|a| crate::quiet::key(a) == *k)
+            })
+            .unwrap_or(false)
+    });
+    if quiet_key.as_deref().is_some_and(crate::quiet::allowed) {
+        items.push(Item::new(CMD_QUIET, "Quiet while gaming").checked(quiet_on));
+    }
     if exe.is_some() && (!bar_pinned || !start_pinned) {
         items.push(Item::sep());
         if !bar_pinned {
@@ -3613,6 +3629,11 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
         Some(CMD_MOVE) => crate::winlist::move_to_next_monitor(target),
         Some(CMD_CLOSE) => crate::winlist::close(target),
         Some(CMD_TOPMOST) => crate::winlist::set_topmost(target, !topmost),
+        Some(CMD_QUIET) => {
+            if let Some(k) = &quiet_key {
+                crate::settings::set_quiet_app(k, !quiet_on);
+            }
+        }
         Some(CMD_ALL_DESKS) => {
             crate::vdesk::set_on_all_desktops(target, !all_desks.unwrap_or(false))
         }
