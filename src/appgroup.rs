@@ -5,6 +5,12 @@
 //! the AppUserModelID and target program of a `shell:AppsFolder` entry or a
 //! shortcut, or the program itself. A pin matches a window when both have an
 //! AppUserModelID and they agree, or otherwise when the program paths agree.
+//!
+//! Some programs are launchers: Steam's window belongs to `steamwebhelper.exe`,
+//! which `steam.exe` starts from a subfolder of its own. A window without an
+//! AppUserModelID therefore also records its launcher: the outermost process
+//! in its parent chain whose folder holds the window's program. It matches a
+//! pin of the launcher and groups with the launcher's own windows.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,6 +36,8 @@ use crate::winlist::WindowInfo;
 pub struct AppId {
     pub aumid: String,
     pub exe: String,
+    /// The program that started `exe` from its own folder (windows only; empty if none).
+    pub launcher: String,
 }
 
 impl AppId {
@@ -37,16 +45,19 @@ impl AppId {
     fn key(&self) -> String {
         if !self.aumid.is_empty() {
             format!("id:{}", self.aumid)
+        } else if !self.launcher.is_empty() {
+            format!("exe:{}", self.launcher)
         } else {
             format!("exe:{}", self.exe)
         }
     }
 
+    /// Whether the window `other` belongs to this pin's app.
     fn matches(&self, other: &AppId) -> bool {
         if !self.aumid.is_empty() && !other.aumid.is_empty() {
             return self.aumid == other.aumid;
         }
-        !self.exe.is_empty() && self.exe == other.exe
+        !self.exe.is_empty() && (self.exe == other.exe || self.exe == other.launcher)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -110,6 +121,145 @@ fn window_aumid(hwnd: HWND) -> String {
     }
 }
 
+thread_local! {
+    /// Launchers by process: (pid, exe) -> launcher, so a process's windows
+    /// look up its parents once.
+    static LAUNCHERS: RefCell<HashMap<(u32, String), String>> = RefCell::new(HashMap::new());
+}
+
+/// How many parents up a launcher is looked for.
+const LAUNCHER_DEPTH: usize = 4;
+
+/// The folder of a lowercase program path, with its trailing backslash.
+fn folder_of(exe: &str) -> Option<&str> {
+    exe.rfind('\\').map(|i| &exe[..=i])
+}
+
+/// The launcher of `exe` among its parents' programs (nearest first, all
+/// lowercase): the outermost of the unbroken run of parents whose folder holds
+/// `exe`. Programs in the Windows folder and on a drive's root don't count,
+/// so `explorer.exe` and `cmd.exe` launch nothing here.
+fn pick_launcher(exe: &str, parents: &[String], windir: &str) -> String {
+    let mut found = String::new();
+    for p in parents {
+        let Some(dir) = folder_of(p) else { break };
+        let system = !windir.is_empty() && crate::util::strip_prefix_ci(p, windir).is_some();
+        let root = dir.matches('\\').count() < 2;
+        if system || root || p == exe || !exe.starts_with(dir) {
+            if p == exe {
+                // Another copy of the same program (helpers start helpers).
+                continue;
+            }
+            break;
+        }
+        found = p.clone();
+    }
+    found
+}
+
+fn process_times(pid: u32) -> Option<(u64, String)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let times = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let name =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        times.ok()?;
+        name.ok()?;
+        let created = (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64;
+        Some((
+            created,
+            String::from_utf16_lossy(&buf[..len as usize]).to_lowercase(),
+        ))
+    }
+}
+
+/// Parent ids of every process, from one snapshot.
+fn parent_ids() -> HashMap<u32, u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut map = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return map;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            map.insert(e.th32ProcessID, e.th32ParentProcessID);
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    map
+}
+
+/// The launcher of the program behind `hwnd` (see `pick_launcher`).
+fn window_launcher(hwnd: HWND, exe: &str) -> String {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return String::new();
+    }
+    let key = (pid, exe.to_string());
+    if let Some(l) = LAUNCHERS.with(|m| m.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let launcher = (|| {
+        let (mut created, _) = process_times(pid)?;
+        let parents_of = parent_ids();
+        let mut chain = Vec::new();
+        let mut cur = pid;
+        for _ in 0..LAUNCHER_DEPTH {
+            let parent = *parents_of.get(&cur)?;
+            if parent == 0 || parent == cur {
+                break;
+            }
+            // A parent id can be reused after the parent exits: the real
+            // parent started before its child.
+            let Some((t, path)) = process_times(parent) else {
+                break;
+            };
+            if t > created {
+                break;
+            }
+            chain.push(path);
+            created = t;
+            cur = parent;
+        }
+        let windir = std::env::var("SystemRoot")
+            .map(|w| format!("{}\\", w.trim_end_matches('\\').to_lowercase()))
+            .unwrap_or_default();
+        Some(pick_launcher(exe, &chain, &windir))
+    })()
+    .unwrap_or_default();
+    LAUNCHERS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(key, launcher.clone());
+    });
+    launcher
+}
+
 /// The app a window belongs to.
 pub fn of_window(hwnd: HWND) -> AppId {
     let key = hwnd.0 as isize;
@@ -126,11 +276,19 @@ pub fn of_window(hwnd: HWND) -> AppId {
         Some((_, first, false)) => first,
         None => now,
     };
+    let aumid = window_aumid(hwnd).to_lowercase();
+    let exe = crate::icons::exe_path(hwnd)
+        .unwrap_or_default()
+        .to_lowercase();
+    let launcher = if aumid.is_empty() && !exe.is_empty() {
+        window_launcher(hwnd, &exe)
+    } else {
+        String::new()
+    };
     let id = AppId {
-        aumid: window_aumid(hwnd).to_lowercase(),
-        exe: crate::icons::exe_path(hwnd)
-            .unwrap_or_default()
-            .to_lowercase(),
+        aumid,
+        exe,
+        launcher,
     };
     WINDOWS.with(|w| {
         let mut w = w.borrow_mut();
@@ -204,6 +362,7 @@ fn resolve_target(target: &str) -> AppId {
         return AppId {
             aumid: String::new(),
             exe: lower,
+            launcher: String::new(),
         };
     }
     let mut id = AppId::default();
@@ -236,6 +395,20 @@ fn resolve_target(target: &str) -> AppId {
             }
         }
     }
+    // Unpackaged programs listed in the apps folder without a shortcut carry
+    // an implied ID, "{known folder}\path\app.exe". Their windows report
+    // none, so the program path is what matches.
+    if let Some(exe) = implied_id_path(&id.aumid).or_else(|| {
+        lower
+            .strip_prefix("shell:appsfolder\\")
+            .and_then(implied_id_path)
+    }) {
+        id.aumid.clear();
+        if id.exe.is_empty() {
+            id.exe = exe;
+        }
+        return id;
+    }
     // A shell:AppsFolder entry is named by its ID.
     if id.aumid.is_empty() {
         if let Some(rest) = lower.strip_prefix("shell:appsfolder\\") {
@@ -245,6 +418,33 @@ fn resolve_target(target: &str) -> AppId {
         }
     }
     id
+}
+
+/// The program path of an implied app ID "{known folder GUID}\rel\app.exe", lowercase.
+fn implied_id_path(id: &str) -> Option<String> {
+    let (guid, rel) = split_implied_id(id)?;
+    let guid = windows::core::GUID::try_from(guid).ok()?;
+    let dir = unsafe {
+        let p = windows::Win32::UI::Shell::SHGetKnownFolderPath(
+            &guid,
+            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
+            None,
+        )
+        .ok()?;
+        take_pwstr(p)
+    };
+    if dir.is_empty() {
+        return None;
+    }
+    Some(format!("{}\\{}", dir.trim_end_matches('\\'), rel).to_lowercase())
+}
+
+/// Splits "{GUID}\rel\app.exe" into the GUID (without braces) and the relative path.
+fn split_implied_id(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix('{')?;
+    let (guid, rel) = rest.split_once("}\\")?;
+    (guid.len() == 36 && rel.to_lowercase().ends_with(".exe") && !rel.is_empty())
+        .then_some((guid, rel))
 }
 
 /// One bar entry: an app's windows, the one to show first.
@@ -374,7 +574,88 @@ pub fn new_window(hwnd: HWND) {
     let id = of_window(hwnd);
     if !id.aumid.is_empty() && !id.aumid.contains('\\') {
         crate::apps::open(&format!("shell:AppsFolder\\{}", id.aumid));
+    } else if !id.launcher.is_empty() {
+        // Steam's helper can't start a window itself: its launcher can.
+        crate::apps::open(&id.launcher);
     } else if let Some(exe) = crate::icons::exe_path(hwnd) {
         crate::apps::open(&exe);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIN: &str = "c:\\windows\\";
+
+    #[test]
+    fn steam_helper_goes_to_steam() {
+        let exe = "c:\\program files (x86)\\steam\\bin\\cef\\cef.win64\\steamwebhelper.exe";
+        let parents = [
+            exe.to_string(),
+            "c:\\program files (x86)\\steam\\steam.exe".to_string(),
+            "c:\\users\\yae\\appdata\\local\\beckon\\beckon.exe".to_string(),
+        ];
+        assert_eq!(
+            pick_launcher(exe, &parents, WIN),
+            "c:\\program files (x86)\\steam\\steam.exe"
+        );
+    }
+
+    #[test]
+    fn unrelated_parents_are_not_launchers() {
+        let exe = "c:\\program files\\app\\app.exe";
+        let shell = ["c:\\windows\\explorer.exe".to_string()];
+        assert_eq!(pick_launcher(exe, &shell, WIN), "");
+        let cmd = ["c:\\windows\\system32\\cmd.exe".to_string()];
+        assert_eq!(
+            pick_launcher("c:\\windows\\system32\\notepad.exe", &cmd, WIN),
+            ""
+        );
+        let other = ["c:\\program files\\other\\other.exe".to_string()];
+        assert_eq!(pick_launcher(exe, &other, WIN), "");
+        let root = ["c:\\tool.exe".to_string()];
+        assert_eq!(pick_launcher("c:\\games\\x.exe", &root, WIN), "");
+    }
+
+    #[test]
+    fn launcher_run_stops_at_first_outsider() {
+        let exe = "c:\\games\\steam\\bin\\helper.exe";
+        let parents = [
+            "c:\\program files\\other\\other.exe".to_string(),
+            "c:\\games\\steam\\steam.exe".to_string(),
+        ];
+        assert_eq!(pick_launcher(exe, &parents, WIN), "");
+    }
+
+    #[test]
+    fn pin_matches_launcher_and_groups_with_it() {
+        let pin = AppId {
+            exe: "c:\\steam\\steam.exe".into(),
+            ..Default::default()
+        };
+        let helper = AppId {
+            exe: "c:\\steam\\bin\\steamwebhelper.exe".into(),
+            launcher: "c:\\steam\\steam.exe".into(),
+            ..Default::default()
+        };
+        assert!(pin.matches(&helper));
+        assert_eq!(helper.key(), pin.key());
+    }
+
+    #[test]
+    fn implied_ids_split() {
+        assert_eq!(
+            split_implied_id("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\Steam\\steam.exe"),
+            Some(("7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E", "Steam\\steam.exe"))
+        );
+        assert_eq!(
+            split_implied_id("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            None
+        );
+        assert_eq!(
+            split_implied_id("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\doc.txt"),
+            None
+        );
     }
 }
