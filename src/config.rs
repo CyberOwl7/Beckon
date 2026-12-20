@@ -368,9 +368,12 @@ impl Density {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Footer {
-    /// In order. Any of: lock, sleep, sign_out, restart, shut_down, settings,
-    /// windows_settings, quit.
+    /// The bottom row, in order. Any of: lock, sleep, sign_out, restart,
+    /// shut_down, settings, windows_settings, quit, notes, mixer, task_manager,
+    /// explorer, show_desktop.
     pub items: Vec<String>,
+    /// The ☰ pop-up, in order. Same names as `items`; an item may be in both.
+    pub popup: Vec<String>,
 }
 
 impl Default for Footer {
@@ -382,6 +385,20 @@ impl Default for Footer {
                 "sign_out",
                 "restart",
                 "shut_down",
+                "settings",
+                "quit",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            popup: [
+                "notes",
+                "windows_settings",
+                "mixer",
+                "task_manager",
+                "explorer",
+                "show_desktop",
+                "lock",
                 "settings",
                 "quit",
             ]

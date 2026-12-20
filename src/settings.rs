@@ -101,6 +101,9 @@ enum Act {
     /// An entry of a string list in config: path, entry, whether it is shown.
     ListItem(Vec<String>, String, bool),
     TrayPin(String),
+    /// A footer item (by config name) and where it is listed: the bottom row,
+    /// the ☰ pop-up, or neither.
+    Footer(String, FooterPlace),
     ZoneMonitor(usize),
     NotifyAccess,
     About(AboutAct),
@@ -536,6 +539,112 @@ fn list_rows(r: &mut Vec<Row>, p: &[&str], known: &[(&str, &str)], cur: &[String
             ));
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterPlace {
+    Row,
+    Popup,
+    Hidden,
+}
+
+/// The bottom row and the ☰ pop-up: every item can go in either, both or neither.
+fn footer_rows(r: &mut Vec<Row>, row_items: &[String], popup: &[String]) {
+    let label = |v: &str| crate::footer::Item::from_name(v).map(|it| it.label());
+    let both = |v: &str| row_items.iter().any(|x| x == v) && popup.iter().any(|x| x == v);
+    r.push(header("Bottom row of the menus"));
+    for v in row_items {
+        if let Some(l) = label(v) {
+            r.push(row(
+                l,
+                if both(v) { "Also in the ☰ menu" } else { "" },
+                Ctl::Buttons(vec![
+                    "Up".into(),
+                    "Down".into(),
+                    "To menu".into(),
+                    "Hide".into(),
+                ]),
+                Act::Footer(v.clone(), FooterPlace::Row),
+            ));
+        }
+    }
+    r.push(header("☰ menu beside the bottom row"));
+    for v in popup {
+        if let Some(l) = label(v) {
+            r.push(row(
+                l,
+                if both(v) {
+                    "Also on the bottom row"
+                } else {
+                    ""
+                },
+                Ctl::Buttons(vec![
+                    "Up".into(),
+                    "Down".into(),
+                    "To row".into(),
+                    "Hide".into(),
+                ]),
+                Act::Footer(v.clone(), FooterPlace::Popup),
+            ));
+        }
+    }
+    let hidden: Vec<_> = crate::footer::ALL
+        .iter()
+        .filter(|(_, n)| !row_items.iter().any(|x| x == n) && !popup.iter().any(|x| x == n))
+        .collect();
+    if !hidden.is_empty() {
+        r.push(header("Not shown"));
+        for (it, n) in hidden {
+            r.push(row(
+                it.label(),
+                "",
+                Ctl::Buttons(vec!["Add to row".into(), "Add to menu".into()]),
+                Act::Footer(n.to_string(), FooterPlace::Hidden),
+            ));
+        }
+    }
+}
+
+/// Moves a footer item for a press on button `part` of its row.
+fn footer_move(cfg: &Config, v: &str, place: FooterPlace, part: i32) {
+    let mut row_items = cfg.footer.items.clone();
+    let mut popup = cfg.footer.popup.clone();
+    let (list, other) = match place {
+        FooterPlace::Row => (&mut row_items, &mut popup),
+        FooterPlace::Popup => (&mut popup, &mut row_items),
+        FooterPlace::Hidden => {
+            match part {
+                0 => row_items.push(v.to_string()),
+                1 => popup.push(v.to_string()),
+                _ => return,
+            }
+            save_footer(&row_items, &popup);
+            return;
+        }
+    };
+    let Some(i) = list.iter().position(|x| x == v) else {
+        return;
+    };
+    match part {
+        0 if i > 0 => list.swap(i, i - 1),
+        1 if i + 1 < list.len() => list.swap(i, i + 1),
+        2 => {
+            list.remove(i);
+            if !other.iter().any(|x| x == v) {
+                other.push(v.to_string());
+            }
+        }
+        3 => {
+            list.remove(i);
+        }
+        _ => return,
+    }
+    save_footer(&row_items, &popup);
+}
+
+fn save_footer(row_items: &[String], popup: &[String]) {
+    write_value(&path(&["footer", "items"]), Some(str_array(row_items)));
+    write_value(&path(&["footer", "popup"]), Some(str_array(popup)));
 }
 
 /// The current value of a list setting, read from the config file's model.
@@ -1366,22 +1475,7 @@ impl Settings {
                     5,
                     1,
                 ));
-                r.push(header("Icons at the bottom of the menus"));
-                list_rows(
-                    &mut r,
-                    &["footer", "items"],
-                    &[
-                        ("lock", "Lock"),
-                        ("sleep", "Sleep"),
-                        ("sign_out", "Sign out"),
-                        ("restart", "Restart"),
-                        ("shut_down", "Shut down"),
-                        ("settings", "Beckon settings"),
-                        ("windows_settings", "Windows Settings"),
-                        ("quit", "Quit Beckon"),
-                    ],
-                    &c.footer.items,
-                );
+                footer_rows(&mut r, &c.footer.items, &c.footer.popup);
                 r.push(header("Cursor menu sections"));
                 list_rows(
                     &mut r,
@@ -2693,6 +2787,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
             write_value(p, Some(str_array(&list)));
         }
+        (Act::Footer(v, place), _) => footer_move(cfg, v, *place, part),
         (Act::TrayPin(exe), Ctl::Toggle(on)) => {
             let mut list = cfg.tray.pinned.clone();
             let mut hidden = cfg.tray.hidden.clone();

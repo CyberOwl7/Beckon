@@ -285,6 +285,8 @@ struct Menu {
     /// Presses on risky footer icons and commands.
     confirm: crate::footer::Confirm,
     footer: Vec<crate::footer::Item>,
+    /// Items in the ☰ pop-up; no ☰ button when empty.
+    popup: Vec<crate::footer::Item>,
     footer_hover: Option<crate::footer::Item>,
     footer_rects: Vec<(RectF, crate::footer::Item)>,
     /// Full menu sections in order, and the Quick settings tiles.
@@ -416,6 +418,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.hover = None;
         m.confirm.clear();
         m.footer = crate::footer::items(&cfg.footer.items);
+        m.popup = crate::footer::items(&cfg.footer.popup);
         m.footer_hover = None;
         m.sections = cfg.menu.sections.clone();
         m.quick_tiles = cfg.menu.quick_tiles.clone();
@@ -549,6 +552,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             hover: None,
             confirm: crate::footer::Confirm::default(),
             footer: Vec::new(),
+            popup: Vec::new(),
             footer_hover: None,
             footer_rects: Vec::new(),
             sections: Vec::new(),
@@ -1263,6 +1267,7 @@ impl Menu {
             self.section,
         );
         let (footer, footer_hover, confirm) = (&self.footer, self.footer_hover, &self.confirm);
+        let has_popup = !self.popup.is_empty();
         let fh = footer_h(footer.len());
         let ph = self.pins_h();
         let pins_shown = self.pins_shown();
@@ -1595,17 +1600,29 @@ impl Menu {
                 );
                 let area = RectF::new(PAD, top + 1.0, w - 2.0 * PAD, fh - 1.0 - PAD / 2.0);
                 let cell = (area.h - 8.0).clamp(26.0, 36.0);
-                let cr = RectF::new(area.x + 2.0, area.y + (area.h - cell) / 2.0, cell, cell);
-                if cmd_hover {
-                    p.fill_round_rect(cr, 6.0, theme.hover);
+                let mut label_x = area.x + 4.0;
+                if has_popup {
+                    let cr = RectF::new(area.x + 2.0, area.y + (area.h - cell) / 2.0, cell, cell);
+                    if cmd_hover {
+                        p.fill_round_rect(cr, 6.0, theme.hover);
+                    }
+                    p.glyph(crate::footer::MENU_GLYPH, cr, 14.0, theme.text);
+                    cmd_rect = Some(cr);
+                    label_x = cr.x + cr.w + 8.0;
                 }
-                p.glyph('\u{E700}', cr, 14.0, theme.text);
-                cmd_rect = Some(cr);
-                let label_x = cr.x + cr.w + 8.0;
-                frects =
-                    crate::footer::draw(p, area, footer, footer_hover, confirm, &theme, label_x);
+                frects = crate::footer::draw(
+                    p,
+                    area,
+                    footer,
+                    footer_hover,
+                    confirm,
+                    &theme,
+                    label_x,
+                    None,
+                )
+                .0;
                 // Name of the hovered pin or button, where the footer shows labels.
-                let hovered = if cmd_hover {
+                let hovered = if cmd_hover && has_popup {
                     Some("Commands".to_string())
                 } else {
                     pin_hover
@@ -2026,13 +2043,25 @@ fn execute(index: usize) {
     }
 }
 
+/// The footer item a command runs as.
+fn command_footer(c: Command) -> crate::footer::Item {
+    use crate::footer::Item;
+    match c {
+        Command::Settings => Item::WindowsSettings,
+        Command::Mixer => Item::Mixer,
+        Command::TaskManager => Item::TaskManager,
+        Command::Explorer => Item::Explorer,
+        Command::ShowDesktop => Item::ShowDesktop,
+        Command::Lock => Item::Lock,
+        Command::EditConfig => Item::Settings,
+        Command::Quit => Item::Quit,
+        Command::Notes => Item::Notes,
+    }
+}
+
 /// The footer action matching a risky command, so both share one count.
 fn command_item(c: Command) -> Option<crate::footer::Item> {
-    match c {
-        Command::Lock => Some(crate::footer::Item::Lock),
-        Command::Quit => Some(crate::footer::Item::Quit),
-        _ => None,
-    }
+    Some(command_footer(c)).filter(|it| it.risky())
 }
 
 /// Counts a press on a risky action. True when it should run now.
@@ -2071,7 +2100,7 @@ fn run_tile(id: TileId) {
             let main = with_menu(|m| m.main);
             hide();
             if let Some(main) = main {
-                open_mixer(main);
+                crate::footer::Item::Mixer.run(main);
             }
         }
         TileId::Previous => crate::media::command(crate::media::Cmd::Previous),
@@ -2188,47 +2217,7 @@ fn run_tile(id: TileId) {
 }
 
 fn run_command(c: Command, main: HWND) {
-    match c {
-        Command::Settings => apps::open("ms-settings:"),
-        Command::TaskManager => apps::open("taskmgr.exe"),
-        Command::Mixer => open_mixer(main),
-        Command::Notes => unsafe {
-            let _ = PostMessageW(
-                Some(main),
-                crate::app::WM_BECKON_ACTION,
-                WPARAM(crate::app::Action::Notes.to_wparam()),
-                LPARAM(0),
-            );
-        },
-        Command::Explorer => apps::open("explorer.exe"),
-        Command::ShowDesktop if crate::shell::active() => crate::shellkeys::toggle_desktop(),
-        Command::ShowDesktop => {
-            // The classic "minimize all" command of the (hidden) Explorer taskbar.
-            if let Some(tray) = crate::taskbar::taskbar_windows().first() {
-                unsafe {
-                    let _ = PostMessageW(Some(*tray), WM_COMMAND, WPARAM(419), LPARAM(0));
-                }
-            }
-        }
-        Command::Lock => crate::system::lock(),
-        Command::EditConfig => crate::app::open_settings(main),
-        Command::Quit => crate::system::quit(main),
-    }
-}
-
-/// Asks the main window to open the volume mixer at the pointer.
-fn open_mixer(main: HWND) {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-        let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
-        let _ = PostMessageW(
-            Some(main),
-            crate::app::WM_BECKON_ACTION,
-            WPARAM(crate::app::Action::Mixer.to_wparam()),
-            LPARAM(packed as isize),
-        );
-    }
+    command_footer(c).run(main);
 }
 
 fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
@@ -2766,34 +2755,11 @@ fn after_popup(hwnd: HWND) -> bool {
     true
 }
 
-/// The commands button: every command in a Beckon menu.
+/// The ☰ button: the configured pop-up items.
 fn commands_menu(hwnd: HWND) {
-    use crate::popup::Item;
-    let glyph = |c: Command| match c {
-        Command::Settings => '\u{E713}',
-        Command::Mixer => '\u{E9E9}',
-        Command::Notes => '\u{E70B}',
-        Command::TaskManager => '\u{E9D9}',
-        Command::Explorer => '\u{EC50}',
-        Command::ShowDesktop => '\u{E7F4}',
-        Command::Lock => '\u{E72E}',
-        Command::EditConfig => '\u{E70F}',
-        Command::Quit => '\u{E711}',
-    };
-    let items: Vec<Item> = COMMANDS
-        .iter()
-        .enumerate()
-        .map(|(i, (c, title, _))| {
-            let it = Item::new(i + 1, title).icon(glyph(*c));
-            if command_item(*c).is_some() {
-                it.danger()
-            } else {
-                it
-            }
-        })
-        .collect();
-    let (Some(theme), Some(anchor)) = (
+    let (Some(theme), Some(items), Some(anchor)) = (
         with_menu(|m| m.theme),
+        with_menu(|m| m.popup.clone()),
         with_menu(|m| {
             let r = m.cmd_rect?;
             let s = m.scale();
@@ -2810,28 +2776,22 @@ fn commands_menu(hwnd: HWND) {
     ) else {
         return;
     };
-    let picked = crate::popup::show_at(items, theme, anchor);
+    let picked = crate::footer::popup(&items, theme, anchor);
     if !after_popup(hwnd) {
         return;
     }
-    let Some(c) = picked
-        .and_then(|i| i.checked_sub(1))
-        .and_then(|i| COMMANDS.get(i))
-        .map(|(c, ..)| *c)
-    else {
+    let Some(it) = picked else {
         return;
     };
-    // Risky commands (lock, quit) still need their confirming presses: they
-    // count on the matching footer icon, which shows how many are left.
-    if let Some(it) = command_item(c) {
-        if !press_footer(it) {
-            return;
-        }
+    // Risky items (lock, restart, quit...) still need their confirming presses:
+    // they count on the matching footer icon, which shows how many are left.
+    if !press_footer(it) {
+        return;
     }
     let main = with_menu(|m| m.main);
     hide();
     if let Some(main) = main {
-        run_command(c, main);
+        it.run(main);
     }
 }
 
