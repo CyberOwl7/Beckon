@@ -82,6 +82,14 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         ) {
             crate::system::note_press(injected);
         }
+        if !ours
+            && matches!(
+                wparam.0 as u32,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            )
+        {
+            crate::menu::pointer_pressed(info.pt);
+        }
         if wparam.0 as u32 == WM_MOUSEMOVE {
             crate::bar::pointer_moved(info.pt);
         }
