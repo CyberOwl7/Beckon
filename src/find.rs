@@ -1050,7 +1050,9 @@ fn open_setting(uri: &str) {
         crate::apps::open(uri);
         return;
     }
-    if uri.starts_with("::{") {
+    // With package identity, the pidl open below would start the item inside
+    // Beckon's package: let apps::open take it outside instead.
+    if uri.starts_with("::{") && !crate::notify::has_identity() {
         // A shell item: open it the way Explorer would.
         unsafe {
             let mut pidl = std::ptr::null_mut();
