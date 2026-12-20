@@ -549,21 +549,37 @@ enum FooterPlace {
 }
 
 /// The bottom row and the ☰ pop-up: every item can go in either, both or neither.
-fn footer_rows(r: &mut Vec<Row>, row_items: &[String], popup: &[String]) {
+/// Shown on both the Cursor menu and Start menu pages, since both menus use it.
+fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
+    let (row_items, popup) = crate::footer::lists(footer);
+    let (row_items, popup) = (&row_items, &popup);
     let label = |v: &str| crate::footer::Item::from_name(v).map(|it| it.label());
     let both = |v: &str| row_items.iter().any(|x| x == v) && popup.iter().any(|x| x == v);
+    // Beckon settings can't be hidden from both: it is the way back here.
+    let keep = |v: &str| v == crate::footer::KEEP && !both(v);
+    let buttons = |v: &str, to: &str| {
+        let mut b = vec!["Up".to_string(), "Down".to_string(), to.to_string()];
+        if !keep(v) {
+            b.push("Hide".into());
+        }
+        Ctl::Buttons(b)
+    };
+    let desc = |v: &str, also: &'static str| {
+        if both(v) {
+            also
+        } else if keep(v) {
+            "Always shown somewhere, so Settings stays reachable"
+        } else {
+            ""
+        }
+    };
     r.push(header("Bottom row of the menus"));
     for v in row_items {
         if let Some(l) = label(v) {
             r.push(row(
                 l,
-                if both(v) { "Also in the ☰ menu" } else { "" },
-                Ctl::Buttons(vec![
-                    "Up".into(),
-                    "Down".into(),
-                    "To menu".into(),
-                    "Hide".into(),
-                ]),
+                desc(v, "Also in the ☰ menu"),
+                buttons(v, "To menu"),
                 Act::Footer(v.clone(), FooterPlace::Row),
             ));
         }
@@ -573,17 +589,8 @@ fn footer_rows(r: &mut Vec<Row>, row_items: &[String], popup: &[String]) {
         if let Some(l) = label(v) {
             r.push(row(
                 l,
-                if both(v) {
-                    "Also on the bottom row"
-                } else {
-                    ""
-                },
-                Ctl::Buttons(vec![
-                    "Up".into(),
-                    "Down".into(),
-                    "To row".into(),
-                    "Hide".into(),
-                ]),
+                desc(v, "Also on the bottom row"),
+                buttons(v, "To row"),
                 Act::Footer(v.clone(), FooterPlace::Popup),
             ));
         }
@@ -607,8 +614,7 @@ fn footer_rows(r: &mut Vec<Row>, row_items: &[String], popup: &[String]) {
 
 /// Moves a footer item for a press on button `part` of its row.
 fn footer_move(cfg: &Config, v: &str, place: FooterPlace, part: i32) {
-    let mut row_items = cfg.footer.items.clone();
-    let mut popup = cfg.footer.popup.clone();
+    let (mut row_items, mut popup) = crate::footer::lists(&cfg.footer);
     let (list, other) = match place {
         FooterPlace::Row => (&mut row_items, &mut popup),
         FooterPlace::Popup => (&mut popup, &mut row_items),
@@ -634,7 +640,8 @@ fn footer_move(cfg: &Config, v: &str, place: FooterPlace, part: i32) {
                 other.push(v.to_string());
             }
         }
-        3 => {
+        // Hide, unless that would leave Beckon settings nowhere.
+        3 if v != crate::footer::KEEP || other.iter().any(|x| x == v) => {
             list.remove(i);
         }
         _ => return,
@@ -1224,6 +1231,7 @@ impl Settings {
                     c.search.settings,
                     &["search", "settings"],
                 ));
+                footer_rows(&mut r, &c.footer);
             }
             Page::Pins => {
                 let pins = crate::pins::Pins::load();
@@ -1345,6 +1353,7 @@ impl Settings {
                     Ctl::Note,
                     Act::None,
                 ));
+                footer_rows(&mut r, &c.footer);
             }
             Page::Look => {
                 r.push(header("Theme"));
@@ -1475,7 +1484,6 @@ impl Settings {
                     5,
                     1,
                 ));
-                footer_rows(&mut r, &c.footer.items, &c.footer.popup);
                 r.push(header("Cursor menu sections"));
                 list_rows(
                     &mut r,
