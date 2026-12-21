@@ -899,11 +899,27 @@ fn act(t: Target) {
                 p.cal_month = (y, m);
             });
         }
-        Target::Card(_) => {
-            // Windows offers no way to run a toast's action for another app;
-            // open the Windows panel where it can be clicked.
+        Target::Card(id) => {
+            // Windows offers no way to run a toast's action for another app.
+            let app_id = with(|p| {
+                p.notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.app_id.clone())
+            })
+            .flatten()
+            .unwrap_or_default();
             close();
-            crate::system::open_notification_center();
+            if crate::shell::active() {
+                // As the shell there is no Windows panel to hand the click
+                // to: bring up the app that sent the notification instead.
+                if !app_id.is_empty() {
+                    crate::appgroup::open_app(&app_id);
+                }
+            } else {
+                // Open the Windows panel, where the notification can be clicked.
+                crate::system::open_notification_center();
+            }
             return;
         }
     }

@@ -434,7 +434,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut rc = RECT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = GetWindowRect(hwnd, &mut rc);
-                let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+                let inside =
+                    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
                 // Leave tracking was used up during the drag: arm it again
                 // while the pointer is still on the pill.
                 let mut tme = TRACKMOUSEEVENT {

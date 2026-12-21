@@ -322,7 +322,11 @@ fn read(monitor: isize) -> Option<u32> {
     with_physical(monitor, |h| {
         let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
         let ok = unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } != 0;
-        (ok && max > min).then(|| ((cur - min) * 100 + (max - min) / 2) / (max - min))
+        // Some monitors report a level outside their own limits.
+        (ok && max > min).then(|| {
+            let cur = cur.clamp(min, max);
+            ((cur - min) * 100 + (max - min) / 2) / (max - min)
+        })
     })
 }
 

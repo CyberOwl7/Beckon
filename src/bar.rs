@@ -3414,6 +3414,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        // The clock was set, the time zone changed, or the PC woke up: the
+        // minute timer would show the old time for up to a minute.
+        WM_TIMECHANGE => {
+            with_bar(hwnd, |b| b.update_clock());
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+            ) =>
+        {
+            with_bar(hwnd, |b| b.update_clock());
+            paint(hwnd);
+            LRESULT(1)
+        }
         WM_TIMER if wparam.0 == TIMER_CLOCK => {
             let _probe = crate::stats::probe("bar clock");
             with_bar(hwnd, |b| b.update_clock());

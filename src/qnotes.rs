@@ -10,7 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -214,6 +214,9 @@ fn open(theme: Theme) {
             Some(WPARAM(font.0 as usize)),
             Some(LPARAM(1)),
         );
+        // Windows stops a multi-line box at about 30,000 typed characters
+        // unless told otherwise; typing past that did nothing, silently.
+        SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(1 << 20)), None);
         // Dark scroll bar to match.
         if theme.dark {
             let _ =

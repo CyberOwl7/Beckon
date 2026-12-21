@@ -162,11 +162,15 @@ pub fn set_clipboard(s: &str) {
         let _ = EmptyClipboard();
         if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
             let p = GlobalLock(g) as *mut u16;
+            let mut taken = false;
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 let _ = GlobalUnlock(g);
                 // The clipboard owns the memory once this succeeds.
-                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0)));
+                taken = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0))).is_ok();
+            }
+            if !taken {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(g));
             }
         }
         let _ = CloseClipboard();

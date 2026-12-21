@@ -502,6 +502,9 @@ unsafe extern "system" fn shell_proc(
         // HSHELL_ codes: 1 created (or shown), 2 destroyed (or hidden),
         // 4 activated, 6 redraw (title or icon), 13/14 replaced/replacing,
         // 16 monitor changed, 0x8004 rude activation.
+        if wparam.0 as u32 == 6 && crate::icons::window_redrawn(HWND(lparam.0 as *mut _)) {
+            crate::bar::repaint_all();
+        }
         if matches!(wparam.0 as u32, 1 | 2 | 4 | 6 | 13 | 14 | 16 | 0x8004) {
             let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
             let _ = PostMessageW(Some(target), WM_BECKON_WINDOWS_DIRTY, WPARAM(0), LPARAM(0));
@@ -617,7 +620,11 @@ pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
         if responsive(hwnd) {
             let _ = ShowWindow(hwnd, cmd);
         } else {
-            tracing::info!(hwnd = hwnd.0 as isize, cmd = cmd.0, "window not answering; show queued");
+            tracing::info!(
+                hwnd = hwnd.0 as isize,
+                cmd = cmd.0,
+                "window not answering; show queued"
+            );
             let _ = ShowWindowAsync(hwnd, cmd);
         }
     }
@@ -632,7 +639,11 @@ unsafe fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, sc: u32) {
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
     if !responsive(hwnd) {
-        tracing::info!(hwnd = hwnd.0 as isize, cmd = cmd.0, "window not answering; show queued");
+        tracing::info!(
+            hwnd = hwnd.0 as isize,
+            cmd = cmd.0,
+            "window not answering; show queued"
+        );
         let _ = ShowWindowAsync(hwnd, cmd);
         return;
     }

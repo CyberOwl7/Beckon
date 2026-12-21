@@ -500,7 +500,8 @@ impl App {
                 return;
             }
         }
-        let mouse_blind = self.mouse.is_some() && now.pos != before.pos && now.mouse == before.mouse;
+        let mouse_blind =
+            self.mouse.is_some() && now.pos != before.pos && now.mouse == before.mouse;
         let all_blind = self.mouse.is_some()
             && self.winkey.is_some()
             && now.input != before.input
@@ -804,12 +805,13 @@ impl FileStamps {
 
     fn read() -> FileStamps {
         let dir = crate::paths::config_dir();
-        let mut profiles: Vec<(std::ffi::OsString, Stamp)> = std::fs::read_dir(dir.join("profiles"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| (e.file_name(), Self::of(&e.path())))
-            .collect();
+        let mut profiles: Vec<(std::ffi::OsString, Stamp)> =
+            std::fs::read_dir(dir.join("profiles"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| (e.file_name(), Self::of(&e.path())))
+                .collect();
         profiles.sort();
         FileStamps {
             config: Self::of(&crate::paths::config_file()),
@@ -1229,7 +1231,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_POWERBROADCAST
-            if matches!(wparam.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+            ) =>
         {
             crate::winkey::reset_held();
             with_app(|a| a.hook_seen = None);
@@ -1261,7 +1266,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 // The auto-hide saved earlier stays: the new taskbar reports the
                 // auto-hide Beckon set, not the user's own.
                 tracing::info!("Explorer recreated the taskbar");
-                with_app(|a| a.apply_all());
+                with_app(|a| {
+                    // The old watch belonged to the Explorer that is gone: a
+                    // taskbar shown again later would have stayed up.
+                    if !a.show_hook.is_invalid() {
+                        let _ = UnhookWinEvent(a.show_hook);
+                    }
+                    a.show_hook = watch_taskbar();
+                    a.apply_all();
+                });
                 // Apps re-add their tray icons now; make sure ours is the window they find.
                 if crate::tray::is_running() {
                     crate::tray::raise();
@@ -1288,6 +1301,27 @@ unsafe extern "system" fn show_proc(
     if id_object == OBJID_WINDOW.0 && taskbar::is_taskbar_window(hwnd) {
         let main = util::isize_to_hwnd(MAIN_HWND.with(|c| c.get()));
         let _ = PostMessageW(Some(main), WM_BECKON_TASKBAR_SHOWN, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Watches Explorer's taskbar windows being shown again. The watch is tied
+/// to the Explorer process of the moment. Without Explorer (shell mode) there
+/// is nothing to watch, and pid 0 would mean every process.
+fn watch_taskbar() -> HWINEVENTHOOK {
+    let explorer = explorer_pid();
+    if explorer == 0 {
+        return HWINEVENTHOOK::default();
+    }
+    unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(show_proc),
+            explorer,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
     }
 }
 
@@ -1409,6 +1443,10 @@ pub fn run() -> Result<(), String> {
         tracing::warn!("taskbar was left hidden by a previous run; restoring first");
         taskbar::restore(&mut state);
     }
+    if !state.clean_exit {
+        // The last Beckon did not exit by itself (crash, kill, power loss).
+        crate::preview::end_stale_peek();
+    }
     state.clean_exit = false;
     state.save();
 
@@ -1476,24 +1514,7 @@ pub fn run() -> Result<(), String> {
     let mouse = MouseHooks::install(hwnd)
         .map_err(|e| tracing::error!("mouse hook failed: {e}"))
         .ok();
-    // Watches Explorer's taskbar windows; without Explorer (shell mode) there is
-    // nothing to watch, and pid 0 would mean every process.
-    let explorer = explorer_pid();
-    let show_hook = if explorer == 0 {
-        HWINEVENTHOOK::default()
-    } else {
-        unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
-                None,
-                Some(show_proc),
-                explorer,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        }
-    };
+    let show_hook = watch_taskbar();
 
     let mut app = App {
         hwnd,
