@@ -88,31 +88,38 @@ fn notify(bar: &Bar, code: usize, l: isize) {
     }
 }
 
-/// Moves `rc` off the space other bars on the same edge already hold.
+/// Moves `rc` off the space other bars on the same edge of the same monitor
+/// already hold, where they overlap it. A bar on a monitor above or beside is
+/// no reason to move: pushing it would push back, without end.
 fn adjust(bars: &[Bar], me: isize, edge: u32, rc: &mut RECT) {
-    for b in bars
-        .iter()
-        .filter(|b| b.hwnd != me && b.edge == edge && !empty(&b.rect))
-    {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
+    let monitor = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
+    for b in bars.iter().filter(|b| {
+        b.hwnd != me
+            && b.edge == edge
+            && !empty(&b.rect)
+            && unsafe { MonitorFromRect(&b.rect, MONITOR_DEFAULTTONEAREST) } == monitor
+    }) {
         let overlaps_x = b.rect.left < rc.right && b.rect.right > rc.left;
         let overlaps_y = b.rect.top < rc.bottom && b.rect.bottom > rc.top;
         match edge {
-            ABE_TOP if overlaps_x && b.rect.bottom > rc.top => {
+            _ if !(overlaps_x && overlaps_y) => {}
+            ABE_TOP => {
                 let h = rc.bottom - rc.top;
                 rc.top = b.rect.bottom;
                 rc.bottom = rc.top + h;
             }
-            ABE_BOTTOM if overlaps_x && b.rect.top < rc.bottom => {
+            ABE_BOTTOM => {
                 let h = rc.bottom - rc.top;
                 rc.bottom = b.rect.top;
                 rc.top = rc.bottom - h;
             }
-            ABE_LEFT if overlaps_y && b.rect.right > rc.left => {
+            ABE_LEFT => {
                 let w = rc.right - rc.left;
                 rc.left = b.rect.right;
                 rc.right = rc.left + w;
             }
-            ABE_RIGHT if overlaps_y && b.rect.left < rc.right => {
+            ABE_RIGHT => {
                 let w = rc.right - rc.left;
                 rc.right = b.rect.left;
                 rc.left = rc.right - w;
