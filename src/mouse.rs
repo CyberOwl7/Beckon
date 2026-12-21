@@ -2,7 +2,8 @@
 //! - double right-click (or double wheel click, per settings): opens the menu
 //!   at the cursor. The first click still reaches the app; only the second is
 //!   Beckon's, so single clicks are never delayed.
-//! - one right-click on empty desktop: opens the menu
+//! - one right-click on empty desktop: opens the menu (Shift+right-click on
+//!   Explorer's desktop stays Explorer's)
 //! - hold left while dragging a window, then click right: toggles zones
 //!
 //! The hook only reads button state and posts a message; nothing slow runs here.
@@ -35,9 +36,23 @@ thread_local! {
     static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// A right-click replayed at the pointer for the app under it, tagged so the
-/// hook skips it.
-pub fn replay_right_click() {
+/// A right-click replayed for the app under the pointer, tagged so the hook
+/// skips it. Only while the pointer is still where the user clicked (`at`),
+/// so the click can't land on something else; returns whether it was sent.
+pub fn replay_right_click(at: POINT) -> bool {
+    let mut now = POINT::default();
+    let (dx, dy) = unsafe {
+        if GetCursorPos(&mut now).is_err() {
+            return false;
+        }
+        (
+            GetSystemMetrics(SM_CXDOUBLECLK) / 2,
+            GetSystemMetrics(SM_CYDOUBLECLK) / 2,
+        )
+    };
+    if (now.x - at.x).abs() > dx || (now.y - at.y).abs() > dy {
+        return false;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEINPUT, MOUSE_EVENT_FLAGS,
@@ -53,9 +68,7 @@ pub fn replay_right_click() {
         },
     };
     let inputs = [input(MOUSEEVENTF_RIGHTDOWN), input(MOUSEEVENTF_RIGHTUP)];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
 pub struct MouseHooks {
@@ -90,6 +103,11 @@ fn second_click(info: &MSLLHOOKSTRUCT) -> bool {
     LAST_DOWN_TIME.with(|c| c.set(info.time.max(1)));
     LAST_DOWN_PT.with(|c| c.set((info.pt.x, info.pt.y)));
     false
+}
+
+fn shift_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 /// The desktop under `pt`: Some(true) for Beckon's own (shell mode),
@@ -203,7 +221,10 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                 return Some(true);
             }
             if DESKTOP_RIGHT.with(|c| c.get()) {
-                if let Some(ours) = desktop_at(info.pt) {
+                // Shift+right-click on Explorer's desktop is left to Explorer,
+                // so its own desktop menu stays in reach.
+                let desktop = desktop_at(info.pt).filter(|ours| *ours || !shift_down());
+                if let Some(ours) = desktop {
                     // One right-click on the desktop is enough. Explorer's
                     // desktop is checked for an icon under the pointer first;
                     // a click on an icon is handed back to Explorer.

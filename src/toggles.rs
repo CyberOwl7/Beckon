@@ -416,6 +416,23 @@ pub fn set_hdr(d: &HdrDisplay, on: bool) -> bool {
     unsafe { DisplayConfigSetDeviceInfo(&set.header) == 0 }
 }
 
+/// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (not in windows-rs yet).
+#[repr(C)]
+struct AdvancedColorInfo2 {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    bits: u32,
+    color_encoding: u32,
+    bits_per_channel: u32,
+    active_color_mode: u32,
+}
+
+/// DISPLAYCONFIG_SET_HDR_STATE (not in windows-rs yet).
+#[repr(C)]
+struct SetHdrState {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    enable: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::flip_night_blob;
@@ -435,21 +452,4 @@ mod tests {
         assert_eq!(back[18], 0x13);
         assert_eq!(&back[23..], &off[23..]);
     }
-}
-
-/// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (not in windows-rs yet).
-#[repr(C)]
-struct AdvancedColorInfo2 {
-    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    bits: u32,
-    color_encoding: u32,
-    bits_per_channel: u32,
-    active_color_mode: u32,
-}
-
-/// DISPLAYCONFIG_SET_HDR_STATE (not in windows-rs yet).
-#[repr(C)]
-struct SetHdrState {
-    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    enable: u32,
 }
