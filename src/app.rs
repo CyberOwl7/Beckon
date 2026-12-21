@@ -83,6 +83,12 @@ pub enum Action {
     Notes,
     /// Switch to the profile at this index of `profiles::list()`.
     Profile(usize),
+    /// Double right-click: the menu, after closing the context menu the first
+    /// click may have opened in the app.
+    MenuFromRightClick,
+    /// One right-click on Explorer's desktop: the menu on empty space, or
+    /// Explorer's own menu when it was on an icon.
+    DesktopRightClick,
 }
 
 impl Action {
@@ -103,6 +109,8 @@ impl Action {
             Action::Mixer => 12,
             Action::Menu(MenuSection::Clipboard) => 13,
             Action::Notes => 14,
+            Action::MenuFromRightClick => 15,
+            Action::DesktopRightClick => 16,
             Action::Profile(i) => 100 + i,
         }
     }
@@ -123,8 +131,53 @@ impl Action {
             12 => Action::Mixer,
             13 => Action::Menu(MenuSection::Clipboard),
             14 => Action::Notes,
+            15 => Action::MenuFromRightClick,
+            16 => Action::DesktopRightClick,
             n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
+        }
+    }
+}
+
+/// Closes a standard context menu another app has open (its first right-click
+/// of a double right-click opened it). Other kinds of menu close by themselves
+/// when Beckon's menu takes the focus.
+fn close_context_menus() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetForegroundWindow, IsWindowVisible, PostMessageW, WM_CANCELMODE,
+    };
+    unsafe {
+        let Ok(menu) = FindWindowW(windows::core::w!("#32768"), None) else {
+            return;
+        };
+        if !IsWindowVisible(menu).as_bool() {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let _ = PostMessageW(Some(fg), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// True when an icon of Explorer's desktop is under `pt` (asked through MSAA,
+/// which the desktop's list view answers without any memory sharing).
+fn desktop_icon_at(pt: POINT) -> bool {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromPoint, IAccessible};
+    const ROLE_SYSTEM_LISTITEM: i32 = 34;
+    unsafe {
+        let mut acc: Option<IAccessible> = None;
+        let mut child = VARIANT::default();
+        if AccessibleObjectFromPoint(pt, &mut acc, &mut child).is_err() {
+            return false;
+        }
+        let Some(acc) = acc else {
+            return false;
+        };
+        match acc.get_accRole(&child) {
+            Ok(role) => i32::try_from(&role).is_ok_and(|r| r == ROLE_SYSTEM_LISTITEM),
+            Err(_) => false,
         }
     }
 }
@@ -364,8 +417,14 @@ impl App {
             self.config.general.quiet_strong,
             &self.config.general.quiet_apps,
         );
+        // Paused, the clicks belong to the apps and Explorer again.
         crate::mouse::set_options(
-            self.config.mouse.wheel_double_click,
+            if self.paused {
+                crate::config::MenuClick::Off
+            } else {
+                self.config.mouse.menu_click()
+            },
+            self.config.mouse.desktop_right_click && !self.paused,
             self.config.mouse.zone_right_click,
         );
         let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
@@ -419,6 +478,17 @@ impl App {
                 // By the name registered with the hotkey: the list may have changed since.
                 if let Some(name) = self.profile_names.get(i).cloned() {
                     crate::profiles::apply(&name);
+                }
+            }
+            Action::MenuFromRightClick => {
+                close_context_menus();
+                self.perform(Action::Menu(MenuSection::Full), Some(at));
+            }
+            Action::DesktopRightClick => {
+                if desktop_icon_at(at) {
+                    crate::mouse::replay_right_click();
+                } else {
+                    self.perform(Action::Menu(MenuSection::Full), Some(at));
                 }
             }
             Action::Menu(section) => {
@@ -923,6 +993,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             // Sent by `beckon --restore`: pause and give the stock taskbar back.
             with_app(|a| {
                 a.paused = true;
+                a.register_hooks();
                 crate::bar::destroy_all();
                 taskbar::restore(&mut a.state);
                 tracing::info!("paused from command line");
