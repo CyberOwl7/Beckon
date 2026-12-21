@@ -88,6 +88,11 @@ fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
     MIXER.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// Icons read in the background have arrived.
+pub fn icons_ready() {
+    paint();
+}
+
 /// Opens the mixer from `anchor` (a point on a bar's inner edge, or the
 /// pointer), above it when `above`. Closes it if it is open.
 pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {

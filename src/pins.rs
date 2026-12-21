@@ -22,7 +22,126 @@ pub struct Pin {
 impl Pin {
     /// Opens as a list (a folder or a group) rather than launching.
     pub fn is_folder(&self) -> bool {
-        self.group || std::path::Path::new(&self.target).is_dir()
+        self.group || is_dir(&self.target)
+    }
+}
+
+/// Whether `target` is a folder, without ever waiting long for a drive.
+/// A path on a local disk is simply asked. One on a network share or a
+/// removable or mapped drive can take the better part of a minute to answer
+/// when the share or drive is gone, and this is asked from mouse moves and
+/// clicks on the thread that also runs the mouse and keyboard hooks: those
+/// are asked on a helper thread, waited for briefly the first time, and
+/// remembered (and asked again in the background now and then).
+pub fn is_dir(target: &str) -> bool {
+    if !slow_dir::may_be_slow(target) {
+        return std::path::Path::new(target).is_dir();
+    }
+    slow_dir::is_dir(target)
+}
+
+mod slow_dir {
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// How long the first question about a path may hold the caller.
+    const WAIT: Duration = Duration::from_millis(120);
+    /// A remembered answer older than this is checked again (in the background).
+    const FRESH: Duration = Duration::from_secs(15);
+
+    struct Known {
+        dir: bool,
+        at: Instant,
+        /// A helper thread is asking right now.
+        asking: bool,
+    }
+
+    static KNOWN: Mutex<Option<HashMap<String, Known>>> = Mutex::new(None);
+
+    /// A network path, or a drive that is not a fixed local disk.
+    pub fn may_be_slow(target: &str) -> bool {
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        const DRIVE_FIXED: u32 = 3;
+        let t = target.strip_prefix(r"\\?\").unwrap_or(target);
+        if t.starts_with(r"\\") || t.starts_with("UNC\\") {
+            return true;
+        }
+        let b = t.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/')
+        {
+            let root = windows::core::HSTRING::from(format!("{}:\\", b[0] as char));
+            return unsafe { GetDriveTypeW(&root) } != DRIVE_FIXED;
+        }
+        false
+    }
+
+    pub fn is_dir(target: &str) -> bool {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = known.get_or_insert_with(HashMap::new);
+        if let Some(k) = map.get_mut(target) {
+            let (dir, again) = (k.dir, !k.asking && k.at.elapsed() > FRESH);
+            k.asking |= again;
+            drop(known);
+            if again {
+                ask(target.to_string(), None);
+            }
+            return dir;
+        }
+        // Pins come and go; this only ever holds a handful of paths.
+        if map.len() >= 256 {
+            map.clear();
+        }
+        // Never asked: not a folder until the answer says otherwise.
+        map.insert(
+            target.to_string(),
+            Known {
+                dir: false,
+                at: Instant::now(),
+                asking: true,
+            },
+        );
+        drop(known);
+        let (tx, rx) = mpsc::channel();
+        ask(target.to_string(), Some(tx));
+        rx.recv_timeout(WAIT).unwrap_or(false)
+    }
+
+    fn ask(target: String, tell: Option<mpsc::Sender<bool>>) {
+        let spawned = std::thread::Builder::new()
+            .name("beckon-folder-check".into())
+            .spawn({
+                let target = target.clone();
+                move || {
+                    let dir = std::path::Path::new(&target).is_dir();
+                    store(&target, dir);
+                    if let Some(tx) = tell {
+                        let _ = tx.send(dir);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // No thread: leave it open to be asked again.
+            let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = known.as_mut().and_then(|m| m.get_mut(&target)) {
+                k.asking = false;
+            }
+        }
+    }
+
+    fn store(target: &str, dir: bool) {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = known.as_mut().and_then(|m| m.get_mut(target)) {
+            *k = Known {
+                dir,
+                at: Instant::now(),
+                asking: false,
+            };
+        }
     }
 }
 

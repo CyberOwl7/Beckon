@@ -1051,10 +1051,12 @@ fn open_setting(uri: &str) {
         return;
     }
     if uri.starts_with("::{") {
-        // A shell item: open it the way Explorer would.
-        unsafe {
+        // A shell item: open it the way Explorer would (on the launcher
+        // thread, like every other launch).
+        let uri = uri.to_string();
+        crate::apps::on_launcher(move || unsafe {
             let mut pidl = std::ptr::null_mut();
-            if SHParseDisplayName(&HSTRING::from(uri), None, &mut pidl, 0, None).is_ok()
+            if SHParseDisplayName(&HSTRING::from(uri.as_str()), None, &mut pidl, 0, None).is_ok()
                 && !pidl.is_null()
             {
                 let mut info = SHELLEXECUTEINFOW {
@@ -1070,8 +1072,10 @@ fn open_setting(uri: &str) {
                 CoTaskMemFree(Some(pidl as *const _));
                 return;
             }
-        }
-        crate::apps::open(&format!("shell:{uri}"));
+            if let Err(e) = crate::apps::open_now(&format!("shell:{uri}")) {
+                tracing::error!(uri, "open failed: {e}");
+            }
+        });
         return;
     }
     let (exe, args) = match uri.split_once(' ') {

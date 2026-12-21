@@ -202,6 +202,13 @@ pub fn on_media() {
     }
 }
 
+/// Icons read in the background have arrived.
+pub fn icons_ready() {
+    if is_visible() {
+        paint();
+    }
+}
+
 /// Called when the app list finished loading.
 pub fn on_apps_ready() {
     let shown = with_start(|m| {

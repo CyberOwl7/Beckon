@@ -40,6 +40,103 @@ struct Entry {
     items: Option<Vec<Pin>>,
 }
 
+/// Posted to the main window when a folder that was slow to list has been
+/// read (`listed`).
+pub const WM_BECKON_FOLDER_LISTED: u32 = WM_APP + 75;
+
+/// How long opening a list waits for the folder's contents before it opens
+/// with "Loading…" and fills in when they arrive.
+const LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// A folder's entries, or the channel they will arrive on.
+enum Listing {
+    Ready(Vec<Entry>),
+    Late(std::sync::mpsc::Receiver<Vec<Entry>>),
+}
+
+/// Lists `path` on a helper thread: a folder on a network share or a
+/// sleeping or unplugged drive can take seconds to answer, and this thread
+/// also runs the mouse and keyboard hooks. A local folder answers well
+/// within `LIST_WAIT` and opens exactly as before.
+fn list_dir_soon(path: &str) -> Listing {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let main = crate::app::main_hwnd().0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("beckon-folder-list".into())
+        .spawn({
+            let path = path.to_string();
+            move || {
+                // Fails when the list was closed meanwhile: nothing to tell.
+                if tx.send(list_dir(&path)).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(main as *mut _)),
+                            WM_BECKON_FOLDER_LISTED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        return Listing::Ready(list_dir(path));
+    }
+    match rx.recv_timeout(LIST_WAIT) {
+        Ok(entries) => Listing::Ready(entries),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Listing::Late(rx),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Listing::Ready(Vec::new()),
+    }
+}
+
+/// WM_BECKON_FOLDER_LISTED: fills in the open lists whose folders have now
+/// been read, and resizes them to fit.
+pub fn listed() {
+    let filled: Vec<HWND> = LEVELS.with(|l| {
+        let Ok(mut l) = l.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut filled = Vec::new();
+        for lv in l.iter_mut() {
+            let Some(entries) = lv.waiting.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+                continue;
+            };
+            lv.waiting = None;
+            lv.entries = entries;
+            let s = lv.dpi as f32 / 96.0;
+            let rows = lv.entries.len().clamp(1, MAX_ROWS);
+            let h = ((TITLE_H + rows as f32 * ROW_H + 2.0 * PAD) * s).round() as i32;
+            let (w, old_h) = lv.size;
+            // A list above the bar keeps its bottom edge where it is.
+            let y = if lv.grows_up {
+                lv.origin.y + old_h - h
+            } else {
+                lv.origin.y
+            };
+            let y = y.clamp(lv.work.top + 4, (lv.work.bottom - h - 4).max(lv.work.top));
+            lv.size = (w, h);
+            lv.origin.y = y;
+            lv.surface = None;
+            unsafe {
+                let _ = SetWindowPos(
+                    lv.hwnd,
+                    None,
+                    lv.origin.x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            filled.push(lv.hwnd);
+        }
+        filled
+    });
+    for hwnd in filled {
+        paint(hwnd);
+    }
+}
+
 struct Level {
     hwnd: HWND,
     surface: Option<Surface>,
@@ -50,6 +147,12 @@ struct Level {
     /// Folder path the title opens (empty for a group).
     path: String,
     entries: Vec<Entry>,
+    /// The folder is still being read: its entries arrive here.
+    waiting: Option<std::sync::mpsc::Receiver<Vec<Entry>>>,
+    /// Opened above the bar: it grows upward when its entries arrive late.
+    grows_up: bool,
+    /// The work area of its monitor.
+    work: RECT,
     hover: Option<usize>,
     /// The entry whose sublist is open.
     open_child: Option<usize>,
@@ -63,6 +166,18 @@ thread_local! {
     static THEME: RefCell<Option<Theme>> = const { RefCell::new(None) };
     /// The bar pin whose list is open.
     static OPEN_PIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Icons read in the background have arrived: every open list repaints.
+pub fn icons_ready() {
+    let open: Vec<HWND> = LEVELS.with(|l| {
+        l.try_borrow()
+            .map(|l| l.iter().map(|x| x.hwnd).collect())
+            .unwrap_or_default()
+    });
+    for hwnd in open {
+        paint(hwnd);
+    }
 }
 
 pub fn is_open() -> bool {
@@ -86,9 +201,9 @@ pub fn toggle(index: usize, pin: &Pin, anchor: POINT, above: bool, theme: Theme)
     THEME.with(|t| *t.borrow_mut() = Some(theme));
     OPEN_PIN.with(|c| c.set(Some(index)));
     let entries = if pin.group {
-        group_entries(&pin.items)
+        Listing::Ready(group_entries(&pin.items))
     } else {
-        list_dir(&pin.target)
+        list_dir_soon(&pin.target)
     };
     let path = if pin.group {
         String::new()
@@ -166,9 +281,11 @@ fn list_dir(path: &str) -> Vec<Entry> {
                 items: None,
             })
         })
-        .take(MAX_ENTRIES)
         .collect();
-    out.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    // Sorted first, then cut: cutting first kept whichever 500 the disk
+    // happened to list first, so a big folder showed a random part of itself.
+    out.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    out.truncate(MAX_ENTRIES);
     out
 }
 
@@ -183,7 +300,12 @@ fn register() -> windows::core::Result<()> {
     util::register_class(CLASS, Some(wndproc), Default::default())
 }
 
-fn open_level(title: String, path: String, entries: Vec<Entry>, place: Place) {
+fn open_level(title: String, path: String, listing: Listing, place: Place) {
+    let (entries, waiting) = match listing {
+        Listing::Ready(entries) => (entries, None),
+        Listing::Late(rx) => (Vec::new(), Some(rx)),
+    };
+    let grows_up = matches!(place, Place::Bar(_, true));
     let point = match place {
         Place::Bar(p, _) => p,
         Place::Beside(r) => POINT {
@@ -264,6 +386,9 @@ fn open_level(title: String, path: String, entries: Vec<Entry>, place: Place) {
             title,
             path,
             entries,
+            waiting,
+            grows_up,
+            work,
             hover: None,
             open_child: None,
             title_hover: false,
@@ -366,7 +491,11 @@ fn paint(hwnd: HWND) {
             );
             if lv.entries.is_empty() {
                 p.text(
-                    "Empty",
+                    if lv.waiting.is_some() {
+                        "Loading…"
+                    } else {
+                        "Empty"
+                    },
                     row_rect(0, 0).inset(12.0, 0.0),
                     13.0,
                     400,
@@ -472,8 +601,8 @@ fn activate_row(depth: usize, i: usize) {
     if e.is_dir {
         close_from(depth + 1);
         let entries = match &e.items {
-            Some(items) => group_entries(items),
-            None => list_dir(&e.target),
+            Some(items) => Listing::Ready(group_entries(items)),
+            None => list_dir_soon(&e.target),
         };
         let path = if e.items.is_some() {
             String::new()
