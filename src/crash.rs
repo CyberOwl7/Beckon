@@ -211,8 +211,7 @@ unsafe extern "system" fn on_unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     let (code, addr) = unsafe {
         info.as_ref()
             .and_then(|p| p.ExceptionRecord.as_ref())
-            .map(|r| (r.ExceptionCode.0, r.ExceptionAddress as usize))
-            .unwrap_or((0, 0))
+            .map_or((0, 0), |r| (r.ExceptionCode.0, r.ExceptionAddress as usize))
     };
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("unnamed").to_string();

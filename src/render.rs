@@ -734,7 +734,6 @@ impl Painter<'_> {
     pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
         self.gfx
             .text_format(size, weight, false)
-            .map(|f| self.gfx.measure(s, &f))
-            .unwrap_or(0.0)
+            .map_or(0.0, |f| self.gfx.measure(s, &f))
     }
 }

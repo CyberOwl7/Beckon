@@ -81,9 +81,7 @@ pub fn leaving() -> bool {
 }
 
 fn windows_dir() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
 }
 
 fn shell_app_runtime() -> PathBuf {

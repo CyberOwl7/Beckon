@@ -130,13 +130,11 @@ fn turned_off(list: &str, name: &str) -> bool {
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
         .any(|root| {
-            open(root, &format!(r"{APPROVED}\{list}"), KEY_READ)
-                .map(|k| {
-                    values(&k).into_iter().any(|(n, _, d)| {
-                        n.eq_ignore_ascii_case(name) && d.first().is_some_and(|b| b & 1 == 1)
-                    })
+            open(root, &format!(r"{APPROVED}\{list}"), KEY_READ).is_some_and(|k| {
+                values(&k).into_iter().any(|(n, _, d)| {
+                    n.eq_ignore_ascii_case(name) && d.first().is_some_and(|b| b & 1 == 1)
                 })
-                .unwrap_or(false)
+            })
         })
 }
 

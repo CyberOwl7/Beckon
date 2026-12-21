@@ -213,8 +213,7 @@ pub fn register_class(
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Writes `path` through a temp file and a rename, so a crash or a full disk

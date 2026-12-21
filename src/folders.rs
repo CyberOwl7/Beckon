@@ -66,7 +66,7 @@ thread_local! {
 }
 
 pub fn is_open() -> bool {
-    LEVELS.with(|l| l.try_borrow().map(|l| !l.is_empty()).unwrap_or(true))
+    LEVELS.with(|l| l.try_borrow().map_or(true, |l| !l.is_empty()))
 }
 
 pub fn open_pin() -> Option<usize> {

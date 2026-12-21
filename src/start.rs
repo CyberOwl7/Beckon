@@ -422,8 +422,7 @@ fn letter_of(name: &str) -> char {
     name.chars()
         .next()
         .filter(|c| c.is_alphabetic())
-        .map(|c| c.to_uppercase().next().unwrap_or(c))
-        .unwrap_or('#')
+        .map_or('#', |c| c.to_uppercase().next().unwrap_or(c))
 }
 
 impl Start {
@@ -508,7 +507,7 @@ impl Start {
         self.found.clear();
         self.selected = 0;
         if q != self.found_query {
-            self.found_query = q.clone();
+            self.found_query.clone_from(&q);
             self.found_extra.clear();
             self.found_gen =
                 crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
@@ -863,7 +862,7 @@ impl Start {
                             let g = match res {
                                 Res::Command(Cmd::TaskManager) => '\u{E9D9}',
                                 Res::Command(_) => '\u{E713}',
-                                Res::Found(j) => self.found.get(*j).map(|f| f.glyph()).unwrap_or('\u{E8A5}'),
+                                Res::Found(j) => self.found.get(*j).map_or('\u{E8A5}', |f| f.glyph()),
                                 _ => '\u{E8A5}',
                             };
                             p.glyph(g, ir, 16.0, theme.text);

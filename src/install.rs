@@ -44,8 +44,7 @@ const ASSETS: [(&str, &[u8]); 3] = [
 /// `%LOCALAPPDATA%\Programs\Beckon`.
 pub fn install_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("Programs")
         .join("Beckon")
 }
@@ -349,9 +348,7 @@ fn register_and_start(dir: &Path, exe: &Path, args: &[&str]) -> bool {
 fn register_entries(dir: &Path, exe: &Path) -> bool {
     // Apps & features.
     let exe_s = exe.display().to_string();
-    let size_kb = std::fs::metadata(exe)
-        .map(|m| (m.len() / 1024) as u32)
-        .unwrap_or(0);
+    let size_kb = std::fs::metadata(exe).map_or(0, |m| (m.len() / 1024) as u32);
     set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayName", "Beckon");
     set_string(
         HKEY_CURRENT_USER,
@@ -388,9 +385,7 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
     }
 
     // Start on sign-in, unless turned off in settings.
-    let autostart = crate::config::Config::load()
-        .map(|c| c.general.start_with_windows)
-        .unwrap_or(true);
+    let autostart = crate::config::Config::load().map_or(true, |c| c.general.start_with_windows);
     if autostart {
         set_string(
             HKEY_CURRENT_USER,
@@ -679,8 +674,7 @@ pub fn shell_at_sign_in() -> bool {
 /// ever needed.
 pub fn restore_script() -> PathBuf {
     std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("restore-explorer-shell.cmd")
 }
 

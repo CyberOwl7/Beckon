@@ -56,15 +56,12 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// How many pictures are kept, and their size in KB.
 pub fn count() -> (usize, usize) {
-    store()
-        .lock()
-        .map(|s| {
-            (
-                s.len(),
-                s.values().map(|v| v.bgra.len()).sum::<usize>() / 1024,
-            )
-        })
-        .unwrap_or((0, 0))
+    store().lock().map_or((0, 0), |s| {
+        (
+            s.len(),
+            s.values().map(|v| v.bgra.len()).sum::<usize>() / 1024,
+        )
+    })
 }
 
 fn store() -> &'static Mutex<HashMap<isize, Snap>> {
@@ -454,7 +451,7 @@ pub fn bitmap(hwnd: HWND) -> Option<(ID2D1Bitmap, f32, f32)> {
     };
     BITMAPS.with(|m| {
         let mut m = m.borrow_mut();
-        m.retain(|k, _| store().lock().map(|s| s.contains_key(k)).unwrap_or(false));
+        m.retain(|k, _| store().lock().is_ok_and(|s| s.contains_key(k)));
         m.insert(key, (gid, seq, b.clone()));
     });
     Some((b, w as f32, h as f32))

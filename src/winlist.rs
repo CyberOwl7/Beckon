@@ -673,8 +673,9 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
                 .iter()
                 .find(|m| m.rect.left == 0 && m.rect.top == 0)
                 .filter(|_| !tool)
-                .map(|m| (m.work.left - m.rect.left, m.work.top - m.rect.top))
-                .unwrap_or((0, 0));
+                .map_or((0, 0), |m| {
+                    (m.work.left - m.rect.left, m.work.top - m.rect.top)
+                });
             let n = wp.rcNormalPosition;
             let screen = RECT {
                 left: n.left + ox,

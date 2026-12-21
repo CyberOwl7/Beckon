@@ -181,8 +181,7 @@ pub fn for_path(path: &str) -> Pin {
     } else {
         p.file_name()
     }
-    .map(|n| n.to_string_lossy().into_owned())
-    .unwrap_or_else(|| path.to_string());
+    .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     Pin {
         name,
         target: path.to_string(),
