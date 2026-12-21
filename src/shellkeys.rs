@@ -128,14 +128,14 @@ pub fn perform(k: ShellKey) {
         }
         ShellKey::SnapLeft => snap_step(-1),
         ShellKey::SnapRight => snap_step(1),
-        ShellKey::SnapUp => unsafe {
+        ShellKey::SnapUp => {
             if let Some(h) = snap_target() {
-                let _ = ShowWindow(h, SW_MAXIMIZE);
+                crate::winlist::show_cmd(h, SW_MAXIMIZE);
             }
-        },
+        }
         ShellKey::SnapDown => unsafe {
             if let Some(h) = snap_target() {
-                let _ = ShowWindow(
+                crate::winlist::show_cmd(
                     h,
                     if IsZoomed(h).as_bool() {
                         SW_RESTORE

@@ -283,11 +283,43 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// Whether the button that drags windows is held. The hook's own record can
+/// be stale: its release is hidden while an admin window has the focus, so
+/// Windows is asked as well. Either physical button counts, since the two may
+/// be swapped and the one just pressed is not reported as held yet.
+fn left_really_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    if !LEFT_DOWN.with(|c| c.get()) {
+        return false;
+    }
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 };
+    let down = held(VK_LBUTTON.0) || held(VK_RBUTTON.0);
+    if !down {
+        LEFT_DOWN.with(|c| c.set(false));
+    }
+    down
+}
+
+/// How many times the mouse hook has run (for the hook watchdog).
+pub fn hook_calls() -> u32 {
+    HOOK_CALLS.with(|c| c.get())
+}
+
 /// Returns Some(true) when the event must be swallowed.
 fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
     match msg {
         WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
         WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
+        _ => {}
+    }
+    // A release that never reached the hook (it went to an admin window or the
+    // lock screen) must not leave a later, unrelated release swallowed.
+    match msg {
+        WM_MBUTTONDOWN => SWALLOW_MUP.with(|c| c.set(false)),
+        WM_RBUTTONDOWN => SWALLOW_RUP.with(|c| c.set(false)),
+        _ => {}
+    }
+    match msg {
         WM_MBUTTONDOWN
             if MENU_CLICK.with(|c| c.get()) == MenuClick::Wheel
                 && !crate::gamemode::blocks_menu_click(info.pt) =>
@@ -302,7 +334,7 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
         WM_RBUTTONDOWN => {
             if ZONES_ENABLED.with(|c| c.get())
-                && LEFT_DOWN.with(|c| c.get())
+                && left_really_down()
                 && MOVING.with(|c| c.get()) != 0
             {
                 SWALLOW_RUP.with(|c| c.set(true));

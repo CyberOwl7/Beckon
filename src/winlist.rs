@@ -544,7 +544,10 @@ pub fn activate(hwnd: HWND) {
         let me = GetCurrentThreadId();
         let attached =
             fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
-        let _ = BringWindowToTop(hwnd);
+        // Raising waits for the window's own thread: not for a hung app.
+        if responsive(hwnd) {
+            let _ = BringWindowToTop(hwnd);
+        }
         let raised = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
@@ -579,6 +582,47 @@ pub fn toggle_maximize(hwnd: HWND) {
     }
 }
 
+/// Whether the window's app answers messages right now. ShowWindow and
+/// SetWindowPos wait for the window's own thread, so calling them on an app
+/// that stopped answering would freeze Beckon with it (and, with the input
+/// hooks on this thread, make the pointer lag everywhere) until the guard
+/// restarts Beckon. Costs one short round trip; waits at most 150 ms.
+pub fn responsive(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{
+        GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
+    };
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        SetLastError(WIN32_ERROR(0));
+        let answered = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            150,
+            None,
+        );
+        // An admin window may refuse the probe; it is not hung for that.
+        answered.0 != 0 || GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+/// ShowWindow for another app's window that never waits on a hung app: such a
+/// window gets the request queued instead.
+pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+    unsafe {
+        if responsive(hwnd) {
+            let _ = ShowWindow(hwnd, cmd);
+        } else {
+            tracing::info!(hwnd = hwnd.0 as isize, cmd = cmd.0, "window not answering; show queued");
+            let _ = ShowWindowAsync(hwnd, cmd);
+        }
+    }
+}
+
 /// ShowWindow, falling back to posting the matching WM_SYSCOMMAND when Windows
 /// refuses it. Windows of apps running as admin reject ShowWindow from Beckon
 /// (UIPI, "access denied"), but take the same system command Explorer's taskbar
@@ -587,6 +631,11 @@ unsafe fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, sc: u32) {
     use windows::Win32::Foundation::{
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
+    if !responsive(hwnd) {
+        tracing::info!(hwnd = hwnd.0 as isize, cmd = cmd.0, "window not answering; show queued");
+        let _ = ShowWindowAsync(hwnd, cmd);
+        return;
+    }
     SetLastError(WIN32_ERROR(0));
     let _ = ShowWindow(hwnd, cmd);
     let err = GetLastError();
@@ -656,6 +705,12 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
             bottom: y + h,
         }
     };
+    if !responsive(hwnd) {
+        // Moving reads the window's size between steps, which a hung app
+        // cannot answer; it would only freeze Beckon.
+        tracing::info!(hwnd = hwnd.0 as isize, "window not answering; not moved");
+        return;
+    }
     unsafe {
         // A minimized window sits off-screen: move where it restores to.
         if IsIconic(hwnd).as_bool() {
@@ -733,7 +788,8 @@ pub fn set_topmost(hwnd: HWND, on: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            // Queued, so a hung app cannot hold Beckon up.
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
 }

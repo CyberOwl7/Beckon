@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -427,6 +427,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP => {
             if with(|o| std::mem::take(&mut o.dragging)) == Some(true) {
                 let _ = ReleaseCapture();
+                // The pointer may have left during the drag, when leaving is
+                // ignored: without this the pill stayed up until the pointer
+                // came back to it and left again.
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+                // Leave tracking was used up during the drag: arm it again
+                // while the pointer is still on the pill.
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let armed = inside && TrackMouseEvent(&mut tme).is_ok();
+                with(|o| {
+                    o.tracking = armed;
+                    if !armed {
+                        o.hover = None;
+                    }
+                });
+                if !armed {
+                    SetTimer(Some(hwnd), TIMER_HIDE, STAY_MS, None);
+                    paint();
+                }
                 return LRESULT(0);
             }
             if let Some((x, y)) = dip(lparam) {
