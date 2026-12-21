@@ -413,8 +413,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
         let dpi = monitors::all()
             .into_iter()
             .find(|m| m.handle == mon)
-            .map(|m| m.dpi)
-            .unwrap_or(96);
+            .map_or(96, |m| m.dpi);
         let s = dpi as f32 / 96.0;
         let (w, h) = (
             ((960.0 * s) as i32).min(work.right - work.left),
@@ -688,7 +687,7 @@ pub(crate) fn save_tray_lists(pinned: &[String], hidden: &[String]) {
 pub fn set_quiet_app(exe: &str, on: bool) {
     let cfg = Config::load().unwrap_or_default();
     let k = crate::quiet::key(exe);
-    let mut list = cfg.general.quiet_apps.clone();
+    let mut list = cfg.general.quiet_apps;
     let had = list.iter().any(|a| crate::quiet::key(a) == k);
     if on == had {
         return;
@@ -905,7 +904,7 @@ impl Settings {
             let mut hits = Vec::new();
             for row in self.page_rows(*pg) {
                 if matches!(row.ctl, Ctl::Header) {
-                    section = row.title.clone();
+                    section.clone_from(&row.title);
                     continue;
                 }
                 if matches!(row.ctl, Ctl::Note) && row.desc.is_empty() {
@@ -999,8 +998,7 @@ impl Settings {
                     let mode = l
                         .mode
                         .or_else(|| c.bar.monitors.get(&key).copied())
-                        .map(|m| name_of(&m))
-                        .unwrap_or_else(|| "default".into());
+                        .map_or_else(|| "default".into(), |m| name_of(&m));
                     let mut mo = vec![("default", "Same as above")];
                     mo.extend(modes);
                     r.push(row(
@@ -1009,10 +1007,7 @@ impl Settings {
                         Ctl::Choice(opts(&mo), mode),
                         Act::MonitorMode(n),
                     ));
-                    let edge = l
-                        .edge
-                        .map(|e| name_of(&e))
-                        .unwrap_or_else(|| "default".into());
+                    let edge = l.edge.map_or_else(|| "default".into(), |e| name_of(&e));
                     r.push(row(
                         "Edge on this monitor",
                         "",
@@ -1435,8 +1430,10 @@ impl Settings {
                     .editing
                     .as_ref()
                     .filter(|(e, _)| *e == EditTarget::CustomColor)
-                    .map(|(_, t)| Ctl::Edit(t.to_string()))
-                    .unwrap_or_else(|| Ctl::Buttons(vec!["Change".into(), "Reset".into()]));
+                    .map_or_else(
+                        || Ctl::Buttons(vec!["Change".into(), "Reset".into()]),
+                        |(_, t)| Ctl::Edit(t.to_string()),
+                    );
                 r.push(row(
                     "Custom colour",
                     &format!(
@@ -1727,8 +1724,7 @@ impl Settings {
                     let label = zones::PRESETS
                         .iter()
                         .find(|(n, _)| *n == name)
-                        .map(|(_, l)| l.to_string())
-                        .unwrap_or_else(|| "Custom".into());
+                        .map_or_else(|| "Custom".into(), |(_, l)| l.to_string());
                     r.push(row(
                         &format!("Monitor {}", m.number),
                         &label,
@@ -1818,15 +1814,17 @@ impl Settings {
                         .editing
                         .as_ref()
                         .filter(|(e, _)| *e == EditTarget::Profile(i))
-                        .map(|(_, t)| Ctl::Edit(t.to_string()))
-                        .unwrap_or_else(|| {
-                            Ctl::Buttons(vec![
-                                "Switch".into(),
-                                "Update".into(),
-                                "Rename".into(),
-                                "Delete".into(),
-                            ])
-                        });
+                        .map_or_else(
+                            || {
+                                Ctl::Buttons(vec![
+                                    "Switch".into(),
+                                    "Update".into(),
+                                    "Rename".into(),
+                                    "Delete".into(),
+                                ])
+                            },
+                            |(_, t)| Ctl::Edit(t.to_string()),
+                        );
                     r.push(row(&p.name, &p.describe(), ctl, Act::Profile(i)));
                     let key = format!("profile:{}", p.name);
                     let shown = if self.recording.as_deref() == Some(key.as_str()) {
@@ -1901,8 +1899,10 @@ impl Settings {
                     .editing
                     .as_ref()
                     .filter(|(e, _)| *e == EditTarget::WeatherCity)
-                    .map(|(_, t)| Ctl::Edit(t.to_string()))
-                    .unwrap_or_else(|| Ctl::Buttons(vec!["Change".into(), "Clear".into()]));
+                    .map_or_else(
+                        || Ctl::Buttons(vec!["Change".into(), "Clear".into()]),
+                        |(_, t)| Ctl::Edit(t.to_string()),
+                    );
                 r.push(row(
                     "Weather city",
                     &if c.clock.weather_city.trim().is_empty() {
@@ -2132,9 +2132,10 @@ impl Settings {
                     "Startup and memory",
                     &format!(
                         "Ready {} after start · using {:.0} MB (peak {:.0} MB)",
-                        crate::stats::ready_ms()
-                            .map(|ms| format!("{:.1} s", ms as f64 / 1000.0))
-                            .unwrap_or_else(|| "?".into()),
+                        crate::stats::ready_ms().map_or_else(
+                            || "?".into(),
+                            |ms| format!("{:.1} s", ms as f64 / 1000.0)
+                        ),
                         m.working_mb,
                         m.peak_working_mb
                     ),
@@ -2334,7 +2335,7 @@ impl Settings {
             let title = if searching {
                 "Search results"
             } else {
-                PAGES.iter().find(|(pg, _, _)| *pg == page).map(|(_, l, _)| *l).unwrap_or("")
+                PAGES.iter().find(|(pg, _, _)| *pg == page).map_or("", |(_, l, _)| *l)
             };
             let area = RectF::new(cx, 0.0, w - cx, h);
             p.push_clip(area);

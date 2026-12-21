@@ -172,10 +172,9 @@ pub fn start(notify: HWND) {
                     let playing = s
                         .GetPlaybackInfo()
                         .and_then(|i| i.PlaybackStatus())
-                        .map(|st| {
+                        .is_ok_and(|st| {
                             st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-                        })
-                        .unwrap_or(false);
+                        });
                     let key = format!("{app}|{title}|{artist}");
                     if key != last_art_key {
                         last_art_key = key;
@@ -205,14 +204,11 @@ pub fn start(notify: HWND) {
                         art_version,
                     })
                 });
-                let changed = STATE
-                    .lock()
-                    .map(|mut st| {
-                        let changed = *st != snap;
-                        *st = snap;
-                        changed
-                    })
-                    .unwrap_or(false);
+                let changed = STATE.lock().is_ok_and(|mut st| {
+                    let changed = *st != snap;
+                    *st = snap;
+                    changed
+                });
                 if changed {
                     unsafe {
                         let _ = PostMessageW(

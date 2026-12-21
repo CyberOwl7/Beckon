@@ -44,7 +44,7 @@ pub fn volume_and_mute() -> Option<(u32, bool)> {
     let ep = endpoint()?;
     unsafe {
         let v = ep.GetMasterVolumeLevelScalar().ok()?;
-        let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let m = ep.GetMute().is_ok_and(|b| b.as_bool());
         Some(((v * 100.0).round() as u32, m))
     }
 }
@@ -64,14 +64,13 @@ pub fn set_volume(percent: u32) {
 pub fn muted() -> bool {
     endpoint()
         .and_then(|ep| unsafe { ep.GetMute().ok() })
-        .map(|b| b.as_bool())
-        .unwrap_or(false)
+        .is_some_and(|b| b.as_bool())
 }
 
 pub fn toggle_mute() {
     if let Some(ep) = endpoint() {
         unsafe {
-            let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let m = ep.GetMute().is_ok_and(|b| b.as_bool());
             let _ = ep.SetMute(!m, std::ptr::null());
         }
     }

@@ -22,7 +22,7 @@ pub fn begin() {
 }
 
 fn elapsed_ms() -> u128 {
-    START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0)
+    START.get().map_or(0, |s| s.elapsed().as_millis())
 }
 
 /// A startup phase finished.

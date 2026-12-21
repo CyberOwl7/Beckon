@@ -93,7 +93,7 @@ pub fn count() -> usize {
 }
 
 pub fn is_open() -> bool {
-    PANEL.with(|p| p.try_borrow().map(|p| p.is_some()).unwrap_or(true))
+    PANEL.with(|p| p.try_borrow().map_or(true, |p| p.is_some()))
 }
 
 /// Refreshes the badge count in the background (only when allowed).

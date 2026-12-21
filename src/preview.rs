@@ -127,7 +127,7 @@ struct AudioRow {
 
 impl AudioRow {
     fn volume(&self) -> f32 {
-        self.apps.first().map(|a| a.volume()).unwrap_or(0.0)
+        self.apps.first().map_or(0.0, |a| a.volume())
     }
     fn muted(&self) -> bool {
         self.apps.first().is_some_and(|a| a.muted())
@@ -530,8 +530,7 @@ fn show_pending() {
             };
             let src = if minimized_unseen {
                 crate::snapshot::normal_size(*t)
-                    .map(|(w, h)| SIZE { cx: w, cy: h })
-                    .unwrap_or(SIZE { cx: 16, cy: 9 })
+                    .map_or(SIZE { cx: 16, cy: 9 }, |(w, h)| SIZE { cx: w, cy: h })
             } else if thumb != 0 {
                 unsafe { DwmQueryThumbnailSourceSize(thumb) }
                     .ok()

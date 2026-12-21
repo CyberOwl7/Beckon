@@ -186,9 +186,8 @@ fn recover(may_restart: bool) {
     st.save();
     tracing::warn!(count, "Beckon crashed; stock taskbar restored");
 
-    let allow_restart = crate::config::Config::load()
-        .map(|c| c.general.restart_after_crash)
-        .unwrap_or(true);
+    let allow_restart =
+        crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
     if !allow_restart {
         return;
     }
@@ -219,9 +218,7 @@ fn recover(may_restart: bool) {
 fn recover_shell(may_restart: bool) {
     let mut st = State::load();
     let allow_restart = may_restart
-        && crate::config::Config::load()
-            .map(|c| c.general.restart_after_crash)
-            .unwrap_or(true);
+        && crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
     let count = if may_restart {
         let n = st.record_crash(util::now_secs(), CRASH_WINDOW_SECS);
         st.save();

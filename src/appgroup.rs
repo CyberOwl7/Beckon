@@ -230,7 +230,7 @@ fn pick_launcher(exe: &str, parents: &[String], windir: &str) -> String {
             }
             break;
         }
-        found = p.clone();
+        found.clone_from(p);
     }
     found
 }
@@ -477,14 +477,11 @@ fn resolve_target(target: &str) -> Option<AppId> {
         // A shortcut with arguments (explorer.exe C:\Projects, cmd /k ...) opens
         // something specific: it doesn't stand for every window of that program.
         // Plain --flags (browsers' --profile-directory=...) don't count.
-        let has_args = item
-            .GetString(&PKEY_Link_Arguments)
-            .map(|p| {
-                split_args(&take_pwstr(p))
-                    .iter()
-                    .any(|a| !a.starts_with("--"))
-            })
-            .unwrap_or(false);
+        let has_args = item.GetString(&PKEY_Link_Arguments).is_ok_and(|p| {
+            split_args(&take_pwstr(p))
+                .iter()
+                .any(|a| !a.starts_with("--"))
+        });
         if !has_args {
             if let Ok(p) = item.GetString(&PKEY_Link_TargetParsingPath) {
                 let path = take_pwstr(p).to_lowercase();
@@ -667,8 +664,7 @@ pub fn explain() -> String {
             .pinned
             .iter()
             .position(|m| m.contains(&h))
-            .map(|i| format!("pin [{i}]"))
-            .unwrap_or_else(|| "own button".into());
+            .map_or_else(|| "own button".into(), |i| format!("pin [{i}]"));
         let _ = writeln!(
             s,
             "  {h:#x} {} | aumid={} | exe={} | launcher={} | relaunch={} -> {pin}",

@@ -403,7 +403,7 @@ unsafe extern "system" fn tip_proc(
 // ---------- Overflow flyout ----------
 
 pub fn flyout_open() -> bool {
-    FLY.with(|f| f.try_borrow().map(|f| f.is_some()).unwrap_or(true))
+    FLY.with(|f| f.try_borrow().map_or(true, |f| f.is_some()))
 }
 
 /// Opens (or closes, if open) the overflow flyout above or below `anchor`.
@@ -994,8 +994,7 @@ unsafe extern "system" fn fly_proc(
         WM_MOUSEMOVE
             if FLY.with(|f| {
                 f.try_borrow()
-                    .map(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
-                    .unwrap_or(false)
+                    .is_ok_and(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
             }) =>
         {
             let pt = fly_screen_point(lparam);
@@ -1027,8 +1026,7 @@ unsafe extern "system" fn fly_proc(
         WM_LBUTTONUP
             if FLY.with(|f| {
                 f.try_borrow()
-                    .map(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
-                    .unwrap_or(false)
+                    .is_ok_and(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
             }) =>
         {
             let pt = fly_screen_point(lparam);

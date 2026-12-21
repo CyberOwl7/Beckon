@@ -81,7 +81,7 @@ thread_local! {
 }
 
 pub fn is_open() -> bool {
-    MIXER.with(|m| m.try_borrow().map(|m| m.is_some()).unwrap_or(true))
+    MIXER.with(|m| m.try_borrow().map_or(true, |m| m.is_some()))
 }
 
 fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
@@ -206,10 +206,7 @@ impl Mixer {
 
     fn height(&self) -> f32 {
         let rows = self.rows();
-        let body = rows
-            .last()
-            .map(|(_, y, h)| y + h)
-            .unwrap_or(TITLE_H + PAD + APP_H);
+        let body = rows.last().map_or(TITLE_H + PAD + APP_H, |(_, y, h)| y + h);
         body + PAD + 4.0
     }
 
@@ -253,13 +250,12 @@ impl Mixer {
 
     fn volume(&self, row: Row) -> f32 {
         match row {
-            Row::Device(d) => self.devices.get(d).map(|x| x.volume()).unwrap_or(0.0),
+            Row::Device(d) => self.devices.get(d).map_or(0.0, |x| x.volume()),
             Row::App(d, a) => self
                 .devices
                 .get(d)
                 .and_then(|x| x.apps.get(a))
-                .map(|x| x.volume())
-                .unwrap_or(0.0),
+                .map_or(0.0, |x| x.volume()),
         }
     }
 
@@ -708,7 +704,7 @@ fn row_menu(row: Row) {
                         targets.push(dev.id.clone());
                     }
                     items.push(Item::sub("Play on", sub).icon('\u{E7F5}'));
-                    pids = app.pids.clone();
+                    pids.clone_from(&app.pids);
                 }
                 if !app.system {
                     let vol = (app.volume() * 100.0).round() as u32;
