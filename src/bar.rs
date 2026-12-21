@@ -4433,7 +4433,7 @@ fn pin_menu(bar: HWND, index: usize, running: Vec<HWND>) {
     .flatten() else {
         return;
     };
-    let real_folder = !pin.group && std::path::Path::new(&pin.target).is_dir();
+    let real_folder = !pin.group && crate::pins::is_dir(&pin.target);
     let mut items = window_items(&running, WIN);
     if real_folder {
         items.push(Item::new(OPEN, "Open folder").icon(icons::FOLDER_OPEN));

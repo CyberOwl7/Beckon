@@ -105,6 +105,13 @@ pub fn set_all_desktops(on: bool) {
     ALL_DEFAULT.with(|c| c.set(on));
 }
 
+/// Icons read in the background have arrived.
+pub fn icons_ready() {
+    if with(|s| s.shown).unwrap_or(false) {
+        paint();
+    }
+}
+
 pub fn is_active() -> bool {
     with(|s| s.active).unwrap_or(false)
 }

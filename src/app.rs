@@ -49,6 +49,8 @@ const TIMER_TOASTS: usize = 10;
 const TIMER_TRIM: usize = 20;
 /// Checks that the input hooks still run (see `App::watch_hooks`).
 const TIMER_HOOK_WATCH: usize = 21;
+/// Icons read in the background are waiting to be shown (one shot).
+const TIMER_ICONS: usize = 22;
 const HOOK_WATCH_MS: u32 = 10_000;
 
 thread_local! {
@@ -1057,6 +1059,36 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::start::on_apps_ready();
             LRESULT(0)
         }
+        crate::icons::WM_BECKON_ICONS_READY => {
+            // Icons arrive in bursts (a menu opening): one repaint for the lot.
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_ICONS, 30, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_ICONS => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ICONS);
+            }
+            match crate::icons::take_ready() {
+                Some(true) => {
+                    crate::bar::repaint_all();
+                    crate::preview::repaint();
+                    crate::menu::repaint_if_visible();
+                    crate::start::icons_ready();
+                    crate::mixer::icons_ready();
+                    crate::folders::icons_ready();
+                    crate::popup::icons_ready();
+                    crate::alttab::icons_ready();
+                }
+                Some(false) => {}
+                // The icon cache is in use further up the stack: shortly.
+                None => unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ICONS, 250, None);
+                },
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
             if with_app(|a| a.config.general.check_updates) == Some(true) {
                 crate::update::check(hwnd, false);
@@ -1099,6 +1131,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_CLIPBOARDUPDATE => {
             crate::clipboard::on_update(hwnd);
+            LRESULT(0)
+        }
+        crate::folders::WM_BECKON_FOLDER_LISTED => {
+            crate::folders::listed();
+            LRESULT(0)
+        }
+        crate::clipboard::WM_BECKON_CLIP_READY => {
+            crate::clipboard::take_read();
             LRESULT(0)
         }
         crate::notify::WM_BECKON_NOTES => {

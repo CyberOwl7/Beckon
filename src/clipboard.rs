@@ -196,9 +196,10 @@ unsafe fn global_bytes(h: HANDLE) -> Option<Vec<u8>> {
 }
 
 /// Opens the clipboard, retrying briefly while another app holds it.
-fn open(owner: HWND) -> bool {
+/// `owner` None opens it for reading only (no window is needed for that).
+fn open(owner: Option<HWND>) -> bool {
     for _ in 0..10 {
-        if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -206,17 +207,116 @@ fn open(owner: HWND) -> bool {
     false
 }
 
-/// WM_CLIPBOARDUPDATE: keeps the new copy unless it is marked private.
+/// Posted to the main window when the reader thread has a new copy
+/// (`take_read`).
+pub const WM_BECKON_CLIP_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 74;
+
+/// A copy as the reader thread hands it over (a `Clip` is tied to the UI
+/// thread by its shared image buffer).
+enum Raw {
+    Text(String),
+    Image { dib: Vec<u8>, w: i32, h: i32 },
+}
+
+/// Copies read and not yet taken by the UI thread.
+static READ: std::sync::Mutex<Vec<Raw>> = std::sync::Mutex::new(Vec::new());
+/// Wakes the reader thread; carries the window to tell. None inside: the
+/// thread could not be started.
+static READER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<isize>>> =
+    std::sync::OnceLock::new();
+
+/// WM_CLIPBOARDUPDATE: has the new copy read on the reader thread. Reading
+/// can take long (the clipboard may be held by another app, an app that
+/// renders its copy on demand may be slow or hung, a screenshot is tens of
+/// megabytes), and this thread also runs the mouse and keyboard hooks.
 pub fn on_update(owner: HWND) {
     if !ENABLED.with(|c| c.get()) {
         return;
     }
+    let reader = READER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<isize>();
+        std::thread::Builder::new()
+            .name("beckon-clipboard".into())
+            .spawn(move || read_loop(rx))
+            .map_err(|e| tracing::warn!("clipboard reader thread not started: {e}"))
+            .ok()
+            .map(|_| tx)
+    });
+    let queued = reader
+        .as_ref()
+        .is_some_and(|tx| tx.send(owner.0 as isize).is_ok());
+    if !queued {
+        // No reader thread: here, as before.
+        if let Some(raw) = read() {
+            keep(raw);
+            crate::menu::history_changed();
+        }
+    }
+}
+
+fn read_loop(rx: std::sync::mpsc::Receiver<isize>) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    while let Ok(mut main) = rx.recv() {
+        // Several changes in a row: what is on the clipboard now is read once.
+        while let Ok(newer) = rx.try_recv() {
+            main = newer;
+        }
+        let Some(raw) = read() else { continue };
+        {
+            let mut waiting = READ.lock().unwrap_or_else(|e| e.into_inner());
+            // The UI thread is not taking them (it is stalled): don't pile
+            // up screenshots meanwhile.
+            if waiting.len() >= 4 {
+                waiting.remove(0);
+            }
+            waiting.push(raw);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(main as *mut _)),
+                WM_BECKON_CLIP_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// WM_BECKON_CLIP_READY: puts what the reader thread read into the history.
+pub fn take_read() {
+    let read = std::mem::take(&mut *READ.lock().unwrap_or_else(|e| e.into_inner()));
+    // Turned off since the copy was made: it is dropped.
+    if read.is_empty() || !ENABLED.with(|c| c.get()) {
+        return;
+    }
+    for raw in read {
+        keep(raw);
+    }
+    // Rows of an open clipboard menu point into the history by index.
+    crate::menu::history_changed();
+}
+
+fn keep(raw: Raw) {
+    remember(match raw {
+        Raw::Text(t) => Clip::Text(t),
+        Raw::Image { dib, w, h } => Clip::Image {
+            dib: std::rc::Rc::new(dib),
+            w,
+            h,
+        },
+    });
+}
+
+/// Reads the copy that is on the clipboard now, unless it is marked private
+/// or is neither text nor an image.
+fn read() -> Option<Raw> {
     let exclude = format(w!("ExcludeClipboardContentFromMonitorProcessing"));
     let can_include = format(w!("CanIncludeInClipboardHistory"));
     let viewer_ignore = format(w!("Clipboard Viewer Ignore"));
     unsafe {
-        if !open(owner) {
-            return;
+        if !open(None) {
+            return None;
         }
         // Checked with the clipboard open, so a private copy written while
         // `open` was retrying is still seen as private.
@@ -240,7 +340,7 @@ pub fn on_update(owner: HWND) {
                         .collect();
                     let t = String::from_utf16_lossy(&wide);
                     if !t.trim().is_empty() {
-                        clip = Some(Clip::Text(t));
+                        clip = Some(Raw::Text(t));
                     }
                 }
             } else if let Ok(h) = GetClipboardData(CF_DIB) {
@@ -248,21 +348,13 @@ pub fn on_update(owner: HWND) {
                     if b.len() >= 12 {
                         let w = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                         let h = i32::from_le_bytes([b[8], b[9], b[10], b[11]]).abs();
-                        clip = Some(Clip::Image {
-                            dib: std::rc::Rc::new(b),
-                            w,
-                            h,
-                        });
+                        clip = Some(Raw::Image { dib: b, w, h });
                     }
                 }
             }
         }
         let _ = CloseClipboard();
-        if let Some(c) = clip {
-            remember(c);
-            // Rows of an open clipboard menu point into the history by index.
-            crate::menu::history_changed();
-        }
+        clip
     }
 }
 
@@ -296,7 +388,7 @@ pub fn set(owner: HWND, clip: &Clip) -> bool {
         }
         Clip::Image { dib, .. } => (CF_DIB, dib.as_ref().clone()),
     };
-    if !open(owner) {
+    if !open(Some(owner)) {
         return false;
     }
     unsafe {
