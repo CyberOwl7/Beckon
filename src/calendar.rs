@@ -189,19 +189,30 @@ fn post(notify: isize) {
 const EPOCH_1601: i64 = 116_444_736_000_000_000;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
-/// Local time zone offset in ticks (local = utc + offset), for `utc_ticks`.
+/// Local time zone offset in ticks (local = utc + offset) at the moment
+/// `utc_ticks`, using the zone's daylight-saving rules for that date (not
+/// today's, as FileTimeToLocalFileTime would: an event across a DST change
+/// would show an hour off).
 fn local_offset(utc_ticks: i64) -> i64 {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
     let ft = FILETIME {
         dwLowDateTime: utc_ticks as u32,
         dwHighDateTime: (utc_ticks >> 32) as u32,
     };
-    let mut local = FILETIME::default();
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut local_ft = FILETIME::default();
     unsafe {
-        if FileTimeToLocalFileTime(&ft, &mut local).is_ok() {
-            let l = ((local.dwHighDateTime as i64) << 32) | local.dwLowDateTime as i64;
-            return l - utc_ticks;
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+            && SystemTimeToFileTime(&local, &mut local_ft).is_ok()
+        {
+            let l = ((local_ft.dwHighDateTime as i64) << 32) | local_ft.dwLowDateTime as i64;
+            // SYSTEMTIME keeps whole milliseconds: compare with `utc_ticks` cut
+            // the same way, or 10:00 could come back as 9:59.
+            return l - (utc_ticks - utc_ticks.rem_euclid(10_000));
         }
     }
     0
