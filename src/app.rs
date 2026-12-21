@@ -89,6 +89,9 @@ pub enum Action {
     /// One right-click on Explorer's desktop: the menu on empty space, or
     /// Explorer's own menu when it was on an icon.
     DesktopRightClick,
+    /// Explorer has an icon under the held-back right-press at the point:
+    /// hand the press back to it.
+    DesktopIcon,
 }
 
 impl Action {
@@ -111,6 +114,7 @@ impl Action {
             Action::Notes => 14,
             Action::MenuFromRightClick => 15,
             Action::DesktopRightClick => 16,
+            Action::DesktopIcon => 17,
             Action::Profile(i) => 100 + i,
         }
     }
@@ -133,6 +137,7 @@ impl Action {
             14 => Action::Notes,
             15 => Action::MenuFromRightClick,
             16 => Action::DesktopRightClick,
+            17 => Action::DesktopIcon,
             n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
         }
@@ -199,18 +204,21 @@ fn desktop_right_click(main: HWND, at: POINT) {
         .name("desktop click".into())
         .spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-            if desktop_icon_at(at) {
-                crate::mouse::replay_right_click(at);
+            // The press itself is handed back on the main thread, which also
+            // runs the hook that sees the button's release.
+            let action = if desktop_icon_at(at) {
+                Action::DesktopIcon
             } else {
-                let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(util::isize_to_hwnd(main)),
-                        WM_BECKON_ACTION,
-                        WPARAM(Action::Menu(MenuSection::Full).to_wparam()),
-                        LPARAM(packed as isize),
-                    );
-                }
+                Action::Menu(MenuSection::Full)
+            };
+            let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(util::isize_to_hwnd(main)),
+                    WM_BECKON_ACTION,
+                    WPARAM(action.to_wparam()),
+                    LPARAM(packed as isize),
+                );
             }
             if com {
                 unsafe { CoUninitialize() };
@@ -508,7 +516,8 @@ impl App {
     }
 
     fn perform(&mut self, action: Action, at: Option<POINT>) {
-        if self.paused && action != Action::EscapeHatch {
+        // A right-press held back from Explorer's desktop is still handed back.
+        if self.paused && !matches!(action, Action::EscapeHatch | Action::DesktopIcon) {
             return;
         }
         let at = at.unwrap_or_else(cursor_pos);
@@ -525,6 +534,7 @@ impl App {
                 self.perform(Action::Menu(MenuSection::Full), Some(at));
             }
             Action::DesktopRightClick => desktop_right_click(self.hwnd, at),
+            Action::DesktopIcon => crate::mouse::hand_press_to_explorer(at),
             Action::Menu(section) => {
                 tracing::debug!(?section, x = at.x, y = at.y, "menu");
                 // The bar comes up on the pointer's monitor, where the menu opens.
