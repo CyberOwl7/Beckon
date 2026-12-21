@@ -572,7 +572,7 @@ pub fn activate(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            show(hwnd, SW_RESTORE, SC_RESTORE);
+            show_cmd(hwnd, SW_RESTORE);
         }
         if SetForegroundWindow(hwnd).as_bool() {
             return;
@@ -582,8 +582,11 @@ pub fn activate(hwnd: HWND) {
         let fg = GetForegroundWindow();
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        let attached =
-            fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        // Not with a hung app's thread: Beckon would hang along with it.
+        let attached = fg_thread != 0
+            && fg_thread != me
+            && !IsHungAppWindow(fg).as_bool()
+            && AttachThreadInput(me, fg_thread, true).as_bool();
         // Raising waits for the window's own thread: not for a hung app.
         if responsive(hwnd) {
             let _ = BringWindowToTop(hwnd);
@@ -607,17 +610,15 @@ pub fn activate(hwnd: HWND) {
 }
 
 pub fn minimize(hwnd: HWND) {
-    unsafe {
-        show(hwnd, SW_MINIMIZE, SC_MINIMIZE);
-    }
+    show_cmd(hwnd, SW_MINIMIZE);
 }
 
 pub fn toggle_maximize(hwnd: HWND) {
     unsafe {
         if IsZoomed(hwnd).as_bool() {
-            show(hwnd, SW_RESTORE, SC_RESTORE);
+            show_cmd(hwnd, SW_RESTORE);
         } else {
-            show(hwnd, SW_MAXIMIZE, SC_MAXIMIZE);
+            show_cmd(hwnd, SW_MAXIMIZE);
         }
     }
 }
@@ -665,39 +666,38 @@ unsafe fn queued_if_hung(hwnd: HWND, cmd: SHOW_WINDOW_CMD) -> bool {
     true
 }
 
-/// ShowWindow for another app's window that never waits on a hung app.
+/// ShowWindow for another app's window. Never waits on a hung app. When
+/// Windows refuses, posts the matching WM_SYSCOMMAND instead: windows of apps
+/// running as admin reject ShowWindow from Beckon (UIPI, "access denied"), but
+/// take the same system command Explorer's taskbar posts to them.
 pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
-    unsafe {
-        if !queued_if_hung(hwnd, cmd) {
-            let _ = ShowWindow(hwnd, cmd);
-        }
-    }
-}
-
-/// ShowWindow, falling back to posting the matching WM_SYSCOMMAND when Windows
-/// refuses it. Windows of apps running as admin reject ShowWindow from Beckon
-/// (UIPI, "access denied"), but take the same system command Explorer's taskbar
-/// posts to them.
-unsafe fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, sc: u32) {
     use windows::Win32::Foundation::{
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
-    if queued_if_hung(hwnd, cmd) {
-        return;
+    unsafe {
+        if queued_if_hung(hwnd, cmd) {
+            return;
+        }
+        SetLastError(WIN32_ERROR(0));
+        let _ = ShowWindow(hwnd, cmd);
+        let err = GetLastError();
+        if err != ERROR_ACCESS_DENIED {
+            return;
+        }
+        let sc = match cmd {
+            SW_RESTORE => SC_RESTORE,
+            SW_MINIMIZE => SC_MINIMIZE,
+            SW_MAXIMIZE => SC_MAXIMIZE,
+            _ => return,
+        };
+        let posted = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
+        tracing::info!(
+            hwnd = hwnd.0 as isize,
+            cmd = cmd.0,
+            posted = posted.is_ok(),
+            "ShowWindow refused (admin window?); posted the system command instead"
+        );
     }
-    SetLastError(WIN32_ERROR(0));
-    let _ = ShowWindow(hwnd, cmd);
-    let err = GetLastError();
-    if err != ERROR_ACCESS_DENIED {
-        return;
-    }
-    let posted = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
-    tracing::info!(
-        hwnd = hwnd.0 as isize,
-        cmd = cmd.0,
-        posted = posted.is_ok(),
-        "ShowWindow refused (admin window?); posted the system command instead"
-    );
 }
 
 pub fn close(hwnd: HWND) {
@@ -754,9 +754,10 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
             bottom: y + h,
         }
     };
-    if !responsive(hwnd) {
-        // Moving reads the window's size between steps, which a hung app
-        // cannot answer; it would only freeze Beckon.
+    let busy = !responsive(hwnd);
+    if busy && unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
+        // Moving these reads the window's size between steps, which a busy
+        // app cannot answer; it would only freeze Beckon.
         tracing::info!(hwnd = hwnd.0 as isize, "window not answering; not moved");
         return;
     }
@@ -814,7 +815,12 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
             n.top,
             n.right - n.left,
             n.bottom - n.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            if busy {
+                // Moved when the app answers again.
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            },
         );
         if maximized {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);

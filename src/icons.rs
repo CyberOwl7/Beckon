@@ -118,15 +118,23 @@ pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
     })
 }
 
+/// How often a window's icon is read again at most: titles can change many
+/// times a second, and Windows reports both the same way.
+const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    /// When each window's icon was last dropped by `window_redrawn`.
+    static DROPPED: RefCell<HashMap<isize, std::time::Instant>> = RefCell::new(HashMap::new());
+    /// Windows that changed again too soon after that, and the timer that
+    /// drops their icons (0: none).
+    static LATER: RefCell<(Vec<isize>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
 /// The window says its title or icon changed: its cached icon is dropped so
 /// the next paint reads it again (an app that swaps its icon kept the old
-/// one until its window closed). At most once in five seconds per window,
-/// since titles can change many times a second. True if an icon was dropped.
+/// one until its window closed). Within five seconds of the last time, that
+/// happens when they are over. True if an icon was dropped now.
 pub fn window_redrawn(hwnd: HWND) -> bool {
-    use std::time::{Duration, Instant};
-    thread_local! {
-        static LAST: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
-    }
     let key = hwnd.0 as isize;
     let cached = CACHE.with(|c| {
         c.try_borrow()
@@ -135,28 +143,52 @@ pub fn window_redrawn(hwnd: HWND) -> bool {
     if !cached {
         return false;
     }
-    let due = LAST.with(|l| {
-        let mut l = l.borrow_mut();
-        if l.len() > 256 {
-            l.clear();
-        }
-        let due = l
+    let left = DROPPED.with(|d| {
+        d.borrow()
             .get(&key)
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-        if due {
-            l.insert(key, Instant::now());
-        }
-        due
+            .and_then(|t| REREAD.checked_sub(t.elapsed()))
     });
-    if !due {
-        return false;
+    match left {
+        Some(left) => {
+            LATER.with(|l| {
+                let mut l = l.borrow_mut();
+                if !l.0.contains(&key) {
+                    l.0.push(key);
+                }
+                if l.1 == 0 {
+                    let ms = left.as_millis() as u32 + 1;
+                    l.1 = unsafe { SetTimer(None, 0, ms, Some(redrawn_later)) };
+                }
+            });
+            false
+        }
+        None => {
+            drop_window_icon(key);
+            true
+        }
     }
+}
+
+fn drop_window_icon(key: isize) {
+    DROPPED.with(|d| {
+        let mut d = d.borrow_mut();
+        d.retain(|_, t| t.elapsed() < REREAD);
+        d.insert(key, std::time::Instant::now());
+    });
     CACHE.with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() {
             c.by_hwnd.retain(|(h, _), _| *h != key);
         }
     });
-    true
+}
+
+unsafe extern "system" fn redrawn_later(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let (keys, _) = LATER.with(|l| l.take());
+    for key in keys {
+        drop_window_icon(key);
+    }
+    crate::bar::repaint_all();
 }
 
 /// Bitmap for an icon handle we own, cached under `key` (change the key when

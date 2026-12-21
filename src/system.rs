@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SendNotifyMessageW, HWND_BROADCAST, WM_APP, WM_SETTINGCHANGE,
+    PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_APP, WM_SETTINGCHANGE,
 };
 
 // ---------- Volume ----------
@@ -165,16 +165,24 @@ pub fn toggle_dark_mode() {
                 4,
             );
         }
-        let area = w!("ImmersiveColorSet");
-        // Told without waiting for each window's answer: with many windows
-        // open (or one slow app) the wait froze the bar for seconds.
-        let _ = SendNotifyMessageW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(area.as_ptr() as isize),
-        );
     }
+    // Each window is told and waited for in turn, which froze the bar for
+    // seconds with many windows open: on its own thread. The message carries a
+    // pointer, so it can't be sent without waiting (SendNotifyMessage).
+    let _ = std::thread::Builder::new()
+        .name("theme change".into())
+        .spawn(|| unsafe {
+            let area = w!("ImmersiveColorSet");
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(area.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            );
+        });
 }
 
 // ---------- Power ----------

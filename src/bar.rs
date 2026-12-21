@@ -253,6 +253,8 @@ struct Bar {
     /// Hover, pressed, dragging and open folder as last shown (to tell the
     /// compositor which buttons changed).
     painted: (Option<Hit>, Option<Hit>, bool, Option<usize>),
+    /// The next light paint changes more than the hovered button.
+    all_changed: bool,
     /// Performance text this bar last painted (repaint only when it changes).
     perf_text: String,
     monitor: Monitor,
@@ -387,9 +389,12 @@ struct Shared {
     pins: Vec<crate::pins::Pin>,
 }
 
-/// Re-reads the bar's pins from pins.toml and repaints.
-pub fn reload_pins() {
-    let pins = crate::pins::Pins::load().bar;
+/// Re-reads the bar's pins from pins.toml and repaints. A file with a typo
+/// changes nothing (false): the bar keeps the pins it shows.
+pub fn reload_pins() -> bool {
+    let Some(pins) = crate::pins::Pins::try_load().map(|p| p.bar) else {
+        return false;
+    };
     SHARED.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             if let Some(s) = s.as_mut() {
@@ -398,6 +403,7 @@ pub fn reload_pins() {
         }
     });
     repaint_all();
+    true
 }
 
 /// The windows of the task button standing for `rep`.
@@ -967,7 +973,10 @@ pub fn repaint_all() {
 /// Repaints every bar from what it worked out for its last full paint: for
 /// animation frames, where nothing but the drawing itself moved.
 pub fn repaint_all_light() {
-    bar_windows().into_iter().flatten().for_each(paint_light);
+    for h in bar_windows().into_iter().flatten() {
+        with_bar(h, |b| b.all_changed = true);
+        paint_light(h);
+    }
 }
 
 /// Whether the bar list is borrowed right now (a bar call is under way
@@ -1109,6 +1118,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         stale: false,
         model: None,
         painted: (None, None, false, None),
+        all_changed: false,
     };
     bar.position(cfg);
     if bar.auto_hides(cfg) {
@@ -2674,8 +2684,9 @@ impl Bar {
             crate::folders::open_pin(),
         );
         let was = std::mem::replace(&mut self.painted, now);
+        let all = std::mem::take(&mut self.all_changed);
         let dirty = match before {
-            Some(old) if old == self.layout && !now.2 && !was.2 && now.3 == was.3 => {
+            Some(old) if !all && old == self.layout && !now.2 && !was.2 && now.3 == was.3 => {
                 [was.0, was.1, now.0, now.1]
                     .into_iter()
                     .flatten()

@@ -13,9 +13,9 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -73,14 +73,15 @@ pub fn hand_press_to_explorer(at: POINT) {
     if HELD_AT.with(|c| c.get()) != (at.x, at.y) {
         return;
     }
+    let (down, up) = right_button();
     match HELD.with(|h| h.get()) {
         Held::Down => {
             HELD.with(|h| h.set(Held::Handed));
-            inject_at(at, &[MOUSEEVENTF_RIGHTDOWN]);
+            inject_at(at, &[down]);
         }
         Held::Clicked => {
             HELD.with(|h| h.set(Held::None));
-            inject_at(at, &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+            inject_at(at, &[down, up]);
         }
         _ => {}
     }
@@ -92,7 +93,7 @@ fn own_right_down() {
         Held::Handed => HELD.with(|h| h.set(Held::Passed)),
         Held::UpOwed => {
             HELD.with(|h| h.set(Held::None));
-            send(&[button(MOUSEEVENTF_RIGHTUP)]);
+            send(&[button(right_button().1)]);
         }
         _ => {}
     }
@@ -108,6 +109,27 @@ fn held_right_up() -> Option<bool> {
     };
     HELD.with(|h| h.set(next));
     Some(eat)
+}
+
+/// A new right-press while an earlier held one still waits for its release:
+/// that release never reached the hook. If Beckon's copy of that press is on
+/// its way to Explorer, Explorer is owed the release.
+fn after_lost_release(held: Held) -> Held {
+    match held {
+        Held::Down | Held::Passed => Held::None,
+        Held::Handed => Held::UpOwed,
+        other => other,
+    }
+}
+
+/// The right button's press and release for SendInput, which means the
+/// physical buttons: with the buttons swapped, the left one is the right one.
+fn right_button() -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    } else {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    }
 }
 
 fn button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -310,7 +332,10 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
     // lock screen) must not leave a later, unrelated release swallowed.
     match msg {
         WM_MBUTTONDOWN => SWALLOW_MUP.with(|c| c.set(false)),
-        WM_RBUTTONDOWN => SWALLOW_RUP.with(|c| c.set(false)),
+        WM_RBUTTONDOWN => {
+            SWALLOW_RUP.with(|c| c.set(false));
+            HELD.with(|h| h.set(after_lost_release(h.get())));
+        }
         _ => {}
     }
     match msg {
@@ -446,5 +471,24 @@ impl Drop for MouseHooks {
                 let _ = UnhookWinEvent(self.movesize);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_release_does_not_touch_the_next_click() {
+        // As the hook runs it: a new press, then its release.
+        let next_release = |held| {
+            HELD.with(|h| h.set(after_lost_release(held)));
+            held_right_up()
+        };
+        for held in [Held::None, Held::Down, Held::Handed, Held::Passed] {
+            assert_eq!(next_release(held), None);
+        }
+        // Explorer still gets the release it is owed.
+        assert!(after_lost_release(Held::Handed) == Held::UpOwed);
     }
 }

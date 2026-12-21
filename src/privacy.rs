@@ -132,7 +132,8 @@ pub fn set_enabled(on: bool) {
                     camera: in_use("webcam"),
                 };
                 if let Ok(mut s) = STATE.lock() {
-                    if s.as_ref() != Some(&now) {
+                    // Not after it was switched off, which emptied it.
+                    if ENABLED.load(Ordering::SeqCst) && s.as_ref() != Some(&now) {
                         *s = Some(now);
                         changed();
                     }
