@@ -226,6 +226,40 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::
     std::fs::rename(&tmp, path)
 }
 
+/// The current text of a settings file Beckon is about to rewrite: empty if
+/// it doesn't exist yet. None (logged) if it exists but can't be read, for
+/// example saved as UTF-16 or locked by an editor: the caller must then not
+/// write, or the user's file would be replaced.
+pub fn read_for_rewrite(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => {
+            tracing::error!("{} can't be read, not overwriting it: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Whether a TOML settings file may be replaced: it is missing or empty, or
+/// it reads and parses as `T`. A file with a typo or in another encoding
+/// loads as nothing, so saving over it would throw away everything in it.
+pub fn may_rewrite<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> bool {
+    let Some(old) = read_for_rewrite(path) else {
+        return false;
+    };
+    if old.trim().is_empty() {
+        return true;
+    }
+    match toml::from_str::<T>(&old) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!("{} has an error, not overwriting it: {e}", path.display());
+            false
+        }
+    }
+}
+
 /// `s` without `prefix` (ASCII case ignored), or None. Never panics on
 /// multi-byte text, unlike slicing at `prefix.len()`.
 pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -249,5 +283,36 @@ mod prefix_tests {
         assert_eq!(strip_prefix_ci(r"C:\Users\Yaé", r"C:\Users\Yae"), None);
         assert_eq!(strip_prefix_ci("ab", "abc"), None);
         assert_eq!(strip_prefix_ci("", ""), Some(""));
+    }
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::may_rewrite;
+
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct File {
+        name: String,
+    }
+
+    #[test]
+    fn refuses_files_it_cannot_read_or_parse() {
+        let dir = std::env::temp_dir().join(format!("beckon-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.toml");
+        assert!(may_rewrite::<File>(&p), "missing file");
+        std::fs::write(&p, "  \n").unwrap();
+        assert!(may_rewrite::<File>(&p), "empty file");
+        std::fs::write(&p, "name = \"a\"\n").unwrap();
+        assert!(may_rewrite::<File>(&p), "good file");
+        std::fs::write(&p, "name = \n").unwrap();
+        assert!(!may_rewrite::<File>(&p), "typo");
+        // "name" saved as UTF-16 LE with a BOM, as Notepad's "Unicode".
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("name = \"a\"".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&p, utf16).unwrap();
+        assert!(!may_rewrite::<File>(&p), "UTF-16");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

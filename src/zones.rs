@@ -111,9 +111,13 @@ fn save(store: &Store) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, format!("{header}{text}")).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    // A zones.toml with a typo was not applied: keep it rather than replace
+    // the user's layouts with what is in memory.
+    if !crate::util::may_rewrite::<Store>(&path) {
+        return;
+    }
+    if let Err(e) = crate::util::write_atomic(&path, format!("{header}{text}")) {
+        tracing::error!("could not write zones.toml: {e}");
     }
 }
 

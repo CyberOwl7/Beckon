@@ -101,12 +101,10 @@ fn save_snippets(list: Vec<Snippet>) {
     let body = format!(
         "# Beckon snippets: pinned clipboard texts, listed first in clipboard history.\n\n{text}"
     );
-    // A file with a typo reads as no snippets: don't overwrite it with that.
-    if let Ok(old) = std::fs::read_to_string(snippets_path()) {
-        if let Err(e) = toml::from_str::<SnippetFile>(&old) {
-            tracing::error!("snippets.toml has an error, not overwriting it: {e}");
-            return;
-        }
+    // A file with a typo (or in another encoding) reads as no snippets: don't
+    // overwrite it with that.
+    if !crate::util::may_rewrite::<SnippetFile>(&snippets_path()) {
+        return;
     }
     if let Err(e) = crate::util::write_atomic(&snippets_path(), body) {
         tracing::error!("snippets not saved: {e}");
