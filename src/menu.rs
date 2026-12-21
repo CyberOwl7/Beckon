@@ -163,7 +163,7 @@ impl TileId {
             TileId::DarkMode => '\u{E790}',
             TileId::Previous => '\u{E892}',
             TileId::PlayPause => {
-                if crate::media::now().is_some_and(|m| m.playing) {
+                if crate::media::first().is_some_and(|(m, _)| m.playing) {
                     '\u{E769}'
                 } else {
                     '\u{E768}'
@@ -213,7 +213,8 @@ enum Kind {
     Command(Command),
     /// A file, browser tab or Settings page.
     Found(crate::find::Found),
-    /// What's playing: cover art, title and artist (not selectable).
+    /// One app's media: cover art, title and artist (opens the app), and its
+    /// own previous, play/pause and next buttons. Columns as in [`now_parts`].
     NowPlaying(crate::media::NowPlaying),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
@@ -256,6 +257,19 @@ fn tile_rects(r: RectF, n: usize) -> Vec<RectF> {
     (0..n)
         .map(|i| RectF::new(inner.x + i as f32 * (w + TILE_GAP), inner.y, w, inner.h))
         .collect()
+}
+
+/// The parts of a now-playing row: the song, then its three buttons.
+fn now_parts(r: RectF) -> [RectF; 4] {
+    let b = 36.0;
+    let x = r.x + r.w - 4.0 - 3.0 * b;
+    let btn = |i: f32| RectF::new(x + i * b, r.y + (r.h - b) / 2.0, b, b);
+    [
+        RectF::new(r.x, r.y, x - 4.0 - r.x, r.h),
+        btn(0.0),
+        btn(1.0),
+        btn(2.0),
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +321,8 @@ struct Menu {
     /// The commands button in the footer row.
     cmd_rect: Option<RectF>,
     cmd_hover: bool,
+    /// The order of the now-playing rows while the menu is open.
+    media: crate::media::Order,
     /// Show app volume sliders in quick settings.
     quick_apps: bool,
     /// Files and tabs from the search worker, the request they answer, and its query.
@@ -399,7 +415,6 @@ pub fn on_brightness() {
     }
 }
 
-/// Called when the app list finished loading.
 /// Repaints with the new song when the menu is open.
 pub fn on_media() {
     let shown = with_menu(|m| {
@@ -413,6 +428,7 @@ pub fn on_media() {
     }
 }
 
+/// Called when the app list finished loading.
 pub fn on_apps_ready() {
     apps::take_ready();
     let hwnd = with_menu(|m| {
@@ -482,6 +498,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.pin_scroll = 0;
         m.pin_hover = None;
         m.cmd_hover = false;
+        m.media = crate::media::Order::now();
         m.quick_apps = cfg.mixer.quick_apps;
         m.search = cfg.search.clone();
         m.found_extra.clear();
@@ -604,6 +621,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             sections: Vec::new(),
             quick_tiles: Vec::new(),
             bar_pins: Vec::new(),
+            media: Default::default(),
             pin_scroll: 0,
             pin_rects: Vec::new(),
             pin_hover: None,
@@ -831,16 +849,7 @@ impl Menu {
         if self.section == MenuSection::Full && q.is_empty() {
             // Volume and media controls up front in the full menu.
             let mut quick = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
-            if let Some(np) = crate::media::now() {
-                quick.push(Row::now_playing(np));
-            }
-            quick.push(Row::tiles(vec![
-                tile(TileId::Mute, "Mute", system::muted()),
-                tile(TileId::Previous, "Previous", false),
-                tile(TileId::PlayPause, "Play / pause", false),
-                tile(TileId::Next, "Next", false),
-                tile(TileId::Mixer, "Mixer", false),
-            ]));
+            quick.extend(sound_rows(self.media.list()));
             if self.quick_apps {
                 quick.extend(app_sliders());
             }
@@ -862,16 +871,7 @@ impl Menu {
         match self.section {
             MenuSection::QuickSettings => {
                 let mut group = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
-                if let Some(np) = crate::media::now() {
-                    group.push(Row::now_playing(np));
-                }
-                group.push(Row::tiles(vec![
-                    tile(TileId::Mute, "Mute", system::muted()),
-                    tile(TileId::Previous, "Previous", false),
-                    tile(TileId::PlayPause, "Play / pause", false),
-                    tile(TileId::Next, "Next", false),
-                    tile(TileId::Mixer, "Mixer", false),
-                ]));
+                group.extend(sound_rows(self.media.list()));
                 push_group(&mut rows, "Sound", group);
                 if self.quick_apps {
                     let apps = app_sliders();
@@ -1117,7 +1117,32 @@ impl Menu {
             .get(sel)
             .filter(|r| !r.title.is_empty())
             .map(|r| (r.title.clone(), r.subtitle.clone()));
+        // A player is followed by its id: its song may be what changed.
+        let player = |r: &Row| match &r.kind {
+            Kind::NowPlaying(np) => Some(np.id),
+            _ => None,
+        };
+        let picked_player = self.rows.get(sel).and_then(player);
+        let dragged = self.dragging.and_then(|i| match self.rows.get(i)?.kind {
+            Kind::Slider(id, _) => Some(id),
+            _ => None,
+        });
         self.rebuild_rows();
+        // Players coming or going move the sliders below them.
+        // One that is gone keeps the drag, on no row.
+        self.dragging = dragged.map(|id| {
+            self.rows
+                .iter()
+                .position(|r| matches!(r.kind, Kind::Slider(s, _) if s == id))
+                .unwrap_or(usize::MAX)
+        });
+        if let Some(id) = picked_player {
+            if let Some(i) = self.rows.iter().position(|r| player(r) == Some(id)) {
+                self.selected = i;
+                self.col = col.min(self.tile_count(i).saturating_sub(1));
+                return;
+            }
+        }
         // Follow the same row if new rows (late search results) moved it.
         let sel = picked
             .and_then(|(t, s)| {
@@ -1135,6 +1160,7 @@ impl Menu {
     fn tile_count(&self, row: usize) -> usize {
         match self.rows.get(row).map(|r| &r.kind) {
             Some(Kind::Tiles(t)) => t.len(),
+            Some(Kind::NowPlaying(_)) => 4,
             _ => 1,
         }
     }
@@ -1149,7 +1175,7 @@ impl Menu {
     fn selectable(&self, i: usize) -> bool {
         self.rows
             .get(i)
-            .is_some_and(|r| !matches!(r.kind, Kind::Note | Kind::NowPlaying(_)))
+            .is_some_and(|r| !matches!(r.kind, Kind::Note))
     }
 
     fn first_selectable_from(&self, start: usize, step: isize) -> usize {
@@ -1396,8 +1422,21 @@ impl Menu {
                         continue;
                     }
                     Kind::NowPlaying(np) => {
+                        let parts = now_parts(r);
+                        for (c, part) in parts.iter().enumerate() {
+                            if (i == selected && c == col) || hover == Some((i, c)) {
+                                p.fill_round_rect(*part, 6.0, theme.hover);
+                            }
+                            if i == selected && c == col {
+                                p.stroke_round_rect(*part, 6.0, theme.accent, 1.5);
+                            }
+                        }
+                        let play = if np.playing { '\u{E769}' } else { '\u{E768}' };
+                        for (g, part) in ['\u{E892}', play, '\u{E893}'].iter().zip(&parts[1..]) {
+                            p.glyph(*g, *part, 14.0, theme.text);
+                        }
                         let art = RectF::new(r.x + 8.0, r.y + 6.0, r.h - 12.0, r.h - 12.0);
-                        match crate::media::art() {
+                        match crate::media::art(np.art_version) {
                             Some(b) => p.bitmap(&b, art, 1.0),
                             None => {
                                 p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
@@ -1405,7 +1444,7 @@ impl Menu {
                             }
                         }
                         let tx = art.x + art.w + 12.0;
-                        let tw = r.x + r.w - 8.0 - tx;
+                        let tw = parts[0].x + parts[0].w - 4.0 - tx;
                         p.text(
                             &np.title,
                             RectF::new(tx, r.y + 7.0, tw, 20.0),
@@ -1723,6 +1762,10 @@ impl Menu {
                 .iter()
                 .position(|r| r.contains(x, y))
                 .map(|c| (i, c)),
+            Kind::NowPlaying(_) => now_parts(self.row_rects[i])
+                .iter()
+                .position(|r| r.contains(x, y))
+                .map(|c| (i, c)),
             _ => Some((i, 0)),
         }
     }
@@ -1806,6 +1849,23 @@ impl Row {
             header: None,
         }
     }
+}
+
+/// The rows under the volume slider: each app's media, then the sound tiles.
+/// With no media to control, the tiles have buttons that press the media keys.
+fn sound_rows(media: Vec<crate::media::NowPlaying>) -> Vec<Row> {
+    let mut tiles = vec![tile(TileId::Mute, "Mute", system::muted())];
+    if media.is_empty() {
+        tiles.extend([
+            tile(TileId::Previous, "Previous", false),
+            tile(TileId::PlayPause, "Play / pause", false),
+            tile(TileId::Next, "Next", false),
+        ]);
+    }
+    tiles.push(tile(TileId::Mixer, "Mixer", false));
+    let mut rows: Vec<Row> = media.into_iter().map(Row::now_playing).collect();
+    rows.push(Row::tiles(tiles));
+    rows
 }
 
 /// Reorders the full menu's groups (each starts at a row with a header) to
@@ -2048,7 +2108,19 @@ fn execute(index: usize) {
     };
     let Some(row) = row else { return };
     match row.kind {
-        Kind::Note | Kind::Slider(..) | Kind::NowPlaying(_) => {}
+        Kind::Note | Kind::Slider(..) => {}
+        Kind::NowPlaying(np) => {
+            use crate::media::Cmd;
+            match with_menu(|m| m.col).unwrap_or(0) {
+                1 => crate::media::command_to(np.id, Cmd::Previous),
+                2 => crate::media::command_to(np.id, Cmd::PlayPause),
+                3 => crate::media::command_to(np.id, Cmd::Next),
+                _ => {
+                    hide();
+                    crate::media::open_app(&np);
+                }
+            }
+        }
         Kind::Tiles(tiles) => {
             let col = with_menu(|m| m.col).unwrap_or(0);
             if let Some(t) = tiles.get(col) {
@@ -2378,7 +2450,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             return true;
                         }
                         let n = m.tile_count(i);
-                        if matches!(m.rows.get(i).map(|r| &r.kind), Some(Kind::Tiles(_))) {
+                        if matches!(
+                            m.rows.get(i).map(|r| &r.kind),
+                            Some(Kind::Tiles(_) | Kind::NowPlaying(_))
+                        ) {
                             m.col = if right {
                                 (m.col + 1) % n
                             } else {
@@ -2398,7 +2473,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         || with_menu(|m| {
                             matches!(
                                 m.rows.get(m.selected).map(|r| &r.kind),
-                                Some(Kind::Tiles(_))
+                                Some(Kind::Tiles(_) | Kind::NowPlaying(_))
                             )
                         }) == Some(true) =>
                 {
@@ -2438,7 +2513,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     && m.query.is_empty()
                     && matches!(
                         m.rows.get(m.selected).map(|r| &r.kind),
-                        Some(Kind::Tiles(_))
+                        Some(Kind::Tiles(_) | Kind::NowPlaying(_))
                     )
                 {
                     return false;

@@ -125,7 +125,7 @@ Click the Beckon button on the bar to open the start menu above it.
 - **Search:** just type. It finds pins, open windows, apps, files, open browser tabs, Settings pages and a few commands. Arrow keys pick a result and Enter opens it. See [Search](#search).
 - **Footer:** your account picture and name (opens account settings), then small icons for Lock, Sleep, Sign out, Restart, Shut down, Beckon settings and Quit Beckon. Hover one for its name. See [Confirming risky actions](#confirming-risky-actions).
 
-- **Now playing** shows above the footer while something plays: cover, title and artist (click to bring the app forward), plus previous, play/pause and next. Turn it off with `show_media = false` under `[start]`.
+- **Now playing** shows above the footer while something plays or is paused: a row for each app (up to three, playing ones first) with cover, title and artist (click to bring the app forward), plus its own previous, play/pause and next. Turn it off with `show_media = false` under `[start]`.
 
 Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
 
@@ -303,8 +303,8 @@ The menu opens at the pointer, below it or above it depending on where there is 
 
 ### Quick settings (`Alt`+`Shift`+`Q`)
 
-- **Sound:** volume slider, mute, and previous / play-pause / next for whatever is playing. The full menu also has the volume slider and media buttons.
-- **Now playing:** the song or video playing in any app that reports it to Windows (Spotify, browsers, media players), with its cover art. Previous, play/pause and next control that app directly.
+- **Sound:** volume slider, mute and the mixer. With no media to control, previous / play-pause / next buttons press the media keys. The full menu has all of this too.
+- **Now playing:** a row for every app that reports its media to Windows (Spotify, browsers, media players), playing or paused, with its cover art and its own previous, play/pause and next. Click the song to bring the app forward. Browsers report one item each, so two tabs in the same browser share a row.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
 - **System:** dark mode, night light, Wi-Fi, Bluetooth, Do not disturb and HDR (one tile per HDR display) switch directly; mute too. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
 
@@ -640,7 +640,7 @@ app_badges = true           # apps' unread badges (Discord's dot / ping count)
 attention = true            # orange tint on windows flashing for attention
 show_desktops = true        # desktop button when there are 2+ virtual desktops
 all_desktops = false        # list windows from every virtual desktop
-media_player = false        # compact player (cover, song, play/pause) on the bar
+media_player = false        # compact player (cover, song, play/pause) on the bar; "+2" opens the rest
 
 [bar.layouts.2]             # monitor 2 (1 is the leftmost); leave out a key to follow [bar]
 mode = "docked"             # "centered", "docked", "floating" or "off"
