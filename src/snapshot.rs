@@ -370,6 +370,10 @@ unsafe fn grab(hwnd: HWND) -> Option<(Vec<u8>, u32, u32)> {
         SelectObject(full_dc, old_full);
         SelectObject(small_dc, old_small);
         let _ = DeleteObject(small.into());
+    } else if let Some(small) = small {
+        // The full-size bitmap could not be made (Windows is short of
+        // graphics memory): the small one must not be left behind.
+        let _ = DeleteObject(small.into());
     }
     if !full.is_invalid() {
         let _ = DeleteObject(full.into());

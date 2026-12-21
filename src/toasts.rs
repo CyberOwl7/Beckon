@@ -158,6 +158,42 @@ pub fn on_list(notes: &[Note]) {
     }
 }
 
+/// The id of a card that shows a tray balloon tip, not a notification.
+const BALLOON_ID: u32 = u32::MAX;
+
+/// A balloon tip from a tray icon. Explorer shows these; as the shell Beckon
+/// does, as a card like a notification's. Not shown over a full-screen app
+/// or while do not disturb is on, like other pop-ups.
+pub fn balloon(app: &str, title: &str, body: &str) {
+    if !crate::shell::active() {
+        return;
+    }
+    if crate::gamemode::fullscreen_now() || crate::toggles::dnd() == Some(true) {
+        tracing::info!("balloon tip not shown (full screen or do not disturb)");
+        return;
+    }
+    let (title, body) = if title.trim().is_empty() {
+        (body, "")
+    } else {
+        (title, body)
+    };
+    show(
+        Note {
+            id: BALLOON_ID,
+            app: if app.is_empty() {
+                "App".into()
+            } else {
+                app.into()
+            },
+            app_id: String::new(),
+            title: title.trim().to_string(),
+            body: body.trim().to_string(),
+            time: 0,
+        },
+        0,
+    );
+}
+
 fn with<R>(f: impl FnOnce(&mut Toast) -> R) -> Option<R> {
     TOAST.with(|t| t.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -289,6 +325,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             hide();
+            if with(|t| t.note.as_ref().is_some_and(|n| n.id == BALLOON_ID)) == Some(true) {
+                // A balloon tip is not in the notification panel.
+                return LRESULT(0);
+            }
             let mut r = windows::Win32::Foundation::RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let anchor = POINT {

@@ -97,6 +97,47 @@ pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
     })
 }
 
+/// The window says its title or icon changed: its cached icon is dropped so
+/// the next paint reads it again (an app that swaps its icon kept the old
+/// one until its window closed). At most once in five seconds per window,
+/// since titles can change many times a second. True if an icon was dropped.
+pub fn window_redrawn(hwnd: HWND) -> bool {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
+    }
+    let key = hwnd.0 as isize;
+    let cached = CACHE.with(|c| {
+        c.try_borrow()
+            .is_ok_and(|c| c.by_hwnd.keys().any(|(h, _)| *h == key))
+    });
+    if !cached {
+        return false;
+    }
+    let due = LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.len() > 256 {
+            l.clear();
+        }
+        let due = l
+            .get(&key)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if due {
+            l.insert(key, Instant::now());
+        }
+        due
+    });
+    if !due {
+        return false;
+    }
+    CACHE.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.by_hwnd.retain(|(h, _), _| *h != key);
+        }
+    });
+    true
+}
+
 /// Bitmap for an icon handle we own, cached under `key` (change the key when
 /// the icon changes). Shrunk to `px` pixels when the icon is bigger.
 pub fn for_hicon(key: u64, icon: HICON, px: u32) -> Option<ID2D1Bitmap> {
@@ -149,8 +190,13 @@ fn parsing_cached(
     }
     let bmp = load_parsing(name, icon_only, px, wic, gfx);
     // Search results can name thousands of files: keep the cache bounded.
+    // A quarter goes (whichever comes first), not all of it: emptying the
+    // cache made every icon on screen load again at once.
     if c.by_app.len() >= MAX_BY_APP {
-        c.by_app.clear();
+        let out: Vec<String> = c.by_app.keys().take(MAX_BY_APP / 4).cloned().collect();
+        for k in out {
+            c.by_app.remove(&k);
+        }
     }
     c.by_app.insert(key, bmp.clone());
     bmp

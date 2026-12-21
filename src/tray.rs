@@ -31,6 +31,7 @@ const NIF_MESSAGE: u32 = 0x01;
 const NIF_ICON: u32 = 0x02;
 const NIF_TIP: u32 = 0x04;
 const NIF_STATE: u32 = 0x08;
+const NIF_INFO: u32 = 0x10;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 0x01;
 const NIN_SELECT: u32 = WM_USER;
@@ -107,7 +108,10 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn cache_key(&self) -> u64 {
-        (self.id << 20) ^ self.icon_rev
+        // The low bits wrap after a million picture changes; ids never
+        // share bits with them, so one icon's key can't become another's.
+        // (A changed picture's old key is forgotten in `replace_icon`.)
+        (self.id << 20) | (self.icon_rev & 0xF_FFFF)
     }
 
     pub fn hicon(&self) -> HICON {
@@ -537,6 +541,29 @@ fn exe_of(hwnd: isize) -> String {
         .unwrap_or_default()
 }
 
+/// (exe file name, UID) pairs, see `promoted_set`.
+type Promoted = Vec<(String, Option<u32>)>;
+
+/// `promoted_set`, read at most once in two seconds: at sign-in dozens of
+/// icons arrive in a burst, and each read walks a whole registry key.
+fn promoted_recent() -> Promoted {
+    thread_local! {
+        static RECENT: std::cell::RefCell<Option<(std::time::Instant, Promoted)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        match r.as_ref() {
+            Some((at, set)) if at.elapsed() < std::time::Duration::from_secs(2) => set.clone(),
+            _ => {
+                let set = promoted_set();
+                *r = Some((std::time::Instant::now(), set.clone()));
+                set
+            }
+        }
+    })
+}
+
 /// (exe file name, UID) pairs the user promoted to the taskbar in Windows settings.
 fn promoted_set() -> Vec<(String, Option<u32>)> {
     let mut out = Vec::new();
@@ -669,7 +696,7 @@ fn apply_inner(
             }
             let hwnd = nid.hwnd as i32 as isize;
             let exe = exe_of(hwnd);
-            let promoted = is_promoted(&promoted_set(), &t.pinned, &t.unpinned, &exe, nid.uid);
+            let promoted = is_promoted(&promoted_recent(), &t.pinned, &t.unpinned, &exe, nid.uid);
             let id = t.next_id;
             t.next_id += 1;
             let mut icon = TrayIcon {
@@ -702,6 +729,7 @@ fn apply_inner(
         NIM_DELETE => match pos {
             Some(p) => {
                 let i = t.icons.remove(p);
+                t.rects.retain(|(id, _)| *id != i.id);
                 crate::icons::forget_key(i.cache_key());
                 if i.icon != 0 {
                     unsafe {
@@ -834,7 +862,8 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _probe = crate::stats::probe("tray messages");
     let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
     match cds.dwData {
-        COPYDATA_NOTIFY if cds.cbData >= 32 => {
+        // Any process can send these; one without data must not be read.
+        COPYDATA_NOTIFY if cds.cbData >= 32 && !cds.lpData.is_null() => {
             // Explorer gets the same call first-hand, so its tray stays complete.
             let _ = forward(wparam, lparam);
             let mut data: ShellTrayData = unsafe { std::mem::zeroed() };
@@ -851,6 +880,27 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             }
             let ((ok, changed), notify) = with(|t| (apply(t, data.message, &data.nid), t.notify))
                 .unwrap_or(((false, 0), HWND::default()));
+            // A balloon tip ("Backup finished", "Device ready"). Explorer
+            // draws these; as the shell Beckon has to, or they are lost.
+            if ok && matches!(data.message, NIM_ADD | NIM_MODIFY) && data.nid.flags & NIF_INFO != 0
+            {
+                let body = wide_str(&data.nid.info);
+                if !body.trim().is_empty() {
+                    let from = with(|t| {
+                        t.icons
+                            .iter()
+                            .find(|i| same_icon(i, &data.nid))
+                            .map(|i| (i.tip.clone(), i.exe.clone()))
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                    let name = match from.0.lines().next().map(str::trim) {
+                        Some(tip) if !tip.is_empty() => tip.to_string(),
+                        _ => from.1.trim_end_matches(".exe").to_string(),
+                    };
+                    crate::toasts::balloon(&name, &wide_str(&data.nid.info_title), &body);
+                }
+            }
             if changed != 0 {
                 unsafe {
                     let _ = PostMessageW(
@@ -863,7 +913,10 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             }
             LRESULT(ok as isize)
         }
-        COPYDATA_ICON_RECT if cds.cbData as usize >= std::mem::size_of::<IconIdentifier>() => {
+        COPYDATA_ICON_RECT
+            if cds.cbData as usize >= std::mem::size_of::<IconIdentifier>()
+                && !cds.lpData.is_null() =>
+        {
             let id = unsafe { &*(cds.lpData as *const IconIdentifier) };
             if id.magic != SIGNATURE {
                 return LRESULT(0);

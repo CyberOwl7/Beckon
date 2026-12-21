@@ -703,6 +703,26 @@ pub fn click(members: &[isize]) {
     }
 }
 
+/// Brings the app with this AppUserModelID to the front: its most recently
+/// used window if it has one, else the app is started.
+pub fn open_app(aumid: &str) {
+    let pin = crate::pins::Pin {
+        target: format!("shell:AppsFolder\\{aumid}"),
+        ..Default::default()
+    };
+    let mut id = of_pin(&pin);
+    if id.aumid.is_empty() {
+        id.aumid = aumid.to_lowercase();
+    }
+    let window = crate::winlist::windows_mru()
+        .into_iter()
+        .find(|w| id.matches(&of_window(w.hwnd)));
+    match window {
+        Some(w) => crate::winlist::activate(w.hwnd),
+        None => crate::apps::open(&pin.target),
+    }
+}
+
 /// Starts another window of the app behind `hwnd` (middle-click on its entry).
 pub fn new_window(hwnd: HWND) {
     let id = of_window(hwnd);
