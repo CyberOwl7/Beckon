@@ -181,20 +181,7 @@ pub fn close() {
 }
 
 fn register() -> windows::core::Result<()> {
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let name = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&name),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        Ok(())
-    }
+    util::register_class(CLASS, Some(wndproc), Default::default())
 }
 
 impl Mixer {
@@ -668,10 +655,7 @@ fn settings_hit(x: f32, y: f32) -> bool {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let s = with(|m| m.scale())?;
-    let (x, y) = crate::util::lparam_xy(lparam);
-    let (x, y) = (x / s, y / s);
-    Some((x, y))
+    with(|m| crate::util::lparam_dip(lparam, m.scale()))
 }
 
 /// An app's key, name, volume and (device id, name) it plays on.

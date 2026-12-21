@@ -212,17 +212,9 @@ pub fn close() {
 
 fn create() -> windows::core::Result<HWND> {
     unsafe {
+        util::register_class(CLASS, Some(wndproc), Default::default())?;
         let instance = GetModuleHandleW(None)?;
         let class = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
             util::pcwstr(&class),
@@ -919,8 +911,7 @@ fn act(t: Target) {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let (x, y) = crate::util::lparam_xy(lparam);
-    with(|p| (x / p.scale(), y / p.scale()))
+    with(|p| crate::util::lparam_dip(lparam, p.scale()))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

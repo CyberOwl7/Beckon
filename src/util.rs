@@ -90,6 +90,12 @@ pub fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
     (p.x as f32, p.y as f32)
 }
 
+/// [`lparam_point`] in DIPs, for a window at `scale` (DPI / 96).
+pub fn lparam_dip(lparam: LPARAM, scale: f32) -> (f32, f32) {
+    let (x, y) = lparam_xy(lparam);
+    (x / scale, y / scale)
+}
+
 /// The signed wheel distance in a WM_MOUSEWHEEL WPARAM (120 per notch).
 pub fn wheel_delta(wparam: WPARAM) -> i32 {
     ((wparam.0 >> 16) & 0xFFFF) as i16 as i32
@@ -173,6 +179,34 @@ pub fn reg_binary(
     )?;
     buf.truncate(got as usize);
     Some(buf)
+}
+
+/// Registers window class `class` (a no-op if it already exists) with the
+/// arrow cursor.
+pub fn register_class(
+    class: &str,
+    proc_: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
+    style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadCursorW, RegisterClassExW, IDC_ARROW, WNDCLASSEXW,
+    };
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let name = wide(class);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style,
+            lpfnWndProc: proc_,
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: pcwstr(&name),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+    Ok(())
 }
 
 /// Seconds since the Unix epoch.

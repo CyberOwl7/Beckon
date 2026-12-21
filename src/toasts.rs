@@ -166,17 +166,16 @@ fn ensure() -> Option<HWND> {
     if let Some(h) = with(|t| t.popup.hwnd) {
         return Some(h);
     }
-    trayui::register(CLASS, Some(wndproc)).ok()?;
-    let hwnd = trayui::create(CLASS, WS_EX_NOACTIVATE).ok()?;
+    let popup = Popup::create(
+        CLASS,
+        Some(wndproc),
+        WS_EX_NOACTIVATE,
+        Theme::current(crate::config::ThemeMode::System, false),
+    )?;
+    let hwnd = popup.hwnd;
     TOAST.with(|t| {
         *t.borrow_mut() = Some(Toast {
-            popup: Popup {
-                hwnd,
-                surface: None,
-                dpi: 96,
-                size: (1, 1),
-                theme: Theme::current(crate::config::ThemeMode::System, false),
-            },
+            popup,
             note: None,
             more: 0,
             pending: None,
@@ -230,7 +229,7 @@ fn paint() {
         let theme = t.popup.theme;
         let dpi = t.popup.dpi;
         let more = t.more;
-        if let Some(surf) = trayui::ensure_surface(&mut t.popup) {
+        if let Some(surf) = t.popup.surface() {
             surf.draw(dpi as f32, |p| {
                 let r = RectF::new(0.0, 0.0, W, H);
                 p.fill_round_rect(r, 10.0, trayui::panel(&theme));
@@ -311,5 +310,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
 pub fn trim() {
-    with(|t| crate::trayui::trim_surface(&mut t.popup));
+    with(|t| t.popup.trim());
 }

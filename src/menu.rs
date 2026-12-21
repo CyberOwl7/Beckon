@@ -541,17 +541,9 @@ pub fn hide() {
 
 fn create(main: HWND) -> windows::core::Result<Menu> {
     unsafe {
+        util::register_class(CLASS, Some(wndproc), Default::default())?;
         let instance = GetModuleHandleW(None)?;
         let class = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
             util::pcwstr(&class),
@@ -2273,11 +2265,7 @@ fn run_command(c: Command, main: HWND) {
 }
 
 fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
-    let (x, y) = crate::util::lparam_xy(lparam);
-    with_menu(|m| {
-        let s = m.scale();
-        (x / s, y / s)
-    })
+    with_menu(|m| crate::util::lparam_dip(lparam, m.scale()))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

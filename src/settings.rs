@@ -3258,11 +3258,7 @@ impl Settings {
 }
 
 fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
-    let (x, y) = crate::util::lparam_xy(lparam);
-    with_settings(|s| {
-        let k = s.scale();
-        (x / k, y / k)
-    })
+    with_settings(|m| crate::util::lparam_dip(lparam, m.scale()))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

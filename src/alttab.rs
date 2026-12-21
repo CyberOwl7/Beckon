@@ -113,17 +113,16 @@ fn ensure() -> Option<HWND> {
     if let Some(h) = with(|s| s.popup.hwnd) {
         return Some(h);
     }
-    trayui::register(CLASS, Some(wndproc)).ok()?;
-    let hwnd = trayui::create(CLASS, WS_EX_NOACTIVATE).ok()?;
+    let popup = Popup::create(
+        CLASS,
+        Some(wndproc),
+        WS_EX_NOACTIVATE,
+        Theme::current(crate::config::ThemeMode::System, false),
+    )?;
+    let hwnd = popup.hwnd;
     SW.with(|p| {
         *p.borrow_mut() = Some(Switcher {
-            popup: Popup {
-                hwnd,
-                surface: None,
-                dpi: 96,
-                size: (1, 1),
-                theme: Theme::current(crate::config::ThemeMode::System, false),
-            },
+            popup,
             items: Vec::new(),
             mru: Vec::new(),
             sel: 0,
@@ -374,7 +373,7 @@ fn show() {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        let s = sw.popup.dpi as f32 / 96.0;
+        let s = sw.popup.scale();
         let host = sw.popup.hwnd;
         for it in sw.items.iter_mut() {
             // A minimized window with no saved picture: Windows usually keeps
@@ -447,7 +446,7 @@ fn repaint() {
 fn paint() {
     with(|sw| {
         let (w, h) = sw.popup.size;
-        let s = sw.popup.dpi as f32 / 96.0;
+        let s = sw.popup.scale();
         let (wd, hd) = (w as f32 / s, h as f32 / s);
         let theme = sw.popup.theme;
         let dpi = sw.popup.dpi;
@@ -463,7 +462,7 @@ fn paint() {
         let heads = sw.heads.clone();
         let chips = sw.chips;
         let all = sw.all_desktops;
-        if let Some(surf) = trayui::ensure_surface(&mut sw.popup) {
+        if let Some(surf) = sw.popup.surface() {
             surf.draw(dpi as f32, |p| {
                 let r = RectF::new(0.0, 0.0, wd, hd);
                 p.fill_round_rect(r, 10.0, trayui::panel(&theme));
@@ -672,10 +671,7 @@ fn close_selected() {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let s = with(|sw| sw.popup.dpi as f32 / 96.0)?;
-    let (x, y) = crate::util::lparam_xy(lparam);
-    let (x, y) = (x / s, y / s);
-    Some((x, y))
+    with(|sw| sw.popup.dip(lparam))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -749,5 +745,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
 pub fn trim() {
-    with(|sw| crate::trayui::trim_surface(&mut sw.popup));
+    with(|sw| sw.popup.trim());
 }
