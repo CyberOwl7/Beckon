@@ -250,8 +250,7 @@ fn build(all: bool, keep: Option<HWND>) {
         monitors
             .iter()
             .find(|x| x.handle.0 as isize == m)
-            .map(|x| x.number)
-            .unwrap_or(usize::MAX)
+            .map_or(usize::MAX, |x| x.number)
     };
     let mut order: Vec<usize> = (0..list.len()).collect();
     order.sort_by_key(|&i| (number_of(list[i].monitor.0 as isize), i));
@@ -323,7 +322,7 @@ fn build(all: bool, keep: Option<HWND>) {
             col += 1;
         }
         let content_h = if items.is_empty() { y } else { y + ch };
-        let wd = (widest + PAD).max(chips.map(|(_, b)| b.x + b.w + PAD).unwrap_or(0.0));
+        let wd = (widest + PAD).max(chips.map_or(0.0, |(_, b)| b.x + b.w + PAD));
         if content_h + PAD <= max_h || k <= 0.45 {
             let hd = (content_h + PAD).min(max_h.max(ch + 2.0 * PAD));
             break (items, heads, chips, at, wd, hd);

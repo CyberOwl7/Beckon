@@ -472,8 +472,8 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.footer = crate::footer::items(&row);
         m.popup = crate::footer::items(&popup);
         m.footer_hover = None;
-        m.sections = cfg.menu.sections.clone();
-        m.quick_tiles = cfg.menu.quick_tiles.clone();
+        m.sections.clone_from(&cfg.menu.sections);
+        m.quick_tiles.clone_from(&cfg.menu.quick_tiles);
         MENU_HWND.store(m.hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         if section == MenuSection::QuickSettings {
             crate::toggles::refresh_radios(post_radios_changed);
@@ -788,7 +788,7 @@ impl Menu {
             || self.section == MenuSection::Apps
         {
             if q != self.found_query {
-                self.found_query = q.clone();
+                self.found_query.clone_from(&q);
                 self.found_extra.clear();
                 self.found_gen =
                     crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
@@ -889,8 +889,7 @@ impl Menu {
                         let n = mons
                             .iter()
                             .find(|m| m.handle.0 as isize == b.monitor)
-                            .map(|m| m.number)
-                            .unwrap_or(0);
+                            .map_or(0, |m| m.number);
                         let label = if known.len() > 1 {
                             format!("Display {n}")
                         } else {
@@ -1676,7 +1675,7 @@ impl Menu {
                         .map(|p| p.name.clone())
                 };
                 if let (Some(name), None) = (hovered, footer_hover) {
-                    let left_of = frects.first().map(|(r, _)| r.x).unwrap_or(area.x + area.w);
+                    let left_of = frects.first().map_or(area.x + area.w, |(r, _)| r.x);
                     p.text(
                         &name,
                         RectF::new(label_x, area.y, (left_of - label_x - 8.0).max(0.0), area.h),
@@ -3022,7 +3021,7 @@ fn pin_menu(hwnd: HWND, i: usize) {
         f(&mut pins.bar);
         pins.save();
         crate::bar::reload_pins();
-        with_menu(|m| m.bar_pins = pins.bar.clone());
+        with_menu(|m| m.bar_pins.clone_from(&pins.bar));
         layout_and_paint();
     };
     match picked {

@@ -325,8 +325,7 @@ impl Reader {
                     .as_ref()
                     .and_then(|a| a.DisplayInfo().ok())
                     .and_then(|d| d.DisplayName().ok())
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_else(|| "App".into());
+                    .map_or_else(|| "App".into(), |s| s.to_string_lossy());
                 if !app_id.is_empty() {
                     self.apps.insert(app_id, name.clone());
                 }
@@ -362,7 +361,7 @@ impl Reader {
             app,
             title,
             body,
-            time: n.CreationTime().map(|t| t.universal_time).unwrap_or(0),
+            time: n.CreationTime().map_or(0, |t| t.universal_time),
         }
     }
 }

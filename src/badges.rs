@@ -197,8 +197,7 @@ pub fn draw_attention(p: &crate::render::Painter, r: RectF, windows: &[isize]) {
     if state == TBPF_INDETERMINATE {
         let t = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_millis())
             % 1400) as f32
             / 1400.0;
         let w = bar.w * 0.3;

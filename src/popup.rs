@@ -243,8 +243,7 @@ fn finish(result: Option<usize>) {
 fn ours(hwnd: HWND) -> bool {
     LEVELS.with(|l| {
         l.try_borrow()
-            .map(|l| l.iter().any(|v| v.hwnd == hwnd))
-            .unwrap_or(true)
+            .map_or(true, |l| l.iter().any(|v| v.hwnd == hwnd))
     })
 }
 
@@ -755,10 +754,7 @@ fn on_key(vk: VIRTUAL_KEY) {
             let mut l = l.borrow_mut();
             let lv = l.get_mut(depth)?;
             let n = lv.items.len() as i32;
-            let mut i = lv
-                .hover
-                .map(|h| h as i32)
-                .unwrap_or(if dir > 0 { -1 } else { n });
+            let mut i = lv.hover.map_or(if dir > 0 { -1 } else { n }, |h| h as i32);
             for _ in 0..n {
                 i = (i + dir).rem_euclid(n);
                 if lv.items[i as usize].selectable() {
@@ -832,7 +828,7 @@ fn on_char(c: char) {
         let mut l = l.borrow_mut();
         let lv = l.get_mut(depth)?;
         let n = lv.items.len();
-        let start = lv.hover.map(|h| h + 1).unwrap_or(0);
+        let start = lv.hover.map_or(0, |h| h + 1);
         let i = (0..n).map(|k| (start + k) % n).find(|&k| {
             let it = &lv.items[k];
             it.selectable() && it.kind != Kind::Header && it.text.to_lowercase().starts_with(c)
@@ -895,7 +891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(lv) = l.borrow_mut().get_mut(depth) {
                     let s = lv.dpi as f32 / 96.0;
                     let full = lv.tops.last().copied().unwrap_or(0.0)
-                        + lv.items.last().map(|i| i.height()).unwrap_or(0.0)
+                        + lv.items.last().map_or(0.0, |i| i.height())
                         + PAD;
                     let max = (full - lv.size.1 as f32 / s).max(0.0);
                     lv.scroll = (lv.scroll - delta / 120.0 * row_h() * 3.0).clamp(0.0, max);

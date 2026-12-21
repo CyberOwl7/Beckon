@@ -59,7 +59,7 @@ impl Device {
         unsafe { self.volume.GetMasterVolumeLevelScalar().unwrap_or(0.0) }
     }
     pub fn muted(&self) -> bool {
-        unsafe { self.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false) }
+        unsafe { self.volume.GetMute().is_ok_and(|b| b.as_bool()) }
     }
     pub fn peak(&self) -> f32 {
         self.meter
@@ -221,8 +221,7 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
                 "system".to_string()
             } else {
                 exe.as_deref()
-                    .map(|e| e.to_lowercase())
-                    .unwrap_or_else(|| format!("pid:{pid}"))
+                    .map_or_else(|| format!("pid:{pid}"), |e| e.to_lowercase())
             };
             if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                 a.sessions.push((simple, meter));
@@ -518,10 +517,9 @@ pub fn route_app(pids: &[u32], id: Option<&str>) -> bool {
     let mut ok = true;
     for &pid in pids {
         for role in [eConsole, eMultimedia] {
-            let raw = target
-                .as_ref()
-                .map(|h| unsafe { std::mem::transmute_copy::<HSTRING, *mut c_void>(h) })
-                .unwrap_or(std::ptr::null_mut());
+            let raw = target.as_ref().map_or(std::ptr::null_mut(), |h| unsafe {
+                std::mem::transmute_copy::<HSTRING, *mut c_void>(h)
+            });
             let hr = unsafe { f.SetPersistedDefaultAudioEndpoint(pid, eRender.0, role.0, raw) };
             if hr.is_err() {
                 tracing::warn!(pid, "per-app output refused: {hr:?}");
@@ -597,7 +595,7 @@ fn sessions_of(key: &str) -> (String, Vec<App>) {
         for a in d.apps {
             if a.key == key {
                 if name.is_empty() {
-                    name = a.name.clone();
+                    name.clone_from(&a.name);
                 }
                 found.push(a);
             }

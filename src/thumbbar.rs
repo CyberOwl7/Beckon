@@ -215,11 +215,7 @@ fn copy(icon: isize) -> isize {
     if icon == 0 {
         return 0;
     }
-    unsafe {
-        CopyIcon(HICON(icon as *mut _))
-            .map(|h| h.0 as isize)
-            .unwrap_or(0)
-    }
+    unsafe { CopyIcon(HICON(icon as *mut _)).map_or(0, |h| h.0 as isize) }
 }
 
 /// Icon-cache key for one of our own icon handles (unique while the handle lives).

@@ -867,7 +867,7 @@ fn shared<R>(f: impl FnOnce(&Shared) -> R) -> Option<R> {
 
 /// Number of live bars.
 pub fn count() -> usize {
-    BARS.with(|b| b.try_borrow().map(|v| v.len()).unwrap_or(0))
+    BARS.with(|b| b.try_borrow().map_or(0, |v| v.len()))
 }
 
 /// Destroys every bar and releases the screen space they reserved.
@@ -1260,11 +1260,11 @@ impl Bar {
             }
         }
         let b = self.layout.beckon;
-        let pins_end = pins.last().map(|(r, _)| r.x + r.w).unwrap_or(b.x + b.w);
+        let pins_end = pins.last().map_or(b.x + b.w, |(r, _)| r.x + r.w);
         let in_pins = x >= b.x && x <= pins_end + 12.0;
         if in_pins || matches!(item, DragItem::Pin(_)) {
             let slot = pins.iter().filter(|(r, _)| r.x + r.w / 2.0 < x).count();
-            let line = pins.get(slot).map(|(r, _)| r.x).unwrap_or(pins_end + 1.0);
+            let line = pins.get(slot).map_or(pins_end + 1.0, |(r, _)| r.x);
             return (DropAt::Pins(slot), Some(line));
         }
         let tasks = &self.layout.tasks;
@@ -1274,8 +1274,7 @@ impl Bar {
         let slot = tasks.iter().filter(|(r, _)| r.x + r.w / 2.0 < x).count();
         let line = tasks
             .get(slot)
-            .map(|(r, _)| r.x)
-            .unwrap_or_else(|| tasks.last().map(|(r, _)| r.x + r.w).unwrap_or(x));
+            .map_or_else(|| tasks.last().map_or(x, |(r, _)| r.x + r.w), |(r, _)| r.x);
         (DropAt::Tasks(slot), Some(line))
     }
 
@@ -1297,8 +1296,7 @@ impl Bar {
         let slot = icons.iter().filter(|r| r.x + r.w / 2.0 < x).count();
         let line = icons
             .get(slot)
-            .map(|r| r.x)
-            .unwrap_or_else(|| icons.last().map(|r| r.x + r.w).unwrap_or(x));
+            .map_or_else(|| icons.last().map_or(x, |r| r.x + r.w), |r| r.x);
         (DropAt::Tray(slot), Some(line))
     }
 
@@ -2531,8 +2529,8 @@ impl Bar {
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
-        layout.members = members.clone();
-        layout.pin_windows = pin_windows.clone();
+        layout.members.clone_from(members);
+        layout.pin_windows.clone_from(pin_windows);
         self.layout = layout;
         ok
     }
@@ -2588,8 +2586,7 @@ impl Bar {
                 .members
                 .iter()
                 .find(|(r, _)| *r == h)
-                .map(|(_, m)| m.clone())
-                .unwrap_or_else(|| vec![h]),
+                .map_or_else(|| vec![h], |(_, m)| m.clone()),
             Hit::Pin(i) => self.layout.pin_windows.get(i).cloned().unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -3572,14 +3569,12 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     // Efficiency mode for this app while a game is full screen.
     let quiet_key = exe.as_deref().map(crate::quiet::key);
     let quiet_on = quiet_key.as_ref().is_some_and(|k| {
-        crate::config::Config::load()
-            .map(|c| {
-                c.general
-                    .quiet_apps
-                    .iter()
-                    .any(|a| crate::quiet::key(a) == *k)
-            })
-            .unwrap_or(false)
+        crate::config::Config::load().is_ok_and(|c| {
+            c.general
+                .quiet_apps
+                .iter()
+                .any(|a| crate::quiet::key(a) == *k)
+        })
     });
     if quiet_key.as_deref().is_some_and(crate::quiet::allowed) {
         items.push(Item::new(CMD_QUIET, "Quiet while gaming").checked(quiet_on));
@@ -3708,7 +3703,7 @@ fn task_more_menu(bar: HWND, hidden: &[isize]) {
         };
         let mut title: String = t.title.chars().take(60).collect();
         if title.is_empty() {
-            title = t.exe.clone();
+            title.clone_from(&t.exe);
         }
         items.push(Item::new(i + 1, &title).image(Image::Window(*h)));
     }
@@ -3851,8 +3846,7 @@ fn finish_drag(d: Drag) {
                                     .members
                                     .iter()
                                     .find(|(x, _)| *x == h)
-                                    .map(|(_, m)| m.clone())
-                                    .unwrap_or_else(|| vec![h])
+                                    .map_or_else(|| vec![h], |(_, m)| m.clone())
                             })
                         }
                         DragItem::Pin(i) => bar
@@ -3970,8 +3964,7 @@ fn finish_drag(d: Drag) {
                                         .members
                                         .iter()
                                         .find(|(x, _)| *x == r)
-                                        .map(|(_, m)| m.clone())
-                                        .unwrap_or_else(|| vec![r])
+                                        .map_or_else(|| vec![r], |(_, m)| m.clone())
                                 };
                                 let target = bar.layout.tasks.get(slot).map(|(_, t)| members(*t));
                                 (members(h), target)
@@ -4308,8 +4301,7 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
                 }
                 let next = prev
                     .and_then(|p| tasks.iter().position(|(_, h)| *h == p))
-                    .map(|i| (i + 1) % tasks.len())
-                    .unwrap_or(0);
+                    .map_or(0, |i| (i + 1) % tasks.len());
                 let h = tasks[next].1;
                 b.hover = Some(Hit::Task(h));
                 Some((

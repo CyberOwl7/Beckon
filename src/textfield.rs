@@ -140,16 +140,14 @@ impl TextField {
         self.text[..i]
             .char_indices()
             .next_back()
-            .map(|(j, _)| j)
-            .unwrap_or(0)
+            .map_or(0, |(j, _)| j)
     }
 
     fn next_boundary(&self, i: usize) -> usize {
         self.text[i..]
             .chars()
             .next()
-            .map(|c| i + c.len_utf8())
-            .unwrap_or(self.text.len())
+            .map_or(self.text.len(), |c| i + c.len_utf8())
     }
 
     /// Start of the word before `i` (Ctrl+Left): skips spaces, then word chars.

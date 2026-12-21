@@ -137,7 +137,7 @@ fn with<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
 }
 
 pub fn is_running() -> bool {
-    TRAY.with(|t| t.try_borrow().map(|t| t.is_some()).unwrap_or(true))
+    TRAY.with(|t| t.try_borrow().map_or(true, |t| t.is_some()))
 }
 
 /// Icons to show in the bar (promoted) and in the overflow flyout.
@@ -528,11 +528,7 @@ fn copy_icon(h: u32) -> isize {
     if h == 0 {
         return 0;
     }
-    unsafe {
-        CopyIcon(HICON(h as i32 as isize as *mut _))
-            .map(|c| c.0 as isize)
-            .unwrap_or(0)
-    }
+    unsafe { CopyIcon(HICON(h as i32 as isize as *mut _)).map_or(0, |c| c.0 as isize) }
 }
 
 fn exe_of(hwnd: isize) -> String {
