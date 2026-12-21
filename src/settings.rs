@@ -1382,11 +1382,22 @@ impl Settings {
                 ));
             }
             Page::Menu => {
-                r.push(toggle(
-                    "Double-click the mouse wheel to open the menu",
+                r.push(choice(
+                    "Open the menu with",
                     "The menu opens at the pointer",
-                    c.mouse.wheel_double_click,
-                    &["mouse", "wheel_double_click"],
+                    &[
+                        ("right", "Double right-click"),
+                        ("wheel", "Double wheel click"),
+                        ("off", "Off"),
+                    ],
+                    c.mouse.menu_click().as_str(),
+                    &["mouse", "menu_click"],
+                ));
+                r.push(toggle(
+                    "Right-click the desktop to open the menu",
+                    "One right-click on empty desktop is enough",
+                    c.mouse.desktop_right_click,
+                    &["mouse", "desktop_right_click"],
                 ));
                 r.push(toggle(
                     "Right-click while dragging a window to show zones",
@@ -2075,13 +2086,13 @@ impl Settings {
                 r.push(header("Games"));
                 r.push(toggle(
                     "Stay hidden in full-screen apps and games",
-                    "The bar stays down and the middle mouse button goes to the game. The Windows key still opens Beckon",
+                    "The bar stays down and the menu's double-click goes to the game. The Windows key still opens Beckon",
                     c.general.hide_in_fullscreen,
                     &["general", "hide_in_fullscreen"],
                 ));
                 r.push(toggle(
-                    "Double middle-click works in games",
-                    "Off: the game gets every middle click",
+                    "The menu's double-click works in games",
+                    "Off: the game gets every right and middle click",
                     c.general.middle_click_in_games,
                     &["general", "middle_click_in_games"],
                 ));

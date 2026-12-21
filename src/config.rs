@@ -342,7 +342,7 @@ pub struct General {
     /// Keep the bar down and leave the middle mouse button to the app while a
     /// game or other full-screen app has the focus on that monitor.
     pub hide_in_fullscreen: bool,
-    /// Let the double middle-click open the menu even in a full-screen game.
+    /// Let the menu's double-click (right or wheel) open it even in a full-screen game.
     pub middle_click_in_games: bool,
     /// Put the apps in `quiet_apps` into efficiency mode while a game or other
     /// full-screen app has the focus.
@@ -440,10 +440,49 @@ pub struct Hotkeys {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mouse {
-    /// Double-click the mouse wheel to open the menu at the cursor.
-    pub wheel_double_click: bool,
+    /// Which double-click opens the menu at the cursor: "right", "wheel" or "off".
+    /// Unset follows the older `wheel_double_click` key (off stays off), else right.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_click: Option<MenuClick>,
+    /// Older setting, read only for configs written before `menu_click`: its
+    /// `true` was the old default, so it now means the new default.
+    #[serde(skip_serializing)]
+    pub wheel_double_click: Option<bool>,
+    /// A single right-click on empty desktop opens the menu.
+    pub desktop_right_click: bool,
     /// While dragging a window with the left button, click right to show zones.
     pub zone_right_click: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuClick {
+    /// Double right-click anywhere.
+    Right,
+    /// Double-click the mouse wheel.
+    Wheel,
+    Off,
+}
+
+impl MenuClick {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MenuClick::Right => "right",
+            MenuClick::Wheel => "wheel",
+            MenuClick::Off => "off",
+        }
+    }
+}
+
+impl Mouse {
+    /// The double-click that opens the menu.
+    pub fn menu_click(&self) -> MenuClick {
+        match (self.menu_click, self.wheel_double_click) {
+            (Some(c), _) => c,
+            (None, Some(false)) => MenuClick::Off,
+            (None, _) => MenuClick::Right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -719,7 +758,9 @@ impl Default for Hotkeys {
 impl Default for Mouse {
     fn default() -> Self {
         Mouse {
-            wheel_double_click: true,
+            menu_click: None,
+            wheel_double_click: None,
+            desktop_right_click: true,
             zone_right_click: true,
         }
     }
@@ -764,7 +805,23 @@ mod tests {
         let text = toml::to_string_pretty(&Config::default()).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.hotkeys.windows, "Alt+Shift+W");
-        assert!(back.mouse.wheel_double_click);
+        assert_eq!(back.mouse.menu_click(), MenuClick::Right);
+        assert!(back.mouse.desktop_right_click);
+    }
+
+    #[test]
+    fn menu_click_follows_old_wheel_setting() {
+        let m = |t: &str| toml::from_str::<Config>(t).unwrap().mouse.menu_click();
+        // The old default (on) moves to the new default.
+        assert_eq!(m("[mouse]\nwheel_double_click = true\n"), MenuClick::Right);
+        // Turned off stays off.
+        assert_eq!(m("[mouse]\nwheel_double_click = false\n"), MenuClick::Off);
+        // A choice made in Settings wins over the old key, which Settings leaves in the file.
+        assert_eq!(
+            m("[mouse]\nwheel_double_click = false\nmenu_click = \"wheel\"\n"),
+            MenuClick::Wheel
+        );
+        assert_eq!(m(""), MenuClick::Right);
     }
 
     #[test]

@@ -25,8 +25,8 @@ static CACHED_MON: AtomicIsize = AtomicIsize::new(0);
 static CACHED_AT: AtomicU64 = AtomicU64::new(0);
 const CACHE_MS: u64 = 250;
 
-/// Applies the settings: stay hidden in games, and whether the double
-/// middle-click still opens the menu there.
+/// Applies the settings: stay hidden in games, and whether the menu's
+/// double-click (right or wheel) still opens it there.
 pub fn set_options(enabled: bool, middle_click_in_games: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
     MIDDLE_CLICK.store(middle_click_in_games, Ordering::Relaxed);
@@ -55,8 +55,8 @@ pub fn active_at(pt: POINT) -> bool {
     !m.is_invalid() && active_on(m)
 }
 
-/// True when the double middle-click at `pt` should go to the game instead.
-pub fn blocks_middle_click(pt: POINT) -> bool {
+/// True when the menu's double-click at `pt` should go to the game instead.
+pub fn blocks_menu_click(pt: POINT) -> bool {
     !MIDDLE_CLICK.load(Ordering::Relaxed) && active_at(pt)
 }
 
