@@ -126,15 +126,13 @@ fn ensure() -> Option<HWND> {
     if let Some(h) = with(|o| o.popup.hwnd) {
         return Some(h);
     }
-    trayui::register(CLASS, Some(wndproc)).ok()?;
-    let hwnd = trayui::create(CLASS, WS_EX_NOACTIVATE).ok()?;
-    let popup = Popup {
-        hwnd,
-        surface: None,
-        dpi: 96,
-        size: (1, 1),
-        theme: Theme::current(crate::config::ThemeMode::System, false),
-    };
+    let popup = Popup::create(
+        CLASS,
+        Some(wndproc),
+        WS_EX_NOACTIVATE,
+        Theme::current(crate::config::ThemeMode::System, false),
+    )?;
+    let hwnd = popup.hwnd;
     OSD.with(|o| {
         *o.borrow_mut() = Some(Osd {
             popup,
@@ -287,7 +285,7 @@ fn paint() {
             .as_ref()
             .map(|(n, _)| n.clone())
             .unwrap_or_default();
-        if let Some(surf) = trayui::ensure_surface(&mut o.popup) {
+        if let Some(surf) = o.popup.surface() {
             surf.draw(dpi as f32, |p| {
                 let r = RectF::new(0.0, 0.0, W, H);
                 p.fill_round_rect(r, 10.0, trayui::panel(&theme));
@@ -336,10 +334,7 @@ fn paint() {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let s = with(|o| o.popup.dpi as f32 / 96.0)?;
-    let (x, y) = crate::util::lparam_xy(lparam);
-    let (x, y) = (x / s, y / s);
-    Some((x, y))
+    with(|o| o.popup.dip(lparam))
 }
 
 /// Checks for volume changes made outside Beckon.
@@ -458,5 +453,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
 pub fn trim() {
-    with(|o| crate::trayui::trim_surface(&mut o.popup));
+    with(|o| o.popup.trim());
 }

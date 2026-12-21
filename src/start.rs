@@ -323,17 +323,9 @@ pub fn hide() {
 
 fn create(main: HWND) -> windows::core::Result<Start> {
     unsafe {
+        util::register_class(CLASS, Some(wndproc), Default::default())?;
         let instance = GetModuleHandleW(None)?;
         let class = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_ACCEPTFILES,
             util::pcwstr(&class),
@@ -1201,11 +1193,7 @@ fn paint() {
 }
 
 fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
-    let (x, y) = crate::util::lparam_xy(lparam);
-    with_start(|m| {
-        let s = m.scale();
-        (x / s, y / s)
-    })
+    with_start(|m| crate::util::lparam_dip(lparam, m.scale()))
 }
 
 fn open_beckon_settings() {

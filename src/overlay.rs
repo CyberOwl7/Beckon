@@ -204,17 +204,9 @@ pub fn close() {
 
 fn create_window(mode: Mode, m: &Monitor) -> windows::core::Result<HWND> {
     unsafe {
+        util::register_class(CLASS, Some(wndproc), Default::default())?;
         let instance = GetModuleHandleW(None)?;
         let class = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
         let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
         if mode == Mode::Drag {
             ex |= WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
