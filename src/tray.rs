@@ -1024,6 +1024,9 @@ pub fn prune() -> bool {
         let before = t.icons.len();
         t.icons.retain(|i| {
             let alive = unsafe { IsWindow(Some(util::isize_to_hwnd(i.hwnd))).as_bool() };
+            if !alive {
+                crate::icons::forget_key(i.cache_key());
+            }
             if !alive && i.icon != 0 {
                 unsafe {
                     let _ = DestroyIcon(HICON(i.icon as *mut _));

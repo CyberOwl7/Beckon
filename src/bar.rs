@@ -4403,7 +4403,14 @@ fn pin_menu(bar: HWND, index: usize, running: Vec<HWND>) {
         Some(EDIT) => crate::settings::open_pins(main),
         Some(c @ (UNPIN | LEFT | RIGHT)) => {
             let mut pins = crate::pins::Pins::load();
-            if index < pins.bar.len() {
+            // The pins are read again: they may have changed while the menu was open.
+            let n = pins.bar.len();
+            let ok = match c {
+                UNPIN => index < n,
+                LEFT => index > 0 && index < n,
+                _ => index + 1 < n,
+            };
+            if ok {
                 match c {
                     UNPIN => {
                         pins.bar.remove(index);
