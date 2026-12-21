@@ -668,7 +668,7 @@ impl Start {
                 items,
             };
         }
-        self.pins.save();
+        self.pins.save_start();
         self.rebuild_results();
     }
 
@@ -693,7 +693,7 @@ impl Start {
             }
             self.folder = None;
         }
-        self.pins.save();
+        self.pins.save_start();
         self.rebuild_results();
     }
 
@@ -705,7 +705,7 @@ impl Start {
                 self.pins.start.insert(f + k, p);
             }
             self.folder = None;
-            self.pins.save();
+            self.pins.save_start();
             self.rebuild_results();
         }
     }
@@ -1490,7 +1490,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                     with_start(|m| {
                         if m.pins.start.get(i).is_some_and(|p| p.group) {
                             m.pins.start.remove(i);
-                            m.pins.save();
+                            m.pins.save_start();
                             m.rebuild_results();
                         }
                     });
@@ -1501,7 +1501,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 with_start(|m| {
                     m.pins = Pins::load();
                     if m.pins.add_start(pin.clone()) {
-                        m.pins.save();
+                        m.pins.save_start();
                     }
                     m.rebuild_results();
                 });
@@ -1511,7 +1511,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 with_start(|m| {
                     m.pins = Pins::load();
                     m.pins.remove_start(&pin.target);
-                    m.pins.save();
+                    m.pins.save_start();
                     m.rebuild_results();
                 });
                 paint();
@@ -1536,7 +1536,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                         // The pins may have changed while the menu was open.
                         if let Some(j) = j.filter(|&j| i.max(j) < m.pins.start.len()) {
                             m.pins.start.swap(i, j);
-                            m.pins.save();
+                            m.pins.save_start();
                         }
                     });
                     paint();
@@ -1616,7 +1616,7 @@ fn folder_item_menu(hwnd: HWND, j: usize) {
                         g.items.remove(j);
                     }
                 }
-                m.pins.save();
+                m.pins.save_start();
                 m.rebuild_results();
             });
             paint();
@@ -1764,7 +1764,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             if let Some(p) = m.pins.start.get_mut(i) {
                                 if !name.is_empty() {
                                     p.name = name.to_string();
-                                    m.pins.save();
+                                    m.pins.save_start();
                                 }
                             }
                         });
@@ -2013,7 +2013,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let pin = m.pins.start.remove(p.pin);
                         let to = p.to.min(m.pins.start.len());
                         m.pins.start.insert(to, pin);
-                        m.pins.save();
+                        m.pins.save_start();
                     }
                 });
                 paint();
