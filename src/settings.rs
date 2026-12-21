@@ -475,7 +475,11 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
 /// everything else in the file as it is.
 fn write_value(path: &[String], value: Option<toml_edit::Value>) {
     let file = crate::paths::config_file();
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    // Unreadable (UTF-16, locked by an editor): leave it, or every other
+    // setting in it would be lost.
+    let Some(text) = crate::util::read_for_rewrite(&file) else {
+        return;
+    };
     let mut doc: toml_edit::DocumentMut = match text.parse() {
         Ok(d) => d,
         Err(e) => {
@@ -512,7 +516,7 @@ fn write_value(path: &[String], value: Option<toml_edit::Value>) {
             table.remove(last);
         }
     }
-    if let Err(e) = std::fs::write(&file, doc.to_string()) {
+    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
         tracing::error!("could not save config.toml: {e}");
     }
 }

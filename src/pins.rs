@@ -43,17 +43,22 @@ fn path() -> std::path::PathBuf {
 }
 
 impl Pins {
-    /// Loads pins, writing a few useful defaults on first run.
+    /// Loads pins, writing a few useful defaults on first run. A file that
+    /// exists but can't be read or parsed is left alone (`save` refuses too).
     pub fn load() -> Pins {
         match std::fs::read_to_string(path()) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 tracing::error!("pins.toml not read: {e}");
                 Pins::default()
             }),
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let pins = Pins::defaults();
                 pins.save();
                 pins
+            }
+            Err(e) => {
+                tracing::error!("pins.toml can't be read: {e}");
+                Pins::defaults()
             }
         }
     }
@@ -81,9 +86,14 @@ impl Pins {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // A pins.toml with a typo loads as no pins: saving now would keep only
+        // this change and lose every other pin.
+        if !crate::util::may_rewrite::<Pins>(&p) {
+            return;
+        }
         match toml::to_string_pretty(self) {
             Ok(body) => {
-                if let Err(e) = std::fs::write(&p, format!("{HEADER}{body}")) {
+                if let Err(e) = crate::util::write_atomic(&p, format!("{HEADER}{body}")) {
                     tracing::error!("could not save pins: {e}");
                 }
             }

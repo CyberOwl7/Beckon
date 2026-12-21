@@ -115,12 +115,10 @@ pub fn save(list: Vec<Rule>) {
         "# Beckon app sound rules: applied when an app opens its sound.\n\
          # app = program path or file name; mute = true/false; volume = 0-100; device = output device id.\n\n{text}"
     );
-    // A file with a typo reads as no rules: don't overwrite it with that.
-    if let Ok(old) = std::fs::read_to_string(path()) {
-        if let Err(e) = toml::from_str::<RuleFile>(&old) {
-            tracing::error!("app_rules.toml has an error, not overwriting it: {e}");
-            return;
-        }
+    // A file with a typo (or in another encoding) reads as no rules: don't
+    // overwrite it with that.
+    if !crate::util::may_rewrite::<RuleFile>(&path()) {
+        return;
     }
     if let Err(e) = crate::util::write_atomic(&path(), body) {
         tracing::error!("app rules not saved: {e}");
