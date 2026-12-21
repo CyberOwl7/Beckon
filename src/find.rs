@@ -1237,9 +1237,10 @@ pub fn results(gen: u64) -> Option<Vec<(u32, Found)>> {
     (r.0 == gen).then(|| r.1.clone())
 }
 
-/// Starts building Beckon's own file index in the background (once).
+/// Gets search ready in the background. The file index is not built here:
+/// a search rebuilds it anyway once it is over a minute old, so building
+/// it at startup only cost disk time and memory until the first search.
 pub fn warm_up() {
-    index::ensure();
     load_tasks();
 }
 
@@ -1248,7 +1249,21 @@ fn run(rx: Receiver<Job>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut tabs = TabCache::default();
-    while let Ok(mut job) = rx.recv() {
+    loop {
+        // Ten minutes without a search: the file index (several MB) and the
+        // tab lists are given back until the next one.
+        let mut job = match rx.recv_timeout(Duration::from_secs(600)) {
+            Ok(job) => job,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                index::drop_unused();
+                tabs = TabCache::default();
+                match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         // Only the newest search matters.
         while let Ok(next) = rx.try_recv() {
             match (&job, &next) {
@@ -1412,17 +1427,47 @@ fn windows_search(q: &str, gen: u64, limit: usize) -> windows::core::Result<Vec<
 mod index {
     use super::*;
 
+    /// One file or folder: where its name sits in the index's two name
+    /// blobs, and which folder it is in. 16 bytes; the old entry held two
+    /// separately allocated strings (the name and the whole path), about
+    /// ten times as much for the 150,000 entries the index can hold.
     struct Entry {
-        lower: String,
-        path: PathBuf,
+        dir: u32,
+        name: u32,
+        lower: u32,
+        name_len: u16,
+        lower_len: u16,
     }
 
-    static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
+    #[derive(Default)]
+    struct Index {
+        /// Every folder that has entries, once.
+        dirs: Vec<PathBuf>,
+        /// Every name as it is on disk, one after the other.
+        names: String,
+        /// The same names in lower case, for matching.
+        lower: String,
+        entries: Vec<Entry>,
+    }
+
+    impl Index {
+        fn name(&self, e: &Entry) -> &str {
+            &self.names[e.name as usize..e.name as usize + e.name_len as usize]
+        }
+        fn lower(&self, e: &Entry) -> &str {
+            &self.lower[e.lower as usize..e.lower as usize + e.lower_len as usize]
+        }
+        fn path(&self, e: &Entry) -> PathBuf {
+            self.dirs[e.dir as usize].join(self.name(e))
+        }
+    }
+
+    static INDEX: RwLock<Option<Index>> = RwLock::new(None);
     static BUILT: Mutex<Option<Instant>> = Mutex::new(None);
     const MAX: usize = 150_000;
-    const REFRESH: Duration = Duration::from_secs(15 * 60);
 
-    /// Rebuilds the index on this thread when it is older than `age`.
+    /// Rebuilds the index on this thread when it is older than `age` (or
+    /// was never built, or was dropped).
     pub fn refresh_if_older(age: Duration) {
         let due = match BUILT.lock() {
             Ok(mut b) => {
@@ -1439,19 +1484,17 @@ mod index {
         }
     }
 
-    /// Builds or refreshes the index in the background when it is missing or old.
-    pub fn ensure() {
-        let mut b = match BUILT.lock() {
-            Ok(b) => b,
-            Err(_) => return,
-        };
-        if b.is_some_and(|t| t.elapsed() < REFRESH) {
-            return;
+    /// Frees the index (no search for a while). The next search builds it
+    /// again, as it does anyway once the index is over a minute old.
+    pub fn drop_unused() {
+        if let Ok(mut b) = BUILT.lock() {
+            *b = None;
         }
-        *b = Some(Instant::now());
-        let _ = std::thread::Builder::new()
-            .name("beckon-index".into())
-            .spawn(build);
+        if let Ok(mut w) = INDEX.write() {
+            if w.take().is_some() {
+                tracing::info!("file index dropped (no search for a while)");
+            }
+        }
     }
 
     fn roots() -> Vec<PathBuf> {
@@ -1493,14 +1536,21 @@ mod index {
 
     fn build() {
         let started = Instant::now();
-        let mut entries = Vec::new();
+        // The old index goes first, so two never exist side by side (only
+        // this thread searches, so nobody misses it meanwhile).
+        if let Ok(mut w) = INDEX.write() {
+            *w = None;
+        }
+        let mut ix = Index::default();
         let mut stack: Vec<(PathBuf, u32)> = roots().into_iter().map(|p| (p, 0)).collect();
         while let Some((dir, depth)) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
+            // Listed in `dirs` when its first entry is added.
+            let mut dir_at: Option<u32> = None;
             for e in rd.flatten() {
-                if entries.len() >= MAX {
+                if ix.entries.len() >= MAX {
                     break;
                 }
                 let name = e.file_name().to_string_lossy().to_string();
@@ -1518,20 +1568,44 @@ mod index {
                 } else if name.eq_ignore_ascii_case("desktop.ini") {
                     continue;
                 }
-                entries.push(Entry {
-                    lower: name.to_lowercase(),
-                    path: e.path(),
+                let lower = name.to_lowercase();
+                let (Ok(name_len), Ok(lower_len), Ok(name_at), Ok(lower_at)) = (
+                    u16::try_from(name.len()),
+                    u16::try_from(lower.len()),
+                    u32::try_from(ix.names.len()),
+                    u32::try_from(ix.lower.len()),
+                ) else {
+                    continue;
+                };
+                let di = *dir_at.get_or_insert_with(|| {
+                    ix.dirs.push(dir.clone());
+                    (ix.dirs.len() - 1) as u32
+                });
+                ix.names.push_str(&name);
+                ix.lower.push_str(&lower);
+                ix.entries.push(Entry {
+                    dir: di,
+                    name: name_at,
+                    lower: lower_at,
+                    name_len,
+                    lower_len,
                 });
             }
         }
+        ix.dirs.shrink_to_fit();
+        ix.names.shrink_to_fit();
+        ix.lower.shrink_to_fit();
+        ix.entries.shrink_to_fit();
         tracing::info!(
-            files = entries.len(),
+            files = ix.entries.len(),
+            kb =
+                (ix.names.len() + ix.lower.len() + ix.entries.len() * std::mem::size_of::<Entry>())
+                    / 1024,
             ms = started.elapsed().as_millis() as u64,
             "file index built"
         );
-        entries.shrink_to_fit();
-        if let Ok(mut w) = ENTRIES.write() {
-            *w = entries;
+        if let Ok(mut w) = INDEX.write() {
+            *w = Some(ix);
         }
     }
 
@@ -1541,18 +1615,22 @@ mod index {
             return Vec::new();
         }
         let first = lq.split_whitespace().next().unwrap_or(&lq).to_string();
-        let Ok(entries) = ENTRIES.read() else {
+        let Ok(guard) = INDEX.read() else {
             return Vec::new();
         };
-        let mut hits: Vec<(u32, &Entry)> = entries
+        let Some(ix) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut hits: Vec<(u32, &Entry)> = ix
+            .entries
             .iter()
-            .filter(|e| e.lower.contains(&first))
-            .filter_map(|e| score(&lq, &e.lower).map(|s| (s, e)))
+            .filter(|e| ix.lower(e).contains(&first))
+            .filter_map(|e| score(&lq, ix.lower(e)).map(|s| (s, e)))
             .collect();
-        hits.sort_by_key(|(s, e)| (std::cmp::Reverse(*s), e.lower.len()));
+        hits.sort_by_key(|(s, e)| (std::cmp::Reverse(*s), e.lower_len));
         hits.into_iter()
             .take(limit)
-            .filter_map(|(s, e)| file_found(&e.path).map(|f| (s.saturating_sub(100), f)))
+            .filter_map(|(s, e)| file_found(&ix.path(e)).map(|f| (s.saturating_sub(100), f)))
             .collect()
     }
 }
@@ -1595,6 +1673,12 @@ fn tab_items(hwnd: isize) -> windows::core::Result<Vec<IUIAutomationElement>> {
     unsafe {
         let uia = automation()?;
         let root = uia.ElementFromHandle(crate::util::isize_to_hwnd(hwnd))?;
+        // The browser's own controls only, never the page: see below.
+        match tab_items_outside_page(&uia, &root) {
+            Ok(found) if !found.is_empty() => return Ok(found),
+            Ok(_) => tracing::debug!("no tabs found beside the page; searching the whole window"),
+            Err(e) => tracing::debug!("tab walk failed ({e}); searching the whole window"),
+        }
         let value = windows::Win32::System::Variant::VARIANT::from(UIA_TabItemControlTypeId.0);
         let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &value)?;
         let all = root.FindAll(TreeScope_Descendants, &cond)?;
@@ -1605,6 +1689,45 @@ fn tab_items(hwnd: isize) -> windows::core::Result<Vec<IUIAutomationElement>> {
         }
         Ok(out)
     }
+}
+
+/// The tab items of a browser window, found by walking its controls without
+/// ever entering a page. Asking for every tab item anywhere in the window
+/// (what the fallback does) makes the browser walk the open page too: slow
+/// on a large page, a page's own tab widgets come back as browser tabs, and
+/// Chromium may switch its full accessibility support on for it. Pages are
+/// "Document" controls; nothing below one is looked at. Bounded in depth and
+/// in how many controls are visited.
+unsafe fn tab_items_outside_page(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> windows::core::Result<Vec<IUIAutomationElement>> {
+    const MAX_DEPTH: u32 = 16;
+    const MAX_VISITED: u32 = 4000;
+    let walker = uia.ControlViewWalker()?;
+    // The control type comes back with each element: one call per step.
+    let cache = uia.CreateCacheRequest()?;
+    cache.AddProperty(UIA_ControlTypePropertyId)?;
+    let mut out = Vec::new();
+    let mut visited = 0u32;
+    let mut stack: Vec<(IUIAutomationElement, u32)> = vec![(root.clone(), 0)];
+    while let Some((parent, depth)) = stack.pop() {
+        let mut child = walker.GetFirstChildElementBuildCache(&parent, &cache).ok();
+        while let Some(c) = child {
+            visited += 1;
+            if visited > MAX_VISITED {
+                return Ok(out);
+            }
+            let kind = c.CachedControlType().unwrap_or_default();
+            if kind == UIA_TabItemControlTypeId {
+                out.push(c.clone());
+            } else if kind != UIA_DocumentControlTypeId && depth < MAX_DEPTH {
+                stack.push((c.clone(), depth + 1));
+            }
+            child = walker.GetNextSiblingElementBuildCache(&c, &cache).ok();
+        }
+    }
+    Ok(out)
 }
 
 fn tab_titles(hwnd: isize) -> windows::core::Result<Vec<String>> {

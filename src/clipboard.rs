@@ -29,8 +29,12 @@ const CF_DIB: u32 = 8;
 const MAX: usize = 50;
 /// Images bigger than this aren't kept (a full-screen 4K capture is ~33 MB).
 const MAX_IMAGE: usize = 48 * 1024 * 1024;
-/// All kept images together stay under this; the oldest go first.
-const MAX_IMAGE_TOTAL: usize = 200 * 1024 * 1024;
+/// All kept images together stay under this; the oldest go first. Images
+/// are kept uncompressed in Beckon's own memory until it exits, so this is
+/// what a run of screenshots can add to it (it was 200 MB).
+const MAX_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
+/// At most this many images are kept, the newest ones.
+const MAX_IMAGES: usize = 3;
 
 #[derive(Clone, PartialEq)]
 pub enum Clip {
@@ -270,11 +274,12 @@ fn remember(c: Clip) {
         h.retain(|x| *x != c);
         h.insert(0, c);
         h.truncate(MAX);
-        let mut total = 0usize;
+        let (mut total, mut images) = (0usize, 0usize);
         h.retain(|x| match x {
             Clip::Image { dib, .. } => {
                 total += dib.len();
-                total <= MAX_IMAGE_TOTAL
+                images += 1;
+                total <= MAX_IMAGE_TOTAL && images <= MAX_IMAGES
             }
             Clip::Text(_) => true,
         });
