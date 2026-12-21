@@ -42,7 +42,7 @@ fn desktop_focused() -> bool {
         if fg.is_invalid() {
             return false;
         }
-        let class = crate::winlist::class_of(fg);
+        let class = crate::util::class_name(fg);
         if class != "Progman" && class != "WorkerW" {
             return false;
         }
@@ -53,7 +53,7 @@ fn desktop_focused() -> bool {
         };
         if GetGUIThreadInfo(tid, &mut gui).is_ok()
             && !gui.hwndFocus.is_invalid()
-            && crate::winlist::class_of(gui.hwndFocus) == "Edit"
+            && crate::util::class_name(gui.hwndFocus) == "Edit"
         {
             return false;
         }

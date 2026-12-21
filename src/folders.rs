@@ -449,7 +449,7 @@ enum Hit {
 }
 
 fn hit(hwnd: HWND, lparam: LPARAM) -> Option<(usize, Hit)> {
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let y = crate::util::lparam_point(lparam).y as f32;
     LEVELS.with(|l| {
         let l = l.try_borrow().ok()?;
         let depth = l.iter().position(|v| v.hwnd == hwnd)?;
@@ -529,7 +529,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let delta = crate::util::wheel_delta(wparam);
             // The wheel goes to the focused (first) list; scroll the one under the pointer.
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

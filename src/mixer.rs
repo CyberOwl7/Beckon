@@ -669,8 +669,8 @@ fn settings_hit(x: f32, y: f32) -> bool {
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     let s = with(|m| m.scale())?;
-    let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+    let (x, y) = crate::util::lparam_xy(lparam);
+    let (x, y) = (x / s, y / s);
     Some((x, y))
 }
 
@@ -942,11 +942,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let delta = crate::util::wheel_delta(wparam) as f32;
+            let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let changed = with(|m| {
                 let s = m.scale();

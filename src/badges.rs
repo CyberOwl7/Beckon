@@ -345,16 +345,10 @@ fn tray_windows() -> Vec<HWND> {
     out
 }
 
-fn class_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..n])
-}
-
 /// Explorer's own task band window inside its taskbar.
 fn explorer_band(tray: HWND) -> Option<HWND> {
     unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-        if class_of(h) == "MSTaskSwWClass" {
+        if crate::util::class_name(h) == "MSTaskSwWClass" {
             *(lp.0 as *mut isize) = h.0 as isize;
             return false.into();
         }

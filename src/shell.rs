@@ -120,7 +120,7 @@ pub fn pids_named(exe_name: &str) -> Vec<u32> {
             unsafe { ProcessIdToSessionId(pid, &mut s) }.is_ok() && s == my_session
         })
         .filter(|&pid| {
-            crate::audio::exe_of_pid(pid).is_some_and(|p| {
+            crate::util::exe_of_pid(pid).is_some_and(|p| {
                 std::path::Path::new(&p)
                     .file_name()
                     .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(exe_name))

@@ -535,7 +535,7 @@ fn focused_monitor_point() -> Option<POINT> {
         if fg.is_invalid() {
             return None;
         }
-        let class = crate::winlist::class_of(fg);
+        let class = crate::util::class_name(fg);
         if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
             return None;
         }

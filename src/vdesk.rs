@@ -27,58 +27,13 @@ const KEY: windows::core::PCWSTR =
 fn read_binary(sub: &str, value: &str) -> Option<Vec<u8>> {
     let key = windows::core::HSTRING::from(sub);
     let val = windows::core::HSTRING::from(value);
-    unsafe {
-        let mut size = 0u32;
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &val,
-            RRF_RT_REG_BINARY,
-            None,
-            None,
-            Some(&mut size),
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &val,
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-        buf.truncate(size as usize);
-        Some(buf)
-    }
+    crate::util::reg_binary(HKEY_CURRENT_USER, &key, &val)
 }
 
 fn read_string(sub: &str, value: &str) -> Option<String> {
     let key = windows::core::HSTRING::from(sub);
     let val = windows::core::HSTRING::from(value);
-    unsafe {
-        let mut buf = [0u16; 260];
-        let mut size = (buf.len() * 2) as u32;
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &val,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-        let n = (size as usize / 2).saturating_sub(1);
-        Some(String::from_utf16_lossy(&buf[..n]))
-    }
+    crate::util::reg_string(HKEY_CURRENT_USER, &key, &val)
 }
 
 fn guid_from(b: &[u8]) -> GUID {
@@ -328,25 +283,8 @@ mod internal {
     fn build() -> u32 {
         let key = windows::core::HSTRING::from("Software\\Microsoft\\Windows NT\\CurrentVersion");
         let val = windows::core::HSTRING::from("CurrentBuildNumber");
-        let mut buf = [0u16; 32];
-        let mut size = (buf.len() * 2) as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                &key,
-                &val,
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                Some(&mut size),
-            )
-            .is_ok()
-        };
-        if !ok {
-            return 0;
-        }
-        let n = (size as usize / 2).saturating_sub(1);
-        String::from_utf16_lossy(&buf[..n])
+        crate::util::reg_string(HKEY_LOCAL_MACHINE, &key, &val)
+            .unwrap_or_default()
             .trim()
             .parse()
             .unwrap_or(0)

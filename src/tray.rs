@@ -577,40 +577,13 @@ fn promoted_set() -> Vec<(String, Option<u32>)> {
             }
             index += 1;
             let sub = util::wide(&String::from_utf16_lossy(&name[..len as usize]));
-            let read_dword = |value: windows::core::PCWSTR| -> Option<u32> {
-                let mut v = 0u32;
-                let mut size = 4u32;
-                RegGetValueW(
-                    root,
-                    util::pcwstr(&sub),
-                    value,
-                    RRF_RT_REG_DWORD,
-                    None,
-                    Some(&mut v as *mut _ as *mut _),
-                    Some(&mut size),
-                )
-                .is_ok()
-                .then_some(v)
-            };
+            let read_dword = |value: windows::core::PCWSTR| util::reg_dword(root, &sub, value);
             if read_dword(w!("IsPromoted")) != Some(1) {
                 continue;
             }
-            let mut buf = [0u16; 520];
-            let mut size = (buf.len() * 2) as u32;
-            if RegGetValueW(
-                root,
-                util::pcwstr(&sub),
-                w!("ExecutablePath"),
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr() as *mut _),
-                Some(&mut size),
-            )
-            .is_err()
-            {
+            let Some(path) = util::reg_string(root, &sub, w!("ExecutablePath")) else {
                 continue;
-            }
-            let path = wide_str(&buf);
+            };
             let file = path.rsplit('\\').next().unwrap_or("").to_lowercase();
             out.push((file, read_dword(w!("UID"))));
         }

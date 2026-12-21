@@ -219,22 +219,11 @@ fn subkeys(path: &str) -> Vec<String> {
 }
 
 fn qword(path: &str, name: &str) -> Option<u64> {
-    let mut v = 0u64;
-    let mut size = 8u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(path),
-            &HSTRING::from(name),
-            RRF_RT_REG_QWORD,
-            None,
-            Some(&mut v as *mut u64 as *mut _),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-    }
-    Some(v)
+    crate::util::reg_qword(
+        HKEY_CURRENT_USER,
+        &HSTRING::from(path),
+        &HSTRING::from(name),
+    )
 }
 
 fn active(path: &str) -> bool {

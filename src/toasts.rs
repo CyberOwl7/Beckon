@@ -72,7 +72,7 @@ fn windows_banner_visible() -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if !ctx.pids.contains(&pid) || crate::winlist::class_of(h) != "Windows.UI.Core.CoreWindow" {
+        if !ctx.pids.contains(&pid) || crate::util::class_name(h) != "Windows.UI.Core.CoreWindow" {
             return true.into();
         }
         let mut cloaked = 0u32;

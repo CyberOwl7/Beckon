@@ -561,10 +561,7 @@ fn editor_key(vk: VIRTUAL_KEY) -> bool {
 }
 
 fn screen_point(hwnd: HWND, lparam: LPARAM) -> POINT {
-    let mut p = POINT {
-        x: (lparam.0 & 0xFFFF) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-    };
+    let mut p = crate::util::lparam_point(lparam);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
     }
