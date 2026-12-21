@@ -250,11 +250,8 @@ pub fn name_thread(name: &str) {
 /// The module a thread started in (for threads without a name), like "d3d11.dll".
 fn start_module(thread: windows::Win32::Foundation::HANDLE) -> Option<String> {
     use windows::core::{s, w};
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    };
+
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     type QueryFn = unsafe extern "system" fn(
         windows::Win32::Foundation::HANDLE,
         u32,
@@ -278,17 +275,7 @@ fn start_module(thread: windows::Win32::Foundation::HANDLE) -> Option<String> {
         if status < 0 || addr == 0 {
             return None;
         }
-        let mut module = HMODULE::default();
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            windows::core::PCWSTR(addr as *const u16),
-            &mut module,
-        )
-        .ok()?;
-        let mut buf = [0u16; 260];
-        let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
-        let path = String::from_utf16_lossy(&buf[..n]);
-        path.rsplit('\\').next().map(str::to_lowercase)
+        crate::crash::module_at(addr).map(|(name, _)| name.to_lowercase())
     }
 }
 

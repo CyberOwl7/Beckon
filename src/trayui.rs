@@ -571,12 +571,6 @@ fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
     }
 }
 
-fn class_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
 /// A window a person would see as "something opened": visible, not cloaked,
 /// not a menu, tooltip or shadow, and not tiny.
 fn is_real_window(hwnd: HWND) -> bool {
@@ -602,7 +596,7 @@ fn is_real_window(hwnd: HWND) -> bool {
     if is_cloaked {
         return false;
     }
-    let class = class_of(hwnd);
+    let class = crate::util::class_name(hwnd);
     if matches!(
         class.as_str(),
         "#32768" | "tooltips_class32" | "SysShadow" | TIP_CLASS
@@ -861,8 +855,7 @@ fn paint_flyout() {
 
 /// The pointer position of a flyout mouse message, in screen pixels.
 fn fly_screen_point(lparam: LPARAM) -> POINT {
-    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let POINT { x, y } = crate::util::lparam_point(lparam);
     let origin = FLY.with(|f| {
         f.try_borrow()
             .ok()
@@ -876,8 +869,7 @@ fn fly_screen_point(lparam: LPARAM) -> POINT {
 }
 
 fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
-    let x = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let (x, y) = crate::util::lparam_xy(lparam);
     FLY.with(|f| {
         let f = f.try_borrow().ok()?;
         let f = f.as_ref()?;

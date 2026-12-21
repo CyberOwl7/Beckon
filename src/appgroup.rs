@@ -237,9 +237,7 @@ fn pick_launcher(exe: &str, parents: &[String], windir: &str) -> String {
 
 fn process_times(pid: u32) -> Option<(u64, String)> {
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    };
+    use windows::Win32::System::Threading::GetProcessTimes;
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut e, mut k, mut u) = (
@@ -249,18 +247,11 @@ fn process_times(pid: u32) -> Option<(u64, String)> {
             FILETIME::default(),
         );
         let times = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let name =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let name = crate::util::process_image(h);
         let _ = CloseHandle(h);
         times.ok()?;
-        name.ok()?;
         let created = (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64;
-        Some((
-            created,
-            String::from_utf16_lossy(&buf[..len as usize]).to_lowercase(),
-        ))
+        Some((created, name?.to_lowercase()))
     }
 }
 

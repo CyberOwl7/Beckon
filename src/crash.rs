@@ -87,23 +87,28 @@ fn utc_now() -> String {
 
 /// "beckon.exe+0x1a2b3c" for a code address, or the bare address.
 fn locate(addr: usize) -> String {
+    match module_at(addr) {
+        Some((name, base)) => format!("{name}+{:#x}", addr.wrapping_sub(base)),
+        None => format!("{addr:#x}"),
+    }
+}
+
+/// File name and base address of the module holding code address `addr`.
+pub(crate) fn module_at(addr: usize) -> Option<(String, usize)> {
     unsafe {
         let mut module = HMODULE::default();
-        if GetModuleHandleExW(
+        GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             PCWSTR(addr as *const u16),
             &mut module,
         )
-        .is_ok()
-        {
-            let mut buf = [0u16; 260];
-            let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
-            let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-            let name = path.rsplit('\\').next().unwrap_or("?").to_string();
-            return format!("{name}+{:#x}", addr.wrapping_sub(module.0 as usize));
-        }
+        .ok()?;
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let name = path.rsplit('\\').next().unwrap_or("?").to_string();
+        Some((name, module.0 as usize))
     }
-    format!("{addr:#x}")
 }
 
 type MiniDumpWriteDumpFn = unsafe extern "system" fn(

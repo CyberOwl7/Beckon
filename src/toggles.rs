@@ -23,9 +23,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::System::Registry::{
-    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY,
-};
+use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY};
 
 // ---------- Wi-Fi and Bluetooth ----------
 
@@ -135,36 +133,7 @@ pub fn toggle_radio(id: RadioId, done: fn()) {
 const NIGHT_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate");
 
 fn night_blob() -> Option<Vec<u8>> {
-    unsafe {
-        let mut len = 0u32;
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            NIGHT_KEY,
-            w!("Data"),
-            RRF_RT_REG_BINARY,
-            None,
-            None,
-            Some(&mut len),
-        ) != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            NIGHT_KEY,
-            w!("Data"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr() as *mut _),
-            Some(&mut len),
-        ) != ERROR_SUCCESS
-        {
-            return None;
-        }
-        buf.truncate(len as usize);
-        Some(buf)
-    }
+    crate::util::reg_binary(HKEY_CURRENT_USER, NIGHT_KEY, w!("Data"))
 }
 
 /// Whether night light is on. None if its settings can't be read.

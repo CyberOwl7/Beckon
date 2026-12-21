@@ -673,8 +673,8 @@ fn close_selected() {
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     let s = with(|sw| sw.popup.dpi as f32 / 96.0)?;
-    let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+    let (x, y) = crate::util::lparam_xy(lparam);
+    let (x, y) = (x / s, y / s);
     Some((x, y))
 }
 

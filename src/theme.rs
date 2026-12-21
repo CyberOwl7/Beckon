@@ -2,7 +2,7 @@
 
 use windows::core::w;
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 use crate::config::ThemeMode;
 use crate::render::Rgba;
@@ -20,20 +20,11 @@ pub struct Theme {
 }
 
 fn personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
-    let mut value = 0u32;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            name,
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut value as *mut u32 as *mut _),
-            Some(&mut size),
-        )
-    };
-    ok.is_ok().then_some(value)
+    crate::util::reg_dword(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        name,
+    )
 }
 
 fn system_uses_light() -> bool {

@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// (display name, path of the account picture if Windows has one).
@@ -55,22 +55,8 @@ fn picture() -> Option<String> {
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{sid}"
     ));
     for value in ["Image96", "Image64", "Image192", "Image48"] {
-        let mut buf = [0u16; 520];
-        let mut size = (buf.len() * 2) as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                &key,
-                &HSTRING::from(value),
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr() as *mut _),
-                Some(&mut size),
-            )
-        };
-        if ok.is_ok() {
-            let n = (size as usize / 2).saturating_sub(1);
-            let path = String::from_utf16_lossy(&buf[..n]);
+        if let Some(path) = crate::util::reg_string(HKEY_LOCAL_MACHINE, &key, &HSTRING::from(value))
+        {
             if std::path::Path::new(&path).exists() {
                 return Some(path);
             }

@@ -32,9 +32,7 @@ pub fn taskbar_windows() -> Vec<HWND> {
 
 /// True if `hwnd` is one of Explorer's taskbar windows.
 pub fn is_taskbar_window(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 32];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    let name = String::from_utf16_lossy(&buf[..n]);
+    let name = crate::util::class_name(hwnd);
     name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
 
