@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -19,6 +20,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Posted to the main window when the loader threads have icons ready
 /// (`take_ready`).
 pub const WM_BECKON_ICONS_READY: u32 = WM_APP + 73;
+
+/// An icon the loader threads gave up on is asked for again by the first
+/// paint after this long.
+const ASK_AGAIN: Duration = Duration::from_secs(120);
+/// The same when it was not the shell's fault, and for windows that showed no
+/// icon at all.
+const ASK_AGAIN_SOON: Duration = Duration::from_secs(5);
 
 /// Most app/file icons kept before the cache starts over.
 const MAX_BY_APP: usize = 512;
@@ -44,29 +52,42 @@ struct Cache {
     gfx_id: usize,
     wic: Option<IWICImagingFactory>,
     /// Window icons, by (window, pixel size).
-    by_hwnd: HashMap<(isize, u32), Option<ID2D1Bitmap>>,
+    by_hwnd: HashMap<(isize, u32), WindowIcon>,
     /// App, file and exe icons, by "kind|size|name".
     by_app: HashMap<String, Slot>,
     /// Tray icons, by (a key that changes whenever the icon does, pixel size).
-    by_key: HashMap<(u64, u32), Option<ID2D1Bitmap>>,
+    by_key: HashMap<(u64, u32), ID2D1Bitmap>,
 }
 
-/// A shell icon, in the cache and as asked for.
+/// A shell icon, in the cache and as asked for. A failure is never final: the
+/// shell can fail once for an icon it has no trouble with a moment later.
 #[derive(Clone)]
 enum Slot {
-    Ready(Option<ID2D1Bitmap>),
+    Ready(ID2D1Bitmap),
     /// It is being read in the background: draw without it for now, a
     /// repaint follows when it is there.
     Loading,
+    /// The shell gave none. The loader threads keep trying for a while (a
+    /// repaint follows if that works); a paint after this moment asks anew.
+    Failed(Instant),
 }
 
 impl Slot {
     fn ready(self) -> Option<ID2D1Bitmap> {
         match self {
-            Slot::Ready(b) => b,
-            Slot::Loading => None,
+            Slot::Ready(b) => Some(b),
+            Slot::Loading | Slot::Failed(_) => None,
         }
     }
+}
+
+/// A window's icon in the cache.
+struct WindowIcon {
+    bmp: Option<ID2D1Bitmap>,
+    /// The shell's icon failed and this is what there was instead: dropped
+    /// when the shell's arrives after all.
+    stand_in: bool,
+    at: Instant,
 }
 
 thread_local! {
@@ -104,27 +125,26 @@ pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
     let px = px.clamp(8, 256);
     with_cache(|c, wic, gfx| {
         let key = (hwnd.0 as isize, px);
-        if let Some(b) = c.by_hwnd.get(&key) {
-            return b.clone();
-        }
-        match load_window(c, hwnd, px, wic, gfx) {
-            Slot::Ready(bmp) => {
-                c.by_hwnd.insert(key, bmp.clone());
-                bmp
+        if let Some(w) = c.by_hwnd.get(&key) {
+            if w.bmp.is_some() || w.at.elapsed() < ASK_AGAIN_SOON {
+                return w.bmp.clone();
             }
-            // Not kept: the next paint asks again and finds it.
-            Slot::Loading => None,
         }
+        // None is not kept: the next paint asks again and finds it.
+        let icon = load_window(c, hwnd, px, wic, gfx)?;
+        let bmp = icon.bmp.clone();
+        c.by_hwnd.insert(key, icon);
+        bmp
     })
 }
 
 /// How often a window's icon is read again at most: titles can change many
 /// times a second, and Windows reports both the same way.
-const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+const REREAD: Duration = Duration::from_secs(5);
 
 thread_local! {
     /// When each window's icon was last dropped by `window_redrawn`.
-    static DROPPED: RefCell<HashMap<isize, std::time::Instant>> = RefCell::new(HashMap::new());
+    static DROPPED: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
     /// Windows that changed again too soon after that, and the timer that
     /// drops their icons (0: none).
     static LATER: RefCell<(Vec<isize>, usize)> = const { RefCell::new((Vec::new(), 0)) };
@@ -173,7 +193,7 @@ fn drop_window_icon(key: isize) {
     DROPPED.with(|d| {
         let mut d = d.borrow_mut();
         d.retain(|_, t| t.elapsed() < REREAD);
-        d.insert(key, std::time::Instant::now());
+        d.insert(key, Instant::now());
     });
     CACHE.with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() {
@@ -197,11 +217,12 @@ pub fn for_hicon(key: u64, icon: HICON, px: u32) -> Option<ID2D1Bitmap> {
     let px = px.clamp(8, 256);
     with_cache(|c, wic, gfx| {
         if let Some(b) = c.by_key.get(&(key, px)) {
-            return b.clone();
+            return Some(b.clone());
         }
-        let bmp = hicon_bitmap(icon, px, wic, gfx);
+        // A failure is not kept: the next paint tries again.
+        let bmp = hicon_bitmap(icon, px, wic, gfx)?;
         c.by_key.insert((key, px), bmp.clone());
-        bmp
+        Some(bmp)
     })
 }
 
@@ -246,8 +267,16 @@ fn parsing_cached(
     gfx: &crate::render::Gfx,
 ) -> Slot {
     let key = format!("{}|{px}|{name}", if icon_only { "i" } else { "t" });
-    if let Some(slot) = c.by_app.get(&key) {
-        return slot.clone();
+    let failed = matches!(c.by_app.get(&key), Some(Slot::Failed(_)));
+    match c.by_app.get(&key) {
+        Some(Slot::Failed(again)) if Instant::now() >= *again => {}
+        Some(slot) => {
+            if matches!(slot, Slot::Loading) {
+                loader::nudge();
+            }
+            return slot.clone();
+        }
+        None => {}
     }
     // Search results can name thousands of files: keep the cache bounded.
     // A quarter goes (whichever comes first), not all of it: emptying the
@@ -263,12 +292,24 @@ fn parsing_cached(
         name: name.to_string(),
         icon_only,
         px,
+        tries: 0,
     };
     let slot = if loader::request(req) {
-        Slot::Loading
+        if failed {
+            // Whatever stands in for it stays until there is something better.
+            Slot::Failed(Instant::now() + ASK_AGAIN)
+        } else {
+            Slot::Loading
+        }
     } else {
         // No loader thread (or no window to tell): read it here, as before.
-        Slot::Ready(load_parsing(name, icon_only, px, wic).and_then(|p| bitmap(&p, gfx)))
+        load_parsing(name, icon_only, px, wic)
+            .ok()
+            .and_then(|p| bitmap(&p, gfx))
+            .map_or_else(
+                || Slot::Failed(Instant::now() + ASK_AGAIN_SOON),
+                Slot::Ready,
+            )
     };
     c.by_app.insert(key, slot.clone());
     slot
@@ -285,8 +326,19 @@ pub fn take_ready() -> Option<bool> {
     let mut done = Some(done);
     let stored = with_cache(|c, _wic, gfx| {
         for (key, pixels) in done.take()? {
-            let bmp = pixels.and_then(|p| bitmap(&p, gfx));
-            c.by_app.insert(key, Slot::Ready(bmp));
+            let slot = match pixels {
+                None => Slot::Failed(Instant::now() + ASK_AGAIN),
+                Some(p) => bitmap(&p, gfx).map_or_else(
+                    || Slot::Failed(Instant::now() + ASK_AGAIN_SOON),
+                    Slot::Ready,
+                ),
+            };
+            let good = matches!(slot, Slot::Ready(_));
+            let before = c.by_app.insert(key, slot);
+            if good && matches!(before, Some(Slot::Failed(_))) {
+                // Windows that made do without it read theirs again.
+                c.by_hwnd.retain(|_, w| !w.stand_in);
+            }
         }
         Some(())
     });
@@ -301,27 +353,67 @@ mod loader {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::sync::{Condvar, Mutex, MutexGuard};
 
     pub struct Req {
         pub key: String,
         pub name: String,
         pub icon_only: bool,
         pub px: u32,
+        /// How often it has failed so far.
+        pub tries: usize,
     }
 
     type Done = Vec<(String, Option<Pixels>)>;
 
-    static QUEUE: Mutex<VecDeque<Req>> = Mutex::new(VecDeque::new());
+    struct Work {
+        queue: VecDeque<Req>,
+        /// Failed ones, and when to try them again.
+        later: Vec<(Instant, Req)>,
+        /// Per loader thread: since when it has been reading its current icon.
+        busy: Vec<Option<Instant>>,
+    }
+
+    static WORK: Mutex<Work> = Mutex::new(Work {
+        queue: VecDeque::new(),
+        later: Vec::new(),
+        busy: Vec::new(),
+    });
     static WAKE: Condvar = Condvar::new();
     static DONE: Mutex<Done> = Mutex::new(Vec::new());
     /// The main window has been told there are results and has not taken them yet.
     static TOLD: AtomicBool = AtomicBool::new(false);
     static NOTIFY: AtomicIsize = AtomicIsize::new(0);
-    static STARTED: OnceLock<bool> = OnceLock::new();
     /// Two, so one icon that hangs (a dead network path) doesn't hold up
     /// the rest.
     const THREADS: usize = 2;
+    /// When all of them hang, others take over, up to this many in all.
+    const MAX_THREADS: usize = 6;
+    const HUNG: Duration = Duration::from_secs(3);
+
+    /// The waits between tries of an icon the shell failed to give.
+    const RETRY: [Duration; 6] = [
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(3),
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ];
+
+    /// When to try again after failure number `tries` + 1, which took `took`.
+    /// None: not any more. Slow failures (a network path that is gone) are
+    /// not repeated: they would keep the threads from the other icons.
+    pub(super) fn retry_after(tries: usize, took: Duration) -> Option<Duration> {
+        if took >= Duration::from_secs(1) {
+            return None;
+        }
+        RETRY.get(tries).copied()
+    }
+
+    fn work() -> MutexGuard<'static, Work> {
+        WORK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Queues `req` for the loader threads. False when there is no loader
     /// (the caller then reads the icon itself).
@@ -331,26 +423,46 @@ mod loader {
             return false;
         }
         NOTIFY.store(main, Ordering::Relaxed);
-        let started = *STARTED.get_or_init(|| {
-            (0..THREADS)
-                .filter(|i| {
-                    std::thread::Builder::new()
-                        .name(format!("beckon-icons-{i}"))
-                        .spawn(run)
-                        .is_ok()
-                })
-                .count()
-                > 0
-        });
-        if !started {
+        let mut w = work();
+        while w.busy.len() < THREADS && spawn(&mut w) {}
+        if w.busy.is_empty() {
             return false;
         }
-        QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(req);
+        w.later.retain(|(_, r)| r.key != req.key);
+        if !w.queue.iter().any(|r| r.key == req.key) {
+            w.queue.push_back(req);
+        }
+        relieve(&mut w);
         WAKE.notify_one();
         true
+    }
+
+    /// An icon is still being waited for: makes sure some thread can get to it.
+    pub fn nudge() {
+        relieve(&mut work());
+    }
+
+    /// Starts another thread when all of them have been stuck for a while.
+    fn relieve(w: &mut Work) {
+        let stuck = w
+            .busy
+            .iter()
+            .all(|b| b.is_some_and(|since| since.elapsed() >= HUNG));
+        if stuck && !w.queue.is_empty() && w.busy.len() < MAX_THREADS && spawn(w) {
+            tracing::warn!(threads = w.busy.len(), "icon loaders hang, started another");
+        }
+    }
+
+    fn spawn(w: &mut Work) -> bool {
+        let i = w.busy.len();
+        let ok = std::thread::Builder::new()
+            .name(format!("beckon-icons-{i}"))
+            .spawn(move || run(i))
+            .is_ok();
+        if ok {
+            w.busy.push(None);
+        }
+        ok
     }
 
     pub fn take_done() -> Done {
@@ -362,49 +474,136 @@ mod loader {
         DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
     }
 
-    fn run() {
+    /// The next icon to read; waits until there is one.
+    fn next(i: usize) -> Req {
+        let mut w = work();
+        w.busy[i] = None;
+        loop {
+            let now = Instant::now();
+            let due = w.later.iter().position(|(at, _)| *at <= now);
+            let req = match w.queue.pop_front() {
+                Some(r) => Some(r),
+                None => due.map(|n| w.later.swap_remove(n).1),
+            };
+            if let Some(r) = req {
+                w.busy[i] = Some(now);
+                return r;
+            }
+            w = match w.later.iter().map(|(at, _)| *at).min() {
+                Some(at) => {
+                    WAKE.wait_timeout(w, at.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => WAKE.wait(w).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+
+    fn run(i: usize) {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         // Multithreaded, like Beckon's other shell workers: this thread
         // blocks between requests and never pumps messages, which a
         // single-threaded apartment would need it to.
-        let wic: Option<IWICImagingFactory> = unsafe {
+        unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
-        };
+        }
+        let mut wic: Option<IWICImagingFactory> = None;
         loop {
-            let req = {
-                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(r) = q.pop_front() {
-                        break r;
+            let mut req = next(i);
+            let start = Instant::now();
+            if wic.is_none() {
+                wic = unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+                };
+            }
+            // A panic must not end the thread and leave the icon "loading".
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &wic {
+                Some(wic) => load_parsing(&req.name, req.icon_only, req.px, wic),
+                None => Err("no imaging factory".to_string()),
+            }))
+            .unwrap_or_else(|_| Err("panicked".to_string()));
+            match read {
+                Ok(p) => {
+                    if req.tries > 0 {
+                        tracing::info!(name = req.name, tries = req.tries, "icon read after all");
                     }
-                    q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                    tell(req.key, Some(p));
                 }
+                Err(e) => {
+                    if req.tries == 0 {
+                        tracing::warn!(name = req.name, "no icon from the shell: {e}");
+                        // So a window's own icon can stand in meanwhile.
+                        tell(req.key.clone(), None);
+                    }
+                    if let Some(wait) = retry_after(req.tries, start.elapsed()) {
+                        req.tries += 1;
+                        work().later.push((Instant::now() + wait, req));
+                        // The other thread may get to it first.
+                        WAKE.notify_one();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands a result to the main window.
+    fn tell(key: String, pixels: Option<Pixels>) {
+        DONE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((key, pixels));
+        if !TOLD.swap(true, Ordering::AcqRel) {
+            let main = NOTIFY.load(Ordering::Relaxed);
+            let posted = unsafe {
+                PostMessageW(
+                    Some(HWND(main as *mut _)),
+                    WM_BECKON_ICONS_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
             };
-            let pixels = wic
-                .as_ref()
-                .and_then(|wic| load_parsing(&req.name, req.icon_only, req.px, wic));
-            DONE.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((req.key, pixels));
-            if !TOLD.swap(true, Ordering::AcqRel) {
-                let main = NOTIFY.load(Ordering::Relaxed);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(main as *mut _)),
-                        WM_BECKON_ICONS_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+            if posted.is_err() {
+                // The next result tells it again.
+                TOLD.store(false, Ordering::Release);
             }
         }
     }
 }
 
-/// Reads an icon (or thumbnail) from the shell as finished pixels. Runs on
-/// a loader thread; nothing in it touches the graphics device.
-fn load_parsing(name: &str, icon_only: bool, px: u32, wic: &IWICImagingFactory) -> Option<Pixels> {
+/// Reads an icon (or thumbnail) as finished pixels: from the shell, or for a
+/// program straight from its file when the shell fails. The error says what
+/// the shell answered. Runs on a loader thread; nothing in it touches the
+/// graphics device.
+fn load_parsing(
+    name: &str,
+    icon_only: bool,
+    px: u32,
+    wic: &IWICImagingFactory,
+) -> Result<Pixels, String> {
+    load_shell(name, icon_only, px, wic).or_else(|e| {
+        let own = icon_only
+            .then(|| crate::appgroup::target_exe(name))
+            .flatten()
+            .and_then(|exe| load_exe(&exe, px, wic));
+        match own {
+            Some(p) => {
+                tracing::info!(
+                    name,
+                    "icon read from the program file, the shell failed: {e}"
+                );
+                Ok(p)
+            }
+            None => Err(e),
+        }
+    })
+}
+
+fn load_shell(
+    name: &str,
+    icon_only: bool,
+    px: u32,
+    wic: &IWICImagingFactory,
+) -> Result<Pixels, String> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
     use windows::Win32::UI::Shell::{
@@ -412,7 +611,8 @@ fn load_parsing(name: &str, icon_only: bool, px: u32, wic: &IWICImagingFactory) 
     };
     unsafe {
         let path = windows::core::HSTRING::from(name);
-        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&path, None).map_err(|e| format!("item: {e}"))?;
         // Icons: ask for the exact size, so the shell picks the frame the
         // app's designer drew for it (24 px for the taskbar at 100%) instead
         // of handing out a bigger one to shrink.
@@ -422,7 +622,9 @@ fn load_parsing(name: &str, icon_only: bool, px: u32, wic: &IWICImagingFactory) 
             SIIGBF_BIGGERSIZEOK
         };
         let size = px as i32;
-        let hbmp = factory.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
+        let hbmp = factory
+            .GetImage(SIZE { cx: size, cy: size }, flags)
+            .map_err(|e| format!("image: {e}"))?;
         let result = (|| {
             // The label is only so WIC hands the bytes over untouched:
             // `pixels` checks which alpha they really carry.
@@ -432,8 +634,47 @@ fn load_parsing(name: &str, icon_only: bool, px: u32, wic: &IWICImagingFactory) 
             pixels(&src.cast().ok()?, Alpha::Unknown, px, wic)
         })();
         let _ = DeleteObject(hbmp.into());
-        result
+        let p = result.ok_or("unreadable image")?;
+        if icon_only && is_empty(&p.buf) {
+            return Err("empty image".to_string());
+        }
+        Ok(p)
     }
+}
+
+/// A program's first icon, read from its file without the shell.
+fn load_exe(exe: &str, px: u32, wic: &IWICImagingFactory) -> Option<Pixels> {
+    let mut path = [0u16; 260];
+    let name: Vec<u16> = exe.encode_utf16().collect();
+    if name.len() >= path.len() {
+        return None;
+    }
+    path[..name.len()].copy_from_slice(&name);
+    unsafe {
+        let mut icons = [HICON::default()];
+        let size = px as i32;
+        let n = PrivateExtractIconsW(&path, 0, size, size, Some(&mut icons), None, 0);
+        // u32::MAX: the file was not found.
+        if n == 0 || n == u32::MAX || icons[0].is_invalid() {
+            return None;
+        }
+        let p = wic
+            .CreateBitmapFromHICON(icons[0])
+            .and_then(|b| b.cast())
+            .ok()
+            .and_then(|src| pixels(&src, Alpha::Straight, px, wic));
+        let _ = DestroyIcon(icons[0]);
+        p.filter(|p| !is_empty(&p.buf))
+    }
+}
+
+/// Nothing is drawn in `buf` (BGRA): every pixel is transparent, or all of it
+/// is plain black (how an empty bitmap without alpha comes out).
+fn is_empty(buf: &[u8]) -> bool {
+    let first = buf.get(3).copied().unwrap_or(0);
+    buf.chunks_exact(4)
+        .all(|p| p[..3] == [0, 0, 0] && p[3] == first)
+        && matches!(first, 0 | 255)
 }
 
 /// Drops icons of windows that no longer exist.
@@ -450,50 +691,60 @@ pub fn retain(alive: &[HWND]) {
 /// its .exe) comes in every size and looks like the Windows taskbar's; the
 /// window's own icon is usually one fixed 32 px image, so it is used first
 /// only when the program is a host for other apps, and otherwise as a fallback.
+/// None while the shell's is still being read, so the window's icon is not
+/// shown (and kept) in its place.
 fn load_window(
     c: &mut Cache,
     hwnd: HWND,
     px: u32,
     wic: &IWICImagingFactory,
     gfx: &crate::render::Gfx,
-) -> Slot {
+) -> Option<WindowIcon> {
+    let icon = |bmp, stand_in| {
+        Some(WindowIcon {
+            bmp,
+            stand_in,
+            at: Instant::now(),
+        })
+    };
     let id = crate::appgroup::of_window(hwnd);
     // Store apps: the app's own process, not ApplicationFrameHost.
     let exe = exe_path(app_process_window(hwnd)).unwrap_or_default();
     let exe_name = exe.rsplit('\\').next().unwrap_or("").to_lowercase();
-    let host = HOSTS.contains(&exe_name.as_str());
-    let from_window = |wic: &IWICImagingFactory| {
-        window_icon(hwnd, px).and_then(|icon| hicon_bitmap(icon, px, wic, gfx))
-    };
-    let from_exe = |c: &mut Cache, wic: &IWICImagingFactory| {
+    let from_window = || window_icon(hwnd, px).and_then(|icon| hicon_bitmap(icon, px, wic, gfx));
+    let from_exe = |c: &mut Cache| {
         if exe.is_empty() {
-            Slot::Ready(None)
+            Slot::Failed(Instant::now())
         } else {
             parsing_cached(c, &exe, true, px, wic, gfx)
         }
     };
-    let window_then_shell = |c: &mut Cache, wic: &IWICImagingFactory| match from_window(wic) {
-        Some(b) => Slot::Ready(Some(b)),
-        None => from_exe(c, wic),
-    };
-    if !id.aumid.is_empty() {
+    let has_id = !id.aumid.is_empty();
+    if has_id {
         // Installed web apps and packaged apps carry their own ID: the
         // shell knows their icon even when they share a browser's .exe.
         let app = format!("shell:AppsFolder\\{}", id.aumid);
-        return match parsing_cached(c, &app, true, px, wic, gfx) {
-            Slot::Ready(None) => window_then_shell(c, wic),
-            other => other,
+        match parsing_cached(c, &app, true, px, wic, gfx) {
+            Slot::Ready(b) => return icon(Some(b), false),
+            Slot::Loading => return None,
+            Slot::Failed(_) => {}
+        }
+    }
+    if has_id || HOSTS.contains(&exe_name.as_str()) {
+        // The window's own icon, then its program's.
+        if let Some(b) = from_window() {
+            return icon(Some(b), has_id);
+        }
+        return match from_exe(c) {
+            Slot::Loading => None,
+            other => icon(other.ready(), true),
         };
     }
-    if host {
-        return window_then_shell(c, wic);
-    }
     // The shell's icon first, the window's own when the shell has none.
-    // While the shell's is still being read the answer is "not yet", so
-    // the window's icon is not shown (and kept) in its place.
-    match from_exe(c, wic) {
-        Slot::Ready(None) => Slot::Ready(from_window(wic)),
-        other => other,
+    match from_exe(c) {
+        Slot::Ready(b) => icon(Some(b), false),
+        Slot::Loading => None,
+        Slot::Failed(_) => icon(from_window(), true),
     }
 }
 
@@ -769,6 +1020,37 @@ mod tests {
         let mut px = [1, 2, 3, 0];
         to_premultiplied(&mut px, Found::NoAlpha);
         assert_eq!(px, [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn tells_empty_images() {
+        assert!(is_empty(&[0; 16]));
+        assert!(is_empty(&[0, 0, 0, 255, 0, 0, 0, 255]));
+        assert!(!is_empty(&[0, 0, 0, 255, 0, 0, 0, 0]));
+        assert!(!is_empty(&[0, 0, 0, 0, 1, 0, 0, 1]));
+    }
+
+    #[test]
+    fn retries_quick_failures_only() {
+        let quick = Duration::from_millis(5);
+        assert!(loader::retry_after(0, quick).unwrap() < Duration::from_secs(1));
+        assert!(loader::retry_after(5, quick).is_some());
+        assert!(loader::retry_after(6, quick).is_none());
+        assert!(loader::retry_after(0, Duration::from_secs(20)).is_none());
+    }
+
+    #[test]
+    fn reads_a_program_icon_without_the_shell() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let wic: IWICImagingFactory = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
+        };
+        let exe = format!("{}\\regedit.exe", std::env::var("SystemRoot").unwrap());
+        let p = load_exe(&exe, 24, &wic).expect("icon");
+        assert_eq!((p.w, p.h), (24, 24));
+        assert!(load_exe("C:\\no\\such.exe", 24, &wic).is_none());
+        assert!(load_parsing("C:\\no\\such.exe", true, 24, &wic).is_err());
     }
 
     #[test]

@@ -447,21 +447,21 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
+/// The program file `target` names by itself, without asking the shell: a path,
+/// or an unpackaged program in the apps folder (shell:AppsFolder\{known
+/// folder}\path\app.exe). Lowercase.
+pub fn target_exe(target: &str) -> Option<String> {
+    let lower = target.to_lowercase();
+    if let Some(app) = lower.strip_prefix("shell:appsfolder\\") {
+        return implied_id_path(app);
+    }
+    (lower.ends_with(".exe") && !lower.starts_with("shell:")).then_some(lower)
+}
+
 /// A pin's app, or None if the shell couldn't read the pin's target.
 fn resolve_target(target: &str) -> Option<AppId> {
     let lower = target.to_lowercase();
-    if lower.ends_with(".exe") && !lower.starts_with("shell:") {
-        return Some(AppId {
-            exe: lower,
-            ..Default::default()
-        });
-    }
-    // An unpackaged program in the apps folder (shell:AppsFolder\{known
-    // folder}\path\app.exe) is its program path: no need for the shell.
-    if let Some(exe) = lower
-        .strip_prefix("shell:appsfolder\\")
-        .and_then(implied_id_path)
-    {
+    if let Some(exe) = target_exe(&lower) {
         return Some(AppId {
             exe,
             ..Default::default()
