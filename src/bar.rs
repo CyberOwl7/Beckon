@@ -1472,7 +1472,7 @@ impl Bar {
             if w.is_invalid() || w == self.hwnd {
                 return None;
             }
-            if crate::winlist::class_of(w) != CLASS {
+            if crate::util::class_name(w) != CLASS {
                 return None;
             }
             let m = windows::Win32::Graphics::Gdi::MonitorFromWindow(
@@ -2717,9 +2717,7 @@ impl Bar {
             {
                 return false;
             }
-            let mut class = [0u16; 32];
-            let n = GetClassNameW(fg, &mut class) as usize;
-            let name = String::from_utf16_lossy(&class[..n]);
+            let name = crate::util::class_name(fg);
             if name == "Progman" || name == "WorkerW" {
                 return false; // the desktop is screen-sized but not full screen
             }
@@ -2898,8 +2896,7 @@ fn with_bar<R>(hwnd: HWND, f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
 }
 
 fn dip_point(hwnd: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
-    let x = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let (x, y) = crate::util::lparam_xy(lparam);
     with_bar(hwnd, |b| {
         let s = b.scale();
         (x / s, y / s)
@@ -3180,12 +3177,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             // The wheel over the desktop button switches desktops.
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let delta = crate::util::wheel_delta(wparam);
             let on = with_bar(hwnd, |b| {
                 let s = b.scale();
                 b.hit(pt.x as f32 / s, pt.y as f32 / s)
@@ -3455,9 +3449,7 @@ fn window_items(group: &[HWND], base: usize) -> Vec<crate::popup::Item> {
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let mut buf = [0u16; 256];
-            let n = unsafe { GetWindowTextW(*h, &mut buf) } as usize;
-            let title = String::from_utf16_lossy(&buf[..n]);
+            let title = crate::util::window_text(*h);
             Item::new(base + i, if title.is_empty() { "Window" } else { &title })
                 .image(Image::Window(h.0 as isize))
                 .checked(active == Some(*h))

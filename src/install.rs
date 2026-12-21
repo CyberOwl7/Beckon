@@ -141,23 +141,7 @@ fn set_dword(root: HKEY, key: PCWSTR, name: &str, value: u32) {
 }
 
 fn get_string(root: HKEY, key: PCWSTR, name: &str) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    unsafe {
-        RegGetValueW(
-            root,
-            key,
-            &HSTRING::from(name),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut _),
-            Some(&mut size),
-        )
-        .ok()
-        .ok()?;
-    }
-    let n = (size as usize / 2).saturating_sub(1);
-    Some(String::from_utf16_lossy(&buf[..n]))
+    crate::util::reg_string(root, key, &HSTRING::from(name))
 }
 
 fn delete_value(root: HKEY, key: PCWSTR, name: &str) {
@@ -168,21 +152,11 @@ fn delete_value(root: HKEY, key: PCWSTR, name: &str) {
 
 /// Developer Mode lets Beckon register its notification package without a certificate.
 fn developer_mode() -> bool {
-    let mut v = 0u32;
-    let mut size = 4u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
-            w!("AllowDevelopmentWithoutDevLicense"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut u32 as *mut _),
-            Some(&mut size),
-        )
-        .is_ok()
-            && v == 1
-    }
+    crate::util::reg_dword(
+        HKEY_LOCAL_MACHINE,
+        w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
+        w!("AllowDevelopmentWithoutDevLicense"),
+    ) == Some(1)
 }
 
 // ---------- Autostart ----------

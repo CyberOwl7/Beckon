@@ -9,8 +9,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::core::{Interface, BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::core::{Interface, BOOL};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
@@ -20,9 +20,6 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Most app/file icons kept before the cache starts over.
@@ -286,9 +283,7 @@ fn window_icon(hwnd: HWND, px: u32) -> Option<HICON> {
 }
 
 unsafe extern "system" fn find_core_window(child: HWND, data: LPARAM) -> BOOL {
-    let mut buf = [0u16; 64];
-    let n = GetClassNameW(child, &mut buf) as usize;
-    if String::from_utf16_lossy(&buf[..n]) == "Windows.UI.Core.CoreWindow" {
+    if crate::util::class_name(child) == "Windows.UI.Core.CoreWindow" {
         *(data.0 as *mut HWND) = child;
         return BOOL(0);
     }
@@ -297,9 +292,7 @@ unsafe extern "system" fn find_core_window(child: HWND, data: LPARAM) -> BOOL {
 
 /// Store apps live inside ApplicationFrameHost; their real process owns a child CoreWindow.
 fn app_process_window(hwnd: HWND) -> HWND {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    if String::from_utf16_lossy(&buf[..n]) == "ApplicationFrameWindow" {
+    if crate::util::class_name(hwnd) == "ApplicationFrameWindow" {
         let mut core = HWND::default();
         unsafe {
             let _ = EnumChildWindows(
@@ -321,16 +314,7 @@ pub fn exe_path(hwnd: HWND) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let r =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(h);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
+    crate::util::exe_of_pid(pid)
 }
 
 fn hicon_bitmap(

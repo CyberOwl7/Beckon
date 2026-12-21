@@ -337,8 +337,8 @@ fn paint() {
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     let s = with(|o| o.popup.dpi as f32 / 96.0)?;
-    let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+    let (x, y) = crate::util::lparam_xy(lparam);
+    let (x, y) = (x / s, y / s);
     Some((x, y))
 }
 
@@ -445,7 +445,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let delta = crate::util::wheel_delta(wparam);
             crate::audio::nudge_master(if delta > 0 { STEP } else { -STEP });
             let now = current();
             with(|o| o.last = now);

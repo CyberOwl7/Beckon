@@ -391,7 +391,7 @@ fn restore_all() {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(h, Some(&mut pid));
                     tracing::warn!(
-                        exe = crate::audio::exe_of_pid(pid).unwrap_or_default(),
+                        exe = crate::util::exe_of_pid(pid).unwrap_or_default(),
                         "window stayed minimized after Win+Shift+M"
                     );
                 }

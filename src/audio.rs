@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use windows::core::{interface, IUnknown, Interface, GUID, HRESULT, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
@@ -23,9 +23,6 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
@@ -183,20 +180,6 @@ fn device_name(dev: &IMMDevice) -> String {
     }
 }
 
-pub fn exe_of_pid(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let r =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(h);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
-}
-
 fn apps_on(dev: &IMMDevice) -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
     unsafe {
@@ -225,7 +208,11 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
             let meter = ctl.cast::<IAudioMeterInformation>().ok();
             let system = ctl2.IsSystemSoundsSession() == HRESULT(0);
             let pid = ctl2.GetProcessId().unwrap_or(0);
-            let exe = if system { None } else { exe_of_pid(pid) };
+            let exe = if system {
+                None
+            } else {
+                crate::util::exe_of_pid(pid)
+            };
             // A session whose program has exited can't play again.
             if !system && exe.is_none() {
                 continue;
@@ -591,7 +578,7 @@ pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     if let Some(k) = KEYS.with(|c| c.borrow().get(&pid).cloned()) {
         return k;
     }
-    let k = exe_of_pid(pid).map(|e| e.to_lowercase());
+    let k = crate::util::exe_of_pid(pid).map(|e| e.to_lowercase());
     KEYS.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() > 512 {
@@ -820,7 +807,9 @@ pub fn recording_apps() -> Vec<String> {
                 if pid == 0 || pid == me {
                     continue;
                 }
-                let Some(exe) = exe_of_pid(pid) else { continue };
+                let Some(exe) = crate::util::exe_of_pid(pid) else {
+                    continue;
+                };
                 let name = std::path::Path::new(&exe)
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())

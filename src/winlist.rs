@@ -84,7 +84,7 @@ pub fn switchable(all: bool) -> Vec<WindowInfo> {
         .into_iter()
         .map(|h| WindowInfo {
             hwnd: h,
-            title: text_of(h),
+            title: crate::util::window_text(h),
             monitor: unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) },
             minimized: unsafe { IsIconic(h).as_bool() },
             exe: String::new(),
@@ -101,18 +101,6 @@ pub fn switchable(all: bool) -> Vec<WindowInfo> {
 
 pub fn active() -> Option<HWND> {
     TRACKER.with(|t| t.borrow().active)
-}
-
-fn text_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..n])
-}
-
-pub fn class_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..n])
 }
 
 thread_local! {
@@ -181,14 +169,14 @@ pub fn is_task_window(hwnd: HWND) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         // Beckon's own windows stay off the bar, except its settings window.
-        if pid == std::process::id() && class_of(hwnd) != crate::settings::CLASS {
+        if pid == std::process::id() && crate::util::class_name(hwnd) != crate::settings::CLASS {
             return false;
         }
         if GetWindowTextLengthW(hwnd) == 0 {
             return false;
         }
         !matches!(
-            class_of(hwnd).as_str(),
+            crate::util::class_name(hwnd).as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
         )
     }
@@ -243,7 +231,7 @@ pub fn refresh() -> bool {
             }
         }
         for w in t.windows.iter_mut() {
-            let title = text_of(w.hwnd);
+            let title = crate::util::window_text(w.hwnd);
             if title != w.title {
                 // Apps often switch identity with the title (browser profiles,
                 // web apps): read it again.
@@ -758,7 +746,7 @@ thread_local! {
 /// Whether a window's see-through level can be changed: Store apps and
 /// windows that draw their own transparency (UpdateLayeredWindow) can't.
 pub fn can_set_opacity(hwnd: HWND) -> bool {
-    let class = class_of(hwnd);
+    let class = crate::util::class_name(hwnd);
     if class == "ApplicationFrameWindow" || class == "Windows.UI.Core.CoreWindow" {
         return false;
     }

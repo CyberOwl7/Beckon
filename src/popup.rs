@@ -897,7 +897,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let delta = crate::util::wheel_delta(wparam) as f32;
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let target = WindowFromPoint(pt);
@@ -922,7 +922,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some(depth) = depth_of(hwnd) else {
                 return LRESULT(0);
             };
-            let i = item_at(depth, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+            let i = item_at(depth, crate::util::lparam_point(lparam).y);
             let changed = LEVELS.with(|l| {
                 let mut l = l.borrow_mut();
                 let lv = l.get_mut(depth)?;
@@ -978,7 +978,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             if let Some(depth) = depth_of(hwnd) {
-                if let Some(i) = item_at(depth, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32) {
+                if let Some(i) = item_at(depth, crate::util::lparam_point(lparam).y) {
                     pick(depth, i);
                 }
             }

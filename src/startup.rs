@@ -121,20 +121,7 @@ fn expand(s: &str) -> String {
 }
 
 fn dword(k: &Key, name: &str) -> Option<u32> {
-    let mut v = 0u32;
-    let mut size = 4u32;
-    let r = unsafe {
-        RegGetValueW(
-            k.0,
-            PCWSTR::null(),
-            &HSTRING::from(name),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut u32 as *mut _),
-            Some(&mut size),
-        )
-    };
-    (r == ERROR_SUCCESS).then_some(v)
+    crate::util::reg_dword(k.0, PCWSTR::null(), &HSTRING::from(name))
 }
 
 /// Task Manager's on/off switch: StartupApproved\<list> holds a binary value

@@ -254,7 +254,7 @@ fn audio_rows(targets: &[HWND]) -> Vec<Option<AudioRow>> {
             rows.push(None);
             continue;
         }
-        let title = title_of(*t).to_lowercase();
+        let title = crate::util::window_text(*t).to_lowercase();
         let media = now
             .as_ref()
             .is_some_and(|n| title.contains(&n.title.trim().to_lowercase()));
@@ -481,12 +481,6 @@ pub fn hide() {
     });
 }
 
-fn title_of(h: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..n])
-}
-
 fn show_pending() {
     let Some((targets, anchor, above, theme)) = with(|p| p.pending.take()).flatten() else {
         return;
@@ -555,7 +549,7 @@ fn show_pending() {
             let rect = RectF::new(x, 0.0, tw + 2.0 * PAD, TITLE_H + th + PAD + extra_h);
             cells.push(Cell {
                 hwnd: *t,
-                title: title_of(*t),
+                title: crate::util::window_text(*t),
                 rect,
                 close: RectF::new(rect.x + rect.w - PAD - 24.0, 2.0, 24.0, 24.0),
                 thumb,
@@ -829,8 +823,8 @@ fn paint() {
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     let s = with(|p| p.popup.dpi as f32 / 96.0)?;
-    let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+    let (x, y) = crate::util::lparam_xy(lparam);
+    let (x, y) = (x / s, y / s);
     Some((x, y))
 }
 
@@ -886,12 +880,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             // Wheel over the audio row changes the app's volume.
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let delta = crate::util::wheel_delta(wparam);
             let changed = with(|p| {
                 let s = p.popup.dpi as f32 / 96.0;
                 let (i, _) = audio_hit(p, pt.x as f32 / s, pt.y as f32 / s)?;

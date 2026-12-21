@@ -919,8 +919,7 @@ fn act(t: Target) {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let x = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let (x, y) = crate::util::lparam_xy(lparam);
     with(|p| (x / p.scale(), y / p.scale()))
 }
 
@@ -978,7 +977,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let delta = crate::util::wheel_delta(wparam) as f32;
             with(|p| p.scroll -= delta / 120.0 * 48.0);
             layout_and_paint();
             LRESULT(0)

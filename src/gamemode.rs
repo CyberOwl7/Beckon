@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -140,9 +140,7 @@ unsafe fn is_ours(hwnd: HWND) -> bool {
 }
 
 unsafe fn is_desktop(hwnd: HWND) -> bool {
-    let mut class = [0u16; 32];
-    let n = GetClassNameW(hwnd, &mut class) as usize;
-    let name = String::from_utf16_lossy(&class[..n]);
+    let name = crate::util::class_name(hwnd);
     name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
 }
 

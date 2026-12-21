@@ -1,10 +1,18 @@
 //! Small Win32 helpers shared by the modules.
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::core::{Param, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
+    RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
 
 /// Window class of Beckon's hidden main window. The guard and the CLI find it by this name.
 pub const MAIN_CLASS: &str = "Beckon.Main";
@@ -30,6 +38,141 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
 
 pub fn isize_to_hwnd(v: isize) -> HWND {
     HWND(v as *mut core::ffi::c_void)
+}
+
+/// A window's title ("" if it has none).
+pub fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.clamp(0, buf.len() as i32) as usize])
+}
+
+/// A window's class name ("" if the window is gone).
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.clamp(0, buf.len() as i32) as usize])
+}
+
+/// Full path of the exe behind an open process handle (needs
+/// PROCESS_QUERY_LIMITED_INFORMATION).
+pub fn process_image(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }
+        .ok()?;
+    Some(String::from_utf16_lossy(
+        &buf[..(len as usize).min(buf.len())],
+    ))
+}
+
+/// Full path of process `pid`'s exe.
+pub fn exe_of_pid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let path = process_image(h);
+        let _ = CloseHandle(h);
+        path
+    }
+}
+
+/// The point (in pixels) packed in a mouse message's LPARAM.
+pub fn lparam_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+/// [`lparam_point`] as floats.
+pub fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
+    let p = lparam_point(lparam);
+    (p.x as f32, p.y as f32)
+}
+
+/// The signed wheel distance in a WM_MOUSEWHEEL WPARAM (120 per notch).
+pub fn wheel_delta(wparam: WPARAM) -> i32 {
+    ((wparam.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+/// Reads a registry value into `out`; returns the byte count read.
+fn reg_read(
+    root: HKEY,
+    key: impl Param<PCWSTR>,
+    name: impl Param<PCWSTR>,
+    kind: REG_ROUTINE_FLAGS,
+    out: *mut core::ffi::c_void,
+    size: u32,
+) -> Option<u32> {
+    let mut size = size;
+    let out = (!out.is_null()).then_some(out);
+    unsafe { RegGetValueW(root, key, name, kind, None, out, Some(&mut size)) }
+        .ok()
+        .ok()?;
+    Some(size)
+}
+
+/// A REG_DWORD value.
+pub fn reg_dword(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<u32> {
+    let mut v = 0u32;
+    reg_read(
+        root,
+        key,
+        name,
+        RRF_RT_REG_DWORD,
+        &mut v as *mut u32 as *mut _,
+        4,
+    )?;
+    Some(v)
+}
+
+/// A REG_QWORD value.
+pub fn reg_qword(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<u64> {
+    let mut v = 0u64;
+    reg_read(
+        root,
+        key,
+        name,
+        RRF_RT_REG_QWORD,
+        &mut v as *mut u64 as *mut _,
+        8,
+    )?;
+    Some(v)
+}
+
+/// A REG_SZ value of up to 1023 characters.
+pub fn reg_string(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let size = reg_read(
+        root,
+        key,
+        name,
+        RRF_RT_REG_SZ,
+        buf.as_mut_ptr() as *mut _,
+        (buf.len() * 2) as u32,
+    )?;
+    let n = (size as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// A REG_BINARY value of any size.
+pub fn reg_binary(
+    root: HKEY,
+    key: impl Param<PCWSTR> + Copy,
+    name: impl Param<PCWSTR> + Copy,
+) -> Option<Vec<u8>> {
+    let len = reg_read(root, key, name, RRF_RT_REG_BINARY, std::ptr::null_mut(), 0)?;
+    let mut buf = vec![0u8; len as usize];
+    let got = reg_read(
+        root,
+        key,
+        name,
+        RRF_RT_REG_BINARY,
+        buf.as_mut_ptr() as *mut _,
+        len,
+    )?;
+    buf.truncate(got as usize);
+    Some(buf)
 }
 
 /// Seconds since the Unix epoch.
