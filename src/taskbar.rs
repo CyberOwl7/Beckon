@@ -126,7 +126,7 @@ pub fn hide(state: &mut State) {
     }
     // Write the state before touching anything, so a crash in between is recoverable.
     state.taskbar_hidden = true;
-    state.save();
+    state.save_mine();
     set_autohide(true);
     show_all(false);
     tracing::info!("taskbar hidden");
@@ -149,7 +149,7 @@ pub fn restore(state: &mut State) {
     }
     show_all(true);
     state.taskbar_hidden = false;
-    state.save();
+    state.save_mine();
     tracing::info!("taskbar restored");
 }
 

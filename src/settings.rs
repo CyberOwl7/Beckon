@@ -383,6 +383,14 @@ pub fn on_config_changed() {
     }
 }
 
+/// pins.toml changed (a pin was added, removed or moved on the bar or in
+/// Start): the Pins page lists pins by position, so it is drawn again.
+pub fn on_pins_changed() {
+    if with_settings(|s| s.rebuild()).is_some() {
+        paint();
+    }
+}
+
 fn create(main: HWND) -> windows::core::Result<Settings> {
     let cfg = Config::load().unwrap_or_default();
     let theme = Theme::current(cfg.bar.theme, false);
@@ -2828,6 +2836,12 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             let bar = matches!(row.act, Act::BarPin(_));
             let mut pins = crate::pins::Pins::load();
             let list = if bar { &mut pins.bar } else { &mut pins.start };
+            if !list.get(*i).is_some_and(|p| p.name == row.title) {
+                // The pins changed since this row was drawn: acting on its
+                // position would hit another pin. Show the current list.
+                on_pins_changed();
+                return;
+            }
             let n = list.len();
             match part {
                 0 if *i > 0 && *i < n => list.swap(*i, i - 1),
@@ -2879,7 +2893,14 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::GroupItem(g, k), _) => {
             let mut pins = crate::pins::Pins::load();
             if let Some(grp) = pins.bar.get_mut(*g) {
-                if *k < grp.items.len() {
+                // Only the item this row was drawn for (see above).
+                let same = grp
+                    .items
+                    .get(*k)
+                    .is_some_and(|it| it.name == row.title.trim_start());
+                if !same {
+                    on_pins_changed();
+                } else {
                     grp.items.remove(*k);
                     pins.save();
                     crate::bar::reload_pins();

@@ -243,6 +243,8 @@ struct App {
     mouse: Option<MouseHooks>,
     /// What the input hooks had seen at the last watchdog check.
     hook_seen: Option<HookSeen>,
+    /// The settings files as last read (see `reload_config`).
+    stamps: FileStamps,
     /// The hooks were installed again and still see nothing.
     hook_retry: bool,
     /// When the hooks were last installed again.
@@ -566,26 +568,44 @@ impl App {
         }
     }
 
+    /// Something in the config folder changed. Only the files that really
+    /// changed are read again: the folder also holds the quick notes (saved
+    /// as you type), marker files and temporary files, and a full reload for
+    /// each of those repainted every bar and re-registered every hotkey.
     fn reload_config(&mut self) {
-        // zones.toml lives next to config.toml, so any change re-reads both.
-        crate::zones::load();
-        crate::bar::reload_pins();
-        match Config::load() {
-            Ok(cfg) => {
-                let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
-                if same {
-                    // Profile hotkeys live in profile files, not config.toml.
-                    self.register_hotkeys();
-                    return;
+        let now = FileStamps::read();
+        let before = std::mem::replace(&mut self.stamps, now.clone());
+        if now.zones != before.zones {
+            crate::zones::load();
+        }
+        if now.pins != before.pins {
+            crate::bar::reload_pins();
+            crate::settings::on_pins_changed();
+        }
+        if now.rules != before.rules {
+            crate::apprules::reload();
+        }
+        let mut hotkeys_done = false;
+        if now.config != before.config {
+            match Config::load() {
+                Ok(cfg) => {
+                    let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
+                    if !same {
+                        tracing::info!("config reloaded");
+                        self.config = cfg;
+                        crate::install::apply_autostart(self.config.general.start_with_windows);
+                        crate::settings::on_config_changed();
+                        self.register_inputs();
+                        self.apply_all();
+                        hotkeys_done = true;
+                    }
                 }
-                tracing::info!("config reloaded");
-                self.config = cfg;
-                crate::install::apply_autostart(self.config.general.start_with_windows);
-                crate::settings::on_config_changed();
-                self.register_inputs();
-                self.apply_all();
+                Err(e) => tracing::error!("config not applied, keeping previous settings: {e}"),
             }
-            Err(e) => tracing::error!("config not applied, keeping previous settings: {e}"),
+        }
+        // Profile hotkeys live in the profile files, not in config.toml.
+        if now.profiles != before.profiles && !hotkeys_done {
+            self.register_hotkeys();
         }
     }
 
@@ -716,7 +736,7 @@ impl App {
         taskbar::restore(&mut self.state);
         crate::shell::teardown();
         self.state.clean_exit = true;
-        self.state.save();
+        self.state.save_mine();
         tracing::info!("clean shutdown");
     }
 }
@@ -758,6 +778,46 @@ fn focused_monitor_point() -> Option<POINT> {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
         })
+    }
+}
+
+/// Size and time of one file, or None if it is missing.
+type Stamp = Option<(u64, std::time::SystemTime)>;
+
+/// What the settings files looked like when they were last read, to tell
+/// which of them a change in the config folder was about.
+#[derive(Clone, Default, PartialEq)]
+struct FileStamps {
+    config: Stamp,
+    pins: Stamp,
+    zones: Stamp,
+    rules: Stamp,
+    /// Every profile file, by name.
+    profiles: Vec<(std::ffi::OsString, Stamp)>,
+}
+
+impl FileStamps {
+    fn of(path: &std::path::Path) -> Stamp {
+        let m = std::fs::metadata(path).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    }
+
+    fn read() -> FileStamps {
+        let dir = crate::paths::config_dir();
+        let mut profiles: Vec<(std::ffi::OsString, Stamp)> = std::fs::read_dir(dir.join("profiles"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name(), Self::of(&e.path())))
+            .collect();
+        profiles.sort();
+        FileStamps {
+            config: Self::of(&crate::paths::config_file()),
+            pins: Self::of(&dir.join("pins.toml")),
+            zones: Self::of(&dir.join("zones.toml")),
+            rules: Self::of(&dir.join("app_rules.toml")),
+            profiles,
+        }
     }
 }
 
@@ -1443,6 +1503,7 @@ pub fn run() -> Result<(), String> {
         mouse,
         winkey: None,
         hook_seen: None,
+        stamps: FileStamps::read(),
         hook_retry: false,
         hook_fixed: None,
         show_hook,
