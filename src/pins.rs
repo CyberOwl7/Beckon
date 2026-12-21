@@ -101,6 +101,17 @@ impl Pins {
         }
     }
 
+    /// Saves the start grid only. The start menu holds a copy of all pins
+    /// from when it opened; saving that whole copy would undo a change made
+    /// to the bar's pins meanwhile. The bar's list is taken from the file.
+    pub fn save_start(&mut self) {
+        let p = path();
+        if p.exists() && crate::util::may_rewrite::<Pins>(&p) {
+            self.bar = Pins::load().bar;
+        }
+        self.save();
+    }
+
     pub fn is_start_pinned(&self, target: &str) -> bool {
         self.start
             .iter()

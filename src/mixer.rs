@@ -834,6 +834,12 @@ fn row_menu(row: Row) {
 }
 
 fn reload_and_paint() {
+    // A row's right-click menu acts on the row by its place in the list:
+    // while it is open the list must not change under it, or Mute and
+    // "Play on" could land on another app.
+    if crate::popup::is_open() {
+        return;
+    }
     if with(|m| m.reload()) == Some(true) {
         place();
     }

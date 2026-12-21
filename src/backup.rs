@@ -153,11 +153,18 @@ pub fn import(src: &Path) -> Result<Vec<String>, String> {
     if entries.is_empty() {
         return Err("This isn't a Beckon settings file.".into());
     }
-    // Check every file parses before touching anything.
+    // Check every file reads as what Beckon will load it as before touching
+    // anything: valid TOML of the wrong shape would load as defaults or not
+    // at all, and replace the settings in use.
     for (name, data) in &entries {
         let text = std::str::from_utf8(data).map_err(|_| format!("{name} isn't text."))?;
-        text.parse::<toml::Table>()
-            .map_err(|e| format!("{name} has an error: {e}"))?;
+        let checked = match name.as_str() {
+            "config.toml" => toml::from_str::<crate::config::Config>(text).map(|_| ()),
+            "pins.toml" => toml::from_str::<crate::pins::Pins>(text).map(|_| ()),
+            "zones.toml" => toml::from_str::<crate::zones::Store>(text).map(|_| ()),
+            _ => text.parse::<toml::Table>().map(|_| ()),
+        };
+        checked.map_err(|e| format!("{name} has an error: {e}"))?;
     }
     let dir = crate::paths::config_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -167,7 +174,9 @@ pub fn import(src: &Path) -> Result<Vec<String>, String> {
         if path.exists() {
             let _ = std::fs::copy(&path, dir.join(format!("{name}.before-import")));
         }
-        std::fs::write(&path, data).map_err(|e| format!("Could not write {name}: {e}"))?;
+        // Whole or not at all: a half-written file would load as defaults.
+        crate::util::write_atomic(&path, data)
+            .map_err(|e| format!("Could not write {name}: {e}"))?;
         done.push(name);
     }
     Ok(done)

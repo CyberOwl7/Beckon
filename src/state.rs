@@ -61,6 +61,19 @@ impl State {
         }
     }
 
+    /// Saves what the running Beckon decides (the taskbar and exit fields) on
+    /// top of the file as it is now, and takes over the rest from it. Beckon
+    /// keeps its copy for the whole run while the guard, the updater and the
+    /// installer write other fields: saving the whole copy would undo those.
+    pub fn save_mine(&mut self) {
+        let mut disk = State::load();
+        disk.taskbar_hidden = self.taskbar_hidden;
+        disk.original_autohide = self.original_autohide;
+        disk.clean_exit = self.clean_exit;
+        *self = disk;
+        self.save();
+    }
+
     /// Records a crash now and returns how many crashes fall inside `window_secs`.
     pub fn record_crash(&mut self, now: u64, window_secs: u64) -> usize {
         self.crashes
