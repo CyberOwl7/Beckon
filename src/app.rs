@@ -465,7 +465,7 @@ impl App {
                 self.config.mouse.menu_click()
             },
             self.config.mouse.desktop_right_click && !self.paused,
-            self.config.mouse.zone_right_click,
+            self.config.mouse.zone_right_click && !self.paused,
         );
         let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
         let type_desktop = self.config.search.type_on_desktop;
@@ -592,7 +592,16 @@ impl App {
     fn toggle_pause(&mut self) {
         if crate::shell::active() {
             // There is no Windows taskbar to fall back to: bring Explorer back.
-            crate::shell::leave(self.hwnd, true);
+            // Posted: leaving destroys the main window, whose WM_DESTROY must
+            // reach `shutdown`, which can't run while this call holds the app.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    crate::shell::WM_BECKON_SHELL_EXIT,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }
             return;
         }
         self.paused = !self.paused;
@@ -1024,12 +1033,19 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_BECKON_PAUSE => {
-            // Sent by `beckon --restore`: pause and give the stock taskbar back.
+            // Sent by `beckon --restore`. As the shell there is no Windows
+            // taskbar to give back: hand the shell back to Explorer instead.
+            if crate::shell::active() {
+                tracing::info!("restore from command line: leaving the shell");
+                crate::shell::leave(hwnd, false);
+                return LRESULT(1);
+            }
+            // Pause as the escape hatch does, so the tray, app badges and the
+            // volume pop-up go back to Explorer along with the taskbar.
             with_app(|a| {
                 a.paused = true;
-                a.register_hooks();
-                crate::bar::destroy_all();
-                taskbar::restore(&mut a.state);
+                a.register_inputs();
+                a.apply_all();
                 tracing::info!("paused from command line");
             });
             LRESULT(1)
@@ -1070,11 +1086,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 // Explorer restarted and rebuilt its taskbar: hide it again.
+                // The auto-hide saved earlier stays: the new taskbar reports the
+                // auto-hide Beckon set, not the user's own.
                 tracing::info!("Explorer recreated the taskbar");
-                with_app(|a| {
-                    a.state.original_autohide = None;
-                    a.apply_all();
-                });
+                with_app(|a| a.apply_all());
                 // Apps re-add their tray icons now; make sure ours is the window they find.
                 if crate::tray::is_running() {
                     crate::tray::raise();

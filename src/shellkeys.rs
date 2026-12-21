@@ -460,9 +460,9 @@ pub fn on_shell_hook(code: u32, lparam: LPARAM) -> bool {
         8 => crate::osd::key(crate::osd::Key::Mute), // APPCOMMAND_VOLUME_MUTE
         9 => crate::osd::key(crate::osd::Key::Down),
         10 => crate::osd::key(crate::osd::Key::Up),
-        11 => crate::media::command(crate::media::Cmd::Next),
-        12 => crate::media::command(crate::media::Cmd::Previous),
-        14 | 46 | 47 => crate::media::command(crate::media::Cmd::PlayPause),
+        11 => crate::media::command_from_key(crate::media::Cmd::Next),
+        12 => crate::media::command_from_key(crate::media::Cmd::Previous),
+        14 | 46 | 47 => crate::media::command_from_key(crate::media::Cmd::PlayPause),
         _ => return false,
     }
     true
