@@ -68,7 +68,8 @@ pub enum Cmd {
 
 enum Msg {
     Refresh,
-    Cmd(Cmd),
+    /// A command, and whether a media key may be sent when no session takes it.
+    Cmd(Cmd, bool),
 }
 
 fn worker() -> Option<Sender<Msg>> {
@@ -110,8 +111,8 @@ pub fn start(notify: HWND) {
             while let Ok(msg) = rx.recv() {
                 let session = manager.GetCurrentSession().ok();
                 match msg {
-                    Msg::Cmd(c) => {
-                        run_cmd(session.as_ref(), c);
+                    Msg::Cmd(c, keys) => {
+                        run_cmd(session.as_ref(), c, keys);
                         continue;
                     }
                     Msg::Refresh => {}
@@ -119,12 +120,12 @@ pub fn start(notify: HWND) {
                 // Drain repeated refreshes.
                 let mut pending_cmds = Vec::new();
                 while let Ok(m) = rx.try_recv() {
-                    if let Msg::Cmd(c) = m {
-                        pending_cmds.push(c);
+                    if let Msg::Cmd(c, keys) = m {
+                        pending_cmds.push((c, keys));
                     }
                 }
-                for c in pending_cmds {
-                    run_cmd(session.as_ref(), c);
+                for (c, keys) in pending_cmds {
+                    run_cmd(session.as_ref(), c, keys);
                 }
                 // Follow the current session's own events.
                 let same = match (&watched, &session) {
@@ -223,7 +224,9 @@ pub fn start(notify: HWND) {
         });
 }
 
-fn run_cmd(session: Option<&GlobalSystemMediaTransportControlsSession>, c: Cmd) {
+/// Sends `c` to the current session. Without one (or if it refuses), presses
+/// the media key instead when `keys` is set.
+fn run_cmd(session: Option<&GlobalSystemMediaTransportControlsSession>, c: Cmd, keys: bool) {
     let ok = session
         .and_then(|s| {
             let op = match c {
@@ -234,7 +237,7 @@ fn run_cmd(session: Option<&GlobalSystemMediaTransportControlsSession>, c: Cmd) 
             op.ok()?.join().ok()
         })
         .unwrap_or(false);
-    if !ok {
+    if !ok && keys {
         crate::system::media(match c {
             Cmd::PlayPause => crate::system::Media::PlayPause,
             Cmd::Next => crate::system::Media::Next,
@@ -301,12 +304,24 @@ pub fn open_app(aumid: &str) {
     }
 }
 
+/// A media button in Beckon's UI: the current session, else the media key.
 pub fn command(c: Cmd) {
+    send(c, true);
+}
+
+/// A media key no app handled, passed on by the shell hook (Beckon as the
+/// shell). Never answered with a media key: that key would come straight
+/// back through the shell hook, over and over.
+pub fn command_from_key(c: Cmd) {
+    send(c, false);
+}
+
+fn send(c: Cmd, keys: bool) {
     match worker() {
         Some(tx) => {
-            let _ = tx.send(Msg::Cmd(c));
+            let _ = tx.send(Msg::Cmd(c, keys));
         }
-        None => run_cmd(None, c),
+        None => run_cmd(None, c, keys),
     }
 }
 
