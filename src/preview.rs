@@ -68,6 +68,12 @@ fn live_preview(target: Option<HWND>, keep: HWND) -> bool {
     })
 }
 
+/// Ends a peek left on by a Beckon that was killed while peeking: Windows
+/// would keep showing every other window as a glass outline.
+pub fn end_stale_peek() {
+    live_preview(None, HWND::default());
+}
+
 /// Ends a peek in progress.
 fn end_peek(p: &mut Preview) {
     unsafe {

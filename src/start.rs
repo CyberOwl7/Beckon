@@ -1467,110 +1467,102 @@ fn context_menu(hwnd: HWND, hit: Hit) {
         let _ = SetFocus(Some(hwnd));
     }
     let cmd = cmd.unwrap_or(0);
-    unsafe {
-        match cmd {
-            OPEN if pin.group => {
-                if let Some(i) = pinned_at {
-                    with_start(|m| m.folder = Some(i));
-                    paint();
-                }
+    match cmd {
+        OPEN if pin.group => {
+            if let Some(i) = pinned_at {
+                with_start(|m| m.folder = Some(i));
+                paint();
             }
-            OPEN => {
-                hide();
-                pins::launch(&pin);
+        }
+        OPEN => {
+            hide();
+            pins::launch(&pin);
+        }
+        UNGROUP => {
+            if let Some(i) = pinned_at {
+                with_start(|m| m.ungroup(i));
+                paint();
             }
-            UNGROUP => {
-                if let Some(i) = pinned_at {
-                    with_start(|m| m.ungroup(i));
-                    paint();
-                }
-            }
-            UNPIN if pin.group => {
-                if let Some(i) = pinned_at {
-                    with_start(|m| {
-                        if m.pins.start.get(i).is_some_and(|p| p.group) {
-                            m.pins.start.remove(i);
-                            m.pins.save_start();
-                            m.rebuild_results();
-                        }
-                    });
-                    paint();
-                }
-            }
-            PIN => {
+        }
+        UNPIN if pin.group => {
+            if let Some(i) = pinned_at {
                 with_start(|m| {
-                    m.pins = Pins::load();
-                    if m.pins.add_start(pin.clone()) {
+                    if m.pins.start.get(i).is_some_and(|p| p.group) {
+                        m.pins.start.remove(i);
+                        m.pins.save_start();
+                        m.rebuild_results();
+                    }
+                });
+                paint();
+            }
+        }
+        PIN => {
+            with_start(|m| {
+                m.pins = Pins::load();
+                if m.pins.add_start(pin.clone()) {
+                    m.pins.save_start();
+                }
+                m.rebuild_results();
+            });
+            paint();
+        }
+        UNPIN => {
+            with_start(|m| {
+                m.pins = Pins::load();
+                m.pins.remove_start(&pin.target);
+                m.pins.save_start();
+                m.rebuild_results();
+            });
+            paint();
+        }
+        RENAME => {
+            if let Some(i) = pinned_at {
+                with_start(|m| {
+                    m.query.clear();
+                    m.rename = Some((i, crate::textbox::TextField::new(&pin.name)));
+                });
+                paint();
+            }
+        }
+        LEFT | RIGHT => {
+            if let Some(i) = pinned_at {
+                let j = if cmd == LEFT {
+                    i.checked_sub(1)
+                } else {
+                    Some(i + 1)
+                };
+                with_start(|m| {
+                    // The pins may have changed while the menu was open.
+                    if let Some(j) = j.filter(|&j| i.max(j) < m.pins.start.len()) {
+                        m.pins.start.swap(i, j);
                         m.pins.save_start();
                     }
-                    m.rebuild_results();
                 });
                 paint();
             }
-            UNPIN => {
-                with_start(|m| {
-                    m.pins = Pins::load();
-                    m.pins.remove_start(&pin.target);
-                    m.pins.save_start();
-                    m.rebuild_results();
-                });
-                paint();
-            }
-            RENAME => {
-                if let Some(i) = pinned_at {
-                    with_start(|m| {
-                        m.query.clear();
-                        m.rename = Some((i, crate::textbox::TextField::new(&pin.name)));
-                    });
-                    paint();
-                }
-            }
-            LEFT | RIGHT => {
-                if let Some(i) = pinned_at {
-                    let j = if cmd == LEFT {
-                        i.checked_sub(1)
-                    } else {
-                        Some(i + 1)
-                    };
-                    with_start(|m| {
-                        // The pins may have changed while the menu was open.
-                        if let Some(j) = j.filter(|&j| i.max(j) < m.pins.start.len()) {
-                            m.pins.start.swap(i, j);
-                            m.pins.save_start();
-                        }
-                    });
-                    paint();
-                }
-            }
-            PIN_BAR | UNPIN_BAR => {
-                let mut all = Pins::load();
-                if cmd == PIN_BAR {
-                    all.add_bar(Pin {
-                        group: false,
-                        items: Vec::new(),
-                        ..pin.clone()
-                    });
-                } else {
-                    all.remove_bar(&pin.target);
-                }
-                all.save();
-                with_start(|m| m.pins = all);
-                crate::bar::reload_pins();
-            }
-            LOCATION => {
-                hide();
-                let arg = format!("/select,\"{}\"", pin.target);
-                let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                    None,
-                    &windows::core::HSTRING::from("open"),
-                    &windows::core::HSTRING::from("explorer.exe"),
-                    &windows::core::HSTRING::from(arg),
-                    None,
-                    SW_SHOWNORMAL,
-                );
-            }
-            _ => {}
         }
+        PIN_BAR | UNPIN_BAR => {
+            let mut all = Pins::load();
+            if cmd == PIN_BAR {
+                all.add_bar(Pin {
+                    group: false,
+                    items: Vec::new(),
+                    ..pin.clone()
+                });
+            } else {
+                all.remove_bar(&pin.target);
+            }
+            all.save();
+            with_start(|m| m.pins = all);
+            crate::bar::reload_pins();
+        }
+        LOCATION => {
+            hide();
+            let arg = format!("/select,\"{}\"", pin.target);
+            // Through the shared launch code, like every other launch.
+            apps::run("explorer.exe", &arg);
+        }
+        _ => {}
     }
 }
 

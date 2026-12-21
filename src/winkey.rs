@@ -365,7 +365,11 @@ pub fn reset_held() {
     if ALT_TABBING.with(|c| c.get()) && !key_held(VK_MENU) {
         ALT_TABBING.with(|c| c.set(false));
         TAB_SHIFT.with(|c| c.set(false));
-        post(crate::alttab::WM_BECKON_ALTTAB, crate::alttab::Op::Cancel as usize, 0);
+        post(
+            crate::alttab::WM_BECKON_ALTTAB,
+            crate::alttab::Op::Cancel as usize,
+            0,
+        );
     }
 }
 

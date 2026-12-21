@@ -20,6 +20,8 @@ pub const WM_BECKON_NOTES: u32 = WM_APP + 11;
 pub struct Note {
     pub id: u32,
     pub app: String,
+    /// The sending app's AppUserModelID (may be empty), to bring it up.
+    pub app_id: String,
     pub title: String,
     pub body: String,
     /// 100 ns ticks since 1601 (UTC).
@@ -340,7 +342,7 @@ impl Reader {
                     .and_then(|d| d.DisplayName().ok())
                     .map_or_else(|| "App".into(), |s| s.to_string_lossy());
                 if !app_id.is_empty() {
-                    self.apps.insert(app_id, name.clone());
+                    self.apps.insert(app_id.clone(), name.clone());
                 }
                 name
             }
@@ -372,6 +374,7 @@ impl Reader {
         Note {
             id,
             app,
+            app_id,
             title,
             body,
             time: n.CreationTime().map_or(0, |t| t.universal_time),
