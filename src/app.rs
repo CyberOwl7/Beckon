@@ -387,6 +387,7 @@ impl App {
             self.config.windows_shortcuts.volume_osd && !self.paused,
             self.config.bar.theme,
         );
+        crate::zones::set_gap(self.config.zones.gap);
         crate::calendar::set_options(&self.config.clock);
         crate::dnd::apply(&self.config.dnd);
         crate::theme::set_options(&self.config.theme);
@@ -935,6 +936,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if crate::audiowatch::on_message() {
                 crate::osd::on_audio_changed();
                 crate::bar::on_audio_changed();
+                // An app that just opened its sound gets its rule now.
+                let _probe = crate::stats::probe("app rules");
+                crate::apprules::tick();
             }
             LRESULT(0)
         }
@@ -945,7 +949,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == TIMER_TOASTS => {
             let _probe = crate::stats::probe("shell toasts tick");
-            crate::toasts::tick(hwnd);
+            let next = crate::toasts::tick(hwnd);
+            let _ = SetTimer(Some(hwnd), TIMER_TOASTS, next, None);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SHELL => {
@@ -1111,6 +1116,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_TIMER if wparam.0 == TIMER_APP_RULES => {
             let _probe = crate::stats::probe("app rules");
             crate::apprules::tick();
+            // With live audio notifications the rules run when a session
+            // appears (WM_BECKON_AUDIO); the timer is only a safety net then.
+            let ms = if crate::audiowatch::live() {
+                60_000
+            } else {
+                2000
+            };
+            let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, ms, None);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {

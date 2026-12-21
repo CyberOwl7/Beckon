@@ -563,6 +563,8 @@ const SHARED_EDGE_PX: i32 = 3;
 /// ...for this long. Crossing to the other monitor doesn't rest there.
 const SHARED_EDGE_REST_MS: u128 = 300;
 const POLL_SLOW_MS: u32 = 1000;
+/// The check while something holds a shown bar open.
+const POLL_HELD_MS: u32 = 250;
 
 /// Puts a sleeping bar back on the fast check.
 fn wake(hwnd: HWND) {
@@ -965,6 +967,20 @@ pub fn repaint_all() {
     };
     for h in hwnds {
         paint(h);
+    }
+}
+
+/// Repaints every bar from what it worked out for its last full paint: for
+/// animation frames, where nothing but the drawing itself moved.
+pub fn repaint_all_light() {
+    let Ok(hwnds) = BARS.with(|b| {
+        b.try_borrow()
+            .map(|v| v.iter().map(|x| x.hwnd).collect::<Vec<HWND>>())
+    }) else {
+        return;
+    };
+    for h in hwnds {
+        paint_light(h);
     }
 }
 
@@ -1772,6 +1788,9 @@ impl Bar {
         } else if self.show_target <= 0.0 {
             if held() || self.edge_since.is_some() {
                 // Held open, or the pointer is resting at a shared edge.
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_POLL, POLL_FAST_MS, None);
+                }
                 return;
             }
             Wake::AtEdge {
@@ -1785,7 +1804,13 @@ impl Bar {
                 let _ = GetCursorPos(&mut pt);
             }
             if !keeps_up(self.full_rect, m, bottom, pt) {
-                // The hide delay is running: keep checking.
+                // The hide delay is running: keep checking. While something
+                // holds the bar open (Settings, a menu) there is only the
+                // end of the hold to notice, which needs no 10 checks a second.
+                let ms = if held() { POLL_HELD_MS } else { POLL_FAST_MS };
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_POLL, ms, None);
+                }
                 return;
             }
             Wake::Leaves {

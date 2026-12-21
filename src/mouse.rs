@@ -242,10 +242,13 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         c.set(n);
         n
     });
-    crate::stats::count("mouse hook");
-    let _probe = n
-        .is_multiple_of(64)
-        .then(|| crate::stats::probe("mouse hook, 1 in 64 timed"));
+    // Counted 64 at a time: the counters sit behind a lock, and this runs
+    // for every mouse move on the PC.
+    let batch = n.is_multiple_of(64);
+    if batch {
+        crate::stats::count_many("mouse hook", 64);
+    }
+    let _probe = batch.then(|| crate::stats::probe("mouse hook, 1 in 64 timed"));
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Input from remapping tools (and test automation) counts; only input

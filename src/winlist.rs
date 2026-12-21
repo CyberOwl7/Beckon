@@ -356,6 +356,10 @@ thread_local! {
     /// The move hook on the focused app: (hook, process id).
     static FG_HOOK: std::cell::Cell<(isize, u32)> = const { std::cell::Cell::new((0, 0)) };
     static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the full-screen check last ran for a moving window, and the
+    /// timer for one more run (0 if none is waiting).
+    static FS_LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static FS_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Moves the move hook to the process of the newly focused window.
@@ -404,6 +408,27 @@ unsafe extern "system" fn focus_moved(
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd != GetForegroundWindow() {
         return;
     }
+    // A drag or resize sends hundreds of these a second: check at once when
+    // the last check is 80 ms old, else once more 80 ms from now.
+    use std::time::{Duration, Instant};
+    const GAP: Duration = Duration::from_millis(80);
+    if FS_TIMER.with(|c| c.get()) != 0 {
+        return;
+    }
+    if FS_LAST.with(|c| c.get()).is_none_or(|t| t.elapsed() >= GAP) {
+        FS_LAST.with(|c| c.set(Some(Instant::now())));
+        let _probe = crate::stats::probe("focused window moved");
+        fullscreen_check();
+    } else {
+        let id = SetTimer(None, 0, GAP.as_millis() as u32, Some(fullscreen_later));
+        FS_TIMER.with(|c| c.set(id));
+    }
+}
+
+unsafe extern "system" fn fullscreen_later(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    FS_TIMER.with(|c| c.set(0));
+    FS_LAST.with(|c| c.set(Some(std::time::Instant::now())));
     let _probe = crate::stats::probe("focused window moved");
     fullscreen_check();
 }

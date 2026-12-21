@@ -20,7 +20,7 @@ use crate::state::State;
 use crate::util;
 
 /// How often the guard pings Beckon.
-const PING_EVERY: Duration = Duration::from_secs(2);
+const PING_EVERY: Duration = Duration::from_secs(5);
 /// How long Beckon may go without answering before it counts as hung.
 const HANG_TIMEOUT_MS: u32 = 5000;
 /// Crash limit for automatic restarts.

@@ -170,6 +170,12 @@ pub fn count(name: &'static str) {
     add(name, 1, 0, 0);
 }
 
+/// Counts `n` events at once, for callers that keep their own tally so they
+/// don't take the counters' lock on every event (the mouse hook).
+pub fn count_many(name: &'static str, n: u64) {
+    add(name, n, 0, 0);
+}
+
 fn add(name: &'static str, calls: u64, cycles: u64, wall_us: u64) {
     if let Ok(mut t) = TALLIES.lock() {
         let i = match t.iter().position(|(n, _)| *n == name) {
