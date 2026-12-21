@@ -94,37 +94,35 @@ fn notify(bar: &Bar, code: usize, l: isize) {
 fn adjust(bars: &[Bar], me: isize, edge: u32, rc: &mut RECT) {
     use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
     let monitor = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
-    for b in bars.iter().filter(|b| {
-        b.hwnd != me
-            && b.edge == edge
-            && !empty(&b.rect)
-            && unsafe { MonitorFromRect(&b.rect, MONITOR_DEFAULTTONEAREST) } == monitor
-    }) {
-        let overlaps_x = b.rect.left < rc.right && b.rect.right > rc.left;
-        let overlaps_y = b.rect.top < rc.bottom && b.rect.bottom > rc.top;
+    let held: Vec<RECT> = bars
+        .iter()
+        .filter(|b| {
+            b.hwnd != me
+                && b.edge == edge
+                && !empty(&b.rect)
+                && unsafe { MonitorFromRect(&b.rect, MONITOR_DEFAULTTONEAREST) } == monitor
+        })
+        .map(|b| b.rect)
+        .collect();
+    push_clear(&held, edge, rc);
+}
+
+/// Pushes `rc` away from `edge` until it overlaps none of `held`. Moving off
+/// one can put it on another, so they are gone through until nothing moves;
+/// each push goes the same way, past one of them, so that ends.
+fn push_clear(held: &[RECT], edge: u32, rc: &mut RECT) {
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    for _ in 0..=held.len() {
+        let hit = held.iter().find(|b| {
+            b.left < rc.right && b.right > rc.left && b.top < rc.bottom && b.bottom > rc.top
+        });
+        let Some(b) = hit else { return };
         match edge {
-            _ if !(overlaps_x && overlaps_y) => {}
-            ABE_TOP => {
-                let h = rc.bottom - rc.top;
-                rc.top = b.rect.bottom;
-                rc.bottom = rc.top + h;
-            }
-            ABE_BOTTOM => {
-                let h = rc.bottom - rc.top;
-                rc.bottom = b.rect.top;
-                rc.top = rc.bottom - h;
-            }
-            ABE_LEFT => {
-                let w = rc.right - rc.left;
-                rc.left = b.rect.right;
-                rc.right = rc.left + w;
-            }
-            ABE_RIGHT => {
-                let w = rc.right - rc.left;
-                rc.right = b.rect.left;
-                rc.left = rc.right - w;
-            }
-            _ => {}
+            ABE_TOP => (rc.top, rc.bottom) = (b.bottom, b.bottom + h),
+            ABE_BOTTOM => (rc.top, rc.bottom) = (b.top - h, b.top),
+            ABE_LEFT => (rc.left, rc.right) = (b.right, b.right + w),
+            ABE_RIGHT => (rc.left, rc.right) = (b.left - w, b.left),
+            _ => return,
         }
     }
 }
@@ -376,5 +374,31 @@ pub fn tick() {
                 .iter()
                 .for_each(|b| notify(b, ABN_FULLSCREENAPP, now as isize))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_bar_clears_every_other_one() {
+        let bar = |top, bottom| RECT {
+            left: 0,
+            top,
+            right: 100,
+            bottom,
+        };
+        // Pushed off the second one listed, it would land on the first.
+        let mut rc = bar(0, 30);
+        push_clear(&[bar(40, 70), bar(0, 40)], ABE_TOP, &mut rc);
+        assert_eq!(rc, bar(70, 100));
+        let mut rc = bar(970, 1000);
+        push_clear(&[bar(930, 960), bar(960, 1000)], ABE_BOTTOM, &mut rc);
+        assert_eq!(rc, bar(900, 930));
+        // Free already: it stays.
+        let mut rc = bar(70, 90);
+        push_clear(&[bar(40, 70), bar(0, 40)], ABE_TOP, &mut rc);
+        assert_eq!(rc, bar(70, 90));
     }
 }

@@ -197,33 +197,53 @@ fn desktop_icon_at(pt: POINT) -> bool {
 /// Explorer can block while it is busy, and this (main) thread also runs the
 /// low-level mouse hook, which Windows drops when it stalls.
 fn desktop_right_click(main: HWND, at: POINT) {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    // Still waiting on Explorer from an earlier click: drop this one.
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return;
+    /// Whether the thread runs, and the press it should look at next.
+    static ASKED: std::sync::Mutex<(bool, Option<POINT>)> = std::sync::Mutex::new((false, None));
+    fn asked() -> std::sync::MutexGuard<'static, (bool, Option<POINT>)> {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    {
+        let mut a = asked();
+        a.1 = Some(at);
+        if a.0 {
+            // Still waiting on Explorer for an earlier press: this newer one
+            // takes its place when the answer is in.
+            return;
+        }
+        a.0 = true;
     }
     let main = main.0 as isize;
     let spawned = std::thread::Builder::new()
         .name("desktop click".into())
         .spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-            // The press itself is handed back on the main thread, which also
-            // runs the hook that sees the button's release.
-            let action = if desktop_icon_at(at) {
-                Action::DesktopIcon
-            } else {
-                Action::Menu(MenuSection::Full)
-            };
-            post_action(util::isize_to_hwnd(main), action, at);
+            loop {
+                let at = {
+                    let mut a = asked();
+                    let Some(at) = a.1.take() else {
+                        a.0 = false;
+                        break;
+                    };
+                    at
+                };
+                // The press itself is handed back on the main thread, which
+                // also runs the hook that sees the button's release.
+                let action = if desktop_icon_at(at) {
+                    Action::DesktopIcon
+                } else {
+                    Action::Menu(MenuSection::Full)
+                };
+                if asked().1.is_none() {
+                    post_action(util::isize_to_hwnd(main), action, at);
+                }
+            }
             if com {
                 unsafe { CoUninitialize() };
             }
-            BUSY.store(false, Ordering::Release);
         });
     if spawned.is_err() {
-        BUSY.store(false, Ordering::Release);
+        *asked() = (false, None);
     }
 }
 
@@ -574,12 +594,17 @@ impl App {
         if now.zones != before.zones {
             crate::zones::load();
         }
-        if now.pins != before.pins {
-            crate::bar::reload_pins();
+        if now.pins != before.pins && crate::bar::reload_pins() {
             crate::settings::on_pins_changed();
         }
         if now.rules != before.rules {
             crate::apprules::reload();
+            // Looked at right away, not at the next session: with the first
+            // rule, that look only notes which apps already run, and the app
+            // the rule is for would count as one of them.
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_APP_RULES, 10, None);
+            }
         }
         let mut hotkeys_done = false;
         if now.config != before.config {

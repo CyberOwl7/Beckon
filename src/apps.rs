@@ -157,11 +157,14 @@ pub fn open(target: &str) {
 /// Returns at once: the shell is asked on the launcher thread.
 pub fn run(file: &str, args: &str) {
     let (file, args) = (file.to_string(), args.to_string());
-    on_launcher(move || {
-        if let Err(e) = shell_open(&file, &args) {
-            tracing::error!(file, args, "open failed: {e}");
-        }
-    });
+    on_launcher(move || run_now(&file, &args));
+}
+
+/// `run` on the calling thread (for code already on the launcher).
+pub fn run_now(file: &str, args: &str) {
+    if let Err(e) = shell_open(file, args) {
+        tracing::error!(file, args, "open failed: {e}");
+    }
 }
 
 /// Runs `job` (something that asks the shell to open or start a thing) on
@@ -240,35 +243,74 @@ mod launcher {
             return;
         }
         let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = thread.as_ref() {
-            let since = t.busy_since.load(Ordering::Acquire);
-            let stuck = since != 0 && tick().saturating_sub(since) > STUCK_MS;
-            if stuck {
-                tracing::warn!("an earlier launch is still waiting on Windows; using a new thread");
-            }
-            if stuck || t.retired.load(Ordering::Acquire) {
-                // It ends by itself once its job returns; jobs still queued
-                // go to the new thread.
-                t.retired.store(true, Ordering::Release);
-                t.wake.set();
-                *thread = None;
-            }
-        }
+        drop_stuck(&mut thread);
         if thread.is_none() {
             *thread = start();
         }
         match thread.as_ref() {
             Some(t) => {
-                JOBS.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(job);
+                let waits = {
+                    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                    jobs.push_back(job);
+                    jobs.len() > 1 || t.busy_since.load(Ordering::Acquire) != 0
+                };
                 t.wake.set();
+                if waits {
+                    watch();
+                }
             }
             None => {
                 // No thread to be had: here, as it always was.
                 drop(thread);
                 job();
             }
+        }
+    }
+
+    /// Lets go of the thread when it ended, or when its launch is stuck. It
+    /// ends by itself once its job returns; jobs still queued go to the next.
+    fn drop_stuck(thread: &mut Option<Thread>) {
+        let Some(t) = thread.as_ref() else { return };
+        let since = t.busy_since.load(Ordering::Acquire);
+        let stuck = since != 0 && tick().saturating_sub(since) > STUCK_MS;
+        if stuck {
+            tracing::warn!("a launch is still waiting on Windows; using a new thread for the next");
+        }
+        if stuck || t.retired.load(Ordering::Acquire) {
+            t.retired.store(true, Ordering::Release);
+            t.wake.set();
+            *thread = None;
+        }
+    }
+
+    /// A job was queued behind another: until the queue is empty, looks twice
+    /// a second whether the one in front is stuck, and then gives the queue a
+    /// fresh thread. One such watcher at a time. Call with THREAD locked: the
+    /// watcher only ends while it holds that lock.
+    fn watch() {
+        static WATCHING: AtomicBool = AtomicBool::new(false);
+        if WATCHING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("beckon-launch-watch".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+                if JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    WATCHING.store(false, Ordering::Release);
+                    return;
+                }
+                drop_stuck(&mut thread);
+                if thread.is_none() {
+                    *thread = start();
+                    if let Some(t) = thread.as_ref() {
+                        t.wake.set();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            WATCHING.store(false, Ordering::Release);
         }
     }
 
@@ -323,9 +365,13 @@ mod launcher {
                 if retired.load(Ordering::Acquire) {
                     return;
                 }
-                let job = JOBS.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                let Some(job) = job else { break };
-                busy_since.store(tick().max(1), Ordering::Release);
+                let job = {
+                    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(job) = jobs.pop_front() else { break };
+                    // Under the lock: `run` then sees either the job or this.
+                    busy_since.store(tick().max(1), Ordering::Release);
+                    job
+                };
                 job();
                 busy_since.store(0, Ordering::Release);
             }

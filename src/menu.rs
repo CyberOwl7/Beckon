@@ -1125,6 +1125,11 @@ impl Menu {
             _ => None,
         };
         let picked_player = self.rows.get(sel).and_then(player);
+        // Tile rows have no title: they are followed by the chosen tile.
+        let picked_tile = self.rows.get(sel).and_then(|r| match &r.kind {
+            Kind::Tiles(t) => t.get(col).map(|t| t.id),
+            _ => None,
+        });
         let dragged = self.dragging.and_then(|i| match self.rows.get(i)?.kind {
             Kind::Slider(id, _) => Some(id),
             _ => None,
@@ -1142,6 +1147,20 @@ impl Menu {
             if let Some(i) = self.rows.iter().position(|r| player(r) == Some(id)) {
                 self.selected = i;
                 self.col = col.min(self.tile_count(i).saturating_sub(1));
+                return;
+            }
+        }
+        if let Some(id) = picked_tile {
+            let at = self
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| match &r.kind {
+                    Kind::Tiles(t) => Some((i, t.iter().position(|t| t.id == id)?)),
+                    _ => None,
+                });
+            if let Some((i, c)) = at {
+                (self.selected, self.col) = (i, c);
                 return;
             }
         }

@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -422,15 +422,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // The pointer may have left during the drag, when leaving is
                 // ignored: without this the pill stayed up until the pointer
                 // came back to it and left again.
-                let mut pt = POINT::default();
-                let mut rc = RECT::default();
-                let _ = GetCursorPos(&mut pt);
-                let _ = GetWindowRect(hwnd, &mut rc);
-                let inside =
-                    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
-                // Leave tracking was used up during the drag: arm it again
-                // while the pointer is still on the pill.
-                let armed = inside && crate::util::track_leave(hwnd);
+                let armed = crate::util::track_leave_after_drag(hwnd);
                 with(|o| {
                     o.tracking = armed;
                     if !armed {
