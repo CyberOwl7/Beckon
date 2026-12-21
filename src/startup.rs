@@ -180,8 +180,17 @@ fn run_command(line: &str) {
         Err(e) => {
             // Some entries are documents or URLs rather than programs.
             tracing::warn!(%line, "CreateProcess failed ({e}); trying the shell");
-            crate::apps::open(&line);
+            open_here(&line);
         }
+    }
+}
+
+/// Opens a startup item on this (background) thread, as it always was: the
+/// launcher thread is for what the user starts, which should not wait
+/// behind a dozen startup apps.
+fn open_here(target: &str) {
+    if let Err(e) = crate::apps::open_now(target) {
+        tracing::error!(target, "open failed: {e}");
     }
 }
 
@@ -260,7 +269,7 @@ fn run_folders() {
                 continue;
             }
             tracing::info!(%name, "startup item opened");
-            crate::apps::open(&e.path().to_string_lossy());
+            open_here(&e.path().to_string_lossy());
         }
     }
 }
@@ -340,7 +349,7 @@ fn run_tasks() {
             };
             if let Some(app) = app_for_task(&manifest, &task) {
                 tracing::info!(%family, %task, "startup task started");
-                crate::apps::open(&format!("shell:AppsFolder\\{family}!{app}"));
+                open_here(&format!("shell:AppsFolder\\{family}!{app}"));
             }
         }
     }

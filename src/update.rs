@@ -278,8 +278,8 @@ pub fn install(r: Release) {
         .spawn(move || {
             let result = (|| -> Result<(), String> {
                 let Some(url) = r.exe_url.clone() else {
-                    crate::apps::open(&r.url);
-                    return Ok(());
+                    // Already on a background thread.
+                    return crate::apps::open_now(&r.url).map_err(|e| e.to_string());
                 };
                 let (host, path) = split_url(&url).ok_or("bad download link")?;
                 if !DOWNLOAD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {

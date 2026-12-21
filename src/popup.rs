@@ -216,6 +216,18 @@ pub fn lost_focus() -> bool {
 }
 
 /// True while a Beckon right-click menu is up.
+/// Icons read in the background have arrived: every open list repaints.
+pub fn icons_ready() {
+    let open: Vec<HWND> = LEVELS.with(|l| {
+        l.try_borrow()
+            .map(|l| l.iter().map(|x| x.hwnd).collect())
+            .unwrap_or_default()
+    });
+    for hwnd in open {
+        paint(hwnd);
+    }
+}
+
 pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }

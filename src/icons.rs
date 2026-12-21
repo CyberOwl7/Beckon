@@ -22,6 +22,10 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Posted to the main window when the loader threads have icons ready
+/// (`take_ready`).
+pub const WM_BECKON_ICONS_READY: u32 = WM_APP + 73;
+
 /// Most app/file icons kept before the cache starts over.
 const MAX_BY_APP: usize = 512;
 
@@ -48,9 +52,33 @@ struct Cache {
     /// Window icons, by (window, pixel size).
     by_hwnd: HashMap<(isize, u32), Option<ID2D1Bitmap>>,
     /// App, file and exe icons, by "kind|size|name".
-    by_app: HashMap<String, Option<ID2D1Bitmap>>,
+    by_app: HashMap<String, Slot>,
     /// Tray icons, by (a key that changes whenever the icon does, pixel size).
     by_key: HashMap<(u64, u32), Option<ID2D1Bitmap>>,
+}
+
+/// What the cache holds for a shell icon.
+enum Slot {
+    Ready(Option<ID2D1Bitmap>),
+    /// Asked for on the loader thread; nothing to draw yet.
+    Loading,
+}
+
+/// What asking for a shell icon gives.
+enum Shell {
+    Got(Option<ID2D1Bitmap>),
+    /// It is being read in the background: draw without it for now, a
+    /// repaint follows when it is there.
+    Loading,
+}
+
+impl Shell {
+    fn ready(self) -> Option<ID2D1Bitmap> {
+        match self {
+            Shell::Got(b) => b,
+            Shell::Loading => None,
+        }
+    }
 }
 
 thread_local! {
@@ -91,9 +119,14 @@ pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
         if let Some(b) = c.by_hwnd.get(&key) {
             return b.clone();
         }
-        let bmp = load_window(c, hwnd, px, wic, gfx);
-        c.by_hwnd.insert(key, bmp.clone());
-        bmp
+        match load_window(c, hwnd, px, wic, gfx) {
+            Shell::Got(bmp) => {
+                c.by_hwnd.insert(key, bmp.clone());
+                bmp
+            }
+            // Not kept: the next paint asks again and finds it.
+            Shell::Loading => None,
+        }
     })
 }
 
@@ -161,11 +194,14 @@ pub fn forget_key(key: u64) {
     });
 }
 
-/// Icon for an app in shell:AppsFolder, by its parsing name. Cached.
+/// Icon for an app in shell:AppsFolder, by its parsing name. Cached. The
+/// first request for an icon gives None while it is read in the background
+/// (see `parsing_cached`); every window that shows icons is repainted when
+/// it arrives.
 pub fn for_app(id: &str, px: u32) -> Option<ID2D1Bitmap> {
     let px = px.clamp(8, 256);
     with_cache(|c, wic, gfx| {
-        parsing_cached(c, &format!("shell:AppsFolder\\{id}"), true, px, wic, gfx)
+        parsing_cached(c, &format!("shell:AppsFolder\\{id}"), true, px, wic, gfx).ready()
     })
 }
 
@@ -173,9 +209,14 @@ pub fn for_app(id: &str, px: u32) -> Option<ID2D1Bitmap> {
 /// `icon_only` false gives a thumbnail instead (pictures). Cached by text and size.
 pub fn for_target(target: &str, icon_only: bool, px: u32) -> Option<ID2D1Bitmap> {
     let px = px.clamp(8, 256);
-    with_cache(|c, wic, gfx| parsing_cached(c, target, icon_only, px, wic, gfx))
+    with_cache(|c, wic, gfx| parsing_cached(c, target, icon_only, px, wic, gfx).ready())
 }
 
+/// A shell icon from the cache. One that is not there yet is read on the
+/// loader thread, never here: asking the shell for an icon can take seconds
+/// (a file on a slow or unplugged network drive, a cold icon cache right
+/// after sign-in, a picture's thumbnail), and this runs inside paints on the
+/// thread that also runs the mouse and keyboard hooks.
 fn parsing_cached(
     c: &mut Cache,
     name: &str,
@@ -183,12 +224,13 @@ fn parsing_cached(
     px: u32,
     wic: &IWICImagingFactory,
     gfx: &crate::render::Gfx,
-) -> Option<ID2D1Bitmap> {
-    let key = format!("{}|{px}|{name}", if icon_only { "i" } else { "t" });
-    if let Some(b) = c.by_app.get(&key) {
-        return b.clone();
+) -> Shell {
+    let key = key_of(name, icon_only, px);
+    match c.by_app.get(&key) {
+        Some(Slot::Ready(b)) => return Shell::Got(b.clone()),
+        Some(Slot::Loading) => return Shell::Loading,
+        None => {}
     }
-    let bmp = load_parsing(name, icon_only, px, wic, gfx);
     // Search results can name thousands of files: keep the cache bounded.
     // A quarter goes (whichever comes first), not all of it: emptying the
     // cache made every icon on screen load again at once.
@@ -198,17 +240,161 @@ fn parsing_cached(
             c.by_app.remove(&k);
         }
     }
-    c.by_app.insert(key, bmp.clone());
-    bmp
+    let req = loader::Req {
+        key,
+        name: name.to_string(),
+        icon_only,
+        px,
+    };
+    match loader::request(req) {
+        Ok(()) => {
+            c.by_app.insert(key_of(name, icon_only, px), Slot::Loading);
+            Shell::Loading
+        }
+        // No loader thread (or no window to tell): read it here, as before.
+        Err(req) => {
+            let bmp = load_parsing(name, icon_only, px, wic).and_then(|p| bitmap(&p, gfx));
+            c.by_app.insert(req.key, Slot::Ready(bmp.clone()));
+            Shell::Got(bmp)
+        }
+    }
 }
 
-fn load_parsing(
-    name: &str,
-    icon_only: bool,
-    px: u32,
-    wic: &IWICImagingFactory,
-    gfx: &crate::render::Gfx,
-) -> Option<ID2D1Bitmap> {
+fn key_of(name: &str, icon_only: bool, px: u32) -> String {
+    format!("{}|{px}|{name}", if icon_only { "i" } else { "t" })
+}
+
+/// Puts the icons the loader thread has read into the cache. Some(true)
+/// when there were any (everything that shows icons should repaint), None
+/// when the cache could not be reached right now (try again shortly).
+pub fn take_ready() -> Option<bool> {
+    let done = loader::take_done();
+    if done.is_empty() {
+        return Some(false);
+    }
+    let mut done = Some(done);
+    let stored = with_cache(|c, _wic, gfx| {
+        for (key, pixels) in done.take()? {
+            let bmp = pixels.and_then(|p| bitmap(&p, gfx));
+            c.by_app.insert(key, Slot::Ready(bmp));
+        }
+        Some(())
+    });
+    if let Some(left) = done {
+        loader::put_back(left);
+    }
+    stored.map(|()| true)
+}
+
+/// Reads shell icons off the UI thread.
+mod loader {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    pub struct Req {
+        pub key: String,
+        pub name: String,
+        pub icon_only: bool,
+        pub px: u32,
+    }
+
+    type Done = Vec<(String, Option<Pixels>)>;
+
+    static QUEUE: Mutex<VecDeque<Req>> = Mutex::new(VecDeque::new());
+    static WAKE: Condvar = Condvar::new();
+    static DONE: Mutex<Done> = Mutex::new(Vec::new());
+    /// The main window has been told there are results and has not taken them yet.
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    static NOTIFY: AtomicIsize = AtomicIsize::new(0);
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    /// Two, so one icon that hangs (a dead network path) doesn't hold up
+    /// the rest.
+    const THREADS: usize = 2;
+
+    /// Queues `req` for the loader threads. Gives it back when there is no
+    /// loader (the caller then reads the icon itself).
+    pub fn request(req: Req) -> Result<(), Req> {
+        let main = crate::app::main_hwnd().0 as isize;
+        if main == 0 {
+            return Err(req);
+        }
+        NOTIFY.store(main, Ordering::Relaxed);
+        let started = *STARTED.get_or_init(|| {
+            (0..THREADS)
+                .filter(|i| {
+                    std::thread::Builder::new()
+                        .name(format!("beckon-icons-{i}"))
+                        .spawn(run)
+                        .is_ok()
+                })
+                .count()
+                > 0
+        });
+        if !started {
+            return Err(req);
+        }
+        QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(req);
+        WAKE.notify_one();
+        Ok(())
+    }
+
+    pub fn take_done() -> Done {
+        TOLD.store(false, Ordering::Release);
+        std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn put_back(left: Done) {
+        DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+    }
+
+    fn run() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // Multithreaded, like Beckon's other shell workers: this thread
+        // blocks between requests and never pumps messages, which a
+        // single-threaded apartment would need it to.
+        let wic: Option<IWICImagingFactory> = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+        };
+        loop {
+            let req = {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(r) = q.pop_front() {
+                        break r;
+                    }
+                    q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let pixels = wic
+                .as_ref()
+                .and_then(|wic| load_parsing(&req.name, req.icon_only, req.px, wic));
+            DONE.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((req.key, pixels));
+            if !TOLD.swap(true, Ordering::AcqRel) {
+                let main = NOTIFY.load(Ordering::Relaxed);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(main as *mut _)),
+                        WM_BECKON_ICONS_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Reads an icon (or thumbnail) from the shell as finished pixels. Runs on
+/// a loader thread; nothing in it touches the graphics device.
+fn load_parsing(name: &str, icon_only: bool, px: u32, wic: &IWICImagingFactory) -> Option<Pixels> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
     use windows::Win32::UI::Shell::{
@@ -229,11 +415,11 @@ fn load_parsing(
         let hbmp = factory.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let result = (|| {
             // The label is only so WIC hands the bytes over untouched:
-            // `finish` checks which alpha they really carry.
+            // `pixels` checks which alpha they really carry.
             let src = wic
                 .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
                 .ok()?;
-            finish(&src.cast().ok()?, Alpha::Unknown, px, wic, gfx)
+            pixels(&src.cast().ok()?, Alpha::Unknown, px, wic)
         })();
         let _ = DeleteObject(hbmp.into());
         result
@@ -260,7 +446,7 @@ fn load_window(
     px: u32,
     wic: &IWICImagingFactory,
     gfx: &crate::render::Gfx,
-) -> Option<ID2D1Bitmap> {
+) -> Shell {
     let id = crate::appgroup::of_window(hwnd);
     // Store apps: the app's own process, not ApplicationFrameHost.
     let exe = exe_path(app_process_window(hwnd)).unwrap_or_default();
@@ -270,23 +456,36 @@ fn load_window(
         window_icon(hwnd, px).and_then(|icon| hicon_bitmap(icon, px, wic, gfx))
     };
     let from_exe = |c: &mut Cache, wic: &IWICImagingFactory| {
-        (!exe.is_empty())
-            .then(|| parsing_cached(c, &exe, true, px, wic, gfx))
-            .flatten()
+        if exe.is_empty() {
+            Shell::Got(None)
+        } else {
+            parsing_cached(c, &exe, true, px, wic, gfx)
+        }
+    };
+    // The shell's icon first, the window's own when the shell has none.
+    // While the shell's is still being read the answer is "not yet", so
+    // the window's icon is not shown (and kept) in its place.
+    let shell_then_window = |c: &mut Cache, wic: &IWICImagingFactory| match from_exe(c, wic) {
+        Shell::Got(None) => Shell::Got(from_window(wic)),
+        other => other,
+    };
+    let window_then_shell = |c: &mut Cache, wic: &IWICImagingFactory| match from_window(wic) {
+        Some(b) => Shell::Got(Some(b)),
+        None => from_exe(c, wic),
     };
     if !id.aumid.is_empty() {
         // Installed web apps and packaged apps carry their own ID: the
         // shell knows their icon even when they share a browser's .exe.
         let app = format!("shell:AppsFolder\\{}", id.aumid);
-        if let Some(b) = parsing_cached(c, &app, true, px, wic, gfx) {
-            return Some(b);
-        }
-        return from_window(wic).or_else(|| from_exe(c, wic));
+        return match parsing_cached(c, &app, true, px, wic, gfx) {
+            Shell::Got(None) => window_then_shell(c, wic),
+            other => other,
+        };
     }
     if host {
-        return from_window(wic).or_else(|| from_exe(c, wic));
+        return window_then_shell(c, wic);
     }
-    from_exe(c, wic).or_else(|| from_window(wic))
+    shell_then_window(c, wic)
 }
 
 /// The icon the window publishes (not ours to destroy). Small windows icons
@@ -451,6 +650,24 @@ fn finish(
     wic: &IWICImagingFactory,
     gfx: &crate::render::Gfx,
 ) -> Option<ID2D1Bitmap> {
+    bitmap(&pixels(src, alpha, px, wic)?, gfx)
+}
+
+/// An icon's finished pixels: premultiplied BGRA, already at its drawn size.
+struct Pixels {
+    w: u32,
+    h: u32,
+    buf: Vec<u8>,
+}
+
+/// Reads `src`, fixes its alpha and shrinks it to fit `px`. Needs no
+/// graphics device, so it can run on any thread.
+fn pixels(
+    src: &IWICBitmapSource,
+    alpha: Alpha,
+    px: u32,
+    wic: &IWICImagingFactory,
+) -> Option<Pixels> {
     unsafe {
         let (mut w, mut h) = (0u32, 0u32);
         src.GetSize(&mut w, &mut h).ok()?;
@@ -504,6 +721,14 @@ fn finish(
             w = nw;
             h = nh;
         }
+        Some(Pixels { w, h, buf })
+    }
+}
+
+/// The D2D bitmap for finished pixels.
+fn bitmap(p: &Pixels, gfx: &crate::render::Gfx) -> Option<ID2D1Bitmap> {
+    let (w, h, buf) = (p.w, p.h, &p.buf);
+    unsafe {
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,

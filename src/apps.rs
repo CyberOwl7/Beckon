@@ -140,9 +140,12 @@ unsafe fn enumerate() -> windows::core::Result<Vec<App>> {
 /// Starts an app through the shell, so Store and desktop apps work the same way.
 pub fn launch(app: &App) {
     let target = format!("shell:AppsFolder\\{}", app.id);
-    if let Err(e) = shell_open(&target, "") {
-        tracing::error!(app = %app.name, "launch failed: {e}");
-    }
+    let name = app.name.clone();
+    on_launcher(move || {
+        if let Err(e) = shell_open(&target, "") {
+            tracing::error!(app = %name, "launch failed: {e}");
+        }
+    });
 }
 
 /// Opens a file, folder or URI with its default handler.
@@ -151,10 +154,188 @@ pub fn open(target: &str) {
 }
 
 /// Starts `file` with command-line `args` (e.g. "control.exe", "mmsys.cpl,,1").
+/// Returns at once: the shell is asked on the launcher thread.
 pub fn run(file: &str, args: &str) {
-    if let Err(e) = shell_open(file, args) {
-        tracing::error!(file, args, "open failed: {e}");
+    let (file, args) = (file.to_string(), args.to_string());
+    on_launcher(move || {
+        if let Err(e) = shell_open(&file, &args) {
+            tracing::error!(file, args, "open failed: {e}");
+        }
+    });
+}
+
+/// Runs `job` (something that asks the shell to open or start a thing) on
+/// the launcher thread, in the order asked. The shell can take seconds over
+/// it (an unplugged network drive, a sleeping disk, a virus scan, a UAC
+/// prompt), and the UI thread also runs the mouse and keyboard hooks, so it
+/// must not wait for that.
+pub fn on_launcher(job: impl FnOnce() + Send + 'static) {
+    launcher::run(Box::new(job));
+}
+
+mod launcher {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    };
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    /// A launch that has kept the thread this long is taken to be stuck in
+    /// Windows; the next one gets a fresh thread instead of waiting behind it.
+    const STUCK_MS: u64 = 3000;
+
+    /// The thread's wake-up event; closed when the last holder lets go.
+    struct Wake(isize);
+
+    impl Wake {
+        fn set(&self) {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.0 as *mut _));
+            }
+        }
     }
+
+    impl Drop for Wake {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut _));
+            }
+        }
+    }
+
+    struct Thread {
+        wake: Arc<Wake>,
+        /// When the job it is on began (tick count), 0 between jobs.
+        busy_since: Arc<AtomicU64>,
+        /// Replaced or ended: it takes no more jobs.
+        retired: Arc<AtomicBool>,
+    }
+
+    static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+    static THREAD: Mutex<Option<Thread>> = Mutex::new(None);
+
+    fn tick() -> u64 {
+        unsafe { GetTickCount64() }
+    }
+
+    /// `%APPDATA%\Beckon\launch-direct`: with this file there, everything is
+    /// opened on the calling thread as it was before the launcher thread
+    /// existed (a way back without a new build, should launching misbehave).
+    fn direct() -> bool {
+        crate::paths::config_dir().join("launch-direct").exists()
+    }
+
+    pub fn run(job: Job) {
+        if direct() {
+            job();
+            return;
+        }
+        let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = thread.as_ref() {
+            let since = t.busy_since.load(Ordering::Acquire);
+            let stuck = since != 0 && tick().saturating_sub(since) > STUCK_MS;
+            if stuck {
+                tracing::warn!("an earlier launch is still waiting on Windows; using a new thread");
+            }
+            if stuck || t.retired.load(Ordering::Acquire) {
+                // It ends by itself once its job returns; jobs still queued
+                // go to the new thread.
+                t.retired.store(true, Ordering::Release);
+                t.wake.set();
+                *thread = None;
+            }
+        }
+        if thread.is_none() {
+            *thread = start();
+        }
+        match thread.as_ref() {
+            Some(t) => {
+                JOBS.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(job);
+                t.wake.set();
+            }
+            None => {
+                // No thread to be had: here, as it always was.
+                drop(thread);
+                job();
+            }
+        }
+    }
+
+    fn start() -> Option<Thread> {
+        // Auto-reset, not signaled.
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        let t = Thread {
+            wake: Arc::new(Wake(event.0 as isize)),
+            busy_since: Arc::new(AtomicU64::new(0)),
+            retired: Arc::new(AtomicBool::new(false)),
+        };
+        let (wake, busy_since, retired) = (t.wake.clone(), t.busy_since.clone(), t.retired.clone());
+        std::thread::Builder::new()
+            .name("beckon-launch".into())
+            .spawn(move || serve(&wake, &busy_since, &retired))
+            .map_err(|e| tracing::error!("could not start the launcher thread: {e}"))
+            .ok()?;
+        Some(t)
+    }
+
+    /// The thread: a single-threaded COM apartment that pumps messages
+    /// between jobs, like the UI thread these calls used to run on, so the
+    /// shell behaves the same (it finishes some launches with messages to
+    /// the calling thread).
+    fn serve(wake: &Wake, busy_since: &AtomicU64, retired: &AtomicBool) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let handles = [HANDLE(wake.0 as *mut _)];
+        loop {
+            let r = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if r == windows::Win32::Foundation::WAIT_FAILED {
+                tracing::error!("launcher thread: wait failed; ending it");
+                retired.store(true, Ordering::Release);
+                return;
+            }
+            loop {
+                if retired.load(Ordering::Acquire) {
+                    return;
+                }
+                let job = JOBS.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some(job) = job else { break };
+                busy_since.store(tick().max(1), Ordering::Release);
+                job();
+                busy_since.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Opens `target` on the calling thread (for code already on the launcher).
+pub fn open_now(target: &str) -> windows::core::Result<()> {
+    shell_open(target, "")
 }
 
 /// Opens `file` through the shell with Windows' error pop-up off. Beckon runs
