@@ -8,7 +8,7 @@
 //! one session by its id, or to Windows' current session (media keys).
 
 use std::cell::RefCell;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -27,6 +27,10 @@ pub const WM_BECKON_MEDIA: u32 = WM_APP + 42;
 /// How long to wait for an app to answer, so one that hangs can't stall the
 /// others' media.
 const ANSWER: Duration = Duration::from_secs(2);
+/// An app that didn't say its song is asked again after this long...
+const ASK_AGAIN: Duration = Duration::from_secs(2);
+/// ...at most this many times, until its next song.
+const ASKS: u32 = 5;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NowPlaying {
@@ -131,15 +135,16 @@ impl Watched {
         }
     }
 
-    /// Reads the song, and its cover when that is new or was missing.
-    fn read_song(&mut self, next_art: &mut u64) {
+    /// Reads the song, and its cover when that is new or was missing. False
+    /// if the app did not answer (in time).
+    fn read_song(&mut self, next_art: &mut u64) -> bool {
         let Some(props) = self
             .session
             .TryGetMediaPropertiesAsync()
             .ok()
             .and_then(answer)
         else {
-            return;
+            return false;
         };
         let text = |h: windows::core::Result<windows::core::HSTRING>| {
             h.map(|h| String::from_utf16_lossy(&h)).unwrap_or_default()
@@ -148,7 +153,7 @@ impl Watched {
         let same = title == self.info.title && artist == self.info.artist;
         // Some apps name the song first and add its cover a moment later.
         if same && self.info.art_version != 0 {
-            return;
+            return true;
         }
         self.info.title = title;
         self.info.artist = artist;
@@ -167,6 +172,7 @@ impl Watched {
                 });
             }
         }
+        true
     }
 
     fn read_playback(&mut self) {
@@ -368,13 +374,29 @@ pub fn start(notify: HWND) {
             let mut watched: Vec<Watched> = Vec::new();
             let (mut next_id, mut next_art) = (0u64, 0u64);
             let _ = tx.send(Msg::Sessions);
-            while let Ok(first) = rx.recv() {
+            // Sessions whose song could not be read, and how often it was tried.
+            let mut late: Vec<(u64, u32)> = Vec::new();
+            loop {
+                let first = if late.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(ASK_AGAIN)
+                };
+                if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+                    return;
+                }
                 // Events come in bursts: read each session once per burst.
                 let (mut sessions, mut songs, mut playback) = (false, Vec::new(), Vec::new());
-                for msg in std::iter::once(first).chain(rx.try_iter()) {
+                if first.is_err() {
+                    songs.extend(late.iter().map(|(id, _)| *id));
+                }
+                for msg in first.into_iter().chain(rx.try_iter()) {
                     match msg {
                         Msg::Sessions => sessions = true,
-                        Msg::Song(id) => songs.push(id),
+                        Msg::Song(id) => {
+                            late.retain(|(l, _)| *l != id);
+                            songs.push(id);
+                        }
                         Msg::Playback(id) => playback.push(id),
                         Msg::Cmd(c, Target::Current { keys }) => {
                             run_cmd(manager.GetCurrentSession().ok().as_ref(), c, keys);
@@ -396,12 +418,18 @@ pub fn start(notify: HWND) {
                 }
                 for w in &mut watched {
                     if songs.contains(&w.info.id) {
-                        w.read_song(&mut next_art);
+                        let id = w.info.id;
+                        let tries = late.iter().find(|(l, _)| *l == id).map_or(0, |l| l.1) + 1;
+                        late.retain(|(l, _)| *l != id);
+                        if !w.read_song(&mut next_art) && tries < ASKS {
+                            late.push((id, tries));
+                        }
                     }
                     if playback.contains(&w.info.id) {
                         w.read_playback();
                     }
                 }
+                late.retain(|(id, _)| watched.iter().any(|w| w.info.id == *id));
                 if let Ok(mut arts) = ART.lock() {
                     arts.retain(|a| watched.iter().any(|w| w.info.art_version == a.version));
                 }

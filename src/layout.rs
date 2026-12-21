@@ -87,14 +87,14 @@ pub fn place(hwnd: HWND, area: RECT, frac: Frac, gap: i32) {
 /// Moves `hwnd` so its visible frame is exactly `target`. Windows 10/11 windows have
 /// invisible resize borders, so the window rect is grown by their size.
 pub fn place_rect(hwnd: HWND, target: RECT) {
-    if !crate::winlist::responsive(hwnd) {
-        // Placing reads the window's frame after restoring it, which a hung
-        // app cannot answer; waiting for it would freeze Beckon.
-        tracing::info!(hwnd = hwnd.0 as isize, "window not answering; not placed");
-        return;
-    }
+    // A busy or hung app gets the same requests queued, and does them when it
+    // answers again: waiting for it would freeze Beckon.
+    let busy = !crate::winlist::responsive(hwnd);
     unsafe {
-        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        let restore = IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool();
+        if restore && busy {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        } else if restore {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let mut win = RECT::default();
@@ -107,7 +107,9 @@ pub fn place_rect(hwnd: HWND, target: RECT) {
             std::mem::size_of::<RECT>() as u32,
         )
         .is_ok();
-        let (dl, dt, dr, db) = if have_vis {
+        // Not restored yet, its borders can't be read: it is then placed
+        // without making up for them, a few pixels smaller.
+        let (dl, dt, dr, db) = if have_vis && !(restore && busy) {
             (
                 vis.left - win.left,
                 vis.top - win.top,
@@ -124,7 +126,11 @@ pub fn place_rect(hwnd: HWND, target: RECT) {
             target.top - dt,
             (target.right - target.left) + dl + dr,
             (target.bottom - target.top) + dt + db,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            if busy {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            },
         );
     }
 }

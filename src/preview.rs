@@ -488,6 +488,19 @@ pub fn contains(pt: POINT) -> bool {
     got && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
 }
 
+/// The pointer left the preview: nothing in it is hovered, and it hides soon.
+fn pointer_left() {
+    with(|p| {
+        p.tracking = false;
+        p.hover = None;
+        p.audio_hover = None;
+        p.btn_hover = None;
+        p.btn_tip = None;
+        end_peek(p);
+    });
+    leave();
+}
+
 fn drop_thumbs(p: &mut Preview) {
     for c in p.cells.drain(..) {
         if c.thumb != 0 {
@@ -1004,22 +1017,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if with(|p| p.drag.is_some()) == Some(true) {
                 return LRESULT(0);
             }
-            with(|p| {
-                p.tracking = false;
-                p.hover = None;
-                p.audio_hover = None;
-                p.btn_hover = None;
-                p.btn_tip = None;
-                end_peek(p);
-            });
-            leave();
+            pointer_left();
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             if with(|p| p.drag.take()).flatten().is_some() {
                 let _ = ReleaseCapture();
-                // Peek resumes from wherever the pointer is now.
-                with(peek_hover);
+                if crate::util::track_leave_after_drag(hwnd) {
+                    // Peek resumes from wherever the pointer is now.
+                    with(|p| {
+                        p.tracking = true;
+                        peek_hover(p);
+                    });
+                } else {
+                    // Let go outside: without this the preview stayed up.
+                    pointer_left();
+                }
                 paint();
                 return LRESULT(0);
             }

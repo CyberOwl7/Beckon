@@ -38,11 +38,20 @@ impl Entry {
         let own_app = lower.ends_with(".exe")
             && !lower.ends_with("\\applicationframehost.exe")
             && !lower.ends_with("\\explorer.exe");
-        if own_app && self.args.is_empty() && std::path::Path::new(&self.target).exists() {
-            crate::apps::run(exe, &format!("\"{}\"", self.target));
-        } else {
+        if !own_app || !self.args.is_empty() {
             self.open();
+            return;
         }
+        let (exe, target) = (exe.to_string(), self.target.clone());
+        // Looking for the file can take seconds on an unplugged network
+        // drive: on the launcher thread, like the launch itself.
+        crate::apps::on_launcher(move || {
+            if std::path::Path::new(&target).exists() {
+                crate::apps::run_now(&exe, &format!("\"{target}\""));
+            } else {
+                crate::apps::run_now(&target, "");
+            }
+        });
     }
 }
 

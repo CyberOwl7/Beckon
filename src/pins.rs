@@ -163,21 +163,26 @@ fn path() -> std::path::PathBuf {
 
 impl Pins {
     /// Loads pins, writing a few useful defaults on first run. A file that
-    /// exists but can't be read or parsed is left alone (`save` refuses too).
+    /// exists but can't be read or parsed is left alone (`save` refuses too)
+    /// and counts as no pins.
     pub fn load() -> Pins {
+        Pins::try_load().unwrap_or_default()
+    }
+
+    /// `load`, or None (logged) for a file that can't be read or parsed.
+    pub fn try_load() -> Option<Pins> {
         match std::fs::read_to_string(path()) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                tracing::error!("pins.toml not read: {e}");
-                Pins::default()
-            }),
+            Ok(text) => toml::from_str(&text)
+                .inspect_err(|e| tracing::error!("pins.toml not read: {e}"))
+                .ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let pins = Pins::defaults();
                 pins.save();
-                pins
+                Some(pins)
             }
             Err(e) => {
                 tracing::error!("pins.toml can't be read: {e}");
-                Pins::defaults()
+                None
             }
         }
     }

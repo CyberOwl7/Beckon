@@ -580,6 +580,16 @@ impl Start {
             .collect();
     }
 
+    /// Rows of the pinned grid.
+    fn grid_rows(&self) -> usize {
+        let has = |s: &str| self.opts.sections.iter().any(|x| x == s);
+        if !has("pinned") {
+            return 0;
+        }
+        let most = if has("all_apps") { 3 } else { 6 };
+        self.pins.start.len().div_ceil(COLS).clamp(1, most)
+    }
+
     fn list_rows(&self) -> Vec<(char, Option<usize>)> {
         // (letter, None) is a heading; (letter, Some(i)) an app row.
         let mut rows = Vec::new();
@@ -739,7 +749,13 @@ impl Start {
         } else {
             Vec::new()
         };
-        playing.truncate(MEDIA_MAX);
+        // The players sit above the footer; the pinned grid goes first where
+        // there isn't room for both.
+        let body_top = PAD + SEARCH_H + 12.0;
+        let grid_bottom = body_top + HEADER_H + self.grid_rows() as f32 * tile_h();
+        let room = ((h - FOOTER_H - grid_bottom) / MEDIA_H).max(0.0) as usize;
+        playing.truncate(MEDIA_MAX.min(room));
+        let grid_rows = self.grid_rows();
         let theme = self.theme;
         let panel = if theme.dark {
             Rgba::hex(0x202020, 0.86)
@@ -823,7 +839,6 @@ impl Start {
                 },
             );
 
-            let body_top = PAD + SEARCH_H + 12.0;
             let media_h = playing.len() as f32 * MEDIA_H;
             let body_bottom = h - FOOTER_H - media_h;
 
@@ -894,11 +909,6 @@ impl Start {
                 let gw = w - 2.0 * PAD;
                 let tw = gw / COLS as f32;
                 let n = if show_pinned { self.pins.start.len() } else { 0 };
-                let grid_rows = if show_pinned {
-                    n.div_ceil(COLS).clamp(1, if show_apps { 3 } else { 6 })
-                } else {
-                    0
-                };
                 rects.grid = RectF::new(PAD, gy, gw, grid_rows as f32 * tile_h());
                 if show_pinned && n == 0 {
                     p.text(

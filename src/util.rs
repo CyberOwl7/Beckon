@@ -224,6 +224,21 @@ pub fn track_leave(hwnd: HWND) -> bool {
     unsafe { TrackMouseEvent(&mut tme) }.is_ok()
 }
 
+/// After a drag with the mouse captured, when leaving the window is ignored:
+/// asks for WM_MOUSELEAVE again. False if the pointer is outside by now, and
+/// the window should act as if it just left.
+pub fn track_leave_after_drag(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    let (mut pt, mut rc) = (POINT::default(), RECT::default());
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let _ = GetWindowRect(hwnd, &mut rc);
+    }
+    let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+    inside && track_leave(hwnd)
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -232,8 +247,14 @@ pub fn now_secs() -> u64 {
 }
 
 /// Writes `path` through a temp file and a rename, so a crash or a full disk
-/// never leaves a half-written file.
+/// never leaves a half-written file. Where `path` is a link (settings kept in
+/// a dotfiles folder), the file it points to is written and the link stays.
 pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let target = std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink())
+        .then(|| std::fs::canonicalize(path).ok())
+        .flatten();
+    let path = target.as_deref().unwrap_or(path);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
@@ -324,6 +345,32 @@ mod prefix_tests {
         assert_eq!(strip_prefix_ci(r"C:\Users\Yaé", r"C:\Users\Yae"), None);
         assert_eq!(strip_prefix_ci("ab", "abc"), None);
         assert_eq!(strip_prefix_ci("", ""), Some(""));
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
+    #[serde(default)]
+    struct File {
+        names: Vec<String>,
+    }
+
+    #[test]
+    fn saves_and_leaves_broken_files_alone() {
+        let dir = std::env::temp_dir().join(format!("beckon-save-{}", std::process::id()));
+        let p = dir.join("sub").join("x.toml");
+        let file = File {
+            names: vec!["a".into()],
+        };
+        assert!(super::save_toml(&p, "# header\n\n", &file), "new folder");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("# header\n\n"));
+        assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
+        std::fs::write(&p, "names = [").unwrap();
+        assert!(!super::save_toml(&p, "", &file), "typo");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "names = [");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -397,6 +397,11 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         if down {
             crate::system::note_press(k.flags.0 & LLKHF_INJECTED.0 != 0);
         }
+        if down && !injected_by_us && SWALLOWED.with(|c| c.get()) == vk.0 {
+            // Pressed again: the release it waited for went to an admin window
+            // or the lock screen. Don't take this press's release instead.
+            SWALLOWED.with(|c| c.set(0));
+        }
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
         if !injected_by_us
             && down
