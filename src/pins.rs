@@ -201,32 +201,18 @@ impl Pins {
     }
 
     pub fn save(&self) {
-        let p = path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // A pins.toml with a typo loads as no pins: saving now would keep only
-        // this change and lose every other pin.
-        if !crate::util::may_rewrite::<Pins>(&p) {
-            return;
-        }
-        match toml::to_string_pretty(self) {
-            Ok(body) => {
-                if let Err(e) = crate::util::write_atomic(&p, format!("{HEADER}{body}")) {
-                    tracing::error!("could not save pins: {e}");
-                }
-            }
-            Err(e) => tracing::error!("could not serialize pins: {e}"),
-        }
+        crate::util::save_toml(&path(), HEADER, self);
     }
 
     /// Saves the start grid only. The start menu holds a copy of all pins
     /// from when it opened; saving that whole copy would undo a change made
     /// to the bar's pins meanwhile. The bar's list is taken from the file.
     pub fn save_start(&mut self) {
-        let p = path();
-        if p.exists() && crate::util::may_rewrite::<Pins>(&p) {
-            self.bar = Pins::load().bar;
+        let disk = std::fs::read_to_string(path())
+            .ok()
+            .and_then(|t| toml::from_str::<Pins>(&t).ok());
+        if let Some(disk) = disk {
+            self.bar = disk.bar;
         }
         self.save();
     }

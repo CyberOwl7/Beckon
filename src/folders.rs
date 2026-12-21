@@ -89,6 +89,17 @@ fn list_dir_soon(path: &str) -> Listing {
     }
 }
 
+/// Height in pixels of a list with `entries` entries.
+fn list_height(entries: usize, scale: f32) -> i32 {
+    let rows = entries.clamp(1, MAX_ROWS);
+    ((TITLE_H + rows as f32 * ROW_H + 2.0 * PAD) * scale).round() as i32
+}
+
+/// Keeps a list `h` tall inside the work area.
+fn clamp_y(y: i32, h: i32, work: &RECT) -> i32 {
+    y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top))
+}
+
 /// WM_BECKON_FOLDER_LISTED: fills in the open lists whose folders have now
 /// been read, and resizes them to fit.
 pub fn listed() {
@@ -104,8 +115,7 @@ pub fn listed() {
             lv.waiting = None;
             lv.entries = entries;
             let s = lv.dpi as f32 / 96.0;
-            let rows = lv.entries.len().clamp(1, MAX_ROWS);
-            let h = ((TITLE_H + rows as f32 * ROW_H + 2.0 * PAD) * s).round() as i32;
+            let h = list_height(lv.entries.len(), s);
             let (w, old_h) = lv.size;
             // A list above the bar keeps its bottom edge where it is.
             let y = if lv.grows_up {
@@ -113,7 +123,7 @@ pub fn listed() {
             } else {
                 lv.origin.y
             };
-            let y = y.clamp(lv.work.top + 4, (lv.work.bottom - h - 4).max(lv.work.top));
+            let y = clamp_y(y, h, &lv.work);
             lv.size = (w, h);
             lv.origin.y = y;
             lv.surface = None;
@@ -325,9 +335,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
         (mi.rcWork, dx.max(96))
     };
     let s = dpi as f32 / 96.0;
-    let rows = entries.len().clamp(1, MAX_ROWS);
-    let (wd, hd) = (WIDTH, TITLE_H + rows as f32 * ROW_H + 2.0 * PAD);
-    let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
+    let (w, h) = ((WIDTH * s).round() as i32, list_height(entries.len(), s));
     let gap = (10.0 * s) as i32;
     let (x, y) = match place {
         Place::Bar(a, above) => (a.x - w / 2, if above { a.y - gap - h } else { a.y + gap }),
@@ -341,7 +349,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
         }
     };
     let x = x.clamp(work.left + 4, (work.right - w - 4).max(work.left));
-    let y = y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top));
+    let y = clamp_y(y, h, &work);
     let depth = LEVELS.with(|l| l.borrow().len());
     // The first list takes focus (so a click elsewhere closes it); sublists don't,
     // so the first stays active.

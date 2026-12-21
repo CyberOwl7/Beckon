@@ -162,13 +162,8 @@ impl TileId {
             TileId::Mute => '\u{E74F}',
             TileId::DarkMode => '\u{E790}',
             TileId::Previous => '\u{E892}',
-            TileId::PlayPause => {
-                if crate::media::first().is_some_and(|(m, _)| m.playing) {
-                    '\u{E769}'
-                } else {
-                    '\u{E768}'
-                }
-            }
+            // Only shown while there is no media: a player's own row has the rest.
+            TileId::PlayPause => crate::media::play_glyph(false),
             TileId::Next => '\u{E893}',
             TileId::WiFi => '\u{E701}',
             TileId::Bluetooth => '\u{E702}',
@@ -531,9 +526,16 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     }
 }
 
-/// The clipboard history changed: rows point into it by index, so rebuild them.
+/// The clipboard history changed: rows point into it by index, so rebuild
+/// them. A closed menu is left alone: it is rebuilt whenever it opens.
 pub fn history_changed() {
-    if with_menu(|m| m.rebuild_rows()).is_some() {
+    let shown = with_menu(|m| {
+        if m.visible {
+            m.rebuild_rows();
+        }
+        m.visible
+    });
+    if shown == Some(true) {
         layout_and_paint();
     }
 }
@@ -1157,6 +1159,13 @@ impl Menu {
         }
     }
 
+    /// Whether the row is a line of buttons that Left and Right step through.
+    fn has_buttons(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|r| matches!(r.kind, Kind::Tiles(_) | Kind::NowPlaying(_)))
+    }
+
     fn tile_count(&self, row: usize) -> usize {
         match self.rows.get(row).map(|r| &r.kind) {
             Some(Kind::Tiles(t)) => t.len(),
@@ -1431,18 +1440,12 @@ impl Menu {
                                 p.stroke_round_rect(*part, 6.0, theme.accent, 1.5);
                             }
                         }
-                        let play = if np.playing { '\u{E769}' } else { '\u{E768}' };
+                        let play = crate::media::play_glyph(np.playing);
                         for (g, part) in ['\u{E892}', play, '\u{E893}'].iter().zip(&parts[1..]) {
                             p.glyph(*g, *part, 14.0, theme.text);
                         }
                         let art = RectF::new(r.x + 8.0, r.y + 6.0, r.h - 12.0, r.h - 12.0);
-                        match crate::media::art(np.art_version) {
-                            Some(b) => p.bitmap(&b, art, 1.0),
-                            None => {
-                                p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
-                                p.glyph('\u{E8D6}', art, 16.0, theme.text_dim);
-                            }
-                        }
+                        crate::media::draw_art(p, art, np.art_version, &theme);
                         let tx = art.x + art.w + 12.0;
                         let tw = parts[0].x + parts[0].w - 4.0 - tx;
                         p.text(
@@ -2309,15 +2312,7 @@ fn run_tile(id: TileId) {
             hide();
             if let Some((at, main)) = at {
                 // The app opens the editor with the current theme and gap settings.
-                let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(main),
-                        crate::app::WM_BECKON_ACTION,
-                        WPARAM(crate::app::Action::ZoneEditor.to_wparam()),
-                        LPARAM(packed as isize),
-                    );
-                }
+                crate::app::post_action(main, crate::app::Action::ZoneEditor, at);
             }
         }
         TileId::Snap(snap) => {
@@ -2450,10 +2445,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             return true;
                         }
                         let n = m.tile_count(i);
-                        if matches!(
-                            m.rows.get(i).map(|r| &r.kind),
-                            Some(Kind::Tiles(_) | Kind::NowPlaying(_))
-                        ) {
+                        if m.has_buttons(i) {
                             m.col = if right {
                                 (m.col + 1) % n
                             } else {
@@ -2470,12 +2462,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 VK_RETURN | VK_SPACE
                     if vk == VK_RETURN
-                        || with_menu(|m| {
-                            matches!(
-                                m.rows.get(m.selected).map(|r| &r.kind),
-                                Some(Kind::Tiles(_) | Kind::NowPlaying(_))
-                            )
-                        }) == Some(true) =>
+                        || with_menu(|m| m.has_buttons(m.selected)) == Some(true) =>
                 {
                     if let Some(i) = with_menu(|m| m.selected) {
                         execute(i);
@@ -2509,13 +2496,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let ch = wparam.0 as u32;
             let changed = with_menu(|m| {
                 // Space on a tile row pressed the tile (see WM_KEYDOWN).
-                if ch == 0x20
-                    && m.query.is_empty()
-                    && matches!(
-                        m.rows.get(m.selected).map(|r| &r.kind),
-                        Some(Kind::Tiles(_) | Kind::NowPlaying(_))
-                    )
-                {
+                if ch == 0x20 && m.query.is_empty() && m.has_buttons(m.selected) {
                     return false;
                 }
                 if !crate::textbox::char_in(&mut m.query, ch) {

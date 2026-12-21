@@ -117,8 +117,7 @@ impl Item {
                 unsafe {
                     let _ = GetCursorPos(&mut p);
                 }
-                let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
-                post_action(main, crate::app::Action::Mixer, packed as isize);
+                crate::app::post_action(main, crate::app::Action::Mixer, p);
             }
             Item::TaskManager => crate::apps::open("taskmgr.exe"),
             Item::Explorer => crate::apps::open("explorer.exe"),

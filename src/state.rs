@@ -48,7 +48,6 @@ impl State {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let tmp = path.with_extension("toml.tmp");
         let text = match toml::to_string(self) {
             Ok(t) => t,
             Err(e) => {
@@ -56,7 +55,7 @@ impl State {
                 return;
             }
         };
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+        if let Err(e) = crate::util::write_atomic(&path, text) {
             tracing::error!("could not save state: {e}");
         }
     }

@@ -34,6 +34,7 @@ pub const WM_BECKON_AUDIO: u32 = WM_APP + 70;
 
 static VOLUME_GEN: AtomicU64 = AtomicU64::new(1);
 static SESSIONS_GEN: AtomicU64 = AtomicU64::new(1);
+static LEVELS_GEN: AtomicU64 = AtomicU64::new(1);
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(1);
 static DEVICES_GEN: AtomicU64 = AtomicU64::new(1);
 /// Set once notifications are live; until then (or if they fail) readers
@@ -47,6 +48,10 @@ pub fn volume_gen() -> u64 {
 }
 pub fn sessions_gen() -> u64 {
     SESSIONS_GEN.load(Ordering::Relaxed)
+}
+/// Counts volume and mute changes of apps, which leave the sessions as they are.
+pub fn levels_gen() -> u64 {
+    LEVELS_GEN.load(Ordering::Relaxed)
 }
 pub fn capture_gen() -> u64 {
     CAPTURE_GEN.load(Ordering::Relaxed)
@@ -175,7 +180,12 @@ impl IAudioSessionEvents_Impl for SessionEvents_Impl {
         _m: BOOL,
         _c: *const GUID,
     ) -> windows::core::Result<()> {
-        session_changed(self.capture);
+        if self.capture {
+            session_changed(true);
+        } else {
+            LEVELS_GEN.fetch_add(1, Ordering::Relaxed);
+            post();
+        }
         Ok(())
     }
     fn OnChannelVolumeChanged(

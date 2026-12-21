@@ -216,18 +216,6 @@ pub fn lost_focus() -> bool {
 }
 
 /// True while a Beckon right-click menu is up.
-/// Icons read in the background have arrived: every open list repaints.
-pub fn icons_ready() {
-    let open: Vec<HWND> = LEVELS.with(|l| {
-        l.try_borrow()
-            .map(|l| l.iter().map(|x| x.hwnd).collect())
-            .unwrap_or_default()
-    });
-    for hwnd in open {
-        paint(hwnd);
-    }
-}
-
 pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }
@@ -718,10 +706,15 @@ fn open_sub(depth: usize, i: usize, select_first: bool) -> bool {
     true
 }
 
-fn repaint_all() {
-    let hwnds: Vec<HWND> = LEVELS.with(|l| l.borrow().iter().map(|v| v.hwnd).collect());
-    for h in hwnds {
-        paint(h);
+/// Repaints every open list (also when icons read in the background arrive).
+pub fn repaint_all() {
+    let open: Vec<HWND> = LEVELS.with(|l| {
+        l.try_borrow()
+            .map(|l| l.iter().map(|x| x.hwnd).collect())
+            .unwrap_or_default()
+    });
+    for hwnd in open {
+        paint(hwnd);
     }
 }
 

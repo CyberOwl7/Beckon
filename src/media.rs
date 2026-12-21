@@ -16,9 +16,7 @@ use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -566,7 +564,7 @@ pub fn open_app(np: &NowPlaying) {
         .or(wins.first());
     match win {
         Some(w) => crate::winlist::activate(w.hwnd),
-        None => crate::apps::open(&format!("shell:AppsFolder\\{}", np.app)),
+        None => crate::apps::open(&crate::pins::app_target(&np.app)),
     }
 }
 
@@ -608,6 +606,31 @@ thread_local! {
     static BITMAPS: RefCell<Vec<(u64, usize, ID2D1Bitmap)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The button that plays or pauses: what a press does next.
+pub fn play_glyph(playing: bool) -> char {
+    if playing {
+        '\u{E769}'
+    } else {
+        '\u{E768}'
+    }
+}
+
+/// Draws a player's cover art in `r`, or a music note while it has none.
+pub fn draw_art(
+    p: &crate::render::Painter,
+    r: crate::render::RectF,
+    version: u64,
+    theme: &crate::theme::Theme,
+) {
+    match art(version) {
+        Some(b) => p.bitmap(&b, r, 1.0),
+        None => {
+            p.fill_round_rect(r, 6.0, theme.text_dim.with_alpha(0.2));
+            p.glyph('\u{E8D6}', r, 16.0, theme.text_dim);
+        }
+    }
+}
+
 /// A player's cover art as a Direct2D bitmap, for the UI thread.
 pub fn art(version: u64) -> Option<ID2D1Bitmap> {
     if version == 0 {
@@ -630,30 +653,7 @@ pub fn art(version: u64) -> Option<ID2D1Bitmap> {
             .retain(|(v, g, _)| *g == gfx_id && arts.iter().any(|a| a.version == *v))
     });
     let a = arts.iter().find(|a| a.version == version)?;
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        ..Default::default()
-    };
-    let b: ID2D1Bitmap = unsafe {
-        gfx.dc
-            .CreateBitmap(
-                D2D_SIZE_U {
-                    width: a.width,
-                    height: a.height,
-                },
-                Some(a.pixels.as_ptr() as *const _),
-                a.width * 4,
-                &props,
-            )
-            .ok()?
-            .cast()
-            .ok()?
-    };
+    let b = gfx.bitmap_from_bgra(a.width, a.height, &a.pixels)?;
     BITMAPS.with(|c| c.borrow_mut().push((version, gfx_id, b.clone())));
     Some(b)
 }

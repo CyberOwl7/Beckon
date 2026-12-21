@@ -74,6 +74,10 @@ struct RuleFile {
     rules: Vec<Rule>,
 }
 
+const HEADER: &str =
+    "# Beckon app sound rules: applied when an app opens its sound.\n\
+     # app = program path or file name; mute = true/false; volume = 0-100; device = output device id.\n\n";
+
 fn path() -> std::path::PathBuf {
     crate::paths::config_dir().join("app_rules.toml")
 }
@@ -107,23 +111,11 @@ pub fn reload() {
 }
 
 pub fn save(list: Vec<Rule>) {
-    let text = toml::to_string_pretty(&RuleFile {
-        rules: list.clone(),
-    })
-    .unwrap_or_default();
-    let body = format!(
-        "# Beckon app sound rules: applied when an app opens its sound.\n\
-         # app = program path or file name; mute = true/false; volume = 0-100; device = output device id.\n\n{text}"
-    );
-    // A file with a typo (or in another encoding) reads as no rules: don't
-    // overwrite it with that.
-    if !crate::util::may_rewrite::<RuleFile>(&path()) {
+    let file = RuleFile { rules: list };
+    if !crate::util::save_toml(&path(), HEADER, &file) {
         return;
     }
-    if let Err(e) = crate::util::write_atomic(&path(), body) {
-        tracing::error!("app rules not saved: {e}");
-    }
-    RULES.with(|r| *r.borrow_mut() = Some(list));
+    RULES.with(|r| *r.borrow_mut() = Some(file.rules));
 }
 
 /// Changes (or adds) the rule for the app with `key`; a rule left doing
