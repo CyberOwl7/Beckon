@@ -156,7 +156,7 @@ pub fn icons() -> (Vec<TrayIcon>, Vec<TrayIcon>) {
         shown.sort_by_key(|i| {
             t.pinned
                 .iter()
-                .position(|p| *p == i.exe.to_lowercase())
+                .position(|p| *p == i.exe) // both already lower case
                 .unwrap_or(usize::MAX)
         });
         (shown, overflow)

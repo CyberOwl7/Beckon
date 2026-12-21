@@ -1096,8 +1096,12 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     );
     bar.surface = Some(Surface::new(hwnd, w as u32, h as u32)?);
     bar.update_clock();
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_PERF, 2000, None);
+    // Bars are rebuilt when the setting changes, so the timer only runs
+    // while the widget is on.
+    if cfg.perf_widget {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_PERF, 2000, None);
+        }
     }
     Ok(bar)
 }

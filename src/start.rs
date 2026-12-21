@@ -1519,7 +1519,11 @@ fn context_menu(hwnd: HWND, hit: Hit) {
             }
             LEFT | RIGHT => {
                 if let Some(i) = pinned_at {
-                    let j = if cmd == LEFT { i.checked_sub(1) } else { Some(i + 1) };
+                    let j = if cmd == LEFT {
+                        i.checked_sub(1)
+                    } else {
+                        Some(i + 1)
+                    };
                     with_start(|m| {
                         // The pins may have changed while the menu was open.
                         if let Some(j) = j.filter(|&j| i.max(j) < m.pins.start.len()) {
