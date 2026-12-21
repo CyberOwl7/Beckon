@@ -12,6 +12,11 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, WM_BECKON_ACTION};
@@ -36,28 +41,76 @@ thread_local! {
     static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// A right-click replayed for the app under the pointer, tagged so the hook
-/// skips it. Only while the pointer is still where the user clicked (`at`),
-/// so the click can't land on something else; returns whether it was sent.
-pub fn replay_right_click(at: POINT) -> bool {
-    let mut now = POINT::default();
-    let (dx, dy) = unsafe {
-        if GetCursorPos(&mut now).is_err() {
-            return false;
-        }
-        (
-            GetSystemMetrics(SM_CXDOUBLECLK) / 2,
-            GetSystemMetrics(SM_CYDOUBLECLK) / 2,
-        )
-    };
-    if (now.x - at.x).abs() > dx || (now.y - at.y).abs() > dy {
-        return false;
+/// A right-press on Explorer's desktop, held back while Explorer is asked
+/// whether an icon is under it (the answer comes from another thread).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    None,
+    /// The press is held back and the button is still down.
+    Down,
+    /// Press and release both held back: a plain click.
+    Clicked,
+    /// On an icon, while still down: Beckon's copy of the press is on its way.
+    Handed,
+    /// Beckon's copy reached Explorer: the real release goes there too.
+    Passed,
+    /// The real release came before Beckon's copy: Explorer is owed one.
+    UpOwed,
+}
+
+thread_local! {
+    static HELD: Cell<Held> = const { Cell::new(Held::None) };
+    /// Where the held press was: an answer about an older press is ignored.
+    static HELD_AT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+}
+
+/// Explorer has an icon under the right-press held back at `at`: give it the
+/// press there. Still held, only the press goes, so the real release (or a
+/// right-drag to Copy/Move) reaches Explorer too; already released, a whole
+/// click. Main thread only, like the hook that tracks the button.
+pub fn hand_press_to_explorer(at: POINT) {
+    if HELD_AT.with(|c| c.get()) != (at.x, at.y) {
+        return;
     }
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    match HELD.with(|h| h.get()) {
+        Held::Down => {
+            HELD.with(|h| h.set(Held::Handed));
+            inject_at(at, &[MOUSEEVENTF_RIGHTDOWN]);
+        }
+        Held::Clicked => {
+            HELD.with(|h| h.set(Held::None));
+            inject_at(at, &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+        }
+        _ => {}
+    }
+}
+
+/// The hook saw Beckon's own right-press go by.
+fn own_right_down() {
+    match HELD.with(|h| h.get()) {
+        Held::Handed => HELD.with(|h| h.set(Held::Passed)),
+        Held::UpOwed => {
+            HELD.with(|h| h.set(Held::None));
+            send(&[button(MOUSEEVENTF_RIGHTUP)]);
+        }
+        _ => {}
+    }
+}
+
+/// A right release: whether to swallow it, or None if it isn't a held one.
+fn held_right_up() -> Option<bool> {
+    let (next, eat) = match HELD.with(|h| h.get()) {
+        Held::Down => (Held::Clicked, true),
+        Held::Handed => (Held::UpOwed, true),
+        Held::Passed => (Held::None, false),
+        _ => return None,
     };
-    let input = |flags: MOUSE_EVENT_FLAGS| INPUT {
+    HELD.with(|h| h.set(next));
+    Some(eat)
+}
+
+fn button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -66,9 +119,42 @@ pub fn replay_right_click(at: POINT) -> bool {
                 ..Default::default()
             },
         },
+    }
+}
+
+/// Tagged input, so the hook skips it.
+fn send(inputs: &[INPUT]) {
+    unsafe {
+        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// `buttons` at `at`, then the pointer back where it is now, in one batch so
+/// nothing the user does lands in between.
+fn inject_at(at: POINT, buttons: &[MOUSE_EVENT_FLAGS]) {
+    let mut now = at;
+    let (vx, vy, vw, vh) = unsafe {
+        let _ = GetCursorPos(&mut now);
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
     };
-    let inputs = [input(MOUSEEVENTF_RIGHTDOWN), input(MOUSEEVENTF_RIGHTUP)];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    let move_to = |p: POINT| {
+        let norm = |v: i32, origin: i32, size: i32| {
+            ((v - origin) as i64 * 65535 / (size - 1).max(1) as i64) as i32
+        };
+        let mut i = button(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+        i.Anonymous.mi.dx = norm(p.x, vx, vw);
+        i.Anonymous.mi.dy = norm(p.y, vy, vh);
+        i
+    };
+    let mut inputs = vec![move_to(at)];
+    inputs.extend(buttons.iter().map(|&f| button(f)));
+    inputs.push(move_to(now));
+    send(&inputs);
 }
 
 pub struct MouseHooks {
@@ -183,6 +269,9 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         if wparam.0 as u32 == WM_MOUSEMOVE {
             crate::bar::pointer_moved(info.pt);
         }
+        if ours && wparam.0 as u32 == WM_RBUTTONDOWN {
+            own_right_down();
+        }
         if !ours {
             if let Some(eat) = handle(wparam.0 as u32, info) {
                 if eat {
@@ -227,15 +316,16 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                 if let Some(ours) = desktop {
                     // One right-click on the desktop is enough. Explorer's
                     // desktop is checked for an icon under the pointer first;
-                    // a click on an icon is handed back to Explorer.
+                    // a press on an icon is handed back to Explorer.
                     LAST_DOWN_TIME.with(|c| c.set(0));
-                    SWALLOW_RUP.with(|c| c.set(true));
-                    let action = if ours {
-                        Action::Menu(crate::app::MenuSection::Full)
+                    if ours {
+                        SWALLOW_RUP.with(|c| c.set(true));
+                        post(Action::Menu(crate::app::MenuSection::Full), info.pt);
                     } else {
-                        Action::DesktopRightClick
-                    };
-                    post(action, info.pt);
+                        HELD.with(|h| h.set(Held::Down));
+                        HELD_AT.with(|c| c.set((info.pt.x, info.pt.y)));
+                        post(Action::DesktopRightClick, info.pt);
+                    }
                     return Some(true);
                 }
             }
@@ -250,7 +340,14 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                 return Some(true);
             }
         }
-        WM_RBUTTONUP if SWALLOW_RUP.with(|c| c.replace(false)) => return Some(true),
+        WM_RBUTTONUP => {
+            if let Some(eat) = held_right_up() {
+                return Some(eat);
+            }
+            if SWALLOW_RUP.with(|c| c.replace(false)) {
+                return Some(true);
+            }
+        }
         _ => {}
     }
     None
