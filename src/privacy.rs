@@ -54,6 +54,23 @@ fn changed() {
     }
 }
 
+/// The event that ends the watcher's wait early (0 until the watcher runs).
+static WAKE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Makes the watcher look now: a recording started or stopped (told by the
+/// audio watcher), or watching was switched off. With this the watcher no
+/// longer has to wake every two seconds to ask.
+pub fn wake() {
+    let h = WAKE.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(
+                windows::Win32::Foundation::HANDLE(h as *mut _),
+            );
+        }
+    }
+}
+
 /// Starts or stops watching.
 pub fn set_enabled(on: bool) {
     let main = crate::app::main_hwnd();
@@ -62,6 +79,7 @@ pub fn set_enabled(on: bool) {
     }
     ENABLED.store(on, Ordering::SeqCst);
     if !on {
+        wake();
         if let Ok(mut s) = STATE.lock() {
             if s.take().is_some_and(|u| u.any()) {
                 changed();
@@ -91,9 +109,13 @@ pub fn set_enabled(on: bool) {
                 // recording-session changes. Without either, read every 2 s
                 // as before; and a full read once a minute just in case.
                 if !first {
-                    let keys = watch.as_ref().map(|w| w.wait(2000));
-                    let capture = crate::audiowatch::capture_gen();
+                    // With live audio notifications a recording change ends
+                    // the wait itself (`wake`): no need to ask every 2 s.
                     let audio_live = crate::audiowatch::live();
+                    let woken = WAKE.load(Ordering::Relaxed) != 0;
+                    let ms = if audio_live && woken { 60_000 } else { 2000 };
+                    let keys = watch.as_ref().map(|w| w.wait(ms));
+                    let capture = crate::audiowatch::capture_gen();
                     let due = match keys {
                         None => true,
                         Some(signalled) => {
@@ -292,6 +314,13 @@ impl KeyWatch {
                 return None;
             }
         }
+        // Last, without a key: signalled by `wake`.
+        if let Ok(ev) =
+            unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
+        {
+            WAKE.store(ev.0 as isize, Ordering::Relaxed);
+            w.events.push(ev);
+        }
         Some(w)
     }
 
@@ -314,7 +343,9 @@ impl KeyWatch {
         let r: WAIT_EVENT = unsafe { WaitForMultipleObjects(&self.events, false, ms) };
         let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         if i < self.events.len() {
-            self.arm(i);
+            if i < self.keys.len() {
+                self.arm(i);
+            }
             true
         } else {
             false
@@ -324,6 +355,8 @@ impl KeyWatch {
 
 impl Drop for KeyWatch {
     fn drop(&mut self) {
+        // Before the handles close: `wake` must not signal a closed one.
+        WAKE.store(0, Ordering::Relaxed);
         unsafe {
             for k in &self.keys {
                 let _ = RegCloseKey(*k);

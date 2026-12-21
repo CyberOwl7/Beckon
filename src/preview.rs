@@ -159,6 +159,8 @@ impl AudioRow {
 /// What the audio row draws: volume, muted, level, playing here, and with media
 /// buttons, whether that media is playing.
 type Sound = (f32, bool, f32, bool, Option<bool>);
+/// A volume row as drawn, in whole steps: volume, muted, level, playing.
+type Meter = (u16, bool, u16, Option<bool>);
 
 /// Parts of the audio row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -341,6 +343,9 @@ struct Preview {
     hover: Option<(usize, bool)>,
     /// Hovered audio control.
     audio_hover: Option<(usize, Part)>,
+    /// What the volume rows showed at the last meter tick, to repaint only
+    /// when something on them moved.
+    meter: Vec<Option<Meter>>,
     /// Hovered app button: (cell, id), and its tooltip (shown as the title).
     btn_hover: Option<(usize, u32)>,
     btn_tip: Option<String>,
@@ -381,6 +386,7 @@ fn ensure() -> Option<HWND> {
             cells: Vec::new(),
             hover: None,
             audio_hover: None,
+            meter: Vec::new(),
             btn_hover: None,
             btn_tip: None,
             drag: None,
@@ -620,7 +626,8 @@ fn show_pending() {
         p.drag = None;
         unsafe {
             if any_audio {
-                SetTimer(Some(p.popup.hwnd), TIMER_METER, 50, None);
+                // 15 times a second is smooth enough for a level meter.
+                SetTimer(Some(p.popup.hwnd), TIMER_METER, 66, None);
             } else {
                 let _ = KillTimer(Some(p.popup.hwnd), TIMER_METER);
             }
@@ -859,7 +866,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_METER => {
-            paint();
+            // Only when a row would look different: a quiet or paused app
+            // used to cost a full repaint 20 times a second all the same.
+            let _probe = crate::stats::probe("preview meters");
+            let changed = with(|p| {
+                let media = crate::media::all();
+                let now: Vec<Option<Meter>> = p
+                    .cells
+                    .iter()
+                    .map(|c| {
+                        c.audio.as_ref().map(|a| {
+                            let (v, m) = (a.volume(), a.muted());
+                            let level = if m {
+                                0.0
+                            } else {
+                                (a.peak() * v).clamp(0.0, 1.0)
+                            };
+                            (
+                                (v * 200.0).round() as u16,
+                                m,
+                                (level * 120.0).round() as u16,
+                                a.media
+                                    .map(|id| media.iter().any(|n| n.id == id && n.playing)),
+                            )
+                        })
+                    })
+                    .collect();
+                let changed = now != p.meter;
+                p.meter = now;
+                changed
+            });
+            if changed == Some(true) {
+                paint();
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

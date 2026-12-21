@@ -251,7 +251,8 @@ fn sync_spin() {
     if let (true, on, Some(h)) = spin {
         unsafe {
             if on {
-                SetTimer(Some(h), TIMER_SPIN, 50, None);
+                // 15 frames a second, and light repaints (see TIMER_SPIN).
+                SetTimer(Some(h), TIMER_SPIN, 66, None);
             } else {
                 let _ = KillTimer(Some(h), TIMER_SPIN);
             }
@@ -474,6 +475,19 @@ fn check() {
         dead.iter().filter_map(|h| s.badges.remove(h)).collect()
     });
     sync_spin();
+    // As the shell nothing competes for the taskbar's role, so the check is
+    // only housekeeping: rarer, unless a progress stripe is running (a
+    // closed window must stop it soon).
+    if let Some((h, spinning)) = with(|s| s.hwnd.map(|h| (h, s.spinning))) {
+        let ms = if crate::shell::active() && !spinning {
+            30_000
+        } else {
+            5000
+        };
+        unsafe {
+            SetTimer(Some(h), TIMER_CHECK, ms, None);
+        }
+    }
     let changed = !gone.is_empty();
     for b in gone {
         unsafe {
@@ -507,7 +521,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SPIN => {
-            crate::bar::repaint_all();
+            // Only the stripes move: the bars keep what they worked out for
+            // their last full paint (hidden bars are skipped altogether).
+            crate::bar::repaint_all_light();
             LRESULT(0)
         }
         TBL_SET_OVERLAY_ICON => {

@@ -630,13 +630,52 @@ pub struct AppLevel {
     pub muted: bool,
 }
 
+/// `sessions_of` for wheel steps: finding an app's sessions lists every
+/// device and every session on it, and a turn of the wheel asks many times
+/// in a row. The answer is kept for two seconds, or until a session comes
+/// or goes.
+fn sessions_recent(key: &str) -> (String, std::rc::Rc<Vec<App>>) {
+    type Kept = (
+        String,
+        std::time::Instant,
+        u64,
+        String,
+        std::rc::Rc<Vec<App>>,
+    );
+    thread_local! {
+        static RECENT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+    let gen = crate::audiowatch::sessions_gen();
+    let kept = RECENT.with(|r| {
+        r.borrow().as_ref().and_then(|(k, at, g, name, apps)| {
+            (k == key && *g == gen && at.elapsed() < std::time::Duration::from_secs(2))
+                .then(|| (name.clone(), apps.clone()))
+        })
+    });
+    if let Some(kept) = kept {
+        return kept;
+    }
+    let (name, apps) = sessions_of(key);
+    let apps = std::rc::Rc::new(apps);
+    RECENT.with(|r| {
+        *r.borrow_mut() = Some((
+            key.to_string(),
+            std::time::Instant::now(),
+            gen,
+            name.clone(),
+            apps.clone(),
+        ))
+    });
+    (name, apps)
+}
+
 /// Changes the volume of the app with `key` by `delta` percent. None when the
 /// app has no audio session (it never opened a sound device).
 pub fn nudge_app(key: &str, delta: i32) -> Option<AppLevel> {
-    let (name, apps) = sessions_of(key);
+    let (name, apps) = sessions_recent(key);
     let first = apps.first()?;
     let v = ((first.volume() * 100.0).round() as i32 + delta).clamp(0, 100);
-    for a in &apps {
+    for a in apps.iter() {
         a.set_volume(v as f32 / 100.0);
     }
     invalidate_muted();

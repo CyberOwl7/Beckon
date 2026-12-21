@@ -163,7 +163,9 @@ fn snap_target() -> Option<HWND> {
 /// The zones of a monitor, left to right: the monitor's zone layout, or its
 /// two halves when it has none.
 fn zone_rects(m: &crate::monitors::Monitor) -> Vec<RECT> {
-    let gap = crate::config::Config::load().map_or(8, |c| c.zones.gap.min(64) as i32);
+    // From the settings in use: reading config.toml from disk on each
+    // press was a file read on the UI thread per Win+arrow.
+    let gap = crate::zones::gap().min(64) as i32;
     let mut fracs = crate::zones::layout_for(m);
     if fracs.len() < 2 {
         fracs = vec![

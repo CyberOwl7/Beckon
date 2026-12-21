@@ -482,6 +482,12 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
 /// Sets (or with None removes) the value at `path` in config.toml, keeping
 /// everything else in the file as it is.
 fn write_value(path: &[String], value: Option<toml_edit::Value>) {
+    write_values(vec![(path.to_vec(), value)]);
+}
+
+/// Sets (or, with None, removes) several settings in config.toml in one
+/// save: one write, so one reload, and never half of a pair on disk.
+fn write_values(changes: Vec<(Vec<String>, Option<toml_edit::Value>)>) {
     let file = crate::paths::config_file();
     // Unreadable (UTF-16, locked by an editor): leave it, or every other
     // setting in it would be lost.
@@ -495,33 +501,35 @@ fn write_value(path: &[String], value: Option<toml_edit::Value>) {
             return;
         }
     };
-    let Some((last, parents)) = path.split_last() else {
-        return;
-    };
-    let mut item = doc.as_item_mut();
-    for seg in parents {
-        if item.get(seg).is_none() {
-            if let Some(t) = item.as_table_like_mut() {
-                let mut table = toml_edit::Table::new();
-                table.set_implicit(true);
-                t.insert(seg, toml_edit::Item::Table(table));
+    for (path, value) in changes {
+        let Some((last, parents)) = path.split_last() else {
+            return;
+        };
+        let mut item = doc.as_item_mut();
+        for seg in parents {
+            if item.get(seg).is_none() {
+                if let Some(t) = item.as_table_like_mut() {
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    t.insert(seg, toml_edit::Item::Table(table));
+                }
             }
+            item = &mut item[seg.as_str()];
         }
-        item = &mut item[seg.as_str()];
-    }
-    let Some(table) = item.as_table_like_mut() else {
-        tracing::error!(?path, "config path is not a table");
-        return;
-    };
-    match value {
-        Some(mut v) => {
-            if let Some(old) = table.get(last).and_then(|i| i.as_value()) {
-                *v.decor_mut() = old.decor().clone();
+        let Some(table) = item.as_table_like_mut() else {
+            tracing::error!(?path, "config path is not a table");
+            return;
+        };
+        match value {
+            Some(mut v) => {
+                if let Some(old) = table.get(last).and_then(|i| i.as_value()) {
+                    *v.decor_mut() = old.decor().clone();
+                }
+                table.insert(last, toml_edit::Item::Value(v));
             }
-            table.insert(last, toml_edit::Item::Value(v));
-        }
-        None => {
-            table.remove(last);
+            None => {
+                table.remove(last);
+            }
         }
     }
     if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
@@ -669,8 +677,10 @@ fn footer_move(cfg: &Config, v: &str, place: FooterPlace, part: i32) {
 }
 
 fn save_footer(row_items: &[String], popup: &[String]) {
-    write_value(&path(&["footer", "items"]), Some(str_array(row_items)));
-    write_value(&path(&["footer", "popup"]), Some(str_array(popup)));
+    write_values(vec![
+        (path(&["footer", "items"]), Some(str_array(row_items))),
+        (path(&["footer", "popup"]), Some(str_array(popup))),
+    ]);
 }
 
 /// The current value of a list setting, read from the config file's model.
@@ -691,8 +701,10 @@ fn list_value(cfg: &Config, p: &[String]) -> Vec<String> {
 
 /// Saves which tray programs stay on the bar and which stay behind ^.
 pub(crate) fn save_tray_lists(pinned: &[String], hidden: &[String]) {
-    write_value(&path(&["tray", "pinned"]), Some(str_array(pinned)));
-    write_value(&path(&["tray", "hidden"]), Some(str_array(hidden)));
+    write_values(vec![
+        (path(&["tray", "pinned"]), Some(str_array(pinned))),
+        (path(&["tray", "hidden"]), Some(str_array(hidden))),
+    ]);
 }
 
 /// Adds `exe` to (or takes it off) the "quiet while gaming" list.
