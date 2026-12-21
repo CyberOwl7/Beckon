@@ -28,7 +28,7 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 | 16. Media | What's playing with cover art and controls in quick settings, the start menu and an optional bar player | Done |
 | 17. Backup and updates | Settings export/import, daily update check with one-click update | This PR |
 
-After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double-click the mouse wheel (or press a menu hotkey) to open the menu right where your pointer is.
+After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double right-click anywhere, right-click the empty desktop, or press a menu hotkey to open the menu right where your pointer is.
 
 Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for a menu with the app's name and icon at the top (click it for a new window), the app's jump list (its tasks, like "New private window", and a Recent submenu with up to 10 recent files; read-only), minimize, maximize, move to the next monitor, move to another desktop, a Window submenu (Always on top, Show on all desktops, and see-through at 90, 75 or 50%; see-through is left out for Store apps and windows that draw their own transparency), pin to the bar or Start, close, and close all of the app's windows.
 
@@ -451,7 +451,7 @@ in `%APPDATA%\Beckon\profiles\`.
 
 While a game or another full-screen app has the focus on a monitor, Beckon
 stays out of its way there: the bar doesn't slide up when the pointer touches
-the edge, a docked bar steps aside, and the double middle-click goes to the
+the edge, a docked bar steps aside, and the menu's double-click goes to the
 game instead of opening the cursor menu. Beckon counts a window as full screen
 when Windows reports exclusive Direct3D full screen or presentation mode, or
 when the focused window covers the whole monitor without being maximized
@@ -499,13 +499,16 @@ gap = 8   # pixels between zones and around the edge
 
 | Default | Action |
 | --- | --- |
-| Double-click the mouse wheel | Menu at the cursor |
+| Double right-click | Menu at the cursor |
+| Right-click the empty desktop | Menu at the cursor |
 | While dragging a window with the left button, click right | Show zones |
 | `Alt` + `` ` `` | Menu at the cursor |
 | `Alt` + `Shift` + `W` / `Q` / `A` / `L` | Menu: windows / quick settings / apps / layout |
 | `Ctrl` + `Alt` + `Shift` + `B` | Escape hatch: bring the Windows taskbar back and pause Beckon (press again to resume) |
 
-For the wheel double-click, the first middle click still reaches the app under the cursor, so middle-click on links and tabs keeps working. Only the second click is used by Beckon.
+For the double right-click, the first click still reaches the app under the cursor, so context menus open as fast as ever. Only the second click is Beckon's: it closes the app's context menu and opens Beckon's menu instead. Settings > Menu can switch the trigger to a double wheel click (the first middle click then still reaches the app, so middle-click on links and tabs keeps working) or turn it off. On Explorer's desktop, a right-click on an icon still gets Explorer's menu.
+
+Configs from before this setting only have `wheel_double_click`: `true` (the old default) now means the double right-click, `false` keeps the mouse trigger off.
 
 ## Confirming risky actions
 
@@ -599,7 +602,8 @@ zone_editor = "Alt+Shift+Z"
 escape_hatch = "Ctrl+Alt+Shift+B"
 
 [mouse]
-wheel_double_click = true
+menu_click = "right"         # "wheel" or "off"
+desktop_right_click = true
 zone_right_click = true
 
 [bar]

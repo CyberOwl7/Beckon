@@ -436,7 +436,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         hide();
         return;
     }
-    // The press on the bar button (or the double middle-click) that asked for
+    // The press on the bar button (or the menu's double-click) that asked for
     // this already closed the open menu: that was the toggle, so stay closed.
     let away = CLICKED_AWAY_AT.with(|c| c.replace(0));
     if away != 0 && now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {

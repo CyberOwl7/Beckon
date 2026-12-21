@@ -1,5 +1,8 @@
-//! Low-level mouse hook for the two mouse triggers:
-//! - double-click the wheel: opens the menu at the cursor
+//! Low-level mouse hook for the mouse triggers:
+//! - double right-click (or double wheel click, per settings): opens the menu
+//!   at the cursor. The first click still reaches the app; only the second is
+//!   Beckon's, so single clicks are never delayed.
+//! - one right-click on empty desktop: opens the menu
 //! - hold left while dragging a window, then click right: toggles zones
 //!
 //! The hook only reads button state and posts a message; nothing slow runs here.
@@ -11,16 +14,19 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, WM_BECKON_ACTION};
+use crate::config::MenuClick;
 
 /// dwExtraInfo on any mouse input Beckon synthesizes, so the hook skips it.
 pub const BECKON_INPUT_TAG: usize = 0xBEC0_0001;
 
 thread_local! {
     static TARGET: Cell<isize> = const { Cell::new(0) };
-    static WHEEL_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static MENU_CLICK: Cell<MenuClick> = const { Cell::new(MenuClick::Right) };
+    static DESKTOP_RIGHT: Cell<bool> = const { Cell::new(true) };
     static ZONES_ENABLED: Cell<bool> = const { Cell::new(true) };
-    static LAST_MDOWN_TIME: Cell<u32> = const { Cell::new(0) };
-    static LAST_MDOWN_PT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// The last press of the menu's button that could start a double-click.
+    static LAST_DOWN_TIME: Cell<u32> = const { Cell::new(0) };
+    static LAST_DOWN_PT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static SWALLOW_MUP: Cell<bool> = const { Cell::new(false) };
     static SWALLOW_RUP: Cell<bool> = const { Cell::new(false) };
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
@@ -29,14 +35,80 @@ thread_local! {
     static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
+/// A right-click replayed at the pointer for the app under it, tagged so the
+/// hook skips it.
+pub fn replay_right_click() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    };
+    let input = |flags: MOUSE_EVENT_FLAGS| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                dwExtraInfo: BECKON_INPUT_TAG,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [input(MOUSEEVENTF_RIGHTDOWN), input(MOUSEEVENTF_RIGHTUP)];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub struct MouseHooks {
     ll: HHOOK,
     movesize: HWINEVENTHOOK,
 }
 
-pub fn set_options(wheel: bool, zones: bool) {
-    WHEEL_ENABLED.with(|c| c.set(wheel));
+pub fn set_options(menu: MenuClick, desktop_right: bool, zones: bool) {
+    MENU_CLICK.with(|c| c.set(menu));
+    DESKTOP_RIGHT.with(|c| c.set(desktop_right));
     ZONES_ENABLED.with(|c| c.set(zones));
+    LAST_DOWN_TIME.with(|c| c.set(0));
+}
+
+/// True when this press is the second of a double-click with the last one.
+/// Otherwise remembers it as a possible first click.
+fn second_click(info: &MSLLHOOKSTRUCT) -> bool {
+    let last_t = LAST_DOWN_TIME.with(|c| c.get());
+    let (lx, ly) = LAST_DOWN_PT.with(|c| c.get());
+    let (dt, dx, dy) = unsafe {
+        (
+            windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(),
+            GetSystemMetrics(SM_CXDOUBLECLK) / 2,
+            GetSystemMetrics(SM_CYDOUBLECLK) / 2,
+        )
+    };
+    let close = (info.pt.x - lx).abs() <= dx && (info.pt.y - ly).abs() <= dy;
+    if last_t != 0 && info.time.wrapping_sub(last_t) <= dt && close {
+        LAST_DOWN_TIME.with(|c| c.set(0));
+        return true;
+    }
+    LAST_DOWN_TIME.with(|c| c.set(info.time.max(1)));
+    LAST_DOWN_PT.with(|c| c.set((info.pt.x, info.pt.y)));
+    false
+}
+
+/// The desktop under `pt`: Some(true) for Beckon's own (shell mode),
+/// Some(false) for Explorer's, None when something else is there.
+fn desktop_at(pt: POINT) -> Option<bool> {
+    unsafe {
+        let w = WindowFromPoint(pt);
+        if w.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(w, GA_ROOT);
+        let class = crate::util::class_name(root);
+        if class != "Progman" && class != "WorkerW" {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        Some(pid == std::process::id())
+    }
 }
 
 /// Window the user is dragging right now, if any.
@@ -110,34 +182,50 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
         WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
         WM_MBUTTONDOWN
-            if WHEEL_ENABLED.with(|c| c.get())
-                && !crate::gamemode::blocks_middle_click(info.pt) =>
+            if MENU_CLICK.with(|c| c.get()) == MenuClick::Wheel
+                && !crate::gamemode::blocks_menu_click(info.pt) =>
         {
-            let last_t = LAST_MDOWN_TIME.with(|c| c.get());
-            let (lx, ly) = LAST_MDOWN_PT.with(|c| c.get());
-            let (dt, dx, dy) = unsafe {
-                (
-                    windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(),
-                    GetSystemMetrics(SM_CXDOUBLECLK) / 2,
-                    GetSystemMetrics(SM_CYDOUBLECLK) / 2,
-                )
-            };
-            let close = (info.pt.x - lx).abs() <= dx && (info.pt.y - ly).abs() <= dy;
-            if last_t != 0 && info.time.wrapping_sub(last_t) <= dt && close {
+            if second_click(info) {
                 // Second click of a double-click: swallow it and its release.
-                LAST_MDOWN_TIME.with(|c| c.set(0));
                 SWALLOW_MUP.with(|c| c.set(true));
                 post(Action::Menu(crate::app::MenuSection::Full), info.pt);
                 return Some(true);
             }
-            LAST_MDOWN_TIME.with(|c| c.set(info.time.max(1)));
-            LAST_MDOWN_PT.with(|c| c.set((info.pt.x, info.pt.y)));
         }
         WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
-        WM_RBUTTONDOWN if ZONES_ENABLED.with(|c| c.get()) => {
-            if LEFT_DOWN.with(|c| c.get()) && MOVING.with(|c| c.get()) != 0 {
+        WM_RBUTTONDOWN => {
+            if ZONES_ENABLED.with(|c| c.get())
+                && LEFT_DOWN.with(|c| c.get())
+                && MOVING.with(|c| c.get()) != 0
+            {
                 SWALLOW_RUP.with(|c| c.set(true));
                 post(Action::ZonesToggle, info.pt);
+                return Some(true);
+            }
+            if DESKTOP_RIGHT.with(|c| c.get()) {
+                if let Some(ours) = desktop_at(info.pt) {
+                    // One right-click on the desktop is enough. Explorer's
+                    // desktop is checked for an icon under the pointer first;
+                    // a click on an icon is handed back to Explorer.
+                    LAST_DOWN_TIME.with(|c| c.set(0));
+                    SWALLOW_RUP.with(|c| c.set(true));
+                    let action = if ours {
+                        Action::Menu(crate::app::MenuSection::Full)
+                    } else {
+                        Action::DesktopRightClick
+                    };
+                    post(action, info.pt);
+                    return Some(true);
+                }
+            }
+            if MENU_CLICK.with(|c| c.get()) == MenuClick::Right
+                && !crate::gamemode::blocks_menu_click(info.pt)
+                && second_click(info)
+            {
+                // The first click already went to the app (and may have opened
+                // its context menu): swallow the second and its release.
+                SWALLOW_RUP.with(|c| c.set(true));
+                post(Action::MenuFromRightClick, info.pt);
                 return Some(true);
             }
         }
