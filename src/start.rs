@@ -92,16 +92,18 @@ enum Hit {
     Footer(crate::footer::Item),
     /// The ☰ button beside the footer icons.
     Menu,
-    /// The now-playing strip: open the player app, or a media button.
-    MediaApp,
-    Media(crate::media::Cmd),
+    /// A now-playing row, by media id: open the player app, or a media button.
+    MediaApp(u64),
+    Media(u64, crate::media::Cmd),
     /// A shortcut inside the open pin folder, by index.
     FolderItem(usize),
     /// The open pin folder's panel (absorbs clicks between its items).
     FolderPanel,
 }
 
+/// One now-playing row, and how many show at most.
 const MEDIA_H: f32 = 56.0;
+const MEDIA_MAX: usize = 3;
 
 #[derive(Default)]
 struct Rects {
@@ -155,6 +157,8 @@ struct Start {
     found_extra: Vec<(u32, crate::find::Found)>,
     found_gen: u64,
     found_query: String,
+    /// The order of the now-playing rows while the menu is open.
+    media: crate::media::Order,
     search: crate::config::Search,
     selected: usize,
     scroll: f32,
@@ -191,7 +195,7 @@ pub fn is_visible() -> bool {
     with_start(|m| m.visible).unwrap_or(false)
 }
 
-/// Repaints the now-playing strip.
+/// Repaints the now-playing rows.
 pub fn on_media() {
     if is_visible() {
         paint();
@@ -278,6 +282,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.found.clear();
         m.found_extra.clear();
         m.found_query.clear();
+        m.media = crate::media::Order::now();
         m.rename = None;
         m.hover = None;
         m.press = None;
@@ -383,6 +388,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             found_extra: Vec::new(),
             found_gen: 0,
             found_query: String::new(),
+            media: Default::default(),
             search: crate::config::Search::default(),
             selected: 0,
             scroll: 0.0,
@@ -729,6 +735,12 @@ impl Start {
             }
         }
         let (w, h) = self.size_dips();
+        let mut playing = if self.opts.show_media {
+            self.media.list()
+        } else {
+            Vec::new()
+        };
+        playing.truncate(MEDIA_MAX);
         let theme = self.theme;
         let panel = if theme.dark {
             Rgba::hex(0x202020, 0.86)
@@ -813,8 +825,7 @@ impl Start {
             );
 
             let body_top = PAD + SEARCH_H + 12.0;
-            let playing = crate::media::now().filter(|_| self.opts.show_media);
-            let media_h = if playing.is_some() { MEDIA_H } else { 0.0 };
+            let media_h = playing.len() as f32 * MEDIA_H;
             let body_bottom = h - FOOTER_H - media_h;
 
             if !self.query.trim().is_empty() {
@@ -1015,15 +1026,16 @@ impl Start {
             }
 
             // Now playing, above the footer.
-            if let Some(np) = &playing {
-                let mr = RectF::new(PAD, h - FOOTER_H - MEDIA_H + 4.0, w - 2.0 * PAD, MEDIA_H - 10.0);
+            for (i, np) in playing.iter().enumerate() {
+                let top = h - FOOTER_H - media_h + i as f32 * MEDIA_H;
+                let mr = RectF::new(PAD, top + 4.0, w - 2.0 * PAD, MEDIA_H - 10.0);
                 let btn = 36.0;
                 let controls_w = 3.0 * btn + 8.0;
                 let info = RectF::new(mr.x, mr.y, mr.w - controls_w, mr.h);
-                state(Hit::MediaApp, info);
-                rects.items.push((info, Hit::MediaApp));
+                state(Hit::MediaApp(np.id), info);
+                rects.items.push((info, Hit::MediaApp(np.id)));
                 let art = RectF::new(mr.x + 6.0, mr.y + 5.0, mr.h - 10.0, mr.h - 10.0);
-                match crate::media::art() {
+                match crate::media::art(np.art_version) {
                     Some(b) => p.bitmap(&b, art, 1.0),
                     None => {
                         p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
@@ -1043,9 +1055,9 @@ impl Start {
                 ] {
                     let r = RectF::new(bx, by, btn, btn);
                     bx += btn;
-                    state(Hit::Media(cmd), r);
+                    state(Hit::Media(np.id, cmd), r);
                     p.glyph(g, r, 14.0, theme.text);
-                    rects.items.push((r, Hit::Media(cmd)));
+                    rects.items.push((r, Hit::Media(np.id, cmd)));
                 }
             }
 
@@ -1283,13 +1295,10 @@ fn activate(hit: Hit) {
             hide();
             apps::open("ms-settings:accounts");
         }
-        Hit::Media(c) => crate::media::command(c),
-        Hit::MediaApp => {
-            let app = crate::media::now().map(|m| m.app).unwrap_or_default();
-            if !app.is_empty() {
-                hide();
-                crate::media::open_app(&app);
-            }
+        Hit::Media(id, c) => crate::media::command_to(id, c),
+        Hit::MediaApp(id) => {
+            hide();
+            crate::media::open(id);
         }
         Hit::Menu => {
             if let Some(it) = popup_menu() {

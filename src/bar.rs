@@ -61,9 +61,11 @@ enum Hit {
     Pin(usize),
     /// The virtual desktop button.
     Desktops,
-    /// The compact player: song (opens the app) and its play/pause button.
+    /// The compact player: song (opens the app), its play/pause button, and the
+    /// "+2" that lists the other apps' media.
     MediaInfo,
     MediaPlay,
+    MediaMore,
     /// The performance widget (CPU, GPU, RAM).
     Perf,
     /// The microphone/camera in-use indicator.
@@ -127,21 +129,39 @@ fn draw_perf(p: &crate::render::Painter, r: RectF, text: &str, hover: Option<Hit
 
 const PLAYER_W: f32 = 200.0;
 
-/// The compact player, if it is on and something is playing.
-fn player_shown(cfg: &crate::config::Bar) -> Option<crate::media::NowPlaying> {
-    cfg.media_player.then(crate::media::now).flatten()
+/// The compact player, if it is on and there is media: what it shows, and how
+/// many other apps have some.
+fn player_shown(cfg: &crate::config::Bar) -> Option<(crate::media::NowPlaying, usize)> {
+    cfg.media_player.then(crate::media::first).flatten()
 }
 
-/// Draws the compact player in `r`; returns (info, button) rects.
+/// Where the compact player's parts are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlayerRects {
+    id: u64,
+    info: RectF,
+    play: RectF,
+    more: Option<RectF>,
+}
+
+/// Draws the compact player in `r`.
 fn draw_player(
     p: &crate::render::Painter,
     r: RectF,
-    np: &crate::media::NowPlaying,
+    (np, others): &(crate::media::NowPlaying, usize),
     hover: Option<Hit>,
     theme: &Theme,
-) -> (RectF, RectF) {
-    let btn = RectF::new(r.x + r.w - r.h, r.y, r.h, r.h);
-    let info = RectF::new(r.x, r.y, r.w - r.h, r.h);
+) -> PlayerRects {
+    let more_w = if *others > 0 { 28.0 } else { 0.0 };
+    let more = (*others > 0).then(|| RectF::new(r.x + r.w - more_w, r.y, more_w, r.h));
+    let btn = RectF::new(r.x + r.w - more_w - r.h, r.y, r.h, r.h);
+    let info = RectF::new(r.x, r.y, btn.x - r.x, r.h);
+    if let Some(m) = more {
+        if hover == Some(Hit::MediaMore) {
+            p.fill_round_rect(m, 6.0, theme.hover);
+        }
+        p.text(&format!("+{others}"), m, 11.5, 600, true, theme.text_dim);
+    }
     if hover == Some(Hit::MediaInfo) {
         p.fill_round_rect(info, 6.0, theme.hover);
     }
@@ -150,7 +170,7 @@ fn draw_player(
     }
     let a = (r.h - 8.0).max(12.0);
     let art = RectF::new(r.x + 4.0, r.y + (r.h - a) / 2.0, a, a);
-    match crate::media::art() {
+    match crate::media::art(np.art_version) {
         Some(b) => p.bitmap(&b, art, 1.0),
         None => p.glyph('\u{E8D6}', art, 12.0, theme.text_dim),
     }
@@ -169,7 +189,12 @@ fn draw_player(
         12.0,
         theme.text,
     );
-    (info, btn)
+    PlayerRects {
+        id: np.id,
+        info,
+        play: btn,
+        more,
+    }
 }
 
 /// The virtual desktop button: the current desktop's number in a small frame.
@@ -201,8 +226,7 @@ struct Layout {
     task_more: Option<RectF>,
     pins: Vec<(RectF, usize)>,
     desktops: Option<RectF>,
-    /// Compact player: (info, play button).
-    player: Option<(RectF, RectF)>,
+    player: Option<PlayerRects>,
     perf: Option<RectF>,
     privacy: Option<RectF>,
     /// Windows behind the TaskMore button.
@@ -1848,11 +1872,14 @@ impl Bar {
         if self.layout.perf.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Perf);
         }
-        if let Some((info, btn)) = self.layout.player {
-            if btn.contains(x, y) {
+        if let Some(pl) = self.layout.player {
+            if pl.more.is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::MediaMore);
+            }
+            if pl.play.contains(x, y) {
                 return Some(Hit::MediaPlay);
             }
-            if info.contains(x, y) {
+            if pl.info.contains(x, y) {
                 return Some(Hit::MediaInfo);
             }
         }
@@ -1974,7 +2001,7 @@ impl Bar {
         let desk = desktops_shown(cfg);
         let mut desk_rect: Option<RectF> = None;
         let player = player_shown(cfg);
-        let mut player_rects: Option<(RectF, RectF)> = None;
+        let mut player_rects: Option<PlayerRects> = None;
         let perf = perf_shown(cfg);
         let mut perf_rect: Option<RectF> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
@@ -2567,6 +2594,7 @@ impl Bar {
                 Some((v, false)) => format!("Volume {v}%. Click for the mixer"),
                 None => "No sound output".into(),
             }),
+            Hit::MediaMore => Some("All playing media".into()),
             Hit::TaskMore => Some(format!("{} more", self.layout.task_hidden.len())),
             Hit::Desktops => {
                 let (all, cur) = crate::vdesk::list();
@@ -2604,6 +2632,7 @@ impl Bar {
             windows: self.windows_of(hit).iter().map(|h| h.0 as isize).collect(),
             anchor: self.anchor_for(hit),
             above: self.edge == Edge::Bottom,
+            media: self.layout.player.map(|l| l.id),
         }
     }
 
@@ -2671,8 +2700,9 @@ impl Bar {
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
-            Hit::MediaInfo => self.layout.player.map(|(i, _)| i),
-            Hit::MediaPlay => self.layout.player.map(|(_, b)| b),
+            Hit::MediaInfo => self.layout.player.map(|l| l.info),
+            Hit::MediaPlay => self.layout.player.map(|l| l.play),
+            Hit::MediaMore => self.layout.player.and_then(|l| l.more),
             Hit::Perf => self.layout.perf,
             Hit::Privacy => self.layout.privacy,
             Hit::Desktops => self.layout.desktops,
@@ -2771,6 +2801,8 @@ struct ClickPlan {
     anchor: POINT,
     /// The bar is at the bottom: popups open above it.
     above: bool,
+    /// The media the bar's player showed when it was clicked.
+    media: Option<u64>,
 }
 
 /// Carries out a click. Must run with no borrow of the bar list held (see
@@ -2781,6 +2813,7 @@ fn run_click(plan: ClickPlan) {
         windows,
         anchor,
         above,
+        media,
     } = plan;
     match hit {
         Hit::Task(_) => crate::appgroup::click(&windows),
@@ -2802,7 +2835,12 @@ fn run_click(plan: ClickPlan) {
             }
         }
         Hit::TaskMore | Hit::Desktops => {} // menus opened by the caller
-        Hit::MediaPlay => crate::media::command(crate::media::Cmd::PlayPause),
+        Hit::MediaPlay => {
+            if let Some(id) = media {
+                crate::media::command_to(id, crate::media::Cmd::PlayPause);
+            }
+        }
+        Hit::MediaMore => post_action_at(Action::Menu(MenuSection::QuickSettings), anchor),
         Hit::Perf => crate::apps::open("taskmgr.exe"),
         Hit::Privacy => {
             if crate::privacy::current().mic.is_empty() {
@@ -2814,8 +2852,8 @@ fn run_click(plan: ClickPlan) {
             }
         }
         Hit::MediaInfo => {
-            if let Some(np) = crate::media::now() {
-                crate::media::open_app(&np.app);
+            if let Some(id) = media {
+                crate::media::open(id);
             }
         }
         Hit::Tray(id) => {

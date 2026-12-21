@@ -121,8 +121,8 @@ struct AudioRow {
     /// This window is the one playing (title matches the song, or it's the
     /// app's only window here): a speaker next to its title.
     here: bool,
-    /// Its title matches what Windows reports as playing: play/pause and next.
-    media: bool,
+    /// What it's playing, when Windows reports it (id): play/pause and next.
+    media: Option<u64>,
 }
 
 impl AudioRow {
@@ -150,8 +150,9 @@ impl AudioRow {
     }
 }
 
-/// What the audio row draws: volume, muted, level, playing here, media buttons.
-type Sound = (f32, bool, f32, bool, bool);
+/// What the audio row draws: volume, muted, level, playing here, and with media
+/// buttons, whether that media is playing.
+type Sound = (f32, bool, f32, bool, Option<bool>);
 
 /// Parts of the audio row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,7 +207,7 @@ fn audio_hit(p: &Preview, x: f32, y: f32) -> Option<(usize, Part)> {
         if !row.contains(x, y) {
             return None;
         }
-        let part = part_rects(row, a.media)
+        let part = part_rects(row, a.media.is_some())
             .into_iter()
             .find(|(_, r)| r.contains(x, y))
             .map(|(k, _)| k);
@@ -219,7 +220,7 @@ fn slider_value(c: &Cell, x: f32) -> f32 {
     let Some(a) = c.audio.as_ref() else {
         return 0.0;
     };
-    let r = part_rects(audio_rect(c.rect), a.media)[1].1;
+    let r = part_rects(audio_rect(c.rect), a.media.is_some())[1].1;
     ((x - r.x) / r.w).clamp(0.0, 1.0)
 }
 
@@ -232,7 +233,7 @@ fn audio_rows(targets: &[HWND]) -> Vec<Option<AudioRow>> {
         .iter()
         .map(|t| crate::audio::key_of_window(*t))
         .collect();
-    let now = crate::media::now().filter(|n| !n.title.trim().is_empty());
+    let playing_now = crate::media::all();
     let mut rows: Vec<Option<AudioRow>> = Vec::new();
     let mut seen: Vec<(String, std::rc::Rc<Vec<crate::audio::App>>)> = Vec::new();
     for (t, key) in targets.iter().zip(&keys) {
@@ -254,14 +255,13 @@ fn audio_rows(targets: &[HWND]) -> Vec<Option<AudioRow>> {
             rows.push(None);
             continue;
         }
-        let title = crate::util::window_text(*t).to_lowercase();
-        let media = now
-            .as_ref()
-            .is_some_and(|n| title.contains(&n.title.trim().to_lowercase()));
+        let exe = key.rsplit('\\').next().unwrap_or(key);
+        let media =
+            crate::media::of_window(&playing_now, &crate::util::window_text(*t), exe).map(|n| n.id);
         let alone = keys.iter().filter(|k| k.as_deref() == Some(key)).count() == 1;
         rows.push(Some(AudioRow {
             apps,
-            here: playing && (media || alone),
+            here: playing && (media.is_some() || alone),
             media,
         }));
     }
@@ -640,20 +640,27 @@ fn paint() {
         let extra: Vec<(RectF, Option<&'static str>)> =
             p.cells.iter().map(|c| (c.thumb_rect, c.tag)).collect();
         // Volume, muted, level, playing here, media buttons.
+        let media = crate::media::all();
+        let media_playing = |id: u64| media.iter().any(|n| n.id == id && n.playing);
         let sound: Vec<Option<Sound>> = p
             .cells
             .iter()
             .map(|c| {
-                c.audio
-                    .as_ref()
-                    .map(|a| (a.volume(), a.muted(), a.peak(), a.here, a.media))
+                c.audio.as_ref().map(|a| {
+                    (
+                        a.volume(),
+                        a.muted(),
+                        a.peak(),
+                        a.here,
+                        a.media.map(media_playing),
+                    )
+                })
             })
             .collect();
         let audio_hover = p.audio_hover;
         let btn_hover = p.btn_hover;
         let btn_tip = p.btn_tip.clone();
         let rows: Vec<Option<RectF>> = p.cells.iter().map(|c| c.btn_row).collect();
-        let media_playing = crate::media::now().is_some_and(|n| n.playing);
         let hover = p.hover;
         let active = crate::winlist::active();
         let dpi = p.popup.dpi;
@@ -751,7 +758,7 @@ fn paint() {
                     }
                     if let Some((v, m, peak, _, media)) = sound[i] {
                         let row = audio_rect(*cell);
-                        let parts = part_rects(row, media);
+                        let parts = part_rects(row, media.is_some());
                         let hov = |k: Part| audio_hover == Some((i, k));
                         let (mr, sr, pr, nr) = (parts[0].1, parts[1].1, parts[2].1, parts[3].1);
                         if hov(Part::Mute) {
@@ -779,7 +786,7 @@ fn paint() {
                         }
                         let kr = if hov(Part::Slider) { 7.0 } else { 6.0 };
                         pt.fill_circle(track.x + track.w * v, cy, kr, fill_c);
-                        if media {
+                        if let Some(media_playing) = media {
                             if hov(Part::Play) {
                                 pt.fill_round_rect(pr, 4.0, theme.hover);
                             }
@@ -1008,8 +1015,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             });
                             crate::bar::repaint_all();
                         }
-                        Part::Play => crate::media::command(crate::media::Cmd::PlayPause),
-                        Part::Next => crate::media::command(crate::media::Cmd::Next),
+                        Part::Play | Part::Next => {
+                            let cmd = if part == Part::Play {
+                                crate::media::Cmd::PlayPause
+                            } else {
+                                crate::media::Cmd::Next
+                            };
+                            let id = with(|p| p.cells[i].audio.as_ref()?.media).flatten();
+                            if let Some(id) = id {
+                                crate::media::command_to(id, cmd);
+                            }
+                        }
                         Part::Slider => {}
                     }
                     paint();
