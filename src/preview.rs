@@ -360,15 +360,13 @@ fn ensure() -> Option<HWND> {
     if let Some(h) = with(|p| p.popup.hwnd) {
         return Some(h);
     }
-    trayui::register(CLASS, Some(wndproc)).ok()?;
-    let hwnd = trayui::create(CLASS, WS_EX_NOACTIVATE).ok()?;
-    let popup = Popup {
-        hwnd,
-        surface: None,
-        dpi: 96,
-        size: (1, 1),
-        theme: Theme::current(crate::config::ThemeMode::System, false),
-    };
+    let popup = Popup::create(
+        CLASS,
+        Some(wndproc),
+        WS_EX_NOACTIVATE,
+        Theme::current(crate::config::ThemeMode::System, false),
+    )?;
+    let hwnd = popup.hwnd;
     PREVIEW.with(|p| {
         *p.borrow_mut() = Some(Preview {
             popup,
@@ -632,7 +630,7 @@ fn show_pending() {
 fn paint() {
     with(|p| {
         let (w, h) = p.popup.size;
-        let s = p.popup.dpi as f32 / 96.0;
+        let s = p.popup.scale();
         let (wd, hd) = (w as f32 / s, h as f32 / s);
         let theme = p.popup.theme;
         let cells: Vec<(RectF, RectF, String, HWND, bool)> = p
@@ -660,7 +658,7 @@ fn paint() {
         let hover = p.hover;
         let active = crate::winlist::active();
         let dpi = p.popup.dpi;
-        if let Some(surf) = trayui::ensure_surface(&mut p.popup) {
+        if let Some(surf) = p.popup.surface() {
             surf.draw(dpi as f32, |pt| {
                 let r = RectF::new(0.0, 0.0, wd, hd);
                 pt.fill_round_rect(r, 8.0, trayui::panel(&theme));
@@ -822,10 +820,7 @@ fn paint() {
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    let s = with(|p| p.popup.dpi as f32 / 96.0)?;
-    let (x, y) = crate::util::lparam_xy(lparam);
-    let (x, y) = (x / s, y / s);
-    Some((x, y))
+    with(|p| p.popup.dip(lparam))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -884,7 +879,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let delta = crate::util::wheel_delta(wparam);
             let changed = with(|p| {
-                let s = p.popup.dpi as f32 / 96.0;
+                let s = p.popup.scale();
                 let (i, _) = audio_hit(p, pt.x as f32 / s, pt.y as f32 / s)?;
                 let a = p.cells[i].audio.as_ref()?;
                 let step = if delta > 0 { 0.02 } else { -0.02 };
@@ -1066,5 +1061,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
 pub fn trim() {
-    with(|p| crate::trayui::trim_surface(&mut p.popup));
+    with(|p| p.popup.trim());
 }

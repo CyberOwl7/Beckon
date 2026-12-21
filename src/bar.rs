@@ -2896,11 +2896,7 @@ fn with_bar<R>(hwnd: HWND, f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
 }
 
 fn dip_point(hwnd: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
-    let (x, y) = crate::util::lparam_xy(lparam);
-    with_bar(hwnd, |b| {
-        let s = b.scale();
-        (x / s, y / s)
-    })
+    with_bar(hwnd, |b| crate::util::lparam_dip(lparam, b.scale()))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

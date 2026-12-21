@@ -337,20 +337,7 @@ enum Place {
 }
 
 fn register() -> windows::core::Result<()> {
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let name = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&name),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        Ok(())
-    }
+    util::register_class(CLASS, Some(wndproc), Default::default())
 }
 
 fn measure(s: &str, weight: u32) -> f32 {

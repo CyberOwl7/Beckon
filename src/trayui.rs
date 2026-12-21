@@ -60,6 +60,57 @@ pub(crate) struct Popup {
     pub theme: Theme,
 }
 
+impl Popup {
+    /// Registers `class` (once) and makes a hidden 1x1 popup window of it.
+    pub fn create(class: &str, proc_: WNDPROC, ex: WINDOW_EX_STYLE, theme: Theme) -> Option<Popup> {
+        register(class, proc_).ok()?;
+        let hwnd = create(class, ex).ok()?;
+        Some(Popup {
+            hwnd,
+            surface: None,
+            dpi: 96,
+            size: (1, 1),
+            theme,
+        })
+    }
+
+    /// DIPs to pixels.
+    pub fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    /// A mouse message's point in DIPs.
+    pub fn dip(&self, lparam: LPARAM) -> (f32, f32) {
+        crate::util::lparam_dip(lparam, self.scale())
+    }
+
+    /// Shrinks a hidden popup's drawing buffers to 1x1 (memory back to the
+    /// system); [`Popup::surface`] grows them again on the next paint.
+    pub fn trim(&mut self) {
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return;
+        }
+        if let Some(s) = self.surface.as_mut() {
+            let _ = s.resize(1, 1);
+        }
+    }
+
+    /// The drawing surface at the popup's size, made or resized as needed.
+    pub fn surface(&mut self) -> Option<&Surface> {
+        let (w, h) = self.size;
+        if self.surface.as_ref().is_some_and(|s| !s.is_current()) {
+            // Made on a graphics device that has since been replaced.
+            self.surface = None;
+        }
+        if self.surface.is_none() {
+            self.surface = Surface::new(self.hwnd, w as u32, h as u32).ok();
+        } else if let Some(s) = self.surface.as_mut() {
+            let _ = s.resize(w as u32, h as u32);
+        }
+        self.surface.as_ref()
+    }
+}
+
 struct Flyout {
     popup: Popup,
     icons: Vec<TrayIcon>,
@@ -145,21 +196,7 @@ thread_local! {
 }
 
 pub(crate) fn register(class: &str, proc_: WNDPROC) -> windows::core::Result<()> {
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let name = util::wide(class);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: proc_,
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&name),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        Ok(())
-    }
+    util::register_class(class, proc_, CS_DBLCLKS)
 }
 
 pub(crate) fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<HWND> {
@@ -230,31 +267,6 @@ pub(crate) fn place(
     POINT { x, y }
 }
 
-/// Shrinks a hidden popup's drawing buffers to 1x1 (memory back to the
-/// system); `ensure_surface` grows them again on the next paint.
-pub(crate) fn trim_surface(p: &mut Popup) {
-    if unsafe { IsWindowVisible(p.hwnd).as_bool() } {
-        return;
-    }
-    if let Some(s) = p.surface.as_mut() {
-        let _ = s.resize(1, 1);
-    }
-}
-
-pub(crate) fn ensure_surface(p: &mut Popup) -> Option<&Surface> {
-    let (w, h) = p.size;
-    if p.surface.as_ref().is_some_and(|s| !s.is_current()) {
-        // Made on a graphics device that has since been replaced.
-        p.surface = None;
-    }
-    if p.surface.is_none() {
-        p.surface = Surface::new(p.hwnd, w as u32, h as u32).ok();
-    } else if let Some(s) = p.surface.as_mut() {
-        let _ = s.resize(w as u32, h as u32);
-    }
-    p.surface.as_ref()
-}
-
 pub(crate) fn panel(theme: &Theme) -> Rgba {
     if theme.dark {
         Rgba::hex(0x2B2B2B, 1.0)
@@ -280,18 +292,13 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
         return;
     }
     if TIP.with(|t| t.borrow().is_none()) {
-        if register(TIP_CLASS, Some(tip_proc)).is_err() {
-            return;
-        }
-        let Ok(hwnd) = create(TIP_CLASS, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) else {
-            return;
-        };
-        let p = Popup {
-            hwnd,
-            surface: None,
-            dpi: 96,
-            size: (1, 1),
+        let Some(p) = Popup::create(
+            TIP_CLASS,
+            Some(tip_proc),
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             theme,
+        ) else {
+            return;
         };
         TIP.with(|t| *t.borrow_mut() = Some((p, None)));
     }
@@ -326,7 +333,7 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
         p.theme = theme;
         // Draw first, then move and show: the window never shows the old text
         // at the new place.
-        if let Some(surf) = ensure_surface(p) {
+        if let Some(surf) = p.surface() {
             surf.draw(dpi as f32, |pt| {
                 let r = RectF::new(0.0, 0.0, wd, hd);
                 pt.fill_round_rect(r, 6.0, panel(&theme));
@@ -375,7 +382,7 @@ pub fn trim_tip() {
     TIP.with(|t| {
         if let Ok(mut t) = t.try_borrow_mut() {
             if let Some((p, _)) = t.as_mut() {
-                trim_surface(p);
+                p.trim();
             }
         }
     });
@@ -790,12 +797,12 @@ fn paint_flyout() {
         };
         let Some(f) = f.as_mut() else { return };
         let (icons, hover) = (f.icons.clone(), f.hover);
-        let s = f.popup.dpi as f32 / 96.0;
+        let s = f.popup.scale();
         let (wd, hd) = (f.popup.size.0 as f32 / s, f.popup.size.1 as f32 / s);
         let theme = f.popup.theme;
         let dpi = f.popup.dpi as f32;
         let origin = f.origin;
-        let Some(surf) = ensure_surface(&mut f.popup) else {
+        let Some(surf) = f.popup.surface() else {
             return;
         };
         surf.draw(dpi, |p| {
@@ -873,7 +880,7 @@ fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
     FLY.with(|f| {
         let f = f.try_borrow().ok()?;
         let f = f.as_ref()?;
-        let s = f.popup.dpi as f32 / 96.0;
+        let s = f.popup.scale();
         let i = f
             .icons
             .iter()
@@ -997,7 +1004,7 @@ unsafe extern "system" fn fly_proc(
                 let f = f.as_mut()?;
                 let (id, start) = f.press?;
                 if !f.dragging {
-                    let s = f.popup.dpi as f32 / 96.0;
+                    let s = f.popup.scale();
                     let far = ((pt.x - start.x).abs() as f32).max((pt.y - start.y).abs() as f32);
                     if far < DRAG_START * s {
                         return None;
