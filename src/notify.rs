@@ -167,6 +167,9 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
     let mut subscribed = false;
     let mut next_try = std::time::Instant::now();
     let mut tries = 0usize;
+    // The read can fail every 3 s for hours (shell mode without the
+    // notification service): log a failure once, until it changes or works.
+    let mut failing: Option<(String, usize)> = None;
     while let Ok(first) = rx.recv() {
         if !subscribed && std::time::Instant::now() >= next_try {
             subscribed = reader.subscribe(first.target).is_some();
@@ -190,13 +193,23 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
         drop(probe);
         match read {
             Ok((notes, changed)) => {
+                if let Some((e, n)) = failing.take() {
+                    tracing::info!("reading notifications works again (failed {n} times: {e})");
+                }
                 if !(changed || force) {
                     continue;
                 }
                 *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
             }
             Err(e) => {
-                tracing::warn!("reading notifications failed: {e}");
+                let msg = e.to_string();
+                match &mut failing {
+                    Some((last, n)) if *last == msg => *n += 1,
+                    _ => {
+                        tracing::warn!("reading notifications failed: {msg} (repeats not logged)");
+                        failing = Some((msg, 1));
+                    }
+                }
                 if !force {
                     continue;
                 }
