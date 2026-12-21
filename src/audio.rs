@@ -703,14 +703,18 @@ pub fn toggle_app_mute(key: &str) -> Option<AppLevel> {
 }
 
 thread_local! {
-    static MUTED_GEN: Cell<u64> = const { Cell::new(0) };
+    /// Session and level generations the muted list was read at.
+    static MUTED_GEN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Whether the app with `key` is muted, from a list refreshed when sessions change.
 pub fn app_muted(key: &str) -> bool {
     // With change notifications the list is re-read only after a session
     // changed (and once a minute just in case); without them every 1.5 s.
-    let gen = crate::audiowatch::sessions_gen();
+    let gen = (
+        crate::audiowatch::sessions_gen(),
+        crate::audiowatch::levels_gen(),
+    );
     let live = crate::audiowatch::live();
     let stale = MUTED_GEN.with(|g| g.get()) != gen && live
         || MUTED.with(|c| {

@@ -769,6 +769,30 @@ impl Default for Mouse {
 const HEADER: &str = "# Beckon settings. Saved changes apply right away.\n\
 # Hotkeys look like \"Ctrl+Alt+K\" or \"Alt+Shift+F2\"; an empty string turns one off.\n\n";
 
+/// Changes config.toml in place with `edit`, keeping everything else in it
+/// (comments, unknown settings). Nothing is written when `edit` returns false,
+/// or when the file can't be read or parsed: the user's other settings would
+/// be lost.
+pub fn edit_file(edit: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) {
+    let file = crate::paths::config_file();
+    let Some(text) = crate::util::read_for_rewrite(&file) else {
+        return;
+    };
+    let mut doc: toml_edit::DocumentMut = match text.parse() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("config.toml has a syntax error, not changed: {e}");
+            return;
+        }
+    };
+    if !edit(&mut doc) {
+        return;
+    }
+    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
+        tracing::error!("could not save config.toml: {e}");
+    }
+}
+
 impl Config {
     /// Loads the config, writing the defaults on first run. A broken file is
     /// logged and the previous (or default) settings stay in effect.

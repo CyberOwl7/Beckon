@@ -1253,13 +1253,16 @@ fn run(rx: Receiver<Job>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut tabs = TabCache::default();
+    let mut files: Option<index::Index> = None;
     loop {
         // Ten minutes without a search: the file index (several MB) and the
         // tab lists are given back until the next one.
         let mut job = match rx.recv_timeout(Duration::from_secs(600)) {
             Ok(job) => job,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                index::drop_unused();
+                if files.take().is_some() {
+                    tracing::info!("file index dropped (no search for a while)");
+                }
                 tabs = TabCache::default();
                 match rx.recv() {
                     Ok(job) => job,
@@ -1273,16 +1276,16 @@ fn run(rx: Receiver<Job>) {
             match (&job, &next) {
                 (Job::Search(_), Job::Search(_)) => job = next,
                 _ => {
-                    handle(job, &mut tabs);
+                    handle(job, &mut tabs, &mut files);
                     job = next;
                 }
             }
         }
-        handle(job, &mut tabs);
+        handle(job, &mut tabs, &mut files);
     }
 }
 
-fn handle(job: Job, tabs: &mut TabCache) {
+fn handle(job: Job, tabs: &mut TabCache, index: &mut Option<index::Index>) {
     match job {
         Job::SelectTab(hwnd, title) => {
             if let Err(e) = select_tab(hwnd, &title) {
@@ -1320,11 +1323,14 @@ fn handle(job: Job, tabs: &mut TabCache) {
             if req.files {
                 // Rebuild Beckon's own index first if it is over a minute old
                 // (about a second), so files made since then are found.
-                index::refresh_if_older(Duration::from_secs(60));
+                index::refresh_if_older(index, Duration::from_secs(60));
                 if stale(req.gen) {
                     return;
                 }
-                let mut files = index::search(&req.query, 12);
+                let mut files = index
+                    .as_ref()
+                    .map(|ix| index::search(ix, &req.query, 12))
+                    .unwrap_or_default();
                 match windows_search(&req.query, req.gen, 12) {
                     Ok(more) => {
                         for f in more {
@@ -1443,8 +1449,8 @@ mod index {
         lower_len: u16,
     }
 
-    #[derive(Default)]
-    struct Index {
+    pub struct Index {
+        built: Instant,
         /// Every folder that has entries, once.
         dirs: Vec<PathBuf>,
         /// Every name as it is on disk, one after the other.
@@ -1466,40 +1472,7 @@ mod index {
         }
     }
 
-    static INDEX: RwLock<Option<Index>> = RwLock::new(None);
-    static BUILT: Mutex<Option<Instant>> = Mutex::new(None);
     const MAX: usize = 150_000;
-
-    /// Rebuilds the index on this thread when it is older than `age` (or
-    /// was never built, or was dropped).
-    pub fn refresh_if_older(age: Duration) {
-        let due = match BUILT.lock() {
-            Ok(mut b) => {
-                let due = !b.is_some_and(|t| t.elapsed() < age);
-                if due {
-                    *b = Some(Instant::now());
-                }
-                due
-            }
-            Err(_) => false,
-        };
-        if due {
-            build();
-        }
-    }
-
-    /// Frees the index (no search for a while). The next search builds it
-    /// again, as it does anyway once the index is over a minute old.
-    pub fn drop_unused() {
-        if let Ok(mut b) = BUILT.lock() {
-            *b = None;
-        }
-        if let Ok(mut w) = INDEX.write() {
-            if w.take().is_some() {
-                tracing::info!("file index dropped (no search for a while)");
-            }
-        }
-    }
 
     fn roots() -> Vec<PathBuf> {
         let Ok(home) = std::env::var("USERPROFILE") else {
@@ -1538,14 +1511,25 @@ mod index {
             )
     }
 
-    fn build() {
-        let started = Instant::now();
-        // The old index goes first, so two never exist side by side (only
-        // this thread searches, so nobody misses it meanwhile).
-        if let Ok(mut w) = INDEX.write() {
-            *w = None;
+    /// Builds the index again when it is older than `age` (or was never
+    /// built, or was dropped).
+    pub fn refresh_if_older(index: &mut Option<Index>, age: Duration) {
+        if index.as_ref().is_none_or(|ix| ix.built.elapsed() >= age) {
+            // The old index goes first, so two never exist side by side.
+            *index = None;
+            *index = Some(build());
         }
-        let mut ix = Index::default();
+    }
+
+    fn build() -> Index {
+        let started = Instant::now();
+        let mut ix = Index {
+            built: started,
+            dirs: Vec::new(),
+            names: String::new(),
+            lower: String::new(),
+            entries: Vec::new(),
+        };
         let mut stack: Vec<(PathBuf, u32)> = roots().into_iter().map(|p| (p, 0)).collect();
         while let Some((dir, depth)) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1608,23 +1592,15 @@ mod index {
             ms = started.elapsed().as_millis() as u64,
             "file index built"
         );
-        if let Ok(mut w) = INDEX.write() {
-            *w = Some(ix);
-        }
+        ix
     }
 
-    pub fn search(q: &str, limit: usize) -> Vec<(u32, Found)> {
+    pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<(u32, Found)> {
         let lq = q.trim().to_lowercase();
         if lq.len() < 2 {
             return Vec::new();
         }
         let first = lq.split_whitespace().next().unwrap_or(&lq).to_string();
-        let Ok(guard) = INDEX.read() else {
-            return Vec::new();
-        };
-        let Some(ix) = guard.as_ref() else {
-            return Vec::new();
-        };
         let mut hits: Vec<(u32, &Entry)> = ix
             .entries
             .iter()

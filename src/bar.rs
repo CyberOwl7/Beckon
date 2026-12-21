@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{Action, MenuSection, WM_BECKON_ACTION, WM_BECKON_REBUILD};
+use crate::app::{Action, MenuSection, WM_BECKON_REBUILD};
 use crate::config::{self, BarMode, Edge, TaskScope};
 use crate::monitors::{self, Monitor};
 use crate::render::{RectF, Surface};
@@ -183,12 +183,7 @@ fn draw_player(
         false,
         theme.text,
     );
-    p.glyph(
-        if np.playing { '\u{E769}' } else { '\u{E768}' },
-        btn,
-        12.0,
-        theme.text,
-    );
+    p.glyph(crate::media::play_glyph(np.playing), btn, 12.0, theme.text);
     PlayerRects {
         id: np.id,
         info,
@@ -954,34 +949,25 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
     tracing::info!(bars = count(), "bars built");
 }
 
+/// Every bar's window, or None while the bar list is borrowed (from a nested
+/// message loop).
+fn bar_windows() -> Option<Vec<HWND>> {
+    BARS.with(|b| Some(b.try_borrow().ok()?.iter().map(|x| x.hwnd).collect()))
+}
+
 /// Repaints every bar (the window list or active window changed). Called
-/// while the bar list is borrowed (from a nested message loop), it repaints
-/// shortly after instead.
+/// while the bar list is borrowed, it repaints shortly after instead.
 pub fn repaint_all() {
-    let Ok(hwnds) = BARS.with(|b| {
-        b.try_borrow()
-            .map(|v| v.iter().map(|x| x.hwnd).collect::<Vec<HWND>>())
-    }) else {
-        repaint_soon();
-        return;
-    };
-    for h in hwnds {
-        paint(h);
+    match bar_windows() {
+        Some(hwnds) => hwnds.into_iter().for_each(paint),
+        None => repaint_soon(),
     }
 }
 
 /// Repaints every bar from what it worked out for its last full paint: for
 /// animation frames, where nothing but the drawing itself moved.
 pub fn repaint_all_light() {
-    let Ok(hwnds) = BARS.with(|b| {
-        b.try_borrow()
-            .map(|v| v.iter().map(|x| x.hwnd).collect::<Vec<HWND>>())
-    }) else {
-        return;
-    };
-    for h in hwnds {
-        paint_light(h);
-    }
+    bar_windows().into_iter().flatten().for_each(paint_light);
 }
 
 /// Whether the bar list is borrowed right now (a bar call is under way
@@ -1289,13 +1275,15 @@ impl Bar {
         let groups = shared(|s| s.pins.clone()).unwrap_or_default();
         // Onto a group or folder pin (its middle half).
         for (r, i) in pins {
-            let is_group = groups.get(*i).is_some_and(|p| p.group || p.is_folder());
-            let own = item == DragItem::Pin(*i);
-            if is_group && !own && x >= r.x + r.w * 0.25 && x <= r.x + r.w * 0.75 {
+            if item == DragItem::Pin(*i) || x < r.x + r.w * 0.25 || x > r.x + r.w * 0.75 {
+                continue;
+            }
+            // Asked only for the pin under the pointer: it can touch the disk.
+            if groups.get(*i).is_some_and(|p| p.group || p.is_folder()) {
                 return (DropAt::Group(*i), None);
             }
             // Onto the middle of a plain pin: the two become a group.
-            if !is_group && !own && x >= r.x + r.w * 0.3 && x <= r.x + r.w * 0.7 {
+            if x >= r.x + r.w * 0.3 && x <= r.x + r.w * 0.7 {
                 return (DropAt::Merge(*i), None);
             }
         }
@@ -2908,15 +2896,7 @@ fn run_click(plan: ClickPlan) {
 
 fn post_action_at(action: Action, p: POINT) {
     let main = shared(|s| s.main).unwrap_or_default();
-    let packed = ((p.y as u32 as u64) << 32) | (p.x as u32 as u64);
-    unsafe {
-        let _ = PostMessageW(
-            Some(main),
-            WM_BECKON_ACTION,
-            WPARAM(action.to_wparam()),
-            LPARAM(packed as isize),
-        );
-    }
+    crate::app::post_action(main, action, p);
 }
 
 /// Paints the bar, or, while its window is hidden (auto-hidden, or out of the

@@ -216,15 +216,7 @@ fn desktop_right_click(main: HWND, at: POINT) {
             } else {
                 Action::Menu(MenuSection::Full)
             };
-            let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(util::isize_to_hwnd(main)),
-                    WM_BECKON_ACTION,
-                    WPARAM(action.to_wparam()),
-                    LPARAM(packed as isize),
-                );
-            }
+            post_action(util::isize_to_hwnd(main), action, at);
             if com {
                 unsafe { CoUninitialize() };
             }
@@ -844,6 +836,23 @@ fn cursor_pos() -> POINT {
     p
 }
 
+/// A screen point as WM_BECKON_ACTION carries it (see `unpack_point`).
+pub fn pack_point(p: POINT) -> LPARAM {
+    LPARAM((((p.y as u32 as u64) << 32) | (p.x as u32 as u64)) as isize)
+}
+
+/// Asks the main window to run `action` at `at`.
+pub fn post_action(main: HWND, action: Action, at: POINT) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(main),
+            WM_BECKON_ACTION,
+            WPARAM(action.to_wparam()),
+            pack_point(at),
+        );
+    }
+}
+
 fn unpack_point(l: LPARAM) -> POINT {
     let v = l.0 as u64;
     POINT {
@@ -1075,11 +1084,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::bar::repaint_all();
                     crate::preview::repaint();
                     crate::menu::repaint_if_visible();
-                    crate::start::icons_ready();
+                    crate::start::repaint_if_visible();
                     crate::mixer::icons_ready();
                     crate::folders::icons_ready();
-                    crate::popup::icons_ready();
-                    crate::alttab::icons_ready();
+                    crate::popup::repaint_all();
+                    crate::alttab::repaint();
                 }
                 Some(false) => {}
                 // The icon cache is in use further up the stack: shortly.
@@ -1103,7 +1112,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         crate::media::WM_BECKON_MEDIA => {
             crate::bar::repaint_all();
             crate::menu::on_media();
-            crate::start::on_media();
+            crate::start::repaint_if_visible();
             LRESULT(0)
         }
         crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
@@ -1120,7 +1129,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if crate::shell::active() {
                 crate::shell::hide_minimized();
             }
-            if crate::winlist::refresh() {
+            let icons = crate::winlist::take_icon_dropped();
+            if crate::winlist::refresh() || icons {
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
                 crate::appgroup::retain_windows(&alive);
@@ -1535,7 +1545,8 @@ pub fn run() -> Result<(), String> {
     }
 
     unsafe {
-        let _ = SetTimer(Some(hwnd), TIMER_HOOK_WATCH, HOOK_WATCH_MS, None);
+        // Up to 5 s late, so Windows can run it along with other wake-ups.
+        SetCoalescableTimer(Some(hwnd), TIMER_HOOK_WATCH, HOOK_WATCH_MS, None, 5_000);
         // Lock and unlock, for the keyboard hook's held keys.
         let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
             hwnd,
