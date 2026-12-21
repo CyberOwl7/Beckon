@@ -77,6 +77,17 @@ pub struct Store {
 
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
+    /// The gap between zones from the settings, in pixels.
+    static GAP: std::cell::Cell<u32> = const { std::cell::Cell::new(8) };
+}
+
+/// The gap between zones (from the settings in use).
+pub fn gap() -> u32 {
+    GAP.with(|g| g.get())
+}
+
+pub fn set_gap(px: u32) {
+    GAP.with(|g| g.set(px));
 }
 
 fn file() -> std::path::PathBuf {

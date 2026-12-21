@@ -128,6 +128,7 @@ fn devices_changed() {
     VOLUME_GEN.fetch_add(1, Ordering::Relaxed);
     SESSIONS_GEN.fetch_add(1, Ordering::Relaxed);
     CAPTURE_GEN.fetch_add(1, Ordering::Relaxed);
+    crate::privacy::wake();
     post();
 }
 
@@ -206,6 +207,7 @@ impl IAudioSessionEvents_Impl for SessionEvents_Impl {
 fn session_changed(capture: bool) {
     if capture {
         CAPTURE_GEN.fetch_add(1, Ordering::Relaxed);
+        crate::privacy::wake();
     } else {
         SESSIONS_GEN.fetch_add(1, Ordering::Relaxed);
     }

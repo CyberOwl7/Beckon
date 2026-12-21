@@ -129,6 +129,22 @@ pub fn events_live() -> bool {
 
 static EVENTS_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Reads that failed in a row (0 once one works).
+static FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long the timed check should wait before its next read, in ms: every
+/// 3 s while reading works; after five failures in a row every 30 s, after
+/// twenty every 5 minutes. A read that keeps failing (the notification
+/// service is not there for a shell other than Explorer) used to be
+/// retried every 3 s all day.
+pub fn check_gap_ms() -> u32 {
+    match FAILS.load(std::sync::atomic::Ordering::Relaxed) {
+        0..=4 => 3000,
+        5..=19 => 30_000,
+        _ => 300_000,
+    }
+}
+
 struct Req {
     target: isize,
     /// Post even when nothing changed.
@@ -195,6 +211,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
         drop(probe);
         match read {
             Ok((notes, changed)) => {
+                FAILS.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some((e, n)) = failing.take() {
                     tracing::info!("reading notifications works again (failed {n} times: {e})");
                 }
@@ -204,6 +221,8 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
                 *NOTES.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
             }
             Err(e) => {
+                let n = FAILS.load(std::sync::atomic::Ordering::Relaxed);
+                FAILS.store(n.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
                 let msg = e.to_string();
                 match &mut failing {
                     Some((last, n)) if *last == msg => *n += 1,
