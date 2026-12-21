@@ -573,7 +573,11 @@ pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    if let Some(k) = KEYS.with(|c| c.borrow().get(&pid).cloned()) {
+    // Keyed by window and process id together: Windows reuses process ids,
+    // but a new process never owns an old process's windows, so a reused id
+    // can't pick up a dead app's key.
+    let id = (hwnd.0 as isize, pid);
+    if let Some(k) = KEYS.with(|c| c.borrow().get(&id).cloned()) {
         return k;
     }
     let k = crate::util::exe_of_pid(pid).map(|e| e.to_lowercase());
@@ -582,7 +586,7 @@ pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
         if m.len() > 512 {
             m.clear();
         }
-        m.insert(pid, k.clone());
+        m.insert(id, k.clone());
     });
     k
 }
@@ -721,7 +725,7 @@ fn invalidate_muted() {
 }
 
 thread_local! {
-    static KEYS: RefCell<std::collections::HashMap<u32, Option<String>>> =
+    static KEYS: RefCell<std::collections::HashMap<(isize, u32), Option<String>>> =
         RefCell::new(std::collections::HashMap::new());
     static MUTED: RefCell<Option<(std::time::Instant, Vec<String>)>> = const { RefCell::new(None) };
     static LAST_MUTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
