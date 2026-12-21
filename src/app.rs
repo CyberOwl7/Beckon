@@ -182,6 +182,46 @@ fn desktop_icon_at(pt: POINT) -> bool {
     }
 }
 
+/// One right-click on Explorer's desktop: an icon gets the click back, empty
+/// space opens the menu. Decided on a short-lived thread, because asking
+/// Explorer can block while it is busy, and this (main) thread also runs the
+/// low-level mouse hook, which Windows drops when it stalls.
+fn desktop_right_click(main: HWND, at: POINT) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    // Still waiting on Explorer from an earlier click: drop this one.
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let main = main.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("desktop click".into())
+        .spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            if desktop_icon_at(at) {
+                crate::mouse::replay_right_click(at);
+            } else {
+                let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(util::isize_to_hwnd(main)),
+                        WM_BECKON_ACTION,
+                        WPARAM(Action::Menu(MenuSection::Full).to_wparam()),
+                        LPARAM(packed as isize),
+                    );
+                }
+            }
+            if com {
+                unsafe { CoUninitialize() };
+            }
+            BUSY.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
 struct App {
     hwnd: HWND,
     config: Config,
@@ -484,13 +524,7 @@ impl App {
                 close_context_menus();
                 self.perform(Action::Menu(MenuSection::Full), Some(at));
             }
-            Action::DesktopRightClick => {
-                if desktop_icon_at(at) {
-                    crate::mouse::replay_right_click();
-                } else {
-                    self.perform(Action::Menu(MenuSection::Full), Some(at));
-                }
-            }
+            Action::DesktopRightClick => desktop_right_click(self.hwnd, at),
             Action::Menu(section) => {
                 tracing::debug!(?section, x = at.x, y = at.y, "menu");
                 // The bar comes up on the pointer's monitor, where the menu opens.

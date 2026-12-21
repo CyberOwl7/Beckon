@@ -179,7 +179,8 @@ fn in_use(capability: &str) -> Vec<String> {
     out
 }
 
-fn subkeys(path: &str) -> Vec<String> {
+/// Names of the subkeys of `HKCU\{path}`.
+pub(crate) fn subkeys(path: &str) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let mut key = HKEY::default();
