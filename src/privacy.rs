@@ -100,41 +100,23 @@ pub fn set_enabled(on: bool) {
                 );
             }
             let watch = KeyWatch::new();
-            let mut capture_seen = 0u64;
-            let mut last_full = std::time::Instant::now();
             let mut first = true;
             while ENABLED.load(Ordering::SeqCst) {
-                // Wait for a change instead of reading everything every 2 s:
-                // Windows signals the privacy keys, and the audio watcher counts
-                // recording-session changes. Without either, read every 2 s
-                // as before; and a full read once a minute just in case.
+                // Windows signals changes to the privacy keys, and the audio
+                // watcher a recording that starts or stops (`wake`): read again
+                // then, and once a minute just in case. Without either, read
+                // every 2 s.
                 if !first {
-                    // With live audio notifications a recording change ends
-                    // the wait itself (`wake`): no need to ask every 2 s.
-                    let audio_live = crate::audiowatch::live();
-                    let woken = WAKE.load(Ordering::Relaxed) != 0;
-                    let ms = if audio_live && woken { 60_000 } else { 2000 };
-                    let keys = watch.as_ref().map(|w| w.wait(ms));
-                    let capture = crate::audiowatch::capture_gen();
-                    let due = match keys {
-                        None => true,
-                        Some(signalled) => {
-                            signalled
-                                || !audio_live
-                                || capture != capture_seen
-                                || last_full.elapsed() >= Duration::from_secs(60)
+                    match &watch {
+                        Some(w) => {
+                            let told =
+                                crate::audiowatch::live() && WAKE.load(Ordering::Relaxed) != 0;
+                            w.wait(if told { 60_000 } else { 2000 });
                         }
-                    };
-                    if !due {
-                        continue;
-                    }
-                    if watch.is_none() {
-                        std::thread::sleep(Duration::from_secs(2));
+                        None => std::thread::sleep(Duration::from_secs(2)),
                     }
                 }
                 first = false;
-                capture_seen = crate::audiowatch::capture_gen();
-                last_full = std::time::Instant::now();
                 let probe = crate::stats::probe("mic/camera scan");
                 // Windows' record can stop updating (seen on a real PC), so
                 // active recording sessions count too.
@@ -336,19 +318,14 @@ impl KeyWatch {
         }
     }
 
-    /// Waits up to `ms`; true if a key changed (and re-arms it).
-    fn wait(&self, ms: u32) -> bool {
+    /// Waits up to `ms` for a key to change (and re-arms it) or for `wake`.
+    fn wait(&self, ms: u32) {
         use windows::Win32::Foundation::{WAIT_EVENT, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::WaitForMultipleObjects;
         let r: WAIT_EVENT = unsafe { WaitForMultipleObjects(&self.events, false, ms) };
         let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-        if i < self.events.len() {
-            if i < self.keys.len() {
-                self.arm(i);
-            }
-            true
-        } else {
-            false
+        if i < self.keys.len() {
+            self.arm(i);
         }
     }
 }

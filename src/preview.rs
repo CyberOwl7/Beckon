@@ -9,9 +9,7 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::RectF;
@@ -161,6 +159,35 @@ impl AudioRow {
 type Sound = (f32, bool, f32, bool, Option<bool>);
 /// A volume row as drawn, in whole steps: volume, muted, level, playing.
 type Meter = (u16, bool, u16, Option<bool>);
+
+/// Volume, muted, level, playing here, and whether its media plays (None:
+/// no media buttons), for every row that shows sound.
+fn sounds(p: &Preview) -> Vec<Option<Sound>> {
+    let media = crate::media::all();
+    let playing = |id: u64| media.iter().any(|n| n.id == id && n.playing);
+    p.cells
+        .iter()
+        .map(|c| {
+            let a = c.audio.as_ref()?;
+            Some((
+                a.volume(),
+                a.muted(),
+                a.peak(),
+                a.here,
+                a.media.map(playing),
+            ))
+        })
+        .collect()
+}
+
+/// How long the level meter is, 0 to 1.
+fn level(volume: f32, muted: bool, peak: f32) -> f32 {
+    if muted {
+        0.0
+    } else {
+        (peak * volume).clamp(0.0, 1.0)
+    }
+}
 
 /// Parts of the audio row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -652,24 +679,7 @@ fn paint() {
             .collect();
         let extra: Vec<(RectF, Option<&'static str>)> =
             p.cells.iter().map(|c| (c.thumb_rect, c.tag)).collect();
-        // Volume, muted, level, playing here, media buttons.
-        let media = crate::media::all();
-        let media_playing = |id: u64| media.iter().any(|n| n.id == id && n.playing);
-        let sound: Vec<Option<Sound>> = p
-            .cells
-            .iter()
-            .map(|c| {
-                c.audio.as_ref().map(|a| {
-                    (
-                        a.volume(),
-                        a.muted(),
-                        a.peak(),
-                        a.here,
-                        a.media.map(media_playing),
-                    )
-                })
-            })
-            .collect();
+        let sound = sounds(p);
         let audio_hover = p.audio_hover;
         let btn_hover = p.btn_hover;
         let btn_tip = p.btn_tip.clone();
@@ -789,7 +799,7 @@ fn paint() {
                             2.0,
                             fill_c,
                         );
-                        let level = if m { 0.0 } else { (peak * v).clamp(0.0, 1.0) };
+                        let level = level(v, m, peak);
                         if level > 0.005 {
                             pt.fill_round_rect(
                                 RectF::new(track.x, track.y + 6.0, track.w * level, 2.0),
@@ -806,12 +816,12 @@ fn paint() {
                             if hov(Part::Next) {
                                 pt.fill_round_rect(nr, 4.0, theme.hover);
                             }
-                            let pg = if media_playing {
-                                '\u{E769}'
-                            } else {
-                                '\u{E768}'
-                            };
-                            pt.glyph(pg, pr, 12.0, theme.text);
+                            pt.glyph(
+                                crate::media::play_glyph(media_playing),
+                                pr,
+                                12.0,
+                                theme.text,
+                            );
                             pt.glyph('\u{E893}', nr, 12.0, theme.text);
                         } else {
                             let pct = format!("{}", (v * 100.0).round() as u32);
@@ -870,26 +880,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // used to cost a full repaint 20 times a second all the same.
             let _probe = crate::stats::probe("preview meters");
             let changed = with(|p| {
-                let media = crate::media::all();
-                let now: Vec<Option<Meter>> = p
-                    .cells
-                    .iter()
-                    .map(|c| {
-                        c.audio.as_ref().map(|a| {
-                            let (v, m) = (a.volume(), a.muted());
-                            let level = if m {
-                                0.0
-                            } else {
-                                (a.peak() * v).clamp(0.0, 1.0)
-                            };
-                            (
-                                (v * 200.0).round() as u16,
-                                m,
-                                (level * 120.0).round() as u16,
-                                a.media
-                                    .map(|id| media.iter().any(|n| n.id == id && n.playing)),
-                            )
-                        })
+                let now: Vec<Option<Meter>> = sounds(p)
+                    .into_iter()
+                    .map(|s| {
+                        let (v, m, peak, _, media) = s?;
+                        Some((
+                            (v * 200.0).round() as u16,
+                            m,
+                            (level(v, m, peak) * 120.0).round() as u16,
+                            media,
+                        ))
                     })
                     .collect();
                 let changed = now != p.meter;
@@ -981,13 +981,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let ah = audio_hit(p, x, y);
                     let audio_moved = std::mem::replace(&mut p.audio_hover, ah) != ah;
                     if !p.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        p.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        p.tracking = crate::util::track_leave(hwnd);
                     }
                     let on = p
                         .cells

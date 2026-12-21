@@ -107,29 +107,11 @@ pub fn load() {
 }
 
 fn save(store: &Store) {
-    let path = file();
-    let text = match toml::to_string_pretty(store) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("could not write zones.toml: {e}");
-            return;
-        }
-    };
     let header = "# Beckon zone layouts. Written by the zone editor (Alt+Shift+Z); safe to edit.\n\
                   # [monitors] maps a monitor number to a layout: a preset (columns-2, columns-3,\n\
                   # columns-4, wide-center, grid, priority-grid, rows-2), \"auto\", or a custom layout\n\
                   # below. Zones are [x, y, width, height] in percent of the monitor.\n\n";
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // A zones.toml with a typo was not applied: keep it rather than replace
-    // the user's layouts with what is in memory.
-    if !crate::util::may_rewrite::<Store>(&path) {
-        return;
-    }
-    if let Err(e) = crate::util::write_atomic(&path, format!("{header}{text}")) {
-        tracing::error!("could not write zones.toml: {e}");
-    }
+    crate::util::save_toml(&file(), header, store);
 }
 
 fn to_frac(z: &[f32; 4]) -> Frac {

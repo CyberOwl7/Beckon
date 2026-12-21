@@ -12,9 +12,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::RectF;
@@ -385,13 +383,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let changed = with(|o| {
                     if !o.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        o.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        o.tracking = crate::util::track_leave(hwnd);
                     }
                     let h = part_at(x, y);
                     std::mem::replace(&mut o.hover, h) != h
@@ -438,13 +430,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
                 // Leave tracking was used up during the drag: arm it again
                 // while the pointer is still on the pill.
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let armed = inside && TrackMouseEvent(&mut tme).is_ok();
+                let armed = inside && crate::util::track_leave(hwnd);
                 with(|o| {
                     o.tracking = armed;
                     if !armed {

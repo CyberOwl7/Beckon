@@ -292,43 +292,31 @@ pub fn set_hotkey(name: &str, hotkey: &str) {
 
 /// Writes the profile's sections into config.toml, keeping comments elsewhere.
 fn write_config(sections: &toml::Table) {
-    let file = crate::paths::config_file();
-    // Unreadable (UTF-16, locked by an editor): leave it alone.
-    let Some(text) = crate::util::read_for_rewrite(&file) else {
-        return;
-    };
-    let mut doc: toml_edit::DocumentMut = match text.parse() {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("config.toml has a syntax error, profile not applied: {e}");
-            return;
-        }
-    };
-    for (key, value) in sections {
-        let toml::Value::Table(t) = value else {
-            continue;
-        };
-        let Ok(part) = toml::to_string(t)
-            .unwrap_or_default()
-            .parse::<toml_edit::DocumentMut>()
-        else {
-            continue;
-        };
-        if key == "general" {
-            // Only the keys saved; the rest of [general] stays.
-            if doc.get("general").is_none() {
-                doc.insert("general", toml_edit::Item::Table(toml_edit::Table::new()));
-            }
-            if let Some(g) = doc["general"].as_table_like_mut() {
-                for (k, v) in part.iter() {
-                    g.insert(k, v.clone());
+    crate::config::edit_file(|doc| {
+        for (key, value) in sections {
+            let toml::Value::Table(t) = value else {
+                continue;
+            };
+            let Ok(part) = toml::to_string(t)
+                .unwrap_or_default()
+                .parse::<toml_edit::DocumentMut>()
+            else {
+                continue;
+            };
+            if key == "general" {
+                // Only the keys saved; the rest of [general] stays.
+                if doc.get("general").is_none() {
+                    doc.insert("general", toml_edit::Item::Table(toml_edit::Table::new()));
                 }
+                if let Some(g) = doc["general"].as_table_like_mut() {
+                    for (k, v) in part.iter() {
+                        g.insert(k, v.clone());
+                    }
+                }
+            } else {
+                doc.insert(key, toml_edit::Item::Table(part.as_table().clone()));
             }
-        } else {
-            doc.insert(key, toml_edit::Item::Table(part.as_table().clone()));
         }
-    }
-    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
-        tracing::error!("could not save config.toml: {e}");
-    }
+        true
+    });
 }

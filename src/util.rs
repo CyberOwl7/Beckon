@@ -209,6 +209,21 @@ pub fn register_class(
     Ok(())
 }
 
+/// Asks for one WM_MOUSELEAVE when the pointer leaves `hwnd`. False if
+/// Windows refused.
+pub fn track_leave(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut tme) }.is_ok()
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -258,6 +273,32 @@ pub fn may_rewrite<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> bo
             false
         }
     }
+}
+
+/// Saves `value` to the TOML settings file `path`, below the comment lines in
+/// `header`. A file with a typo (or in another encoding) loads as nothing, so
+/// it is left alone (see `may_rewrite`). Problems are logged; true if saved.
+pub fn save_toml<T: serde::Serialize + serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    header: &str,
+    value: &T,
+) -> bool {
+    let text = match toml::to_string_pretty(value) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("could not write {}: {e}", path.display());
+            return false;
+        }
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if !may_rewrite::<T>(path) {
+        return false;
+    }
+    write_atomic(path, format!("{header}{text}"))
+        .inspect_err(|e| tracing::error!("could not save {}: {e}", path.display()))
+        .is_ok()
 }
 
 /// `s` without `prefix` (ASCII case ignored), or None. Never panics on

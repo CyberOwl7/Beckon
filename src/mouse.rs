@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, WM_BECKON_ACTION};
 use crate::config::MenuClick;
+use crate::winkey::key_held;
 
 /// dwExtraInfo on any mouse input Beckon synthesizes, so the hook skips it.
 pub const BECKON_INPUT_TAG: usize = 0xBEC0_0001;
@@ -192,8 +193,7 @@ fn second_click(info: &MSLLHOOKSTRUCT) -> bool {
 }
 
 fn shift_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
-    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
+    key_held(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT)
 }
 
 /// The desktop under `pt`: Some(true) for Beckon's own (shell mode),
@@ -223,15 +223,7 @@ pub fn moving_window() -> Option<HWND> {
 
 fn post(action: Action, pt: POINT) {
     let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
-    let packed = ((pt.y as u32 as u64) << 32) | (pt.x as u32 as u64);
-    unsafe {
-        let _ = PostMessageW(
-            Some(target),
-            WM_BECKON_ACTION,
-            WPARAM(action.to_wparam()),
-            LPARAM(packed as isize),
-        );
-    }
+    crate::app::post_action(target, action, pt);
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -291,12 +283,11 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
 /// Windows is asked as well. Either physical button counts, since the two may
 /// be swapped and the one just pressed is not reported as held yet.
 fn left_really_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_RBUTTON};
     if !LEFT_DOWN.with(|c| c.get()) {
         return false;
     }
-    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 };
-    let down = held(VK_LBUTTON.0) || held(VK_RBUTTON.0);
+    let down = key_held(VK_LBUTTON) || key_held(VK_RBUTTON);
     if !down {
         LEFT_DOWN.with(|c| c.set(false));
     }

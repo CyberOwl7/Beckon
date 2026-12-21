@@ -488,53 +488,40 @@ fn write_value(path: &[String], value: Option<toml_edit::Value>) {
 /// Sets (or, with None, removes) several settings in config.toml in one
 /// save: one write, so one reload, and never half of a pair on disk.
 fn write_values(changes: Vec<(Vec<String>, Option<toml_edit::Value>)>) {
-    let file = crate::paths::config_file();
-    // Unreadable (UTF-16, locked by an editor): leave it, or every other
-    // setting in it would be lost.
-    let Some(text) = crate::util::read_for_rewrite(&file) else {
-        return;
-    };
-    let mut doc: toml_edit::DocumentMut = match text.parse() {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("config.toml has a syntax error, not changed: {e}");
-            return;
-        }
-    };
-    for (path, value) in changes {
-        let Some((last, parents)) = path.split_last() else {
-            return;
-        };
-        let mut item = doc.as_item_mut();
-        for seg in parents {
-            if item.get(seg).is_none() {
-                if let Some(t) = item.as_table_like_mut() {
-                    let mut table = toml_edit::Table::new();
-                    table.set_implicit(true);
-                    t.insert(seg, toml_edit::Item::Table(table));
+    crate::config::edit_file(|doc| {
+        for (path, value) in changes {
+            let Some((last, parents)) = path.split_last() else {
+                return false;
+            };
+            let mut item = doc.as_item_mut();
+            for seg in parents {
+                if item.get(seg).is_none() {
+                    if let Some(t) = item.as_table_like_mut() {
+                        let mut table = toml_edit::Table::new();
+                        table.set_implicit(true);
+                        t.insert(seg, toml_edit::Item::Table(table));
+                    }
+                }
+                item = &mut item[seg.as_str()];
+            }
+            let Some(table) = item.as_table_like_mut() else {
+                tracing::error!(?path, "config path is not a table");
+                return false;
+            };
+            match value {
+                Some(mut v) => {
+                    if let Some(old) = table.get(last).and_then(|i| i.as_value()) {
+                        *v.decor_mut() = old.decor().clone();
+                    }
+                    table.insert(last, toml_edit::Item::Value(v));
+                }
+                None => {
+                    table.remove(last);
                 }
             }
-            item = &mut item[seg.as_str()];
         }
-        let Some(table) = item.as_table_like_mut() else {
-            tracing::error!(?path, "config path is not a table");
-            return;
-        };
-        match value {
-            Some(mut v) => {
-                if let Some(old) = table.get(last).and_then(|i| i.as_value()) {
-                    *v.decor_mut() = old.decor().clone();
-                }
-                table.insert(last, toml_edit::Item::Value(v));
-            }
-            None => {
-                table.remove(last);
-            }
-        }
-    }
-    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
-        tracing::error!("could not save config.toml: {e}");
-    }
+        true
+    });
 }
 
 /// One row per known entry of an ordered list setting: shown entries first,
@@ -2972,7 +2959,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                     x: (m.rect.left + m.rect.right) / 2,
                     y: (m.rect.top + m.rect.bottom) / 2,
                 };
-                post_action(main, crate::app::Action::ZoneEditor, at);
+                crate::app::post_action(main, crate::app::Action::ZoneEditor, at);
                 return;
             }
             let cur = zones::layout_name(&m);
@@ -3167,7 +3154,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::About(AboutAct::Pause), _) => {
             if part == 0 {
-                post_action(main, crate::app::Action::EscapeHatch, POINT::default());
+                crate::app::post_action(main, crate::app::Action::EscapeHatch, POINT::default());
             } else {
                 unsafe {
                     let _ =
@@ -3176,18 +3163,6 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         _ => {}
-    }
-}
-
-fn post_action(main: HWND, action: crate::app::Action, at: POINT) {
-    let packed = ((at.y as u32 as u64) << 32) | (at.x as u32 as u64);
-    unsafe {
-        let _ = PostMessageW(
-            Some(main),
-            crate::app::WM_BECKON_ACTION,
-            WPARAM(action.to_wparam()),
-            LPARAM(packed as isize),
-        );
     }
 }
 

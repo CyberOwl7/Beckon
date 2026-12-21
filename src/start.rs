@@ -195,15 +195,7 @@ pub fn is_visible() -> bool {
     with_start(|m| m.visible).unwrap_or(false)
 }
 
-/// Repaints the now-playing rows.
-pub fn on_media() {
-    if is_visible() {
-        paint();
-    }
-}
-
-/// Icons read in the background have arrived.
-pub fn icons_ready() {
+pub fn repaint_if_visible() {
     if is_visible() {
         paint();
     }
@@ -1042,13 +1034,7 @@ impl Start {
                 state(Hit::MediaApp(np.id), info);
                 rects.items.push((info, Hit::MediaApp(np.id)));
                 let art = RectF::new(mr.x + 6.0, mr.y + 5.0, mr.h - 10.0, mr.h - 10.0);
-                match crate::media::art(np.art_version) {
-                    Some(b) => p.bitmap(&b, art, 1.0),
-                    None => {
-                        p.fill_round_rect(art, 6.0, theme.text_dim.with_alpha(0.2));
-                        p.glyph('\u{E8D6}', art, 16.0, theme.text_dim);
-                    }
-                }
+                crate::media::draw_art(p, art, np.art_version, &theme);
                 let tx = art.x + art.w + 12.0;
                 let tw = info.x + info.w - tx - 4.0;
                 p.text(&np.title, RectF::new(tx, mr.y + 4.0, tw, 20.0), 13.0, 600, false, theme.text);
@@ -1057,7 +1043,7 @@ impl Start {
                 let by = mr.y + (mr.h - btn) / 2.0;
                 for (cmd, g) in [
                     (crate::media::Cmd::Previous, '\u{E892}'),
-                    (crate::media::Cmd::PlayPause, if np.playing { '\u{E769}' } else { '\u{E768}' }),
+                    (crate::media::Cmd::PlayPause, crate::media::play_glyph(np.playing)),
                     (crate::media::Cmd::Next, '\u{E893}'),
                 ] {
                     let r = RectF::new(bx, by, btn, btn);

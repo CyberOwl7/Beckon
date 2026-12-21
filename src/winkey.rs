@@ -32,7 +32,8 @@ thread_local! {
 /// Posted to the main window with the typed character in wParam.
 pub const WM_BECKON_TYPED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 41;
 
-fn key_held(vk: VIRTUAL_KEY) -> bool {
+/// Whether the key (or mouse button) is down right now, as Windows sees it.
+pub fn key_held(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
@@ -462,11 +463,10 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                     send_mask();
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    let packed = ((pt.y as u32 as u64) << 32) | (pt.x as u32 as u64);
                     post(
                         WM_BECKON_ACTION,
                         Action::StartFromKey.to_wparam(),
-                        packed as isize,
+                        crate::app::pack_point(pt).0,
                     );
                 }
             } else if down && WIN_DOWN.with(|c| c.get()) {

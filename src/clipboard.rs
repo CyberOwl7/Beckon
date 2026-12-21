@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL,
 };
 
-const CF_UNICODETEXT: u32 = 13;
+pub const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 const MAX: usize = 50;
 /// Images bigger than this aren't kept (a full-screen 4K capture is ~33 MB).
@@ -42,7 +42,7 @@ pub enum Clip {
     /// A device-independent bitmap (CF_DIB), with its size for the label.
     Image {
         /// Shared, so copying the history (menu rows, paints) stays cheap.
-        dib: std::rc::Rc<Vec<u8>>,
+        dib: std::sync::Arc<Vec<u8>>,
         w: i32,
         h: i32,
     },
@@ -101,18 +101,11 @@ pub fn snippets() -> Vec<Snippet> {
 }
 
 fn save_snippets(list: Vec<Snippet>) {
-    let text = toml::to_string_pretty(&SnippetFile { snippets: list }).unwrap_or_default();
-    let body = format!(
-        "# Beckon snippets: pinned clipboard texts, listed first in clipboard history.\n\n{text}"
+    crate::util::save_toml(
+        &snippets_path(),
+        "# Beckon snippets: pinned clipboard texts, listed first in clipboard history.\n\n",
+        &SnippetFile { snippets: list },
     );
-    // A file with a typo (or in another encoding) reads as no snippets: don't
-    // overwrite it with that.
-    if !crate::util::may_rewrite::<SnippetFile>(&snippets_path()) {
-        return;
-    }
-    if let Err(e) = crate::util::write_atomic(&snippets_path(), body) {
-        tracing::error!("snippets not saved: {e}");
-    }
 }
 
 /// Pins a text as a snippet (no duplicates).
@@ -211,15 +204,8 @@ fn open(owner: Option<HWND>) -> bool {
 /// (`take_read`).
 pub const WM_BECKON_CLIP_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 74;
 
-/// A copy as the reader thread hands it over (a `Clip` is tied to the UI
-/// thread by its shared image buffer).
-enum Raw {
-    Text(String),
-    Image { dib: Vec<u8>, w: i32, h: i32 },
-}
-
 /// Copies read and not yet taken by the UI thread.
-static READ: std::sync::Mutex<Vec<Raw>> = std::sync::Mutex::new(Vec::new());
+static READ: std::sync::Mutex<Vec<Clip>> = std::sync::Mutex::new(Vec::new());
 /// Wakes the reader thread; carries the window to tell. None inside: the
 /// thread could not be started.
 static READER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<isize>>> =
@@ -247,8 +233,8 @@ pub fn on_update(owner: HWND) {
         .is_some_and(|tx| tx.send(owner.0 as isize).is_ok());
     if !queued {
         // No reader thread: here, as before.
-        if let Some(raw) = read() {
-            keep(raw);
+        if let Some(clip) = read() {
+            remember(clip);
             crate::menu::history_changed();
         }
     }
@@ -262,7 +248,7 @@ fn read_loop(rx: std::sync::mpsc::Receiver<isize>) {
         while let Ok(newer) = rx.try_recv() {
             main = newer;
         }
-        let Some(raw) = read() else { continue };
+        let Some(clip) = read() else { continue };
         {
             let mut waiting = READ.lock().unwrap_or_else(|e| e.into_inner());
             // The UI thread is not taking them (it is stalled): don't pile
@@ -270,7 +256,7 @@ fn read_loop(rx: std::sync::mpsc::Receiver<isize>) {
             if waiting.len() >= 4 {
                 waiting.remove(0);
             }
-            waiting.push(raw);
+            waiting.push(clip);
         }
         unsafe {
             let _ = PostMessageW(
@@ -290,27 +276,16 @@ pub fn take_read() {
     if read.is_empty() || !ENABLED.with(|c| c.get()) {
         return;
     }
-    for raw in read {
-        keep(raw);
+    for clip in read {
+        remember(clip);
     }
     // Rows of an open clipboard menu point into the history by index.
     crate::menu::history_changed();
 }
 
-fn keep(raw: Raw) {
-    remember(match raw {
-        Raw::Text(t) => Clip::Text(t),
-        Raw::Image { dib, w, h } => Clip::Image {
-            dib: std::rc::Rc::new(dib),
-            w,
-            h,
-        },
-    });
-}
-
 /// Reads the copy that is on the clipboard now, unless it is marked private
 /// or is neither text nor an image.
-fn read() -> Option<Raw> {
+fn read() -> Option<Clip> {
     let exclude = format(w!("ExcludeClipboardContentFromMonitorProcessing"));
     let can_include = format(w!("CanIncludeInClipboardHistory"));
     let viewer_ignore = format(w!("Clipboard Viewer Ignore"));
@@ -340,7 +315,7 @@ fn read() -> Option<Raw> {
                         .collect();
                     let t = String::from_utf16_lossy(&wide);
                     if !t.trim().is_empty() {
-                        clip = Some(Raw::Text(t));
+                        clip = Some(Clip::Text(t));
                     }
                 }
             } else if let Ok(h) = GetClipboardData(CF_DIB) {
@@ -348,7 +323,8 @@ fn read() -> Option<Raw> {
                     if b.len() >= 12 {
                         let w = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                         let h = i32::from_le_bytes([b[8], b[9], b[10], b[11]]).abs();
-                        clip = Some(Raw::Image { dib: b, w, h });
+                        let dib = std::sync::Arc::new(b);
+                        clip = Some(Clip::Image { dib, w, h });
                     }
                 }
             }
@@ -378,14 +354,36 @@ fn remember(c: Clip) {
     });
 }
 
+/// Puts `bytes` on the clipboard, which must be open and emptied, as `fmt`.
+pub unsafe fn put(fmt: u32, bytes: &[u8]) -> bool {
+    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+        return false;
+    };
+    let p = GlobalLock(g) as *mut u8;
+    if !p.is_null() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(g);
+        // The clipboard owns the memory once this succeeds.
+        if SetClipboardData(fmt, Some(HANDLE(g.0))).is_ok() {
+            return true;
+        }
+    }
+    let _ = GlobalFree(Some(g));
+    false
+}
+
+/// `s` as CF_UNICODETEXT data: UTF-16 with a closing zero.
+pub fn text_bytes(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// Puts a clip back on the clipboard.
 pub fn set(owner: HWND, clip: &Clip) -> bool {
     let (fmt, bytes): (u32, Vec<u8>) = match clip {
-        Clip::Text(t) => {
-            let mut v: Vec<u8> = t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-            v.extend_from_slice(&[0, 0]);
-            (CF_UNICODETEXT, v)
-        }
+        Clip::Text(t) => (CF_UNICODETEXT, text_bytes(t)),
         Clip::Image { dib, .. } => (CF_DIB, dib.as_ref().clone()),
     };
     if !open(Some(owner)) {
@@ -393,25 +391,7 @@ pub fn set(owner: HWND, clip: &Clip) -> bool {
     }
     unsafe {
         let _ = EmptyClipboard();
-        let ok = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
-            Ok(g) => {
-                let p = GlobalLock(g) as *mut u8;
-                if p.is_null() {
-                    let _ = GlobalFree(Some(g));
-                    false
-                } else {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-                    let _ = GlobalUnlock(g);
-                    if SetClipboardData(fmt, Some(HANDLE(g.0))).is_ok() {
-                        true
-                    } else {
-                        let _ = GlobalFree(Some(g));
-                        false
-                    }
-                }
-            }
-            Err(_) => false,
-        };
+        let ok = put(fmt, &bytes);
         let _ = CloseClipboard();
         // Move it to the front now, so menu rows built right after this match the
         // history (the clipboard-update message comes later).

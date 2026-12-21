@@ -102,6 +102,32 @@ fn create_d3d(kind: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
 }
 
 impl Gfx {
+    /// A bitmap from premultiplied BGRA pixels, rows top to bottom.
+    pub fn bitmap_from_bgra(&self, width: u32, height: u32, pixels: &[u8]) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        unsafe {
+            self.dc
+                .CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    Some(pixels.as_ptr() as *const _),
+                    width * 4,
+                    &props,
+                )
+                .ok()?
+                .cast()
+                .ok()
+        }
+    }
+
     fn new() -> windows::core::Result<Gfx> {
         unsafe {
             let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE)

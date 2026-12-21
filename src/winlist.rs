@@ -515,6 +515,17 @@ fn stop_shell_hook() {
     }
 }
 
+thread_local! {
+    /// A window's cached icon was dropped since the last list refresh.
+    static ICON_DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True once after a window's icon may have changed: the bars need a repaint
+/// even when the window list is the same.
+pub fn take_icon_dropped() -> bool {
+    ICON_DROPPED.with(|c| c.replace(false))
+}
+
 unsafe extern "system" fn shell_proc(
     hwnd: HWND,
     msg: u32,
@@ -528,7 +539,8 @@ unsafe extern "system" fn shell_proc(
         // 4 activated, 6 redraw (title or icon), 13/14 replaced/replacing,
         // 16 monitor changed, 0x8004 rude activation.
         if wparam.0 as u32 == 6 && crate::icons::window_redrawn(HWND(lparam.0 as *mut _)) {
-            crate::bar::repaint_all();
+            // Drawn with the list refresh asked for below, not twice.
+            ICON_DROPPED.with(|c| c.set(true));
         }
         if matches!(wparam.0 as u32, 1 | 2 | 4 | 6 | 13 | 14 | 16 | 0x8004) {
             let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
@@ -638,19 +650,26 @@ pub fn responsive(hwnd: HWND) -> bool {
     }
 }
 
-/// ShowWindow for another app's window that never waits on a hung app: such a
-/// window gets the request queued instead.
+/// Queues the request for a window that is not answering, instead of waiting
+/// for it. True if it did.
+unsafe fn queued_if_hung(hwnd: HWND, cmd: SHOW_WINDOW_CMD) -> bool {
+    if responsive(hwnd) {
+        return false;
+    }
+    tracing::info!(
+        hwnd = hwnd.0 as isize,
+        cmd = cmd.0,
+        "window not answering; show queued"
+    );
+    let _ = ShowWindowAsync(hwnd, cmd);
+    true
+}
+
+/// ShowWindow for another app's window that never waits on a hung app.
 pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     unsafe {
-        if responsive(hwnd) {
+        if !queued_if_hung(hwnd, cmd) {
             let _ = ShowWindow(hwnd, cmd);
-        } else {
-            tracing::info!(
-                hwnd = hwnd.0 as isize,
-                cmd = cmd.0,
-                "window not answering; show queued"
-            );
-            let _ = ShowWindowAsync(hwnd, cmd);
         }
     }
 }
@@ -663,13 +682,7 @@ unsafe fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, sc: u32) {
     use windows::Win32::Foundation::{
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
-    if !responsive(hwnd) {
-        tracing::info!(
-            hwnd = hwnd.0 as isize,
-            cmd = cmd.0,
-            "window not answering; show queued"
-        );
-        let _ = ShowWindowAsync(hwnd, cmd);
+    if queued_if_hung(hwnd, cmd) {
         return;
     }
     SetLastError(WIN32_ERROR(0));

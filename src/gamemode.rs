@@ -46,7 +46,10 @@ pub fn set_options(enabled: bool, middle_click_in_games: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
     MIDDLE_CLICK.store(middle_click_in_games, Ordering::Relaxed);
     CACHED_AT.store(0, Ordering::Relaxed);
-    load_game_list();
+    // Once is enough: `is_game_exe` reads an old list again.
+    if GAME_EXES.lock().unwrap_or_else(|e| e.into_inner()).0 == 0 {
+        load_game_list();
+    }
 }
 
 /// "Stay hidden in full-screen apps and games" is on.

@@ -707,7 +707,7 @@ pub fn click(members: &[isize]) {
 /// used window if it has one, else the app is started.
 pub fn open_app(aumid: &str) {
     let pin = crate::pins::Pin {
-        target: format!("shell:AppsFolder\\{aumid}"),
+        target: crate::pins::app_target(aumid),
         ..Default::default()
     };
     let mut id = of_pin(&pin);
