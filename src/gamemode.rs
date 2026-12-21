@@ -1,9 +1,13 @@
 //! Game and full-screen detection. While a game or other full-screen app has
 //! the focus on a monitor, Beckon keeps its bar down there and lets the game
-//! have the middle mouse button. The Windows key and Beckon's keyboard
+//! have the menu's double-click. Windowed games get their double-clicks too:
+//! a game is an app in Windows' own game list (the Game Bar's) or installed
+//! in a game store's library folder. The Windows key and Beckon's keyboard
 //! shortcuts still work, because they are pressed on purpose.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -15,7 +19,8 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
+    GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
+    WindowFromPoint, GA_ROOT,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -25,12 +30,23 @@ static CACHED_MON: AtomicIsize = AtomicIsize::new(0);
 static CACHED_AT: AtomicU64 = AtomicU64::new(0);
 const CACHE_MS: u64 = 250;
 
+/// Windows' game list (lowercase exe paths) and when it was read (ms, 0 = never).
+static GAME_EXES: Mutex<(u64, Option<HashSet<String>>)> = Mutex::new((0, None));
+static LIST_LOADING: AtomicBool = AtomicBool::new(false);
+/// How old the game list may get before it is read again (in the background).
+const LIST_MS: u64 = 5 * 60 * 1000;
+/// Where Windows keeps the games the Game Bar has recognized.
+const GAME_STORE: &str = r"System\GameConfigStore\Children";
+/// The last window checked for being a game: (root window, process id, game).
+static LAST_WINDOW: Mutex<(isize, u32, bool)> = Mutex::new((0, 0, false));
+
 /// Applies the settings: stay hidden in games, and whether the menu's
 /// double-click (right or wheel) still opens it there.
 pub fn set_options(enabled: bool, middle_click_in_games: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
     MIDDLE_CLICK.store(middle_click_in_games, Ordering::Relaxed);
     CACHED_AT.store(0, Ordering::Relaxed);
+    load_game_list();
 }
 
 /// "Stay hidden in full-screen apps and games" is on.
@@ -55,9 +71,104 @@ pub fn active_at(pt: POINT) -> bool {
     !m.is_invalid() && active_on(m)
 }
 
-/// True when the menu's double-click at `pt` should go to the game instead.
+/// True when the menu's double-click at `pt` should go to the game instead:
+/// a full-screen game has that monitor, or the window under the pointer is a
+/// game, windowed or not.
 pub fn blocks_menu_click(pt: POINT) -> bool {
-    !MIDDLE_CLICK.load(Ordering::Relaxed) && active_at(pt)
+    !MIDDLE_CLICK.load(Ordering::Relaxed) && (active_at(pt) || game_at(pt))
+}
+
+/// True when the window under `pt` belongs to a game. Cheap enough for the
+/// mouse hook: the answer is kept for the last window asked about.
+fn game_at(pt: POINT) -> bool {
+    unsafe {
+        let w = WindowFromPoint(pt);
+        if w.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(w, GA_ROOT);
+        if root.is_invalid() || is_ours(root) || is_desktop(root) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let key = root.0 as isize;
+        {
+            let last = LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            if last.0 == key && last.1 == pid {
+                return last.2;
+            }
+        }
+        let game = crate::util::exe_of_pid(pid).is_some_and(|e| is_game_exe(&e.to_lowercase()));
+        *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = (key, pid, game);
+        game
+    }
+}
+
+/// True for an exe (lowercase full path) in Windows' game list or in a game
+/// store's library folder. Store launchers themselves aren't games.
+fn is_game_exe(exe: &str) -> bool {
+    const LIBRARIES: [&str; 9] = [
+        r"\steamapps\common\",
+        r"\epic games\",
+        r"\gog galaxy\games\",
+        r"\gog games\",
+        r"\xboxgames\",
+        r"\riot games\",
+        r"\ubisoft game launcher\games\",
+        r"\ea games\",
+        r"\amazon games\library\",
+    ];
+    const LAUNCHERS: [&str; 2] = [r"\epic games\launcher\", r"\riot games\riot client\"];
+    if LIBRARIES.iter().any(|l| exe.contains(l)) && !LAUNCHERS.iter().any(|l| exe.contains(l)) {
+        return true;
+    }
+    let (listed, stale) = {
+        let list = GAME_EXES.lock().unwrap_or_else(|e| e.into_inner());
+        let listed = list.1.as_ref().is_some_and(|s| s.contains(exe));
+        (listed, now_ms().saturating_sub(list.0) >= LIST_MS)
+    };
+    if stale {
+        // Read again in the background; verdicts are redone once it's in.
+        load_game_list();
+    }
+    listed
+}
+
+/// Reads Windows' game list on a background thread (it can hold hundreds of
+/// entries; the mouse hook must not wait for the registry).
+fn load_game_list() {
+    if LIST_LOADING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("game list".into())
+        .spawn(|| {
+            let mut set = HashSet::new();
+            for child in crate::privacy::subkeys(GAME_STORE) {
+                let path = format!(r"{GAME_STORE}\{child}");
+                if let Some(exe) = crate::util::reg_string(
+                    windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                    &windows::core::HSTRING::from(path),
+                    windows::core::w!("MatchedExeFullPath"),
+                ) {
+                    if !exe.is_empty() {
+                        set.insert(exe.to_lowercase());
+                    }
+                }
+            }
+            tracing::debug!(games = set.len(), "game list read");
+            *GAME_EXES.lock().unwrap_or_else(|e| e.into_inner()) = (now_ms().max(1), Some(set));
+            // Verdicts made with the old list are redone.
+            *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, false);
+            LIST_LOADING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        LIST_LOADING.store(false, Ordering::Release);
+    }
 }
 
 fn now_ms() -> u64 {

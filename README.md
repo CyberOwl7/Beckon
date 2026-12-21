@@ -457,10 +457,16 @@ when Windows reports exclusive Direct3D full screen or presentation mode, or
 when the focused window covers the whole monitor without being maximized
 (borderless games).
 
+Games in a window keep their double-clicks too: the menu's double-click is left
+to any window that belongs to a game, full screen or not. A game is an app
+Windows' Game Bar has recognized (its list in `HKCU\System\GameConfigStore`)
+or one installed in a game store's library (Steam, Epic, GOG, Xbox, Riot,
+Ubisoft, EA, Amazon). "The menu's double-click works in games" turns this off.
+
 The Windows key and Beckon's keyboard shortcuts still work over a game, and
 the bar hides again when you close what they opened. Settings > General >
-Games has "Stay hidden in full-screen apps and games" (on) and "Double
-middle-click works in games" (off).
+Games has "Stay hidden in full-screen apps and games" (on) and "The menu's
+double-click works in games" (off).
 
 ### Quiet background apps while gaming
 
@@ -506,7 +512,7 @@ gap = 8   # pixels between zones and around the edge
 | `Alt` + `Shift` + `W` / `Q` / `A` / `L` | Menu: windows / quick settings / apps / layout |
 | `Ctrl` + `Alt` + `Shift` + `B` | Escape hatch: bring the Windows taskbar back and pause Beckon (press again to resume) |
 
-For the double right-click, the first click still reaches the app under the cursor, so context menus open as fast as ever. Only the second click is Beckon's: it closes the app's context menu and opens Beckon's menu instead. Settings > Menu can switch the trigger to a double wheel click (the first middle click then still reaches the app, so middle-click on links and tabs keeps working) or turn it off. On Explorer's desktop, a right-click on an icon still gets Explorer's menu.
+For the double right-click, the first click still reaches the app under the cursor, so context menus open as fast as ever. Only the second click is Beckon's: it closes the app's context menu and opens Beckon's menu instead. Settings > Menu can switch the trigger to a double wheel click (the first middle click then still reaches the app, so middle-click on links and tabs keeps working) or turn it off. On Explorer's desktop, a right-click on an icon still gets Explorer's menu, and Shift+right-click on empty space opens Explorer's own desktop menu (View, Sort by, New, Personalize).
 
 Configs from before this setting only have `wheel_double_click`: `true` (the old default) now means the double right-click, `false` keeps the mouse trigger off.
 

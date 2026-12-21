@@ -1395,7 +1395,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "Right-click the desktop to open the menu",
-                    "One right-click on empty desktop is enough",
+                    "One right-click on empty desktop is enough. Shift+right-click still opens Explorer's desktop menu",
                     c.mouse.desktop_right_click,
                     &["mouse", "desktop_right_click"],
                 ));
@@ -2092,7 +2092,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "The menu's double-click works in games",
-                    "Off: the game gets every right and middle click",
+                    "Off: games get every right and middle click, windowed ones too (games Windows' Game Bar knows, or installed from Steam, Epic, GOG, Xbox and other stores)",
                     c.general.middle_click_in_games,
                     &["general", "middle_click_in_games"],
                 ));
