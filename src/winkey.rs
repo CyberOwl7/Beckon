@@ -25,6 +25,7 @@ thread_local! {
     static TARGET: Cell<isize> = const { Cell::new(0) };
     static WIN_DOWN: Cell<bool> = const { Cell::new(false) };
     static OTHER: Cell<bool> = const { Cell::new(false) };
+    static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
     static TYPE_DESKTOP: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -345,6 +346,34 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     Some(LRESULT(1))
 }
 
+/// The Win key is no longer held, though its release was never seen.
+fn win_lost() {
+    WIN_DOWN.with(|c| c.set(false));
+    OTHER.with(|c| c.set(false));
+    if STEPPING.with(|c| c.replace(false)) {
+        post(WM_BECKON_WINKEY, Shortcut::TaskCommit as usize, 0);
+    }
+}
+
+/// Forgets held keys. Called when the session is unlocked or the PC wakes:
+/// releases that happened on the lock screen never reach the hook.
+pub fn reset_held() {
+    if WIN_DOWN.with(|c| c.get()) && !key_held(VK_LWIN) && !key_held(VK_RWIN) {
+        win_lost();
+    }
+    SWALLOWED.with(|c| c.set(0));
+    if ALT_TABBING.with(|c| c.get()) && !key_held(VK_MENU) {
+        ALT_TABBING.with(|c| c.set(false));
+        TAB_SHIFT.with(|c| c.set(false));
+        post(crate::alttab::WM_BECKON_ALTTAB, crate::alttab::Op::Cancel as usize, 0);
+    }
+}
+
+/// How many times the keyboard hook has run (for the hook watchdog).
+pub fn hook_calls() -> u32 {
+    HOOK_CALLS.with(|c| c.get())
+}
+
 fn post(msg: u32, w: usize, l: isize) {
     let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
     unsafe {
@@ -354,6 +383,7 @@ fn post(msg: u32, w: usize, l: isize) {
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _probe = crate::stats::probe("keyboard hook");
+    HOOK_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
     if code >= 0 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;
@@ -402,8 +432,18 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             }
         }
         if !injected_by_us && o.any() {
+            let win_held = key_held(VK_LWIN) || key_held(VK_RWIN);
+            if !is_win && WIN_DOWN.with(|c| c.get()) && !win_held {
+                // Win was released where the hook couldn't see it (the lock
+                // screen after Win+L, a UAC prompt, an admin window, sleep):
+                // without this every key typed afterwards would count as a
+                // Win+ shortcut until Win is pressed again.
+                win_lost();
+            }
             if is_win && down {
-                if !WIN_DOWN.with(|c| c.get()) {
+                // A press while Windows doesn't show the key as held is a new
+                // press (a repeat shows it held): forget a stale earlier one.
+                if !WIN_DOWN.with(|c| c.get()) || !win_held {
                     WIN_DOWN.with(|c| c.set(true));
                     OTHER.with(|c| c.set(false));
                     STEPPING.with(|c| c.set(false));

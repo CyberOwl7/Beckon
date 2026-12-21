@@ -87,6 +87,12 @@ pub fn place(hwnd: HWND, area: RECT, frac: Frac, gap: i32) {
 /// Moves `hwnd` so its visible frame is exactly `target`. Windows 10/11 windows have
 /// invisible resize borders, so the window rect is grown by their size.
 pub fn place_rect(hwnd: HWND, target: RECT) {
+    if !crate::winlist::responsive(hwnd) {
+        // Placing reads the window's frame after restoring it, which a hung
+        // app cannot answer; waiting for it would freeze Beckon.
+        tracing::info!(hwnd = hwnd.0 as isize, "window not answering; not placed");
+        return;
+    }
     unsafe {
         if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -125,9 +131,7 @@ pub fn place_rect(hwnd: HWND, target: RECT) {
 
 pub fn snap(hwnd: HWND, s: Snap) {
     if s == Snap::Maximize {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-        }
+        crate::winlist::show_cmd(hwnd, SW_MAXIMIZE);
         return;
     }
     if let Some(area) = work_area(hwnd) {

@@ -47,6 +47,9 @@ const TIMER_SHELL: usize = 9;
 const TIMER_TOASTS: usize = 10;
 /// A minute after the last panel closed: give memory back.
 const TIMER_TRIM: usize = 20;
+/// Checks that the input hooks still run (see `App::watch_hooks`).
+const TIMER_HOOK_WATCH: usize = 21;
+const HOOK_WATCH_MS: u32 = 10_000;
 
 thread_local! {
     /// `tray::CHANGED_*` bits gathered until the tray debounce timer fires.
@@ -238,6 +241,12 @@ struct App {
     /// Profile names by the index their hotkey was registered with.
     profile_names: Vec<String>,
     mouse: Option<MouseHooks>,
+    /// What the input hooks had seen at the last watchdog check.
+    hook_seen: Option<HookSeen>,
+    /// The hooks were installed again and still see nothing.
+    hook_retry: bool,
+    /// When the hooks were last installed again.
+    hook_fixed: Option<std::time::Instant>,
     winkey: Option<crate::winkey::WinKeyHook>,
     show_hook: HWINEVENTHOOK,
     paused: bool,
@@ -453,6 +462,71 @@ impl App {
         list.extend(profile_keys.iter().map(|(a, k)| (*a, k.as_str())));
         let (hk, _problems) = Hotkeys::register(self.hwnd, &list);
         self.hotkeys = hk;
+    }
+
+    /// Windows removes a low-level hook that answers too slowly a few times
+    /// (a stalled UI thread), without telling its owner: double right-click,
+    /// zones, the Win shortcuts and edge reveal would then be dead until
+    /// Beckon restarts. Every few seconds this compares what the hooks saw
+    /// with what happened: the pointer moved but the mouse hook did not run,
+    /// or there was input and neither hook ran. Then the hooks are installed
+    /// again. Input to an admin window or the lock screen is hidden from the
+    /// hooks too and looks the same, so one try is made per blind spell.
+    fn watch_hooks(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut li = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        unsafe {
+            let _ = GetLastInputInfo(&mut li);
+        }
+        let pos = cursor_pos();
+        let now = HookSeen {
+            mouse: crate::mouse::hook_calls(),
+            keys: crate::winkey::hook_calls(),
+            pos: (pos.x, pos.y),
+            input: li.dwTime,
+        };
+        let Some(before) = self.hook_seen.replace(now) else {
+            return;
+        };
+        if now.mouse != before.mouse || now.keys != before.keys {
+            // A hook ran: they are alive.
+            self.hook_retry = false;
+            if now.mouse != before.mouse || now.pos == before.pos {
+                return;
+            }
+        }
+        let mouse_blind = self.mouse.is_some() && now.pos != before.pos && now.mouse == before.mouse;
+        let all_blind = self.mouse.is_some()
+            && self.winkey.is_some()
+            && now.input != before.input
+            && now.mouse == before.mouse
+            && now.keys == before.keys;
+        // Not more than once in two minutes either: moving between an admin
+        // window and others must not churn the hooks.
+        let recently = self
+            .hook_fixed
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120));
+        if !(mouse_blind || all_blind) || self.hook_retry || recently {
+            return;
+        }
+        self.hook_retry = true;
+        self.hook_fixed = Some(std::time::Instant::now());
+        crate::stats::count("input hooks installed again");
+        tracing::warn!(
+            mouse_blind,
+            all_blind,
+            "the input hooks saw nothing while there was input; installing them again"
+        );
+        // Unhook first: a second live hook would double every gesture.
+        self.mouse = None;
+        self.mouse = MouseHooks::install(self.hwnd)
+            .map_err(|e| tracing::error!("mouse hook failed: {e}"))
+            .ok();
+        self.register_hooks();
+        self.hook_seen = None;
     }
 
     fn register_hooks(&mut self) {
@@ -685,6 +759,16 @@ fn focused_monitor_point() -> Option<POINT> {
             y: (r.top + r.bottom) / 2,
         })
     }
+}
+
+/// A sample for the hook watchdog.
+#[derive(Clone, Copy)]
+struct HookSeen {
+    mouse: u32,
+    keys: u32,
+    pos: (i32, i32),
+    /// Tick of the last input of any kind, as Windows reports it.
+    input: u32,
 }
 
 fn cursor_pos() -> POINT {
@@ -1073,6 +1157,24 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_HOOK_WATCH => {
+            with_app(|a| a.watch_hooks());
+            LRESULT(0)
+        }
+        // Unlocked, or awake again: key releases on the lock screen never
+        // reached the keyboard hook.
+        WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
+            crate::winkey::reset_held();
+            with_app(|a| a.hook_seen = None);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST
+            if matches!(wparam.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
+        {
+            crate::winkey::reset_held();
+            with_app(|a| a.hook_seen = None);
+            LRESULT(1)
+        }
         WM_ENDSESSION if wparam.0 != 0 => {
             with_app(|a| a.shutdown());
             LRESULT(0)
@@ -1282,6 +1384,12 @@ pub fn run() -> Result<(), String> {
     }
 
     unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_HOOK_WATCH, HOOK_WATCH_MS, None);
+        // Lock and unlock, for the keyboard hook's held keys.
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+            hwnd,
+            windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+        );
         let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, 2000, None);
         let _ = SetTimer(Some(hwnd), TIMER_STATS, 60_000, None);
     }
@@ -1334,6 +1442,9 @@ pub fn run() -> Result<(), String> {
         hotkeys: Hotkeys::default(),
         mouse,
         winkey: None,
+        hook_seen: None,
+        hook_retry: false,
+        hook_fixed: None,
         show_hook,
         paused: false,
         bars_broken: false,
