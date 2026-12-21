@@ -293,7 +293,10 @@ pub fn set_hotkey(name: &str, hotkey: &str) {
 /// Writes the profile's sections into config.toml, keeping comments elsewhere.
 fn write_config(sections: &toml::Table) {
     let file = crate::paths::config_file();
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    // Unreadable (UTF-16, locked by an editor): leave it alone.
+    let Some(text) = crate::util::read_for_rewrite(&file) else {
+        return;
+    };
     let mut doc: toml_edit::DocumentMut = match text.parse() {
         Ok(d) => d,
         Err(e) => {
@@ -325,7 +328,7 @@ fn write_config(sections: &toml::Table) {
             doc.insert(key, toml_edit::Item::Table(part.as_table().clone()));
         }
     }
-    if let Err(e) = std::fs::write(&file, doc.to_string()) {
+    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
         tracing::error!("could not save config.toml: {e}");
     }
 }
