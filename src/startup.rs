@@ -382,6 +382,16 @@ fn exe_of_command(line: &str) -> Option<String> {
     path.rsplit(['\\', '/']).next().map(str::to_string)
 }
 
+/// The same for a program and its arguments apart, as in a shortcut.
+pub fn exe_of_launch(target: &str, args: &str) -> Option<String> {
+    // Only Squirrel's arguments name the app; others may name any program.
+    if args.to_ascii_lowercase().contains("--processstart ") {
+        exe_of_command(args)
+    } else {
+        exe_of_command(target)
+    }
+}
+
 /// The program of the app that holds the startup task `task_id`.
 fn exe_for_task(manifest: &str, task_id: &str) -> Option<String> {
     let at = manifest.find(&format!("TaskId=\"{task_id}\""))?;
@@ -432,7 +442,8 @@ pub fn programs() -> Vec<String> {
             }
             if name.to_ascii_lowercase().ends_with(".lnk") {
                 out.extend(
-                    crate::jumplist::shortcut_target(&e.path()).and_then(|t| exe_of_command(&t)),
+                    crate::jumplist::shortcut(&e.path())
+                        .and_then(|s| exe_of_launch(&s.target, &s.args)),
                 );
             } else {
                 out.extend(exe_of_command(&name));
@@ -517,6 +528,13 @@ mod tests {
             "Discord.exe"
         );
         assert_eq!(e("notes.txt"), "");
+        // Shortcuts keep the arguments apart.
+        let l = |t: &str, a: &str| exe_of_launch(t, a).unwrap_or_default();
+        assert_eq!(
+            l(r"C:\S\Update.exe", r#"--processStart "Slack.exe""#),
+            "Slack.exe"
+        );
+        assert_eq!(l(r"C:\A\app.exe", "--with other.exe"), "app.exe");
     }
 
     #[test]

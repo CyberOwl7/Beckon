@@ -221,12 +221,20 @@ impl Mixer {
         body + PAD + 4.0
     }
 
+    /// How far the rows can scroll: 0 when all of them fit.
+    fn max_scroll(&self) -> f32 {
+        let over = self.height() - self.size.1 as f32 / self.scale();
+        // Less than a pixel over is rounding, not a hidden row.
+        if over < 1.0 {
+            0.0
+        } else {
+            over
+        }
+    }
+
     /// Scrolls by `by`, as far as there are rows. True if it moved.
     fn scroll_by(&mut self, by: f32) -> bool {
-        let max = (self.height() - self.size.1 as f32 / self.scale()).max(0.0);
-        // Less than a pixel over is rounding, not a hidden row.
-        let max = if max < 1.0 { 0.0 } else { max };
-        let to = (self.scroll + by).clamp(0.0, max);
+        let to = (self.scroll + by).clamp(0.0, self.max_scroll());
         std::mem::replace(&mut self.scroll, to) != to
     }
 
@@ -992,9 +1000,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let s = m.scale();
                 let (row, part) = m.hit(pt.x as f32 / s, pt.y as f32 / s)?;
                 // Over the name it scrolls, if there is anything to scroll.
-                if part == Part::Name && m.scroll_by(-delta / 120.0 * APP_H) {
-                    m.hover = None;
-                    return Some(());
+                // At the end of the list too: turning on must not change a volume.
+                if part == Part::Name && m.max_scroll() > 0.0 {
+                    let moved = m.scroll_by(-delta / 120.0 * APP_H);
+                    if moved {
+                        m.hover = None;
+                    }
+                    return moved.then_some(());
                 }
                 let v = m.volume(row) + delta / 120.0 * 0.02;
                 m.set_volume(row, v);

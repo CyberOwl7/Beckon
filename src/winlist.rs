@@ -817,7 +817,13 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
                 right: n.right + ox,
                 bottom: n.bottom + oy,
             };
-            let r = place(&screen);
+            // The size stays: arriving at another scale when it is restored,
+            // the app sizes itself, and scaling it here too would do it twice.
+            let same_scale = crate::monitors::Monitor {
+                dpi: to.dpi,
+                ..from.clone()
+            };
+            let r = moved_rect(&screen, &same_scale, to);
             wp.rcNormalPosition = RECT {
                 left: r.left - ox,
                 top: r.top - oy,

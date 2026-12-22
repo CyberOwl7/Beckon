@@ -351,10 +351,8 @@ pub fn sign_in_check() -> bool {
 /// Tells Windows the shell is up, so the sign-in screen gives way and apps
 /// that wait for the shell carry on.
 pub fn signal_ready() {
-    let mut st = crate::state::State::load();
-    if st.shell_unready_starts != 0 {
-        st.shell_unready_starts = 0;
-        st.save();
+    if crate::state::State::load().shell_unready_starts != 0 {
+        crate::state::State::change(|s| s.shell_unready_starts = 0);
     }
     for name in [
         w!("Global\\msgina: ShellReadyEvent"),

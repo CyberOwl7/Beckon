@@ -92,14 +92,19 @@ fn compose(
         text.push_str(more);
     };
     let Ok(mut text) = main else {
-        let (text, aside) = match whole {
+        // With both files, the next save puts both in the whole note's.
+        let dirty = whole.is_some() && added.is_some();
+        let (mut text, aside) = match whole {
             Some((w, _)) => (w, Aside::Whole),
-            None => (added.unwrap_or_default(), Aside::Added),
+            None => (String::new(), Aside::Added),
         };
+        if let Some(a) = added {
+            add(&mut text, &a);
+        }
         return Loaded {
             text,
             aside: Some(aside),
-            dirty: false,
+            dirty,
         };
     };
     let dirty = whole.is_some() || added.is_some();
@@ -581,6 +586,9 @@ mod tests {
         let l = compose(Err(()), None, Some("more".into()));
         assert_eq!((l.text.as_str(), l.aside), ("more", Some(Aside::Added)));
         let l = compose(Err(()), whole("a b", true), Some("more".into()));
-        assert_eq!((l.text.as_str(), l.aside), ("a b", Some(Aside::Whole)));
+        assert_eq!(
+            (l.text.as_str(), l.aside, l.dirty),
+            ("a b\nmore", Some(Aside::Whole), true)
+        );
     }
 }

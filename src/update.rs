@@ -60,9 +60,7 @@ pub fn check(notify: HWND, force: bool) {
             let found = match result {
                 Ok(r) => {
                     // Only now: a failed check is tried again at the next chance.
-                    let mut state = crate::state::State::load();
-                    state.last_update_check = now();
-                    state.save();
+                    crate::state::State::change(|s| s.last_update_check = now());
                     if let Ok(mut e) = LAST_ERROR.lock() {
                         *e = None;
                     }

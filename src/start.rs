@@ -164,6 +164,8 @@ struct Start {
     search: crate::config::Search,
     selected: usize,
     scroll: f32,
+    /// Turning of the wheel that didn't make a whole row yet.
+    wheel_part: f32,
     content_h: f32,
     /// First shown search result, and how many fit.
     first_result: usize,
@@ -401,6 +403,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             search: crate::config::Search::default(),
             selected: 0,
             scroll: 0.0,
+            wheel_part: 0.0,
             content_h: 0.0,
             first_result: 0,
             results_fit: 1,
@@ -547,8 +550,9 @@ impl Start {
             }
         }
         for (i, a) in self.apps.iter().enumerate() {
-            if self.pins.has_start_app(a) {
-                continue; // already listed as a pin
+            let listed = |p: &crate::pins::Pin| !p.group && search::score(&q, &p.name).is_some();
+            if self.pins.start_pins_of(a).any(listed) {
+                continue; // already listed as a pin (a renamed one may not be)
             }
             if let Some(sc) = search::score(&q, &a.name) {
                 scored.push((sc + 40, Res::App(i), a.name.clone(), "App"));
@@ -622,15 +626,10 @@ impl Start {
 
     /// Scrolls what is under (x, y) by `steps` turns of the wheel.
     fn wheel(&mut self, x: f32, y: f32, steps: f32) {
-        // Positions in whole rows, at least one a turn; `render` ends them.
-        let by = |at: usize, rows: f32| {
-            let d = if steps > 0.0 {
-                rows.ceil()
-            } else {
-                rows.floor()
-            };
-            (at as f32 + d).max(0.0) as usize
-        };
+        // Positions in whole rows; `render` ends them.
+        let part = &mut self.wheel_part;
+        let mut by =
+            |at: usize, rows: f32| at.saturating_add_signed(crate::util::whole_steps(part, rows));
         if self.folder.is_some() {
             self.folder_row = by(self.folder_row, steps);
         } else if !self.query.trim().is_empty() {

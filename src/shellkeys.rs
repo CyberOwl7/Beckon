@@ -97,7 +97,15 @@ pub fn key_for(vk: VIRTUAL_KEY, shift: bool) -> Option<ShellKey> {
 
 thread_local! {
     /// Windows Win+D minimized, to bring back on the next Win+D.
-    static SHOWN_DESKTOP: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static SHOWN_DESKTOP: RefCell<Vec<Minimized>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Minimized {
+    hwnd: isize,
+    /// It was seen gone since. (Minimizing takes a moment, and a window
+    /// without a minimize button may stay.)
+    gone: bool,
 }
 
 pub fn perform(k: ShellKey) {
@@ -356,7 +364,13 @@ fn minimize_all() {
             }
         }
     }
-    let list = list.into_iter().map(|h| h.0 as isize).collect();
+    let list = list
+        .into_iter()
+        .map(|h| Minimized {
+            hwnd: h.0 as isize,
+            gone: false,
+        })
+        .collect();
     SHOWN_DESKTOP.with(|s| {
         let mut s = s.borrow_mut();
         let old = std::mem::take(&mut *s);
@@ -366,14 +380,33 @@ fn minimize_all() {
 
 /// The windows to bring back: those minimized `now`, then the ones from
 /// `before` that are still away. Pressing the keys again loses none.
-fn remember(now: Vec<isize>, before: Vec<isize>, away: impl Fn(isize) -> bool) -> Vec<isize> {
+fn remember(
+    now: Vec<Minimized>,
+    before: Vec<Minimized>,
+    away: impl Fn(isize) -> bool,
+) -> Vec<Minimized> {
     let mut list = now;
-    for h in before {
-        if !list.contains(&h) && away(h) {
-            list.push(h);
+    for m in before {
+        if !list.iter().any(|x| x.hwnd == m.hwnd) && away(m.hwnd) {
+            list.push(m);
         }
     }
     list
+}
+
+/// Called when windows changed: forgets the ones the user brought back, so
+/// that closing one to the tray later doesn't make Win+D reopen it.
+pub fn windows_changed() {
+    SHOWN_DESKTOP.with(|s| forget_returned(&mut s.borrow_mut(), away));
+}
+
+fn forget_returned(list: &mut Vec<Minimized>, away: impl Fn(isize) -> bool) {
+    list.retain_mut(|m| {
+        let now = away(m.hwnd);
+        let returned = m.gone && !now;
+        m.gone |= now;
+        !returned
+    });
 }
 
 /// Minimized, or hidden by its app when that happened (to the tray).
@@ -388,12 +421,12 @@ fn restore_all() {
     let list = SHOWN_DESKTOP.with(|s| std::mem::take(&mut *s.borrow_mut()));
     // Bottom first, so the window that was in front ends up in front again.
     let mut waiting = Vec::new();
-    for raw in list.iter().rev() {
-        let h = crate::util::isize_to_hwnd(*raw);
+    for m in list.iter().rev() {
+        let h = crate::util::isize_to_hwnd(m.hwnd);
         unsafe {
-            if away(*raw) {
+            if away(m.hwnd) {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
-                waiting.push(*raw);
+                waiting.push(m.hwnd);
             }
         }
     }
@@ -434,8 +467,8 @@ fn restore_all() {
 /// Win+D: minimize every window, or bring back the ones it minimized.
 pub fn toggle_desktop() {
     let pending = SHOWN_DESKTOP.with(|s| {
-        s.borrow().iter().any(|h| unsafe {
-            let h = crate::util::isize_to_hwnd(*h);
+        s.borrow().iter().any(|m| unsafe {
+            let h = crate::util::isize_to_hwnd(m.hwnd);
             IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool()
         })
     });
@@ -443,7 +476,7 @@ pub fn toggle_desktop() {
     let stayed = |h: &HWND| {
         let style = unsafe { GetWindowLongPtrW(*h, GWL_STYLE) } as u32;
         style & WS_MINIMIZEBOX.0 == 0
-            && SHOWN_DESKTOP.with(|s| s.borrow().contains(&(h.0 as isize)))
+            && SHOWN_DESKTOP.with(|s| s.borrow().iter().any(|m| m.hwnd == h.0 as isize))
     };
     if pending && app_windows().iter().all(stayed) {
         restore_all();
@@ -480,6 +513,8 @@ pub fn run_dialog() {
             PCWSTR::null(),
             0,
         );
+        // Closed, and what was typed is started.
+        crate::startwin::run_box_closed();
     });
 }
 
@@ -602,13 +637,36 @@ fn stamp(n: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::remember;
+    use super::{forget_returned, remember, Minimized};
+
+    fn list(hwnds: &[isize]) -> Vec<Minimized> {
+        let one = |h: &isize| Minimized {
+            hwnd: *h,
+            gone: false,
+        };
+        hwnds.iter().map(one).collect()
+    }
 
     #[test]
     fn pressing_again_forgets_no_window() {
         // Nothing left to minimize: the first ones still come back.
-        assert_eq!(remember(vec![], vec![1, 2], |_| true), [1, 2]);
+        assert_eq!(remember(vec![], list(&[1, 2]), |_| true), list(&[1, 2]));
         // A new one goes first; one opened by hand meanwhile is dropped.
-        assert_eq!(remember(vec![3], vec![1, 2, 3], |h| h != 2), [3, 1]);
+        assert_eq!(
+            remember(list(&[3]), list(&[1, 2, 3]), |h| h != 2),
+            list(&[3, 1])
+        );
+    }
+
+    #[test]
+    fn a_window_brought_back_is_forgotten() {
+        let mut l = list(&[1, 2]);
+        // Not minimized yet: nothing is forgotten.
+        forget_returned(&mut l, |_| false);
+        assert_eq!(l.len(), 2);
+        forget_returned(&mut l, |h| h == 1);
+        // 1 was opened by hand; 2 never went.
+        forget_returned(&mut l, |_| false);
+        assert_eq!(l, list(&[2]));
     }
 }
