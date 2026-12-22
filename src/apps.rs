@@ -232,7 +232,7 @@ pub fn run(file: &str, args: &str) {
     on_launcher(move || run_now(&file, &args));
 }
 
-/// `run` on the calling thread (for code already on the launcher).
+/// `run` on the calling thread (for code already off the UI thread).
 pub fn run_now(file: &str, args: &str) {
     if let Err(e) = shell_open(file, args) {
         tracing::error!(file, args, "open failed: {e}");
@@ -456,6 +456,16 @@ pub fn open_now(target: &str) -> windows::core::Result<()> {
     shell_open(target, "")
 }
 
+/// The folder a program given by its full path starts in: its own, as from
+/// Explorer. Portable programs look for their files there. None leaves it to
+/// the shell (shortcuts name their own; other items have none).
+fn start_dir(file: &str) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(file.trim_matches('"'));
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let program = matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd");
+    path.parent().filter(|_| program && path.is_absolute())
+}
+
 /// Opens `file` through the shell with Windows' error pop-up off. Beckon runs
 /// with package identity (for notifications), which every process it starts
 /// inherits, and Windows refuses to elevate such a process: admin tools like
@@ -466,6 +476,7 @@ fn shell_open(file: &str, args: &str) -> windows::core::Result<()> {
     let verb = HSTRING::from("open");
     let hfile = HSTRING::from(file);
     let hargs = HSTRING::from(args);
+    let hdir = start_dir(file).map(|d| HSTRING::from(d.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI,
@@ -476,6 +487,9 @@ fn shell_open(file: &str, args: &str) -> windows::core::Result<()> {
         } else {
             windows::core::PCWSTR(hargs.as_ptr())
         },
+        lpDirectory: hdir.as_ref().map_or(windows::core::PCWSTR::null(), |d| {
+            windows::core::PCWSTR(d.as_ptr())
+        }),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -533,9 +547,11 @@ fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let line = helper_command(&format!(r"{root}\System32\rundll32.exe"), file, args);
     let mut cmd: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let dir = HSTRING::from(home.as_str());
-    let dir = if home.is_empty() {
+    let dir = match start_dir(file) {
+        Some(d) => HSTRING::from(d.as_os_str()),
+        None => HSTRING::from(std::env::var("USERPROFILE").unwrap_or_default()),
+    };
+    let dir = if dir.is_empty() {
         windows::core::PCWSTR::null()
     } else {
         windows::core::PCWSTR(dir.as_ptr())
@@ -610,7 +626,7 @@ fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod helper_tests {
-    use super::helper_command;
+    use super::{helper_command, start_dir};
 
     #[test]
     fn helper_quotes_paths_with_spaces() {
@@ -623,5 +639,25 @@ mod helper_tests {
             helper_command(r, r"C:\Program Files\x.exe", "-a b"),
             r#""C:\Windows\System32\rundll32.exe" shell32.dll,ShellExec_RunDLL "C:\Program Files\x.exe" -a b"#
         );
+    }
+
+    #[test]
+    fn programs_start_in_their_own_folder() {
+        let dir = |f: &str| start_dir(f).map(|d| d.display().to_string());
+        assert_eq!(dir(r"C:\Games\X\x.EXE").as_deref(), Some(r"C:\Games\X"));
+        assert_eq!(dir(r#""D:\tool.exe""#).as_deref(), Some(r"D:\"));
+        assert_eq!(
+            dir(r"\\nas\apps\a\run.bat").as_deref(),
+            Some(r"\\nas\apps\a")
+        );
+        for other in [
+            "control.exe",
+            r"C:\x\Tool.lnk",
+            r"C:\x\notes.txt",
+            r"shell:AppsFolder\{6D809377-6AF0-444B-8957-A3773F02200E}\Steam\steam.exe",
+            "https://example.com/a.exe",
+        ] {
+            assert_eq!(dir(other), None, "{other}");
+        }
     }
 }

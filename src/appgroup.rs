@@ -129,8 +129,8 @@ fn take_pwstr(p: PWSTR) -> String {
     s
 }
 
-/// The program a window's relaunch command starts, lowercase ("" if none).
-fn window_relaunch(hwnd: HWND) -> String {
+/// The command line a window's app gave to start it again ("" if none).
+fn relaunch_command(hwnd: HWND) -> String {
     unsafe {
         let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else {
             return String::new();
@@ -138,32 +138,22 @@ fn window_relaunch(hwnd: HWND) -> String {
         let Ok(v) = store.GetValue(&PKEY_AppUserModel_RelaunchCommand) else {
             return String::new();
         };
-        let Ok(p) = PropVariantToStringAlloc(&v) else {
-            return String::new();
-        };
-        relaunch_program(&take_pwstr(p))
+        PropVariantToStringAlloc(&v).map_or_else(|_| String::new(), take_pwstr)
     }
 }
 
-/// The program of a relaunch command line, if it names an .exe by full path.
-/// Unquoted paths with spaces ("C:\\Program Files (x86)\\Steam\\steam.exe") count.
+/// The program and arguments of a relaunch command line, if it names an .exe
+/// by full path.
+fn relaunch_parts(cmd: &str) -> Option<(&str, &str)> {
+    let (exe, args) = crate::util::split_command(cmd);
+    let full = exe.to_ascii_lowercase().ends_with(".exe") && exe.contains(":\\");
+    full.then_some((exe, args))
+}
+
+/// The program of a relaunch command line, lowercase ("" if `relaunch_parts`
+/// has none).
 fn relaunch_program(cmd: &str) -> String {
-    let cmd = cmd.trim().to_lowercase();
-    let exe = if let Some(rest) = cmd.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("").to_string()
-    } else {
-        // Up to the first ".exe" that ends a word.
-        cmd.match_indices(".exe")
-            .map(|(i, _)| i + 4)
-            .find(|&end| cmd[end..].is_empty() || cmd[end..].starts_with(' '))
-            .map(|end| cmd[..end].to_string())
-            .unwrap_or_default()
-    };
-    if exe.ends_with(".exe") && exe.contains(":\\") {
-        exe
-    } else {
-        String::new()
-    }
+    relaunch_parts(cmd).map_or_else(String::new, |(exe, _)| exe.to_lowercase())
 }
 
 fn window_aumid(hwnd: HWND) -> String {
@@ -366,7 +356,7 @@ pub fn of_window(hwnd: HWND) -> AppId {
         aumid,
         exe,
         launcher,
-        relaunch: window_relaunch(hwnd),
+        relaunch: relaunch_program(&relaunch_command(hwnd)),
     };
     WINDOWS.with(|w| {
         let mut w = w.borrow_mut();
@@ -729,30 +719,52 @@ pub fn same_app(a: HWND, b: HWND) -> bool {
     !a.is_empty() && a.key() == b.key()
 }
 
-/// A pin for the app behind `hwnd`. A packaged (Store) app is pinned by its
-/// ID: its program can't be started by itself, and moves with every update.
-pub fn pin_of(hwnd: HWND) -> Option<crate::pins::Pin> {
-    let exe = crate::icons::exe_path(hwnd);
+/// The item for the app behind `hwnd` in the shell's list of apps, by the
+/// window's ID. It stays the same when an update moves the program, and starts
+/// what the program alone doesn't: a Store app, a browser's web app.
+fn listed_app(hwnd: HWND) -> Option<crate::pins::Pin> {
     let id = window_aumid(hwnd);
-    if is_packaged(&id) {
-        let target = crate::pins::app_target(&id);
-        if let Some(name) = shell_name(&target) {
-            return Some(crate::pins::Pin {
-                name,
-                target,
-                ..Default::default()
-            });
-        }
+    if id.is_empty() || id.contains('\\') {
+        return None;
     }
-    exe.map(|e| crate::pins::for_path(&e))
+    // Apps may give their windows an ID that the shell has no item for.
+    let target = crate::pins::app_target(&id);
+    Some(crate::pins::Pin {
+        name: shell_name(&target)?,
+        target,
+        ..Default::default()
+    })
 }
 
-/// Whether an AppUserModelID is a package's: `<package family>!<app>`.
-fn is_packaged(aumid: &str) -> bool {
-    aumid
-        .split_once('!')
-        .is_some_and(|(family, app)| family.contains('_') && !app.is_empty())
-        && !aumid.contains('\\')
+/// The program to start for the app of a window with this program.
+fn program_to_start(hwnd: HWND, exe: &str) -> String {
+    // The next update removes the folder of this version; the stub stays.
+    let stub = squirrel_stub(exe);
+    if stub != exe {
+        let there = std::path::Path::new(&*stub).is_file();
+        return if there { stub.into() } else { exe.into() };
+    }
+    // Steam's helper can't start a window itself: its launcher can.
+    let launcher = of_window(hwnd).launcher;
+    if launcher.is_empty() {
+        exe.into()
+    } else {
+        launcher
+    }
+}
+
+/// A pin for the app behind `hwnd`.
+pub fn pin_of(hwnd: HWND) -> Option<crate::pins::Pin> {
+    if let Some(pin) = listed_app(hwnd) {
+        return Some(pin);
+    }
+    let exe = crate::icons::exe_path(hwnd)?;
+    let program = program_to_start(hwnd, &exe);
+    let mut pin = crate::pins::for_path(&program);
+    if program != exe {
+        pin.name = crate::pins::app_name(&program);
+    }
+    Some(pin)
 }
 
 /// What the shell calls an item, or None if there is no such item.
@@ -766,14 +778,15 @@ fn shell_name(target: &str) -> Option<String> {
 
 /// Starts another window of the app behind `hwnd` (middle-click on its entry).
 pub fn new_window(hwnd: HWND) {
-    let id = of_window(hwnd);
-    if !id.aumid.is_empty() && !id.aumid.contains('\\') {
-        crate::apps::open(&format!("shell:AppsFolder\\{}", id.aumid));
-    } else if !id.launcher.is_empty() {
-        // Steam's helper can't start a window itself: its launcher can.
-        crate::apps::open(&id.launcher);
-    } else if let Some(exe) = crate::icons::exe_path(hwnd) {
-        crate::apps::open(&exe);
+    if let Some(app) = listed_app(hwnd) {
+        return crate::apps::open(&app.target);
+    }
+    // The app's own command for this: a browser names the window's profile.
+    if let Some((exe, args)) = relaunch_parts(&relaunch_command(hwnd)) {
+        return crate::apps::run(exe, args);
+    }
+    if let Some(exe) = crate::icons::exe_path(hwnd) {
+        crate::apps::open(&program_to_start(hwnd, &exe));
     }
 }
 
@@ -782,14 +795,6 @@ mod tests {
     use super::*;
 
     const WIN: &str = "c:\\windows\\";
-
-    #[test]
-    fn only_packages_are_pinned_by_id() {
-        assert!(is_packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
-        assert!(!is_packaged("Valve.Steam.Client"));
-        assert!(!is_packaged("Hello!"));
-        assert!(!is_packaged(""));
-    }
 
     #[test]
     fn steam_helper_goes_to_steam() {

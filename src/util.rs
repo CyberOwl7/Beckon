@@ -109,6 +109,24 @@ pub fn wheel_delta(wparam: WPARAM) -> i32 {
     ((wparam.0 >> 16) & 0xFFFF) as i16 as i32
 }
 
+/// Splits a command line into its program (or file) and the arguments. The
+/// path may have spaces without quotes, as Run entries often do: it then ends
+/// at the first word that ends in ".exe". A line without one is all file.
+pub fn split_command(line: &str) -> (&str, &str) {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        let (file, args) = rest.split_once('"').unwrap_or((rest, ""));
+        return (file, args.trim());
+    }
+    let end = line
+        .to_ascii_lowercase()
+        .match_indices(".exe")
+        .map(|(i, m)| i + m.len())
+        .find(|&end| line[end..].is_empty() || line[end..].starts_with(char::is_whitespace))
+        .unwrap_or(line.len());
+    (&line[..end], line[end..].trim())
+}
+
 /// Adds a turn of the wheel, `by` steps, to what is left in `part`, and takes
 /// the whole steps out. Touchpads and fine wheels send many small turns.
 pub fn whole_steps(part: &mut f32, by: f32) -> isize {
@@ -397,7 +415,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod rewrite_tests {
-    use super::{keep_inside, may_rewrite, whole_steps};
+    use super::{keep_inside, may_rewrite, split_command, whole_steps};
 
     #[test]
     fn small_wheel_turns_add_up() {
@@ -450,5 +468,26 @@ mod rewrite_tests {
         std::fs::write(&p, utf16).unwrap();
         assert!(!may_rewrite::<File>(&p), "UTF-16");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_split_into_program_and_arguments() {
+        assert_eq!(
+            split_command(r#""C:\Program Files\Tool\tool.exe" /tray -x "a b""#),
+            (r"C:\Program Files\Tool\tool.exe", r#"/tray -x "a b""#)
+        );
+        assert_eq!(
+            split_command(r" C:\Program Files\Tool\Tool.EXE  /tray c.exe"),
+            (r"C:\Program Files\Tool\Tool.EXE", "/tray c.exe")
+        );
+        assert_eq!(
+            split_command(r"C:\a.exe.d\b.exe"),
+            (r"C:\a.exe.d\b.exe", "")
+        );
+        assert_eq!(
+            split_command(r"C:\My Notes\ä.txt"),
+            (r"C:\My Notes\ä.txt", "")
+        );
+        assert_eq!(split_command(""), ("", ""));
     }
 }

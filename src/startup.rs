@@ -178,9 +178,11 @@ fn run_command(line: &str) {
             tracing::info!(%line, "startup app started");
         },
         Err(e) => {
-            // Some entries are documents or URLs rather than programs.
+            // Some entries are documents or URLs rather than programs, and
+            // some programs need the shell to ask for administrator rights.
             tracing::warn!(%line, "CreateProcess failed ({e}); trying the shell");
-            open_here(&line);
+            let (file, args) = crate::util::split_command(&line);
+            crate::apps::run_now(file, args);
         }
     }
 }
