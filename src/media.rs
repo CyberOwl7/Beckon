@@ -6,6 +6,8 @@
 //! one changes, the worker posts `WM_BECKON_MEDIA` to the main window, which
 //! tells the bar and the menus to repaint. Commands go to the worker too: to
 //! one session by its id, or to Windows' current session (media keys).
+//!
+//! AIMP, which Windows doesn't know about, is asked by `aimp.rs`.
 
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -87,7 +89,12 @@ enum Msg {
     /// This session started or stopped playing.
     Playback(u64),
     Cmd(Cmd, Target),
+    /// What AIMP plays, or that it closed.
+    Aimp(Option<crate::aimp::Track>),
 }
+
+/// The id of AIMP's row. Windows' sessions count up from 1.
+const AIMP: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 enum Target {
@@ -135,44 +142,37 @@ impl Watched {
         }
     }
 
-    /// Reads the song, and its cover when that is new or was missing. False
-    /// if the app did not answer (in time).
-    fn read_song(&mut self, next_art: &mut u64) -> bool {
+    /// Reads the song and its cover.
+    fn read_song(&mut self, next_art: &mut u64) -> Read {
         let Some(props) = self
             .session
             .TryGetMediaPropertiesAsync()
             .ok()
             .and_then(answer)
         else {
-            return false;
+            return Read::Failed;
         };
         let text = |h: windows::core::Result<windows::core::HSTRING>| {
             h.map(|h| String::from_utf16_lossy(&h)).unwrap_or_default()
         };
         let (title, artist) = (text(props.Title()), text(props.Artist()));
         let same = title == self.info.title && artist == self.info.artist;
-        // Some apps name the song first and add its cover a moment later.
-        if same && self.info.art_version != 0 {
-            return true;
-        }
         self.info.title = title;
         self.info.artist = artist;
-        self.info.art_version = 0;
-        if let Some((width, height, pixels)) =
-            props.Thumbnail().ok().and_then(|t| decode_art(&t).ok())
-        {
-            *next_art += 1;
-            self.info.art_version = *next_art;
-            if let Ok(mut arts) = ART.lock() {
-                arts.push(Art {
-                    version: *next_art,
-                    width,
-                    height,
-                    pixels,
-                });
-            }
+        // Apps may name the song first and change its cover a moment later (a
+        // browser going from one tab's media to another's does), so the cover
+        // is read every time, also for a song that has one.
+        let cover = props.Thumbnail().ok().map(|t| decode_art(&t).ok());
+        match cover {
+            // It has one that can't be read right now: keep the song's old one.
+            Some(None) if same => {}
+            cover => set_art(&mut self.info, cover.flatten(), next_art),
         }
-        true
+        if same {
+            Read::Same
+        } else {
+            Read::New
+        }
     }
 
     fn read_playback(&mut self) {
@@ -187,6 +187,65 @@ impl Watched {
         let _ = self.session.RemoveMediaPropertiesChanged(self.tokens.0);
         let _ = self.session.RemovePlaybackInfoChanged(self.tokens.1);
     }
+}
+
+/// What came of reading a session's song.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    New,
+    Same,
+    /// The app did not answer (in time).
+    Failed,
+}
+
+/// Gives `info` this cover (width, height, pixels), under a new version only
+/// if the picture differs from the one it has.
+fn set_art(info: &mut NowPlaying, cover: Option<(u32, u32, Vec<u8>)>, next_art: &mut u64) {
+    let Some((width, height, pixels)) = cover else {
+        info.art_version = 0;
+        return;
+    };
+    let Ok(mut arts) = ART.lock() else { return };
+    if arts.iter().any(|a| {
+        a.version == info.art_version
+            && (a.width, a.height) == (width, height)
+            && a.pixels == pixels
+    }) {
+        return;
+    }
+    *next_art += 1;
+    info.art_version = *next_art;
+    arts.push(Art {
+        version: *next_art,
+        width,
+        height,
+        pixels,
+    });
+}
+
+/// AIMP's row for `track`. `old` is the row it had, and `cover` the image that
+/// row's picture was made from.
+fn aimp_row(
+    track: crate::aimp::Track,
+    old: Option<NowPlaying>,
+    cover: &mut Option<std::sync::Arc<Vec<u8>>>,
+    next_art: &mut u64,
+) -> NowPlaying {
+    let mut row = NowPlaying {
+        id: AIMP,
+        title: track.title,
+        artist: track.artist,
+        app: "AIMP.exe".into(),
+        playing: track.playing,
+        current: false,
+        art_version: old.map_or(0, |o| o.art_version),
+    };
+    if *cover != track.cover {
+        let art = track.cover.as_ref().and_then(|c| decode_image(c).ok());
+        set_art(&mut row, art, next_art);
+        *cover = track.cover;
+    }
+    row
 }
 
 fn aumid(s: &Session) -> String {
@@ -347,6 +406,7 @@ pub fn start(notify: HWND) {
     let (tx, rx) = channel::<Msg>();
     let _ = WORKER.set(Mutex::new(tx.clone()));
     let notify = notify.0 as isize;
+    crate::aimp::start();
     let _ = std::thread::Builder::new()
         .name("beckon-media".into())
         .spawn(move || {
@@ -374,7 +434,10 @@ pub fn start(notify: HWND) {
             let mut watched: Vec<Watched> = Vec::new();
             let (mut next_id, mut next_art) = (0u64, 0u64);
             let _ = tx.send(Msg::Sessions);
-            // Sessions whose song could not be read, and how often it was tried.
+            let mut aimp: Option<NowPlaying> = None;
+            let mut aimp_cover = None;
+            // Sessions to read once more, and how often that was tried: the
+            // song could not be read, or is new and its cover may still change.
             let mut late: Vec<(u64, u32)> = Vec::new();
             loop {
                 let first = if late.is_empty() {
@@ -387,6 +450,7 @@ pub fn start(notify: HWND) {
                 }
                 // Events come in bursts: read each session once per burst.
                 let (mut sessions, mut songs, mut playback) = (false, Vec::new(), Vec::new());
+                let mut aimp_news = None;
                 if first.is_err() {
                     songs.extend(late.iter().map(|(id, _)| *id));
                 }
@@ -401,6 +465,8 @@ pub fn start(notify: HWND) {
                         Msg::Cmd(c, Target::Current { keys }) => {
                             run_cmd(manager.GetCurrentSession().ok().as_ref(), c, keys);
                         }
+                        Msg::Aimp(track) => aimp_news = Some(track),
+                        Msg::Cmd(c, Target::Session(AIMP)) => crate::aimp::command(c),
                         Msg::Cmd(c, Target::Session(id)) => {
                             if let Some(w) = watched.iter().find(|w| w.info.id == id) {
                                 run_cmd(Some(&w.session), c, false);
@@ -408,8 +474,15 @@ pub fn start(notify: HWND) {
                         }
                     }
                 }
-                if !sessions && songs.is_empty() && playback.is_empty() {
+                if !sessions && songs.is_empty() && playback.is_empty() && aimp_news.is_none() {
                     continue;
+                }
+                match aimp_news {
+                    Some(Some(track)) => {
+                        aimp = Some(aimp_row(track, aimp, &mut aimp_cover, &mut next_art));
+                    }
+                    Some(None) => (aimp, aimp_cover) = (None, None),
+                    None => {}
                 }
                 if sessions {
                     let fresh = sync(&manager, &mut watched, &mut next_id, &tx);
@@ -421,8 +494,12 @@ pub fn start(notify: HWND) {
                         let id = w.info.id;
                         let tries = late.iter().find(|(l, _)| *l == id).map_or(0, |l| l.1) + 1;
                         late.retain(|(l, _)| *l != id);
-                        if !w.read_song(&mut next_art) && tries < ASKS {
-                            late.push((id, tries));
+                        match w.read_song(&mut next_art) {
+                            Read::Failed if tries < ASKS => late.push((id, tries)),
+                            // Once more, in case the app changes the cover
+                            // without saying so.
+                            Read::New => late.push((id, ASKS)),
+                            _ => {}
                         }
                     }
                     if playback.contains(&w.info.id) {
@@ -431,9 +508,24 @@ pub fn start(notify: HWND) {
                 }
                 late.retain(|(id, _)| watched.iter().any(|w| w.info.id == *id));
                 if let Ok(mut arts) = ART.lock() {
-                    arts.retain(|a| watched.iter().any(|w| w.info.art_version == a.version));
+                    arts.retain(|a| {
+                        watched
+                            .iter()
+                            .map(|w| &w.info)
+                            .chain(&aimp)
+                            .any(|n| n.art_version == a.version)
+                    });
                 }
-                let snap = shown(watched.iter().map(|w| w.info.clone()));
+                // With a plug-in, AIMP does tell Windows; then that row is enough.
+                let known = watched
+                    .iter()
+                    .any(|w| is_app(&w.info.app, "aimp.exe") && !w.info.title.is_empty());
+                let snap = shown(
+                    watched
+                        .iter()
+                        .map(|w| w.info.clone())
+                        .chain(aimp.clone().filter(|_| !known)),
+                );
                 let changed = STATE.lock().is_ok_and(|mut st| {
                     let changed = *st != snap;
                     *st = snap;
@@ -466,7 +558,11 @@ fn run_cmd(session: Option<&Session>, c: Cmd, keys: bool) {
             answer(op.ok()?)
         })
         .unwrap_or(false);
+    let app = session.map(aumid);
+    let app = app.as_deref().unwrap_or("no app");
+    tracing::info!("media button {c:?} sent to {app}: taken {ok}");
     if !ok && keys {
+        tracing::info!("media key pressed instead: any app may answer it");
         crate::system::media(match c {
             Cmd::PlayPause => crate::system::Media::PlayPause,
             Cmd::Next => crate::system::Media::Next,
@@ -480,16 +576,22 @@ fn decode_art(
     t: &windows::Storage::Streams::IRandomAccessStreamReference,
 ) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+    let stream = answer(t.OpenReadAsync()?).ok_or_else(windows::core::Error::empty)?;
+    decode_stream(&unsafe { CreateStreamOverRandomAccessStream(&stream)? })
+}
+
+/// Same, from an image file in memory.
+fn decode_image(file: &[u8]) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+    let stream = unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(file)) };
+    decode_stream(&stream.ok_or_else(windows::core::Error::empty)?)
+}
+
+fn decode_stream(istream: &IStream) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     unsafe {
-        let stream = answer(t.OpenReadAsync()?).ok_or_else(windows::core::Error::empty)?;
-        let istream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let dec = wic.CreateDecoderFromStream(
-            &istream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )?;
+        let dec =
+            wic.CreateDecoderFromStream(istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = dec.GetFrame(0)?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h)?;
@@ -535,6 +637,7 @@ pub struct Order(Vec<u64>);
 impl Order {
     /// The order [`all`] has now.
     pub fn now() -> Order {
+        crate::aimp::check();
         Order(all().iter().map(|n| n.id).collect())
     }
 
@@ -569,7 +672,8 @@ pub fn of_window<'a>(list: &'a [NowPlaying], title: &str, exe: &str) -> Option<&
     let title = title.to_lowercase();
     let mut fits = list.iter().filter(|n| {
         let t = n.title.trim().to_lowercase();
-        !t.is_empty() && title.contains(&t)
+        // AIMP has one window and one track, whatever its title bar says.
+        !t.is_empty() && title.contains(&t) || n.id == AIMP && is_app(&n.app, exe)
     });
     let maybe = fits.clone().find(|n| is_app(&n.app, exe));
     maybe.or_else(|| {
@@ -592,7 +696,19 @@ pub fn open_app(np: &NowPlaying) {
         .or(wins.first());
     match win {
         Some(w) => crate::winlist::activate(w.hwnd),
+        None if np.id == AIMP => {
+            if let Some(exe) = crate::aimp::exe() {
+                crate::apps::open(&exe);
+            }
+        }
         None => crate::apps::open(&crate::pins::app_target(&np.app)),
+    }
+}
+
+/// What AIMP plays, or that it closed.
+pub fn set_aimp(track: Option<crate::aimp::Track>) {
+    if let Some(tx) = worker() {
+        let _ = tx.send(Msg::Aimp(track));
     }
 }
 
