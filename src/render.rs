@@ -745,6 +745,17 @@ impl Painter<'_> {
     }
 
     /// Clips drawing to `r` until the matching `pop_clip`.
+    /// The thumb of a thin scroll bar in `track`, for a list `total` long of
+    /// which `view` shows from `at` (any unit). Nothing when all of it shows.
+    pub fn scroll_thumb(&self, track: RectF, at: f32, view: f32, total: f32, c: Rgba) {
+        if total <= view || view <= 0.0 {
+            return;
+        }
+        let th = (track.h * view / total).max(12.0).min(track.h);
+        let y = track.y + (track.h - th) * (at / (total - view)).clamp(0.0, 1.0);
+        self.fill_round_rect(RectF::new(track.x, y, track.w, th), track.w / 2.0, c);
+    }
+
     pub fn push_clip(&self, r: RectF) {
         unsafe {
             self.gfx
