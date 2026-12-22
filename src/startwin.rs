@@ -17,8 +17,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::quiet::key;
@@ -30,6 +32,8 @@ const SETTLE_MS: u32 = 300;
 /// When to look at how that went.
 const VERIFY: Duration = Duration::from_secs(5);
 const VERIFY_TICK_MS: u32 = 1000;
+/// How long a program started from the Run box may take to show its window.
+const RUN_BOX: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -168,6 +172,8 @@ struct Watch {
     jobs: Vec<Job>,
     /// What the user started through Beckon, squeezed (see `squeeze`).
     launched: Vec<String>,
+    /// Until then every new window is taken to be the user's.
+    hands_off: Option<Instant>,
 }
 
 /// Behind a lock because launches are reported from the launcher thread too.
@@ -190,6 +196,7 @@ pub fn start() {
         done: Vec::new(),
         jobs: Vec::new(),
         launched: Vec::new(),
+        hands_off: None,
     });
     save(&[]);
     check();
@@ -213,12 +220,105 @@ fn launches(target: &str, exe: &str) -> bool {
     stem.len() >= 3 && target.contains(&stem)
 }
 
-/// The user started something through Beckon: its window is wanted.
+/// The user started something through Beckon: its window is wanted. Call it
+/// before handing the launch to the launcher thread.
 pub fn user_launched(target: &str, args: &str) {
-    with(|w| w.launched.push(squeeze(&format!("{target} {args}"))));
+    if with(|w| w.launched.push(squeeze(&format!("{target} {args}")))).is_none() {
+        return; // not just after sign-in
+    }
+    // A document, link or shortcut doesn't name its program. Finding that
+    // reads files, so it runs on the launcher, just before the launch itself.
+    let (target, args) = (target.to_string(), args.to_string());
+    crate::apps::on_launcher(move || {
+        if let Some(exe) = program_of(&target, &args, 0) {
+            user_opened(&exe);
+        }
+    });
 }
 
-/// The user clicked the tray icon of `exe`: a window it opens now is wanted.
+/// The Run box was closed. It doesn't tell what it started, if anything, so
+/// new windows are left alone for a moment.
+pub fn run_box_closed() {
+    with(|w| w.hands_off = Some(Instant::now() + RUN_BOX));
+}
+
+/// What decides which program opens a launch target.
+#[derive(Debug, PartialEq)]
+enum Opens {
+    /// The target is a program (its file name).
+    Program(String),
+    /// A shortcut file: whatever that starts.
+    Shortcut,
+    /// The program registered for this extension, address scheme or kind.
+    With(String),
+    /// An item of the shell's own (AppsFolder ids are matched by name).
+    Unknown,
+}
+
+fn opens(target: &str, args: &str) -> Opens {
+    let target = target.trim().trim_matches('"');
+    if let Some((scheme, _)) = target.split_once(':') {
+        // One letter is a drive.
+        if scheme.len() > 1 && !scheme.contains(['\\', '/']) {
+            return if scheme.eq_ignore_ascii_case("shell") {
+                Opens::Unknown
+            } else {
+                Opens::With(scheme.to_lowercase())
+            };
+        }
+    }
+    let file = target.rsplit(['\\', '/']).next().unwrap_or_default();
+    match file.rsplit_once('.') {
+        Some((_, e)) if e.eq_ignore_ascii_case("exe") => {
+            match crate::startup::exe_of_launch(target, args) {
+                Some(exe) => Opens::Program(exe),
+                None => Opens::Unknown,
+            }
+        }
+        Some((_, e)) if e.eq_ignore_ascii_case("lnk") => Opens::Shortcut,
+        Some((_, e)) if !e.is_empty() => Opens::With(format!(".{}", e.to_lowercase())),
+        _ => Opens::With("Directory".into()),
+    }
+}
+
+/// The program that a launch of `target` ends up in. Needs COM, and may wait
+/// for a disk.
+fn program_of(target: &str, args: &str, depth: u32) -> Option<String> {
+    match opens(target, args) {
+        Opens::Program(exe) => Some(exe),
+        Opens::Shortcut if depth < 3 => {
+            let e = crate::jumplist::shortcut(std::path::Path::new(target))?;
+            program_of(&e.target, &e.args, depth + 1)
+        }
+        Opens::With(kind) => handler_of(&kind),
+        _ => None,
+    }
+}
+
+/// The program registered to open an extension (".docx") or scheme ("https").
+fn handler_of(kind: &str) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            &HSTRING::from(kind),
+            w!("open"),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .ok()
+    .ok()?;
+    let end = buf.iter().position(|c| *c == 0)?;
+    let path = String::from_utf16_lossy(&buf[..end]);
+    let exe = path.rsplit(['\\', '/']).next()?;
+    (!exe.is_empty()).then(|| exe.to_string())
+}
+
+/// The user opened `exe` (its tray icon, or something it opens): a window it
+/// shows now is wanted.
 pub fn user_opened(exe: &str) {
     let k = key(exe);
     with(|w| {
@@ -290,7 +390,9 @@ pub fn check() {
         let rule = rule_for(rules, &exe);
         with(|w| {
             w.done.push(exe.clone());
-            if w.launched.iter().any(|t| launches(t, &exe)) {
+            if w.hands_off.is_some_and(|t| Instant::now() < t)
+                || w.launched.iter().any(|t| launches(t, &exe))
+            {
                 tracing::info!(app = %exe, "startup window: opened by you, left alone");
                 return;
             }
@@ -464,6 +566,22 @@ mod tests {
         assert!(!launches(&t(r"C:\Start Menu\Discord.lnk"), "steam.exe"));
         // Too short to tell.
         assert!(!launches(&t(r"C:\obsidian\obs.lnk"), "ob.exe"));
+    }
+
+    #[test]
+    fn launches_lead_to_their_program() {
+        let with = |s: &str| Opens::With(s.into());
+        assert_eq!(opens(r"C:\Docs\report.DOCX", ""), with(".docx"));
+        assert_eq!(opens("https://example.com/a.exe", ""), with("https"));
+        assert_eq!(opens(r"C:\Docs", ""), with("Directory"));
+        assert_eq!(opens(r"C:\Menu\Wave Link.lnk", ""), Opens::Shortcut);
+        assert_eq!(opens(r"shell:AppsFolder\A.B_c!App", ""), Opens::Unknown);
+        let app = |s: &str| Opens::Program(s.into());
+        assert_eq!(opens(r"C:\x\WINWORD.EXE", "/n"), app("WINWORD.EXE"));
+        assert_eq!(
+            opens(r"C:\x\Update.exe", "--processStart Slack.exe"),
+            app("Slack.exe")
+        );
     }
 
     #[test]

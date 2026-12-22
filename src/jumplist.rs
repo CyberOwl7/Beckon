@@ -253,9 +253,9 @@ fn load_link(data: &[u8]) -> (Option<Entry>, usize) {
     }
 }
 
-/// The program a .lnk file starts.
-pub fn shortcut_target(lnk: &std::path::Path) -> Option<String> {
-    load_link(&std::fs::read(lnk).ok()?).0.map(|e| e.target)
+/// What a .lnk file starts, with its arguments.
+pub fn shortcut(lnk: &std::path::Path) -> Option<Entry> {
+    load_link(&std::fs::read(lnk).ok()?).0
 }
 
 fn link_entry(link: &IShellLinkW) -> Option<Entry> {

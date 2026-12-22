@@ -109,6 +109,19 @@ pub fn wheel_delta(wparam: WPARAM) -> i32 {
     ((wparam.0 >> 16) & 0xFFFF) as i16 as i32
 }
 
+/// Adds a turn of the wheel, `by` steps, to what is left in `part`, and takes
+/// the whole steps out. Touchpads and fine wheels send many small turns.
+pub fn whole_steps(part: &mut f32, by: f32) -> isize {
+    if *part * by < 0.0 {
+        *part = 0.0; // turned back
+    }
+    *part += by;
+    // Thirds of a step must still add up to one.
+    let whole = (*part + 0.001f32.copysign(*part)).trunc();
+    *part -= whole;
+    whole as isize
+}
+
 /// Reads a registry value into `out`; returns the byte count read.
 fn reg_read(
     root: HKEY,
@@ -384,7 +397,22 @@ mod save_tests {
 
 #[cfg(test)]
 mod rewrite_tests {
-    use super::{keep_inside, may_rewrite};
+    use super::{keep_inside, may_rewrite, whole_steps};
+
+    #[test]
+    fn small_wheel_turns_add_up() {
+        let mut part = 0.0;
+        assert_eq!(whole_steps(&mut part, 3.0), 3);
+        assert_eq!(whole_steps(&mut part, -1.0), -1);
+        // 30 events of a touchpad that make two and a half steps.
+        let moved: isize = (0..30).map(|_| whole_steps(&mut part, 10.0 / 120.0)).sum();
+        assert_eq!(moved, 2);
+        // Turning back starts at once.
+        assert_eq!(whole_steps(&mut part, -1.0), -1);
+        let mut part = 0.0;
+        let thirds: isize = (0..3).map(|_| whole_steps(&mut part, 1.0 / 3.0)).sum();
+        assert_eq!(thirds, 1);
+    }
 
     #[test]
     fn keeps_things_inside() {

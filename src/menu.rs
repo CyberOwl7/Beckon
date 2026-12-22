@@ -60,6 +60,8 @@ const PAD: f32 = 8.0;
 const SEARCH_H: f32 = 40.0;
 const HEADER_H: f32 = 26.0;
 const ROW_H: f32 = 36.0;
+/// After scrolling rows with the wheel this long without a turn, sliders react to it again.
+const WHEEL_PAUSE: std::time::Duration = std::time::Duration::from_millis(600);
 /// Where the rows start, under the search box.
 const ROWS_TOP: f32 = PAD + SEARCH_H + PAD;
 const SLIDER_H: f32 = 44.0;
@@ -333,6 +335,8 @@ struct Menu {
     row_rects: Vec<RectF>,
     /// How far the rows are scrolled, when not all fit.
     scroll: f32,
+    /// When the wheel last scrolled the rows.
+    wheel_scrolled: Option<std::time::Instant>,
     /// The selected row at the last paint: a new one is scrolled into view.
     scrolled_to: usize,
     tracking: bool,
@@ -645,6 +649,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             dragging: None,
             row_rects: Vec::new(),
             scroll: 0.0,
+            wheel_scrolled: None,
             scrolled_to: 0,
             tracking: false,
             caret_on: true,
@@ -2669,10 +2674,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     return moved.then_some(());
                 }
-                if let Some(i) = m.hit_row(x, y) {
+                // A slider that scrolls in under the pointer is left alone.
+                let scrolling = m.wheel_scrolled.is_some_and(|t| t.elapsed() < WHEEL_PAUSE);
+                if let Some(i) = m.hit_row(x, y).filter(|_| !scrolling) {
                     if m.nudge_slider(i, if delta > 0 { 2 } else { -2 }) {
                         return Some(());
                     }
+                }
+                if m.rows_view().1 > 0.0 {
+                    m.wheel_scrolled = Some(std::time::Instant::now());
                 }
                 let moved = m.scroll_rows(-delta as f32 / 120.0 * 3.0 * ROW_H);
                 if moved {
