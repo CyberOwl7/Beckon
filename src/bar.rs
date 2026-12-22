@@ -711,17 +711,24 @@ pub fn hold(on: bool) {
 pub fn reveal_at(pt: POINT) {
     let hwnd = BARS.with(|b| {
         let mut bars = b.try_borrow_mut().ok()?;
-        let bar = bars.iter_mut().find(|x| x.on_monitor(pt))?;
-        bar.force_reveal();
-        Some(bar.hwnd)
+        let bar = bars.iter_mut().find(|x| x.on_monitor(pt));
+        Some(bar.map(|bar| {
+            bar.force_reveal();
+            bar.hwnd
+        }))
     });
     match hwnd {
-        Some(h) => paint(h),
-        None => {
-            PENDING_REVEAL.with(|c| c.set(Some(pt)));
-            wake_all();
-        }
+        Some(Some(h)) => paint(h),
+        // No bar on this monitor: nothing to bring up, now or later.
+        Some(None) => {}
+        None => reveal_later(pt),
     }
+}
+
+/// The bar list is busy: the bars bring themselves up at their next check.
+fn reveal_later(pt: POINT) {
+    PENDING_REVEAL.with(|c| c.set(Some(pt)));
+    wake_all();
 }
 
 pub fn set_mixer_all_devices(all: bool) {
@@ -1121,10 +1128,9 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         all_changed: false,
     };
     bar.position(cfg);
-    if bar.auto_hides(cfg) {
-        unsafe {
-            SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
-        }
+    // Docked bars too: `pace_poll` slows the check down where little changes.
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
     }
     let (w, h) = (
         bar.rect.right - bar.rect.left,
@@ -3548,21 +3554,21 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     const OPACITIES: [u8; 4] = [100, 90, 75, 50];
     let exe = crate::icons::exe_path(target);
     let pins = crate::pins::Pins::load();
-    let start_pinned = exe.as_deref().is_some_and(|e| pins.is_start_pinned(e));
-    let bar_pinned = exe.as_deref().is_some_and(|e| pins.is_bar_pinned(e));
-    // Other windows of the same program, for "Close all windows".
-    let exe_name = crate::winlist::windows()
-        .into_iter()
-        .find(|w| w.hwnd == target)
-        .map(|w| w.exe);
-    let siblings: Vec<HWND> = match &exe_name {
-        _ if group.len() > 1 => group.clone(),
-        Some(name) if !name.is_empty() => crate::winlist::windows()
+    let pin = crate::appgroup::pin_of(target);
+    // A Store app may also be pinned by its program (older pins).
+    let targets = [pin.as_ref().map(|p| p.target.as_str()), exe.as_deref()];
+    let mut targets = targets.iter().flatten();
+    let start_pinned = targets.clone().any(|t| pins.is_start_pinned(t));
+    let bar_pinned = targets.any(|t| pins.is_bar_pinned(t));
+    // The app's other windows, for "Close all windows".
+    let siblings: Vec<HWND> = if group.len() > 1 {
+        group.clone()
+    } else {
+        crate::winlist::windows()
             .into_iter()
-            .filter(|w| w.exe.eq_ignore_ascii_case(name))
             .map(|w| w.hwnd)
-            .collect(),
-        _ => vec![target],
+            .filter(|h| *h == target || crate::appgroup::same_app(*h, target))
+            .collect()
     };
     let (minimized, maximized) =
         unsafe { (IsIconic(target).as_bool(), IsZoomed(target).as_bool()) };
@@ -3650,7 +3656,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     if quiet_key.as_deref().is_some_and(crate::quiet::allowed) {
         items.push(Item::new(CMD_QUIET, "Quiet while gaming").checked(quiet_on));
     }
-    if exe.is_some() && (!bar_pinned || !start_pinned) {
+    if pin.is_some() && (!bar_pinned || !start_pinned) {
         items.push(Item::sep());
         if !bar_pinned {
             items.push(Item::new(CMD_PIN_BAR, "Pin to the bar").icon(icons::PIN));
@@ -3677,8 +3683,8 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     );
     match run_popup(bar, items) {
         Some(CMD_NEW) => {
-            if let Some(e) = &exe {
-                crate::apps::open(e);
+            if let Some(p) = &pin {
+                crate::apps::open(&p.target);
             }
         }
         Some(CMD_MIN) if minimized => crate::winlist::activate(target),
@@ -3704,14 +3710,17 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
             }
         }
         Some(CMD_PIN) => {
-            if let Some(e) = exe {
-                crate::pins::pin_paths_to_start(&[e]);
+            if let Some(p) = pin {
+                let mut pins = crate::pins::Pins::load();
+                if pins.add_start(p) {
+                    pins.save();
+                }
             }
         }
         Some(CMD_PIN_BAR) => {
-            if let Some(e) = exe {
+            if let Some(p) = pin {
                 let mut pins = crate::pins::Pins::load();
-                if pins.add_bar(crate::pins::for_path(&e)) {
+                if pins.add_bar(p) {
                     pins.save();
                 }
                 reload_pins();
@@ -3985,8 +3994,7 @@ fn finish_drag(d: Drag) {
             }
         }
         (DragItem::Task(h), DropAt::Merge(t)) => {
-            if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
-                let p = crate::pins::for_path(&exe);
+            if let Some(p) = crate::appgroup::pin_of(util::isize_to_hwnd(h)) {
                 if t < pins.bar.len() && pins.bar[t].target != p.target {
                     let first = std::mem::take(&mut pins.bar[t]);
                     pins.bar[t] = crate::pins::Pin {
@@ -3999,20 +4007,19 @@ fn finish_drag(d: Drag) {
             }
         }
         (DragItem::Task(h), DropAt::Pins(slot)) => {
-            if let Some(exe) = crate::icons::exe_path(util::isize_to_hwnd(h)) {
-                let pin = crate::pins::for_path(&exe);
+            if let Some(pin) = crate::appgroup::pin_of(util::isize_to_hwnd(h)) {
                 if !pins.is_bar_pinned(&pin.target) {
                     pins.bar.insert(slot.min(pins.bar.len()), pin);
                 }
             }
         }
         (DragItem::Task(h), DropAt::Group(g)) => {
-            if let (Some(exe), Some(grp)) = (
-                crate::icons::exe_path(util::isize_to_hwnd(h)),
+            if let (Some(pin), Some(grp)) = (
+                crate::appgroup::pin_of(util::isize_to_hwnd(h)),
                 pins.bar.get_mut(g),
             ) {
                 if grp.group {
-                    grp.items.push(crate::pins::for_path(&exe));
+                    grp.items.push(pin);
                 }
             }
         }
@@ -4267,7 +4274,9 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
     let found = BARS.with(|b| {
         let mut bars = b.try_borrow_mut().ok()?;
         let i = bars.iter().position(|x| x.on_monitor(pt)).unwrap_or(0);
-        let bar = bars.get_mut(i)?;
+        let Some(bar) = bars.get_mut(i) else {
+            return Some(None);
+        };
         bar.force_reveal();
         let r = bar.full_rect;
         let s = bar.scale();
@@ -4277,16 +4286,16 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         } else {
             r.bottom
         };
-        Some((POINT { x, y }, bar.hwnd))
+        Some(Some((POINT { x, y }, bar.hwnd)))
     });
     match found {
-        Some((p, hwnd)) => {
+        Some(Some((p, hwnd))) => {
             paint(hwnd);
             Some(p)
         }
+        Some(None) => None,
         None => {
-            PENDING_REVEAL.with(|c| c.set(Some(pt)));
-            wake_all();
+            reveal_later(pt);
             None
         }
     }

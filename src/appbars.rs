@@ -180,7 +180,16 @@ fn update_work_area_soon() {
 /// rectangle, written back.
 pub fn handle(msg: u32, abd: &mut APPBARDATA) -> usize {
     let me = crate::util::hwnd_to_isize(abd.hWnd);
-    BARS.with(|b| b.borrow_mut().retain(|b| alive(b.hwnd)));
+    let dropped = BARS.with(|b| {
+        let mut bars = b.borrow_mut();
+        let n = bars.len();
+        bars.retain(|b| alive(b.hwnd));
+        n != bars.len()
+    });
+    if dropped {
+        // An app closed without removing its bar: give its space back.
+        update_work_area_soon();
+    }
     match msg {
         ABM_NEW => BARS.with(|b| {
             let mut bars = b.borrow_mut();

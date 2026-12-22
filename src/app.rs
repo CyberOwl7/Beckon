@@ -371,7 +371,7 @@ impl App {
             crate::bar::destroy_all();
             return;
         }
-        self.bars_broken = false;
+        let was_broken = std::mem::take(&mut self.bars_broken);
         crate::bar::rebuild(&self.config.bar, self.hwnd);
         let expected = crate::monitors::all()
             .iter()
@@ -379,7 +379,11 @@ impl App {
         if expected && crate::bar::count() == 0 {
             tracing::error!("no bar could be created; keeping the Windows taskbar");
             self.bars_broken = true;
+        }
+        if self.bars_broken != was_broken {
+            // The Windows taskbar and tray come back, or go again.
             self.apply_taskbar();
+            self.apply_tray();
         }
     }
 

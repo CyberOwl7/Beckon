@@ -588,7 +588,8 @@ pub fn request_explorer() {
 
 /// `beckon --shell-now`: closes Explorer and runs Beckon as the shell until sign-out.
 pub fn try_now() {
-    if crate::taskbar::primary().is_none() {
+    // Not Beckon's own tray window, which has the same class name.
+    if crate::taskbar::explorer_primary().is_none() {
         if crate::app::find_running().is_none() {
             spawn_self(&["--shell", "--session"]);
         }
@@ -623,7 +624,7 @@ pub fn try_now() {
         std::thread::sleep(Duration::from_millis(500));
     }
     // 2. Close Explorer the way its own "Exit Explorer" command does.
-    let Some(tray) = crate::taskbar::primary() else {
+    let Some(tray) = crate::taskbar::explorer_primary() else {
         spawn_self(&["--shell", "--session"]);
         return;
     };
@@ -645,7 +646,7 @@ pub fn try_now() {
             let _ = CloseHandle(h);
         }
     }
-    if crate::taskbar::primary().is_some() {
+    if crate::taskbar::explorer_primary().is_some() {
         crate::install::show_message("Explorer did not close, so it stays your shell.");
         spawn_self(&[]);
         return;
