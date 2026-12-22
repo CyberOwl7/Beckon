@@ -548,7 +548,7 @@ fn show_pending() {
     // Shrink the cells when many windows would not fit across the screen.
     let room = (work.right - work.left) as f32 / s - 16.0;
     let n = targets.len() as f32;
-    let k_fit = ((room - PAD) / n - PAD) / MAX_W;
+    let k_fit = ((room - PAD) / n - 2.0 * PAD) / MAX_W;
     let scale = k_fit.clamp(0.45, 1.0);
     let (box_w, box_h) = (MAX_W * scale, MAX_H * scale);
     let audio_v = audio_rows(&targets);
