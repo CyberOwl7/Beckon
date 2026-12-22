@@ -33,6 +33,8 @@ const CLASS: &str = "Beckon.Bar";
 const WM_BAR_APPBAR: u32 = WM_APP + 20;
 /// Posted when a bar is shown again: paint it if it skipped paints while hidden.
 const WM_BAR_SHOWN: u32 = WM_APP + 21;
+/// Posted to a bar when the free part of a screen changed.
+const WM_BAR_WORK_AREA: u32 = WM_APP + 22;
 const TIMER_CLOCK: usize = 1;
 /// Slide and resize animation frames.
 const TIMER_ANIM: usize = 2;
@@ -358,6 +360,23 @@ fn apply_task_order(tasks: &mut [crate::winlist::WindowInfo]) {
                 .unwrap_or(usize::MAX)
         });
     });
+}
+
+/// Moves the windows of the button at `from` in front of those of the button
+/// at `slot`, or to the end if there is none. `buttons` are one bar's buttons,
+/// each with its windows; `order` has the windows of every bar.
+fn move_button(order: &mut Vec<isize>, buttons: &[Vec<isize>], from: usize, slot: usize) {
+    let moving = &buttons[from];
+    // Dropped on its own left half, `slot` is the button itself: it then goes
+    // in front of the next one, where it was.
+    let mut next = (slot..buttons.len()).filter(|i| *i != from);
+    let (moved, mut rest): (Vec<isize>, Vec<isize>) =
+        order.iter().partition(|h| moving.contains(h));
+    let at = next
+        .find_map(|i| rest.iter().position(|h| buttons[i].contains(h)))
+        .unwrap_or(rest.len());
+    rest.splice(at..at, moved);
+    *order = rest;
 }
 
 /// Draws the insertion line or the group highlight for a drag in progress.
@@ -1322,6 +1341,16 @@ impl Bar {
         (DropAt::Tasks(slot), Some(line))
     }
 
+    /// The windows each window button stands for, in the order of the buttons.
+    fn button_windows(&self) -> Vec<Vec<isize>> {
+        let l = &self.layout;
+        let windows = |h: isize| match group_of(&l.members, util::isize_to_hwnd(h)) {
+            [] => vec![h],
+            m => m.to_vec(),
+        };
+        l.tasks.iter().map(|(_, h)| windows(*h)).collect()
+    }
+
     /// Where a tray icon dropped at x (DIPs) would go among this bar's tray
     /// icons, and where to draw the insertion line. Nowhere if the bar shows
     /// no tray.
@@ -1541,6 +1570,15 @@ impl Bar {
         cfg.auto_hide && matches!(self.mode, BarMode::Centered | BarMode::Floating)
     }
 
+    /// Reads the monitor's free area again (another program's docked bar came,
+    /// went or moved). True if it changed.
+    fn read_work_area(&mut self) -> bool {
+        let Some(work) = monitors::work_area(self.monitor.handle) else {
+            return false;
+        };
+        std::mem::replace(&mut self.monitor.work, work) != work
+    }
+
     /// Moves the window to match `cur_w` and `shown`, resizing the surface to fit.
     fn place(&mut self, cfg: &config::Bar) {
         self.position(cfg);
@@ -1604,16 +1642,17 @@ impl Bar {
         if self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = false;
             self.forced = true;
-            self.visible = false;
         } else if crate::gamemode::active_on(self.monitor.handle) {
             self.forced = true;
         }
         if self.hidden_for_game {
-            // Docked bars keep show_target at 1, so SWP_SHOWWINDOW below shows it.
             self.hidden_for_game = false;
             self.forced = true;
         }
         self.reveal();
+        // Bars that don't auto-hide keep show_target at 1, so `reveal` leaves
+        // them alone: this shows them.
+        self.visible = true;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -3464,7 +3503,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ABN_POSCHANGED => {
                     let cfg = shared(|s| s.cfg.clone());
                     if let Some(cfg) = cfg {
-                        with_bar(hwnd, |b| b.place(&cfg));
+                        with_bar(hwnd, |b| {
+                            b.read_work_area();
+                            b.place(&cfg)
+                        });
                         paint(hwnd);
                     }
                 }
@@ -3484,6 +3526,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     });
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+            // Often sent from inside a bar update, so not here and now.
+            let _ = PostMessageW(Some(hwnd), WM_BAR_WORK_AREA, WPARAM(0), LPARAM(0));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_BAR_WORK_AREA => {
+            // Docked bars reserve their own space, and hear of others by
+            // ABN_POSCHANGED. The rest stand in the area that is left.
+            if let Some(cfg) = shared(|s| s.cfg.clone()) {
+                let moved = with_bar(hwnd, |b| {
+                    let moved = b.mode != BarMode::Docked && b.read_work_area();
+                    if moved {
+                        b.place(&cfg);
+                    }
+                    moved
+                });
+                if moved == Some(true) {
+                    paint(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -4031,38 +4095,20 @@ fn finish_drag(d: Drag) {
                 tasks.iter().map(|t| t.hwnd.0 as isize).collect()
             };
             if order.contains(&h) {
-                // `slot` counts buttons on this bar; map it into the full list.
-                // Buttons stand for all their app's windows: move them together.
-                let found = BARS.with(|b| {
-                    b.try_borrow().ok().and_then(|bars| {
-                        bars.iter().find_map(|bar| {
-                            bar.layout.tasks.iter().any(|(_, t)| *t == h).then(|| {
-                                let members = |r: isize| {
-                                    bar.layout
-                                        .members
-                                        .iter()
-                                        .find(|(x, _)| *x == r)
-                                        .map_or_else(|| vec![r], |(_, m)| m.clone())
-                                };
-                                let target = bar.layout.tasks.get(slot).map(|(_, t)| members(*t));
-                                (members(h), target)
-                            })
-                        })
+                // `slot` counts buttons on this bar. Buttons stand for all
+                // their app's windows: these move together.
+                let buttons = BARS.with(|b| {
+                    let bars = b.try_borrow().ok()?;
+                    bars.iter().map(Bar::button_windows).find(|buttons| {
+                        // Another of the app's windows may stand for it by now.
+                        buttons.iter().any(|m| m.contains(&h))
                     })
                 });
-                let (moving, target) = found.unwrap_or((vec![h], None));
-                let items: Vec<isize> = order
-                    .iter()
-                    .copied()
-                    .filter(|x| moving.contains(x))
-                    .collect();
-                order.retain(|x| !moving.contains(x));
-                let to = target
-                    .and_then(|t| order.iter().position(|x| t.contains(x)))
-                    .unwrap_or(order.len());
-                for (k, item) in items.into_iter().enumerate() {
-                    order.insert(to + k, item);
-                }
+                let from = |b: &[Vec<isize>]| b.iter().position(|m| m.contains(&h));
+                let Some((buttons, from)) = buttons.and_then(|b| from(&b).map(|f| (b, f))) else {
+                    return; // closed meanwhile
+                };
+                move_button(&mut order, &buttons, from, slot);
                 TASK_ORDER.with(|o| *o.borrow_mut() = order);
             }
             return;
@@ -4500,5 +4546,38 @@ fn pin_menu(bar: HWND, index: usize, running: Vec<HWND>) {
             reload_pins();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_button;
+
+    #[test]
+    fn a_dropped_button_goes_where_the_line_was() {
+        // Button 1 stands for two windows; 9 is on another monitor's bar.
+        let buttons = [vec![1], vec![2, 3], vec![4]];
+        let drop = |from, slot| {
+            let mut order = vec![1, 2, 9, 3, 4];
+            move_button(&mut order, &buttons, from, slot);
+            order.retain(|h| *h != 9);
+            order
+        };
+        // On itself, either half: nothing moves.
+        assert_eq!(drop(1, 1), [1, 2, 3, 4]);
+        assert_eq!(drop(1, 2), [1, 2, 3, 4]);
+        assert_eq!(drop(2, 2), [1, 2, 3, 4]);
+        assert_eq!(drop(0, 0), [1, 2, 3, 4]);
+        // To the front, the end, and in between.
+        assert_eq!(drop(1, 0), [2, 3, 1, 4]);
+        assert_eq!(drop(1, 3), [1, 4, 2, 3]);
+        assert_eq!(drop(0, 2), [2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn a_closed_neighbour_is_passed_over() {
+        let mut order = vec![1, 3, 4];
+        move_button(&mut order, &[vec![1], vec![2], vec![3], vec![4]], 3, 1);
+        assert_eq!(order, [1, 4, 3]);
     }
 }
