@@ -1156,6 +1156,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             let icons = crate::winlist::take_icon_dropped();
             if crate::winlist::refresh() || icons {
+                crate::aimp::check();
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
                 crate::appgroup::retain_windows(&alive);
