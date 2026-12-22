@@ -42,6 +42,7 @@ impl Entry {
             self.open();
             return;
         }
+        crate::startwin::user_launched(exe, "");
         let (exe, target) = (exe.to_string(), self.target.clone());
         // Looking for the file can take seconds on an unplugged network
         // drive: on the launcher thread, like the launch itself.
@@ -250,6 +251,11 @@ fn load_link(data: &[u8]) -> (Option<Entry>, usize) {
         let _ = stream.Seek(0, STREAM_SEEK_CUR, Some(&mut pos));
         (link_entry(&link), pos as usize)
     }
+}
+
+/// The program a .lnk file starts.
+pub fn shortcut_target(lnk: &std::path::Path) -> Option<String> {
+    load_link(&std::fs::read(lnk).ok()?).0.map(|e| e.target)
 }
 
 fn link_entry(link: &IShellLinkW) -> Option<Entry> {

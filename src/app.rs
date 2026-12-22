@@ -335,6 +335,12 @@ fn run_pending_overlay() {
     }
 }
 
+/// What to do with startup apps' windows (`[startup.apps]`). None if the app
+/// state is busy.
+pub fn startup_window_rules() -> Option<std::collections::BTreeMap<String, String>> {
+    with_app(|a| a.config.startup.apps.clone())
+}
+
 /// Runs `f` on the app state. Creating or destroying windows inside `f` makes Windows
 /// send messages straight back to our window procedures on this thread; those
 /// re-entrant calls find the state busy and get None instead of panicking.
@@ -1167,6 +1173,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::snapshot::prune();
                 crate::bar::repaint_all();
             }
+            crate::startwin::check();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {

@@ -21,6 +21,17 @@ pub struct Config {
     pub clock: ClockCfg,
     pub theme: ThemeCfg,
     pub dnd: DndCfg,
+    pub startup: StartupCfg,
+}
+
+/// What happens to the windows of startup apps after sign-in (when Beckon is
+/// the shell).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StartupCfg {
+    /// Program file name = "normal", "minimized" or "tray" (close its first
+    /// window; apps with a tray icon keep running there).
+    pub apps: std::collections::BTreeMap<String, String>,
 }
 
 /// Do not disturb on a schedule and during full-screen apps.
@@ -868,6 +879,14 @@ mod tests {
         let cfg: Config = toml::from_str("[general]\nreplace_taskbar = false\n").unwrap();
         assert!(!cfg.general.replace_taskbar);
         assert_eq!(cfg.hotkeys.menu, "Alt+`");
+    }
+
+    #[test]
+    fn startup_window_choices() {
+        let cfg: Config =
+            toml::from_str("[startup.apps]\n\"steam.exe\" = \"minimized\"\n").unwrap();
+        assert_eq!(cfg.startup.apps["steam.exe"], "minimized");
+        assert!(Config::default().startup.apps.is_empty());
     }
 
     #[test]
