@@ -190,6 +190,26 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+/// The window of `list` that `hwnd` belongs to: itself, or the nearest of its
+/// owners. (Some listed windows have a hidden owner that is not listed.)
+pub fn listed_for(hwnd: HWND, list: &[HWND]) -> Option<HWND> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut h = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    // Owners don't go in circles, but the chain is another app's to change.
+    for _ in 0..16 {
+        if h.is_invalid() {
+            return None;
+        }
+        if list.contains(&h) {
+            return Some(h);
+        }
+        h = unsafe { GetWindow(h, GW_OWNER) }.ok()?;
+    }
+    None
+}
+
 /// Re-scans all top-level windows. Returns true if anything visible changed.
 pub fn refresh() -> bool {
     let mut found: Vec<HWND> = Vec::new();
@@ -197,8 +217,8 @@ pub fn refresh() -> bool {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut _ as isize));
     }
     let fg = unsafe { GetForegroundWindow() };
-    let active = (!fg.is_invalid())
-        .then(|| unsafe { GetAncestor(fg, GA_ROOTOWNER) })
+    let active = listed_for(fg, &found)
+        .or_else(|| (!fg.is_invalid()).then(|| unsafe { GetAncestor(fg, GA_ROOTOWNER) }))
         .filter(|h| !h.is_invalid());
     TRACKER.with(|t| {
         let mut t = t.borrow_mut();
@@ -718,6 +738,36 @@ pub fn move_to_next_monitor(hwnd: HWND) {
     move_to_monitor(hwnd, mons[(idx + 1) % mons.len()].handle);
 }
 
+/// Where a window at `r` on monitor `from` goes on monitor `to`: the same
+/// relative place, and the size it has at that monitor's scale, all on screen.
+fn moved_rect(r: &RECT, from: &crate::monitors::Monitor, to: &crate::monitors::Monitor) -> RECT {
+    let (f, t) = (&from.work, &to.work);
+    let (tw, th) = (t.right - t.left, t.bottom - t.top);
+    let k = to.dpi as f32 / from.dpi as f32;
+    let size = |len: i32, max: i32| ((len as f32 * k).round() as i32).min(max);
+    let (w, h) = (size(r.right - r.left, tw), size(r.bottom - r.top, th));
+    let rx = (r.left - f.left) as f32 / (f.right - f.left) as f32;
+    let ry = (r.top - f.top) as f32 / (f.bottom - f.top) as f32;
+    let x = t.left + (rx * tw as f32) as i32;
+    let y = t.top + (ry * th as f32) as i32;
+    // Windows' invisible borders reach a little over the edge of the screen.
+    let over = |past: i32| past.clamp(0, 16);
+    let x = util::keep_inside(
+        x,
+        w,
+        t.left - over(f.left - r.left),
+        t.right + over(r.right - f.right),
+        0,
+    );
+    let y = util::keep_inside(y, h, t.top, t.bottom + over(r.bottom - f.bottom), 0);
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
 /// Moves `hwnd` to monitor `to`, keeping its relative place and size (a
 /// maximized window stays maximized).
 pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) {
@@ -732,28 +782,7 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
     if from.handle == to.handle {
         return;
     }
-    let place = |r: &RECT| {
-        let (fw, fh) = (
-            (from.work.right - from.work.left) as f32,
-            (from.work.bottom - from.work.top) as f32,
-        );
-        let (tw, th) = (
-            (to.work.right - to.work.left) as f32,
-            (to.work.bottom - to.work.top) as f32,
-        );
-        let rx = (r.left - from.work.left) as f32 / fw;
-        let ry = (r.top - from.work.top) as f32 / fh;
-        let w = ((r.right - r.left) as f32).min(tw) as i32;
-        let h = ((r.bottom - r.top) as f32).min(th) as i32;
-        let x = to.work.left + (rx * tw) as i32;
-        let y = to.work.top + (ry * th) as i32;
-        RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        }
-    };
+    let place = |r: &RECT| moved_rect(r, from, to);
     let busy = !responsive(hwnd);
     if busy && unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
         // Moving these reads the window's size between steps, which a busy
@@ -808,20 +837,17 @@ pub fn move_to_monitor(hwnd: HWND, to: windows::Win32::Graphics::Gdi::HMONITOR) 
             return;
         }
         let n = place(&r);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            n.left,
-            n.top,
-            n.right - n.left,
-            n.bottom - n.top,
-            if busy {
-                // Moved when the app answers again.
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-            } else {
-                SWP_NOZORDER | SWP_NOACTIVATE
-            },
-        );
+        let flags = if busy {
+            // Moved when the app answers again.
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        } else {
+            SWP_NOZORDER | SWP_NOACTIVATE
+        };
+        // Twice between scales: arriving, the app sizes itself anew.
+        for _ in 0..if from.dpi == to.dpi { 1 } else { 2 } {
+            let (w, h) = (n.right - n.left, n.bottom - n.top);
+            let _ = SetWindowPos(hwnd, None, n.left, n.top, w, h, flags);
+        }
         if maximized {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
@@ -931,5 +957,48 @@ pub fn set_opacity(hwnd: HWND, percent: u8) {
             alpha,
             LWA_ALPHA,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitors::Monitor;
+
+    fn monitor(left: i32, w: i32, h: i32, dpi: u32) -> Monitor {
+        let r = rect(left, 0, w, h);
+        Monitor {
+            handle: HMONITOR::default(),
+            number: 1,
+            rect: r,
+            work: r,
+            dpi,
+        }
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    #[test]
+    fn a_moved_window_stays_on_screen() {
+        let wide = monitor(0, 3440, 1440, 96);
+        let small = monitor(3440, 1920, 1080, 96);
+        // The right half of the wide one.
+        let r = moved_rect(&rect(1720, 0, 1720, 1440), &wide, &small);
+        assert_eq!(r, rect(3440 + 200, 0, 1720, 1080));
+        // Same place on an equal monitor, invisible borders included.
+        let twin = monitor(3440, 3440, 1440, 96);
+        let r = moved_rect(&rect(1713, 0, 1734, 1447), &wide, &twin);
+        assert_eq!((r.left, r.right), (3440 + 1713, 3440 + 3447));
+        // Bigger scale, bigger window.
+        let sharp = monitor(3440, 3840, 2160, 144);
+        let r = moved_rect(&rect(0, 0, 800, 600), &wide, &sharp);
+        assert_eq!(r, rect(3440, 0, 1200, 900));
     }
 }

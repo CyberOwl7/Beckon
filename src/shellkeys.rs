@@ -112,8 +112,7 @@ pub fn perform(k: ShellKey) {
         ShellKey::Desktop => toggle_desktop(),
         ShellKey::MinimizeAll => {
             // Kept so Win+Shift+M (or Win+D) can bring them back.
-            let list = minimize_all();
-            SHOWN_DESKTOP.with(|s| *s.borrow_mut() = list);
+            minimize_all();
         }
         ShellKey::RestoreAll => restore_all(),
         ShellKey::Project => crate::apps::open("ms-settings-displays-topology:projection"),
@@ -340,14 +339,49 @@ fn app_windows() -> Vec<HWND> {
     out
 }
 
-fn minimize_all() -> Vec<isize> {
+/// Minimizes every app window and remembers which, for `restore_all`.
+fn minimize_all() {
+    use windows::Win32::Foundation::{
+        GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
+    };
     let list = app_windows();
     for h in &list {
         unsafe {
+            SetLastError(WIN32_ERROR(0));
             let _ = ShowWindowAsync(*h, SW_MINIMIZE);
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                // An admin window: it does take the system command.
+                let sc = WPARAM(SC_MINIMIZE as usize);
+                let _ = PostMessageW(Some(*h), WM_SYSCOMMAND, sc, LPARAM(0));
+            }
         }
     }
-    list.into_iter().map(|h| h.0 as isize).collect()
+    let list = list.into_iter().map(|h| h.0 as isize).collect();
+    SHOWN_DESKTOP.with(|s| {
+        let mut s = s.borrow_mut();
+        let old = std::mem::take(&mut *s);
+        *s = remember(list, old, away);
+    });
+}
+
+/// The windows to bring back: those minimized `now`, then the ones from
+/// `before` that are still away. Pressing the keys again loses none.
+fn remember(now: Vec<isize>, before: Vec<isize>, away: impl Fn(isize) -> bool) -> Vec<isize> {
+    let mut list = now;
+    for h in before {
+        if !list.contains(&h) && away(h) {
+            list.push(h);
+        }
+    }
+    list
+}
+
+/// Minimized, or hidden by its app when that happened (to the tray).
+fn away(h: isize) -> bool {
+    let h = crate::util::isize_to_hwnd(h);
+    unsafe {
+        IsWindow(Some(h)).as_bool() && (IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool())
+    }
 }
 
 fn restore_all() {
@@ -357,10 +391,7 @@ fn restore_all() {
     for raw in list.iter().rev() {
         let h = crate::util::isize_to_hwnd(*raw);
         unsafe {
-            // Some apps also hide their window when minimized (to the tray).
-            if IsWindow(Some(h)).as_bool()
-                && (IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool())
-            {
+            if away(*raw) {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
                 waiting.push(*raw);
             }
@@ -408,11 +439,16 @@ pub fn toggle_desktop() {
             IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool()
         })
     });
-    if pending && app_windows().is_empty() {
+    // A window without a minimize button may have stayed when the others went.
+    let stayed = |h: &HWND| {
+        let style = unsafe { GetWindowLongPtrW(*h, GWL_STYLE) } as u32;
+        style & WS_MINIMIZEBOX.0 == 0
+            && SHOWN_DESKTOP.with(|s| s.borrow().contains(&(h.0 as isize)))
+    };
+    if pending && app_windows().iter().all(stayed) {
         restore_all();
     } else {
-        let list = minimize_all();
-        SHOWN_DESKTOP.with(|s| *s.borrow_mut() = list);
+        minimize_all();
     }
 }
 
@@ -561,5 +597,18 @@ fn stamp(n: u32) -> String {
         base
     } else {
         format!("{base} ({n})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remember;
+
+    #[test]
+    fn pressing_again_forgets_no_window() {
+        // Nothing left to minimize: the first ones still come back.
+        assert_eq!(remember(vec![], vec![1, 2], |_| true), [1, 2]);
+        // A new one goes first; one opened by hand meanwhile is dropped.
+        assert_eq!(remember(vec![3], vec![1, 2, 3], |h| h != 2), [3, 1]);
     }
 }
