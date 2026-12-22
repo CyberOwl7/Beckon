@@ -728,9 +728,14 @@ pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     }
 }
 
+/// Like clicking the window's X. Windows of apps running as admin refuse
+/// WM_CLOSE from Beckon, but take the system command (see `show_cmd`).
 pub fn close(hwnd: HWND) {
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    let post = |msg: u32, wp: u32| unsafe {
+        PostMessageW(Some(hwnd), msg, WPARAM(wp as usize), LPARAM(0))
+    };
+    if let Err(e) = post(WM_CLOSE, 0).or_else(|_| post(WM_SYSCOMMAND, SC_CLOSE)) {
+        tracing::info!(hwnd = hwnd.0 as isize, "close refused ({e})");
     }
 }
 

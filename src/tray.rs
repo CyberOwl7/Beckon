@@ -1028,6 +1028,9 @@ pub fn click(id: u64, kind: Click, anchor: POINT) {
         }
     }
     let v4 = icon.version >= 4;
+    // NOTIFYICON_VERSION: these get the "selected" and "menu" messages too,
+    // with the older layout. Some apps listen to nothing else.
+    let v3 = icon.version >= 3;
     let send = |m: u32| {
         let (wp, lp) = if v4 {
             (
@@ -1045,14 +1048,14 @@ pub fn click(id: u64, kind: Click, anchor: POINT) {
         Click::Left => {
             send(WM_LBUTTONDOWN);
             send(WM_LBUTTONUP);
-            if v4 {
+            if v3 {
                 send(NIN_SELECT);
             }
         }
         Click::Right => {
             send(WM_RBUTTONDOWN);
             send(WM_RBUTTONUP);
-            if v4 {
+            if v3 {
                 send(WM_CONTEXTMENU);
             }
         }

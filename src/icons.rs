@@ -788,7 +788,7 @@ unsafe extern "system" fn find_core_window(child: HWND, data: LPARAM) -> BOOL {
 }
 
 /// Store apps live inside ApplicationFrameHost; their real process owns a child CoreWindow.
-fn app_process_window(hwnd: HWND) -> HWND {
+pub fn app_process_window(hwnd: HWND) -> HWND {
     if crate::util::class_name(hwnd) == "ApplicationFrameWindow" {
         let mut core = HWND::default();
         unsafe {
