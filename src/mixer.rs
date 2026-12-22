@@ -368,13 +368,13 @@ fn place() {
     let w = (WIDTH * s).round() as i32;
     let h = ((hd * s).round() as i32).min(work.bottom - work.top - 16);
     let gap = (10.0 * s) as i32;
-    let x = (anchor.x - w / 2).clamp(work.left + 8, (work.right - w - 8).max(work.left));
+    let x = crate::util::keep_inside(anchor.x - w / 2, w, work.left, work.right, 8);
     let y = if above {
         anchor.y - gap - h
     } else {
         anchor.y + gap
     };
-    let y = y.clamp(work.top + 8, (work.bottom - h - 8).max(work.top));
+    let y = crate::util::keep_inside(y, h, work.top, work.bottom, 8);
     with(|m| {
         m.dpi = dpi;
         m.origin = POINT { x, y };

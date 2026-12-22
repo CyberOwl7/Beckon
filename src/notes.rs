@@ -321,19 +321,14 @@ impl Panel {
         let hd = (self.content_h + cal_h).min(max_h);
         let (w, h) = ((WIDTH * s).round() as i32, (hd * s).round() as i32);
         let gap = (10.0 * s) as i32;
-        let x = (self.anchor.x - w / 2).clamp(
-            self.work.left + gap,
-            (self.work.right - w - gap).max(self.work.left),
-        );
+        let (work, x) = (self.work, self.anchor.x - w / 2);
+        let x = crate::util::keep_inside(x, w, work.left, work.right, gap);
         let y = if self.above {
             self.anchor.y - gap - h
         } else {
             self.anchor.y + gap
         };
-        let y = y.clamp(
-            self.work.top + gap,
-            (self.work.bottom - h - gap).max(self.work.top),
-        );
+        let y = crate::util::keep_inside(y, h, work.top, work.bottom, gap);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }

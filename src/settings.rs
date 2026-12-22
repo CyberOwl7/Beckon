@@ -83,7 +83,7 @@ enum Ctl {
 }
 
 /// What a row changes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Act {
     None,
     /// A config value at this path.
@@ -115,8 +115,8 @@ enum Act {
     QuietRemove(String),
     /// Add a program to that list: from running apps, or by browsing.
     QuietAdd,
-    /// A profile's buttons (Switch, Update, Rename, Delete), by index in `profiles::list()`.
-    Profile(usize),
+    /// A profile's buttons (Switch, Update, Rename, Delete), by name.
+    Profile(String),
     ProfileSave,
     /// The weather city: Change / Clear.
     WeatherCity,
@@ -130,7 +130,7 @@ enum Act {
     BoolOrRemove(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum AboutAct {
     Folders,
     Pause,
@@ -259,11 +259,12 @@ fn name_of<T: serde::Serialize>(v: &T) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum EditTarget {
     Start(usize),
     Bar(usize),
-    Profile(usize),
+    /// By name: the list is sorted, so a rename moves profiles.
+    Profile(String),
     WeatherCity,
     CustomColor,
 }
@@ -1825,7 +1826,7 @@ impl Settings {
                     Act::ProfileSave,
                 ));
                 let active = crate::profiles::active();
-                for (i, p) in crate::profiles::list().into_iter().enumerate() {
+                for p in crate::profiles::list() {
                     let on = active.as_deref() == Some(p.name.as_str());
                     r.push(header(&if on {
                         format!("{} (current)", p.name)
@@ -1835,7 +1836,7 @@ impl Settings {
                     let ctl = self
                         .editing
                         .as_ref()
-                        .filter(|(e, _)| *e == EditTarget::Profile(i))
+                        .filter(|(e, _)| matches!(e, EditTarget::Profile(n) if *n == p.name))
                         .map_or_else(
                             || {
                                 Ctl::Buttons(vec![
@@ -1847,7 +1848,12 @@ impl Settings {
                             },
                             |(_, t)| Ctl::Edit(t.to_string()),
                         );
-                    r.push(row(&p.name, &p.describe(), ctl, Act::Profile(i)));
+                    r.push(row(
+                        &p.name,
+                        &p.describe(),
+                        ctl,
+                        Act::Profile(p.name.clone()),
+                    ));
                     let key = format!("profile:{}", p.name);
                     let shown = if self.recording.as_deref() == Some(key.as_str()) {
                         "Press keys…".to_string()
@@ -2692,10 +2698,8 @@ fn commit_edit() {
     let pin = match target {
         EditTarget::Start(i) => pins.start.get_mut(i),
         EditTarget::Bar(i) => pins.bar.get_mut(i),
-        EditTarget::Profile(i) => {
-            if let Some(p) = crate::profiles::list().get(i) {
-                crate::profiles::rename(&p.name, name);
-            }
+        EditTarget::Profile(old) => {
+            crate::profiles::rename(&old, name);
             return;
         }
         EditTarget::WeatherCity | EditTarget::CustomColor => return,
@@ -2707,7 +2711,7 @@ fn commit_edit() {
     }
 }
 
-fn click(hit: Hit) {
+fn click(mut hit: Hit) {
     // Clicking anywhere but the rename field saves the new name.
     let in_field = match hit {
         Hit::Ctl(i, _) => {
@@ -2717,8 +2721,31 @@ fn click(hit: Hit) {
         _ => false,
     };
     if !in_field && with_settings(|s| s.editing.is_some()) == Some(true) {
+        let row = |s: &Settings, i: usize| s.rows.get(i).map(|r| r.act.clone());
+        let was = match hit {
+            Hit::Ctl(i, _) => with_settings(|s| row(s, i)).flatten(),
+            _ => None,
+        };
         commit_edit();
         with_settings(|s| s.rebuild());
+        // The new name can move rows (profiles are sorted by name): press
+        // what was clicked, wherever it is now.
+        if let Hit::Ctl(i, part) = hit {
+            let now = with_settings(|s| {
+                if row(s, i) == was {
+                    return Some(i);
+                }
+                s.rows.iter().position(|r| Some(&r.act) == was.as_ref())
+            })
+            .flatten();
+            match now {
+                Some(i) => hit = Hit::Ctl(i, part),
+                None => {
+                    paint();
+                    return;
+                }
+            }
+        }
     }
     if hit != Hit::Search {
         with_settings(|s| s.search_focus = false);
@@ -3027,30 +3054,25 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::ProfileSave, _) => {
             crate::profiles::save_current(None);
         }
-        (Act::Profile(i), _) => {
-            let Some(p) = crate::profiles::list().into_iter().nth(*i) else {
-                return;
-            };
-            match part {
-                0 => crate::profiles::apply(&p.name),
-                1 => {
-                    crate::profiles::save_current(Some(&p.name));
-                }
-                2 => {
-                    with_settings(|s| {
-                        s.editing = Some((
-                            EditTarget::Profile(*i),
-                            crate::textbox::TextField::new(&p.name),
-                        ))
-                    });
-                    unsafe {
-                        let _ = SetFocus(Some(hwnd));
-                    }
-                }
-                3 => crate::profiles::delete(&p.name),
-                _ => {}
+        (Act::Profile(name), _) => match part {
+            0 => crate::profiles::apply(name),
+            1 => {
+                crate::profiles::save_current(Some(name));
             }
-        }
+            2 => {
+                with_settings(|s| {
+                    s.editing = Some((
+                        EditTarget::Profile(name.clone()),
+                        crate::textbox::TextField::new(name),
+                    ))
+                });
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+            3 => crate::profiles::delete(name),
+            _ => {}
+        },
         (Act::RuleRemove(usize::MAX), _) => {
             let p = crate::paths::config_dir().join("app_rules.toml");
             if !p.exists() {

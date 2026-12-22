@@ -383,8 +383,11 @@ fn open_level(items: Vec<Item>, place: Place) {
     };
     let s = dpi as f32 / 96.0;
     let (wd, tops, full_h) = layout(&items);
-    // Long menus scroll: show at most MAX_ROWS rows' worth.
-    let hd = full_h.min(PAD * 2.0 + MAX_ROWS as f32 * row_h());
+    // Long menus scroll: show at most MAX_ROWS rows' worth,
+    // and never more than the screen has room for.
+    let hd = full_h
+        .min(PAD * 2.0 + MAX_ROWS as f32 * row_h())
+        .min((work.bottom - work.top - 8) as f32 / s);
     let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
     let (x, y) = match place {
         Place::Point(p) => {
@@ -412,8 +415,8 @@ fn open_level(items: Vec<Item>, place: Place) {
             (x, r.top - (PAD * s) as i32)
         }
     };
-    let x = x.clamp(work.left + 4, (work.right - w - 4).max(work.left));
-    let y = y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top));
+    let x = crate::util::keep_inside(x, w, work.left, work.right, 4);
+    let y = crate::util::keep_inside(y, h, work.top, work.bottom, 4);
     let depth = LEVELS.with(|l| l.borrow().len());
     // The first menu takes focus (so clicking elsewhere closes it and keys
     // reach it); submenus don't.

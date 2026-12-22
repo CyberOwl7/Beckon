@@ -20,6 +20,8 @@ const CLASS: PCWSTR = w!("Beckon.QuickNotes");
 const ID_EDIT: usize = 1;
 /// Saves a moment after the last keystroke.
 const TIMER_SAVE: usize = 1;
+/// The next try after `notes.txt` could not be written.
+const SAVE_AGAIN_MS: u32 = 2000;
 const W: i32 = 380;
 const H: i32 = 300;
 const HEADER: i32 = 34;
@@ -31,7 +33,14 @@ struct State {
     title_font: HFONT,
     bg: HBRUSH,
     theme: Theme,
+    /// Typed text that is in no file yet.
     dirty: bool,
+    /// The text is in this file instead of `notes.txt`.
+    aside: Option<Aside>,
+    /// `notes.txt` could not be read: leave it alone.
+    unreadable: bool,
+    /// The last save reached no file at all; it is tried again.
+    failed: bool,
 }
 
 thread_local! {
@@ -42,31 +51,101 @@ fn path() -> std::path::PathBuf {
     crate::paths::config_dir().join("notes.txt")
 }
 
-/// The note file exists but couldn't be read: don't save over it.
-static READ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where the note goes while `notes.txt` can't be used.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Aside {
+    /// The whole note: it was read, but could not be written.
+    Whole,
+    /// Only new text: the note could not be read.
+    Added,
+}
 
-fn load() -> String {
-    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+fn aside_path(a: Aside) -> std::path::PathBuf {
+    path().with_extension(match a {
+        Aside::Whole => "unsaved.txt",
+        Aside::Added => "added.txt",
+    })
+}
+
+/// The note as opened.
+#[derive(PartialEq, Debug)]
+struct Loaded {
+    text: String,
+    /// `notes.txt` can't be read, so the text is this file's.
+    aside: Option<Aside>,
+    /// The text has something `notes.txt` lacks.
+    dirty: bool,
+}
+
+/// Puts the note together. `main` is `notes.txt` (Err: unreadable), `whole`
+/// the text kept aside when it last could not be written and whether that is
+/// newer than `notes.txt`, `added` what was typed while it was unreadable.
+fn compose(
+    main: Result<String, ()>,
+    whole: Option<(String, bool)>,
+    added: Option<String>,
+) -> Loaded {
+    let add = |text: &mut String, more: &str| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(more);
+    };
+    let Ok(mut text) = main else {
+        let (text, aside) = match whole {
+            Some((w, _)) => (w, Aside::Whole),
+            None => (added.unwrap_or_default(), Aside::Added),
+        };
+        return Loaded {
+            text,
+            aside: Some(aside),
+            dirty: false,
+        };
+    };
+    let dirty = whole.is_some() || added.is_some();
+    match whole {
+        Some((w, true)) => text = w,
+        // Written elsewhere since then: keep both.
+        Some((w, false)) if w != text => add(&mut text, &w),
+        _ => {}
+    }
+    if let Some(a) = added {
+        add(&mut text, &a);
+    }
+    Loaded {
+        text,
+        aside: None,
+        dirty,
+    }
+}
+
+fn load() -> Loaded {
     let p = path();
-    let bytes = match std::fs::read(&p) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+    let main = match std::fs::read(&p) {
+        Ok(b) => Ok(match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(e) => {
+                // Not UTF-8 (saved in another encoding elsewhere): keep the
+                // original before the note is saved back as UTF-8.
+                let _ = std::fs::write(p.with_extension("original.txt"), e.as_bytes());
+                String::from_utf8_lossy(e.as_bytes()).into_owned()
+            }
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => {
             // Saving over a file we couldn't read would lose it.
-            tracing::warn!("reading quick notes failed, not saving this time: {e}");
-            READ_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return String::new();
+            tracing::warn!("reading quick notes failed, new text is kept aside: {e}");
+            Err(())
         }
     };
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            // Not UTF-8 (saved in another encoding elsewhere): keep the
-            // original before the note is saved back as UTF-8.
-            let _ = std::fs::write(p.with_extension("original.txt"), e.as_bytes());
-            String::from_utf8_lossy(e.as_bytes()).into_owned()
-        }
-    }
+    let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let whole = std::fs::read_to_string(aside_path(Aside::Whole))
+        .ok()
+        .map(|t| (t, changed(&aside_path(Aside::Whole)) >= changed(&p)));
+    let added = std::fs::read_to_string(aside_path(Aside::Added))
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    compose(main, whole, added)
 }
 
 fn dpi_of(mon: HMONITOR) -> u32 {
@@ -222,7 +301,9 @@ fn open(theme: Theme) {
             let _ =
                 windows::Win32::UI::Controls::SetWindowTheme(edit, w!("DarkMode_Explorer"), None);
         }
-        let text: Vec<u16> = load()
+        let loaded = load();
+        let text: Vec<u16> = loaded
+            .text
             .replace("\r\n", "\n")
             .replace('\n', "\r\n")
             .encode_utf16()
@@ -248,39 +329,104 @@ fn open(theme: Theme) {
                 title_font,
                 bg,
                 theme,
-                dirty: false,
+                dirty: loaded.dirty,
+                aside: loaded.aside,
+                unreadable: loaded.aside.is_some(),
+                failed: false,
             })
         });
+        if loaded.dirty {
+            save();
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(edit));
     }
 }
 
-fn save() {
+/// Saves the note if it changed. False if its text is in no file at all.
+fn save() -> bool {
     STATE.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else {
-            return;
+            return false;
         };
-        let Some(st) = s.as_mut() else { return };
-        if !st.dirty || READ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
+        let Some(st) = s.as_mut() else { return true };
+        // Kept aside only because writing failed: try the real file again.
+        let retry = st.aside.is_some() && !st.unreadable;
+        if !st.dirty && !retry {
+            return true;
         }
-        st.dirty = false;
         unsafe {
             let n = GetWindowTextLengthW(st.edit) as usize;
             let mut buf = vec![0u16; n + 1];
             let got = GetWindowTextW(st.edit, &mut buf) as usize;
             let text = String::from_utf16_lossy(&buf[..got]);
-            if let Err(e) = crate::util::write_atomic(&path(), text) {
-                tracing::warn!("saving quick notes failed: {e}");
+            let to = match st.aside {
+                Some(a) if st.unreadable => a,
+                _ => match crate::util::write_atomic(&path(), &text) {
+                    Ok(()) => {
+                        for a in [Aside::Whole, Aside::Added] {
+                            let _ = std::fs::remove_file(aside_path(a));
+                        }
+                        st.dirty = false;
+                        st.failed = false;
+                        if st.aside.take().is_some() {
+                            let _ = InvalidateRect(Some(st.hwnd), None, true);
+                        }
+                        return true;
+                    }
+                    Err(e) => {
+                        if !retry {
+                            tracing::warn!("saving quick notes failed: {e}");
+                        }
+                        SetTimer(Some(st.hwnd), TIMER_SAVE, SAVE_AGAIN_MS, None);
+                        Aside::Whole
+                    }
+                },
+            };
+            // Already there from the last try.
+            if st.dirty {
+                match crate::util::write_atomic(&aside_path(to), &text) {
+                    Ok(()) => {
+                        st.dirty = false;
+                        st.failed = false;
+                        st.aside = Some(to);
+                        if to == Aside::Whole {
+                            // Already part of the whole note.
+                            let _ = std::fs::remove_file(aside_path(Aside::Added));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("keeping quick notes aside failed: {e}");
+                        st.failed = true;
+                        SetTimer(Some(st.hwnd), TIMER_SAVE, SAVE_AGAIN_MS, None);
+                    }
+                }
             }
+            let _ = InvalidateRect(Some(st.hwnd), None, true);
         }
-    });
+        !st.dirty
+    })
 }
 
+/// What the note's title row says about saving.
+fn hint(st: &State) -> &'static str {
+    if st.failed {
+        "Not saved yet · trying again"
+    } else if st.unreadable {
+        "Can't open your note · new text is kept"
+    } else if st.aside.is_some() {
+        "Note file in use · kept in a copy"
+    } else {
+        "Saved as you type · Esc closes"
+    }
+}
+
+/// Closes the note, unless its text could not be saved anywhere.
 pub fn close() {
-    save();
+    if !save() {
+        return;
+    }
     let st = STATE.with(|s| s.borrow_mut().take());
     if let Some(st) = st {
         unsafe {
@@ -351,8 +497,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         &mut tr,
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT,
                     );
-                    let mut hint: Vec<u16> =
-                        "Saved as you type · Esc closes".encode_utf16().collect();
+                    let mut hint: Vec<u16> = hint(st).encode_utf16().collect();
                     DrawTextW(
                         hdc,
                         &mut hint,
@@ -403,5 +548,39 @@ pub fn pre_translate(msg: &MSG) -> bool {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole(t: &str, newer: bool) -> Option<(String, bool)> {
+        Some((t.into(), newer))
+    }
+
+    #[test]
+    fn puts_a_note_together() {
+        let l = compose(Ok("a".into()), None, None);
+        assert_eq!((l.text.as_str(), l.aside, l.dirty), ("a", None, false));
+        // Could not be written last time: the copy is the newer note.
+        let l = compose(Ok("a".into()), whole("a b", true), None);
+        assert_eq!((l.text.as_str(), l.dirty), ("a b", true));
+        // Unless the file was changed elsewhere since: keep both.
+        let l = compose(Ok("new".into()), whole("a b", false), None);
+        assert_eq!(l.text, "new\na b");
+        // Typed while it could not be read.
+        let l = compose(Ok("a\n".into()), None, Some("more".into()));
+        assert_eq!((l.text.as_str(), l.dirty), ("a\nmore", true));
+    }
+
+    #[test]
+    fn an_unreadable_note_is_left_alone() {
+        let l = compose(Err(()), None, None);
+        assert_eq!((l.text.as_str(), l.aside), ("", Some(Aside::Added)));
+        let l = compose(Err(()), None, Some("more".into()));
+        assert_eq!((l.text.as_str(), l.aside), ("more", Some(Aside::Added)));
+        let l = compose(Err(()), whole("a b", true), Some("more".into()));
+        assert_eq!((l.text.as_str(), l.aside), ("a b", Some(Aside::Whole)));
     }
 }

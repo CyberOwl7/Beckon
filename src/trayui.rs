@@ -254,13 +254,13 @@ pub(crate) fn place(
     flags: SET_WINDOW_POS_FLAGS,
 ) -> POINT {
     let (work, _) = monitor_at(anchor);
-    let x = (anchor.x - w / 2).clamp(work.left + 4, (work.right - w - 4).max(work.left));
+    let x = crate::util::keep_inside(anchor.x - w / 2, w, work.left, work.right, 4);
     let y = if above {
         anchor.y - gap - h
     } else {
         anchor.y + gap
     };
-    let y = y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top));
+    let y = crate::util::keep_inside(y, h, work.top, work.bottom, 4);
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags | SWP_NOACTIVATE);
     }
