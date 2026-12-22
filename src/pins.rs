@@ -228,6 +228,20 @@ impl Pins {
             .any(|p| p.target.eq_ignore_ascii_case(target))
     }
 
+    /// Whether the start grid has this app: by its target, or by a shortcut of
+    /// its name (pinned while Windows' app list didn't have it yet).
+    pub fn has_start_app(&self, app: &crate::apps::App) -> bool {
+        self.is_start_pinned(&app.target)
+            || self.start.iter().any(|p| {
+                let path = std::path::Path::new(&p.target);
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                    && path
+                        .file_stem()
+                        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&app.name))
+            })
+    }
+
     /// Adds to the start grid unless it is already there. Returns true if added.
     pub fn add_start(&mut self, pin: Pin) -> bool {
         if self.is_start_pinned(&pin.target) {
@@ -291,7 +305,7 @@ impl Pins {
 pub fn for_app(app: &crate::apps::App) -> Pin {
     Pin {
         name: app.name.clone(),
-        target: app_target(&app.id),
+        target: app.target.clone(),
         ..Default::default()
     }
 }

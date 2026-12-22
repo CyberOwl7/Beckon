@@ -235,19 +235,11 @@ pub fn forget_key(key: u64) {
     });
 }
 
-/// Icon for an app in shell:AppsFolder, by its parsing name. Cached. The
+/// Icon for anything the shell can parse: a file, folder, shortcut or shell: path.
+/// `icon_only` false gives a thumbnail instead (pictures). Cached by text and size. The
 /// first request for an icon gives None while it is read in the background
 /// (see `parsing_cached`); every window that shows icons is repainted when
 /// it arrives.
-pub fn for_app(id: &str, px: u32) -> Option<ID2D1Bitmap> {
-    let px = px.clamp(8, 256);
-    with_cache(|c, wic, gfx| {
-        parsing_cached(c, &format!("shell:AppsFolder\\{id}"), true, px, wic, gfx).ready()
-    })
-}
-
-/// Icon for anything the shell can parse: a file, folder, shortcut or shell: path.
-/// `icon_only` false gives a thumbnail instead (pictures). Cached by text and size.
 pub fn for_target(target: &str, icon_only: bool, px: u32) -> Option<ID2D1Bitmap> {
     let px = px.clamp(8, 256);
     with_cache(|c, wic, gfx| parsing_cached(c, target, icon_only, px, wic, gfx).ready())
