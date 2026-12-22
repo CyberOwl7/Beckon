@@ -416,21 +416,24 @@ pub fn start(notify: HWND) {
             let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .and_then(|op| op.join())
             {
-                Ok(m) => m,
+                Ok(m) => Some(m),
                 Err(e) => {
+                    // AIMP and the media keys still work.
                     tracing::warn!("media sessions unavailable: {e}");
-                    return;
+                    None
                 }
             };
             let (t1, t2) = (tx.clone(), tx.clone());
-            let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = t1.send(Msg::Sessions);
-                Ok(())
-            }));
-            let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = t2.send(Msg::Sessions);
-                Ok(())
-            }));
+            if let Some(manager) = &manager {
+                let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = t1.send(Msg::Sessions);
+                    Ok(())
+                }));
+                let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = t2.send(Msg::Sessions);
+                    Ok(())
+                }));
+            }
             let mut watched: Vec<Watched> = Vec::new();
             let (mut next_id, mut next_art) = (0u64, 0u64);
             let _ = tx.send(Msg::Sessions);
@@ -463,7 +466,8 @@ pub fn start(notify: HWND) {
                         }
                         Msg::Playback(id) => playback.push(id),
                         Msg::Cmd(c, Target::Current { keys }) => {
-                            run_cmd(manager.GetCurrentSession().ok().as_ref(), c, keys);
+                            let now = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
+                            run_cmd(now.as_ref(), c, keys);
                         }
                         Msg::Aimp(track) => aimp_news = Some(track),
                         Msg::Cmd(c, Target::Session(AIMP)) => crate::aimp::command(c),
@@ -484,8 +488,8 @@ pub fn start(notify: HWND) {
                     Some(None) => (aimp, aimp_cover) = (None, None),
                     None => {}
                 }
-                if sessions {
-                    let fresh = sync(&manager, &mut watched, &mut next_id, &tx);
+                if let (true, Some(manager)) = (sessions, &manager) {
+                    let fresh = sync(manager, &mut watched, &mut next_id, &tx);
                     songs.extend(&fresh);
                     playback.extend(&fresh);
                 }

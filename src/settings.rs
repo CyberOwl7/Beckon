@@ -2417,6 +2417,13 @@ impl Settings {
                         }
                         hits.push((cr, Hit::Ctl(i, 0)));
                     }
+                    Ctl::Choice(options, cur) if options.len() > MAX_INLINE => {
+                        p.fill_round_rect(cr, 5.0, if hov(PICK) { theme.hover } else { field });
+                        let label = options.iter().find(|(v, _)| v == cur).map_or(cur, |(_, l)| l);
+                        p.text(label, RectF::new(cr.x + 12.0, cr.y, cr.w - 40.0, cr.h), 13.0, 400, false, theme.text);
+                        p.glyph('\u{E70D}', RectF::new(cr.x + cr.w - 30.0, cr.y, 24.0, cr.h), 10.0, theme.text_dim);
+                        hits.push((cr, Hit::Ctl(i, PICK)));
+                    }
                     Ctl::Choice(options, cur) => {
                         let mut x = cr.x;
                         for (k, (v, label)) in options.iter().enumerate() {
@@ -2550,10 +2557,27 @@ impl Settings {
     }
 }
 
+/// A choice with more options than this is a button that opens a list.
+const MAX_INLINE: usize = 12;
+/// The part of a control that is that button.
+const PICK: i32 = -1;
+
+/// Shows the options of a long choice. Returns the picked one's index.
+fn pick_option(options: &[(String, String)], cur: &str, theme: Theme) -> Option<i32> {
+    let items = options
+        .iter()
+        .enumerate()
+        .map(|(i, (v, l))| crate::popup::Item::new(i + 1, l).checked(v == cur))
+        .collect();
+    let i = crate::popup::show(items, theme)?.checked_sub(1)?;
+    (i < options.len()).then_some(i as i32)
+}
+
 fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
     match ctl {
         Ctl::Header | Ctl::Note => 0.0,
         Ctl::Toggle(_) => 96.0,
+        Ctl::Choice(options, _) if options.len() > MAX_INLINE => 130.0,
         Ctl::Choice(options, _) => {
             options
                 .iter()
@@ -2813,6 +2837,16 @@ fn click(mut hit: Hit) {
             })
             .flatten() else {
                 return;
+            };
+            let part = match &row.ctl {
+                Ctl::Choice(options, cur) if part == PICK => {
+                    let theme = Theme::current(cfg.bar.theme, false);
+                    match pick_option(options, cur, theme) {
+                        Some(p) => p,
+                        None => return,
+                    }
+                }
+                _ => part,
             };
             run(&row, part, &cfg, hwnd, main);
             with_settings(|s| s.reload());

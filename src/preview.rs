@@ -196,6 +196,8 @@ enum Part {
     Slider,
     Play,
     Next,
+    /// Anywhere else in the row: does nothing.
+    Row,
 }
 
 /// The audio row of a cell, and its parts.
@@ -247,7 +249,7 @@ fn audio_hit(p: &Preview, x: f32, y: f32) -> Option<(usize, Part)> {
             .find(|(_, r)| r.contains(x, y))
             .map(|(k, _)| k);
         // Elsewhere in the row does nothing (it never switches windows).
-        Some((i, part.unwrap_or(Part::Slider)))
+        Some((i, part.unwrap_or(Part::Row)))
     })
 }
 
@@ -1078,7 +1080,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 crate::media::command_to(id, cmd);
                             }
                         }
-                        Part::Slider => {}
+                        Part::Slider | Part::Row => {}
                     }
                     paint();
                 }

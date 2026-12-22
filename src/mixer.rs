@@ -74,6 +74,8 @@ struct Mixer {
     selected: Option<Row>,
     dragging: Option<Row>,
     tracking: bool,
+    /// How far the rows are scrolled, when not all fit.
+    scroll: f32,
 }
 
 thread_local! {
@@ -160,6 +162,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
             selected: None,
             dragging: None,
             tracking: false,
+            scroll: 0.0,
         })
     });
     place();
@@ -194,9 +197,10 @@ impl Mixer {
         self.dpi as f32 / 96.0
     }
 
+    /// Every row, with where it is now (rows scrolled out of view included).
     fn rows(&self) -> Vec<(Row, f32, f32)> {
         let mut out = Vec::new();
-        let mut y = TITLE_H + PAD;
+        let mut y = TITLE_H + PAD - self.scroll;
         for (d, dev) in self.devices.iter().enumerate() {
             out.push((Row::Device(d), y, DEVICE_H));
             y += DEVICE_H;
@@ -211,8 +215,34 @@ impl Mixer {
 
     fn height(&self) -> f32 {
         let rows = self.rows();
-        let body = rows.last().map_or(TITLE_H + PAD + APP_H, |(_, y, h)| y + h);
+        let body = rows
+            .last()
+            .map_or(TITLE_H + PAD + APP_H, |(_, y, h)| y + h + self.scroll);
         body + PAD + 4.0
+    }
+
+    /// Scrolls by `by`, as far as there are rows. True if it moved.
+    fn scroll_by(&mut self, by: f32) -> bool {
+        let max = (self.height() - self.size.1 as f32 / self.scale()).max(0.0);
+        // Less than a pixel over is rounding, not a hidden row.
+        let max = if max < 1.0 { 0.0 } else { max };
+        let to = (self.scroll + by).clamp(0.0, max);
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+
+    /// Scrolls the selected row into view.
+    fn show_selected(&mut self) {
+        let row = self
+            .rows()
+            .into_iter()
+            .find(|(r, _, _)| Some(*r) == self.selected);
+        let Some((_, y, h)) = row else { return };
+        let (top, bottom) = (TITLE_H + PAD, self.size.1 as f32 / self.scale() - PAD);
+        if y < top {
+            self.scroll_by(y - top);
+        } else if y + h > bottom {
+            self.scroll_by(y + h - bottom);
+        }
     }
 
     fn parts(&self, row: Row, y: f32, h: f32) -> (RectF, RectF, RectF) {
@@ -229,6 +259,9 @@ impl Mixer {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<(Row, Part)> {
+        if y < TITLE_H {
+            return None;
+        }
         for (row, ry, rh) in self.rows() {
             if y < ry || y >= ry + rh {
                 continue;
@@ -387,6 +420,7 @@ fn place() {
                 None => m.surface = Surface::new(hwnd, w as u32, h as u32).ok(),
             }
         }
+        m.scroll_by(0.0);
     });
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -446,9 +480,13 @@ fn paint() {
                     theme.text_dim,
                 );
             }
+            p.push_clip(RectF::new(0.0, TITLE_H, wd, hd - TITLE_H));
             for (row, y, h) in m.rows() {
                 if y > hd {
                     break;
+                }
+                if y + h < TITLE_H {
+                    continue;
                 }
                 let (name_r, mute_r, slider_r) = m.parts(row, y, h);
                 let rr = RectF::new(PAD, y, wd - 2.0 * PAD, h);
@@ -646,6 +684,17 @@ fn paint() {
                     theme.text_dim,
                 );
             }
+            p.pop_clip();
+            let track = RectF::new(wd - 5.0, TITLE_H + 4.0, 3.0, hd - TITLE_H - 8.0);
+            let total = m.height() - TITLE_H;
+            p.scroll_thumb(
+                track,
+                m.scroll,
+                hd - TITLE_H,
+                // Less than a pixel over is rounding.
+                total - 1.0,
+                theme.text_dim.with_alpha(0.6),
+            );
         });
     });
 }
@@ -895,7 +944,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         (Some(i), true) => (i + 1) % n,
                         (Some(i), false) => (i + n - 1) % n,
                     };
-                    with(|m| m.selected = Some(rows[next]));
+                    with(|m| {
+                        m.selected = Some(rows[next]);
+                        m.show_selected();
+                    });
                     paint();
                 }
                 VK_LEFT | VK_RIGHT => {
@@ -938,7 +990,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let changed = with(|m| {
                 let s = m.scale();
-                let (row, _) = m.hit(pt.x as f32 / s, pt.y as f32 / s)?;
+                let (row, part) = m.hit(pt.x as f32 / s, pt.y as f32 / s)?;
+                // Over the name it scrolls, if there is anything to scroll.
+                if part == Part::Name && m.scroll_by(-delta / 120.0 * APP_H) {
+                    m.hover = None;
+                    return Some(());
+                }
                 let v = m.volume(row) + delta / 120.0 * 0.02;
                 m.set_volume(row, v);
                 Some(())

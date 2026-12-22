@@ -104,6 +104,8 @@ enum Hit {
 /// One now-playing row, and how many show at most.
 const MEDIA_H: f32 = 56.0;
 const MEDIA_MAX: usize = 3;
+/// Where the shortcuts start in an open pin folder.
+const FOLDER_TOP: f32 = 48.0;
 
 #[derive(Default)]
 struct Rects {
@@ -163,6 +165,12 @@ struct Start {
     selected: usize,
     scroll: f32,
     content_h: f32,
+    /// First shown search result, and how many fit.
+    first_result: usize,
+    results_fit: usize,
+    /// First shown row of the pinned grid, and of the open pin folder.
+    pin_row: usize,
+    folder_row: usize,
     jump: bool,
     confirm: crate::footer::Confirm,
     footer: Vec<crate::footer::Item>,
@@ -270,6 +278,8 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.query.clear();
         m.results.clear();
         m.selected = 0;
+        m.first_result = 0;
+        m.pin_row = 0;
         m.scroll = 0.0;
         m.jump = false;
         m.confirm.clear();
@@ -392,6 +402,10 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             selected: 0,
             scroll: 0.0,
             content_h: 0.0,
+            first_result: 0,
+            results_fit: 1,
+            pin_row: 0,
+            folder_row: 0,
             jump: false,
             confirm: crate::footer::Confirm::default(),
             footer: Vec::new(),
@@ -507,6 +521,7 @@ impl Start {
         self.results.clear();
         self.found.clear();
         self.selected = 0;
+        self.first_result = 0;
         if q != self.found_query {
             self.found_query.clone_from(&q);
             self.found_extra.clear();
@@ -586,6 +601,48 @@ impl Start {
         self.pins.start.len().div_ceil(COLS).clamp(1, most)
     }
 
+    /// Scrolls the selected search result into view.
+    fn show_selected(&mut self) {
+        let last = self.selected + 1;
+        self.first_result = self
+            .first_result
+            .max(last.saturating_sub(self.results_fit))
+            .min(self.selected);
+    }
+
+    /// The columns of an open folder with `items` shortcuts, its rows, and
+    /// how many of those fit.
+    fn folder_grid(&self, items: usize) -> (usize, usize, usize) {
+        let cols = COLS.min(items.max(1)).max(3);
+        let rows = items.div_ceil(cols).max(1);
+        let room = self.size_dips().1 - FOLDER_TOP - 16.0 - 80.0;
+        let fit = (room / tile_h()).max(1.0) as usize;
+        (cols, rows, rows.min(fit))
+    }
+
+    /// Scrolls what is under (x, y) by `steps` turns of the wheel.
+    fn wheel(&mut self, x: f32, y: f32, steps: f32) {
+        // Positions in whole rows, at least one a turn; `render` ends them.
+        let by = |at: usize, rows: f32| {
+            let d = if steps > 0.0 {
+                rows.ceil()
+            } else {
+                rows.floor()
+            };
+            (at as f32 + d).max(0.0) as usize
+        };
+        if self.folder.is_some() {
+            self.folder_row = by(self.folder_row, steps);
+        } else if !self.query.trim().is_empty() {
+            self.first_result = by(self.first_result, steps * 3.0);
+        } else if self.rects.grid.contains(x, y) {
+            self.pin_row = by(self.pin_row, steps);
+        } else {
+            self.scroll += steps * row_h() * 3.0;
+            self.clamp_scroll();
+        }
+    }
+
     fn list_rows(&self) -> Vec<(char, Option<usize>)> {
         // (letter, None) is a heading; (letter, Some(i)) an app row.
         let mut rows = Vec::new();
@@ -625,7 +682,7 @@ impl Start {
         let g = self.rects.grid;
         let tw = g.w / COLS as f32;
         let col = ((x - g.x) / tw).floor().clamp(0.0, COLS as f32 - 1.0) as usize;
-        let row = ((y - g.y) / tile_h()).floor().max(0.0) as usize;
+        let row = ((y - g.y) / tile_h()).floor().max(0.0) as usize + self.pin_row;
         (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
     }
 
@@ -752,6 +809,18 @@ impl Start {
         let room = ((h - FOOTER_H - grid_bottom) / MEDIA_H).max(0.0) as usize;
         playing.truncate(MEDIA_MAX.min(room));
         let grid_rows = self.grid_rows();
+        let pin_rows = self.pins.start.len().div_ceil(COLS);
+        self.pin_row = self.pin_row.min(pin_rows.saturating_sub(grid_rows));
+        let pin_row = self.pin_row;
+        let results_h = h - FOOTER_H - playing.len() as f32 * MEDIA_H - body_top;
+        let fit = (results_h / result_h()).max(1.0) as usize;
+        if std::mem::replace(&mut self.results_fit, fit) != fit {
+            self.show_selected();
+        }
+        self.first_result = self
+            .first_result
+            .min(self.results.len().saturating_sub(fit));
+        let first_result = self.first_result;
         let theme = self.theme;
         let panel = if theme.dark {
             Rgba::hex(0x202020, 0.86)
@@ -780,6 +849,13 @@ impl Start {
         let folder = self
             .folder
             .and_then(|i| self.pins.start.get(i).filter(|p| p.group).cloned());
+        let (cols, folder_rows, folder_fit) =
+            self.folder_grid(folder.as_ref().map_or(0, |f| f.items.len()));
+        self.folder_row = match folder {
+            Some(_) => self.folder_row.min(folder_rows - folder_fit),
+            None => 0,
+        };
+        let folder_row = self.folder_row;
         let folder_drag = self
             .folder_press
             .as_ref()
@@ -851,7 +927,7 @@ impl Start {
                         theme.text_dim,
                     );
                 }
-                for (i, (res, title, kind)) in self.results.iter().enumerate() {
+                for (i, (res, title, kind)) in self.results.iter().enumerate().skip(first_result) {
                     if y + result_h() > body_bottom {
                         break;
                     }
@@ -894,6 +970,13 @@ impl Start {
                     p.text(kind, RectF::new(r.x + r.w - 96.0, r.y, 84.0, r.h), 11.5, 400, false, theme.text_dim);
                     rects.items.push((r, Hit::Result(i)));
                 }
+                p.scroll_thumb(
+                    RectF::new(w - 5.0, body_top, 3.0, body_bottom - body_top),
+                    first_result as f32,
+                    fit as f32,
+                    self.results.len() as f32,
+                    theme.text_dim.with_alpha(0.6),
+                );
             } else {
                 // Pinned grid.
                 let show_pinned = self.opts.sections.iter().any(|x| x == "pinned");
@@ -922,11 +1005,11 @@ impl Start {
                     let item = order.remove(from);
                     order.insert(to.min(order.len()), item);
                 }
-                for (slot, &i) in order.iter().enumerate().take(COLS * grid_rows) {
+                for (slot, &i) in order.iter().enumerate().skip(pin_row * COLS).take(COLS * grid_rows) {
                     let pin = &self.pins.start[i];
                     let r = RectF::new(
                         PAD + (slot % COLS) as f32 * tw + 2.0,
-                        gy + (slot / COLS) as f32 * tile_h() + 2.0,
+                        gy + (slot / COLS - pin_row) as f32 * tile_h() + 2.0,
                         tw - 4.0,
                         tile_h() - 4.0,
                     );
@@ -966,6 +1049,14 @@ impl Start {
                     rects.pins.push(r);
                     rects.items.push((r, Hit::Pin(i)));
                 }
+
+                p.scroll_thumb(
+                    RectF::new(w - 5.0, gy, 3.0, rects.grid.h),
+                    pin_row as f32,
+                    grid_rows as f32,
+                    pin_rows as f32,
+                    theme.text_dim.with_alpha(0.6),
+                );
 
                 // All apps.
                 let ly = gy + grid_rows as f32 * tile_h() + 8.0;
@@ -1106,21 +1197,19 @@ impl Start {
                 // Everything underneath is out of reach while it is open.
                 rects.items.clear();
                 p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, Rgba::hex(0x000000, 0.35));
-                let cols = COLS.min(f.items.len().max(1)).max(3);
                 let tw = ((w - 2.0 * PAD - 48.0) / COLS as f32).min(110.0);
-                let rows = f.items.len().div_ceil(cols).max(1);
                 let pw = cols as f32 * tw + 24.0;
-                let ph = 48.0 + rows as f32 * tile_h() + 16.0;
+                let ph = FOLDER_TOP + folder_fit as f32 * tile_h() + 16.0;
                 let pr = RectF::new((w - pw) / 2.0, (h - ph) / 2.0 - 20.0, pw, ph);
                 let bg = if theme.dark { Rgba::hex(0x2B2B2B, 1.0) } else { Rgba::hex(0xF3F3F3, 1.0) };
                 p.fill_round_rect(pr, 10.0, bg);
                 p.stroke_round_rect(pr, 10.0, theme.bar_border, 1.0);
                 p.text(&f.name, RectF::new(pr.x + 16.0, pr.y + 8.0, pr.w - 32.0, 32.0), 14.0, 600, false, theme.text);
                 rects.items.push((pr, Hit::FolderPanel));
-                for (j, it) in f.items.iter().enumerate() {
+                for (j, it) in f.items.iter().enumerate().skip(folder_row * cols).take(folder_fit * cols) {
                     let r = RectF::new(
                         pr.x + 12.0 + (j % cols) as f32 * tw + 2.0,
-                        pr.y + 48.0 + (j / cols) as f32 * tile_h() + 2.0,
+                        pr.y + FOLDER_TOP + (j / cols - folder_row) as f32 * tile_h() + 2.0,
                         tw - 4.0,
                         tile_h() - 4.0,
                     );
@@ -1137,6 +1226,13 @@ impl Start {
                     p.text(&it.name, RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0), 12.0, 400, true, theme.text);
                     rects.items.push((r, Hit::FolderItem(j)));
                 }
+                p.scroll_thumb(
+                    RectF::new(pr.x + pr.w - 6.0, pr.y + FOLDER_TOP, 3.0, folder_fit as f32 * tile_h()),
+                    folder_row as f32,
+                    folder_fit as f32,
+                    folder_rows as f32,
+                    theme.text_dim.with_alpha(0.6),
+                );
                 if folder_drag.is_some() {
                     p.text(
                         "Drop outside the folder to take it out",
@@ -1672,6 +1768,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     .position(|(_, t2, k2)| *t2 == t && *k2 == k)
                             })
                             .unwrap_or(sel.min(m.results.len().saturating_sub(1)));
+                        m.show_selected();
                         return true;
                     }
                 }
@@ -1744,6 +1841,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         } else {
                             m.selected = m.selected.saturating_sub(1);
                         }
+                        m.show_selected();
                     });
                     paint();
                 }
@@ -1819,9 +1917,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let delta = crate::util::wheel_delta(wparam) as f32;
+            let mut pt = crate::util::lparam_point(lparam);
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             with_start(|m| {
-                m.scroll -= delta / 120.0 * row_h() * 3.0;
-                m.clamp_scroll();
+                let s = m.scale();
+                m.wheel(pt.x as f32 / s, pt.y as f32 / s, -delta / 120.0);
             });
             paint();
             LRESULT(0)

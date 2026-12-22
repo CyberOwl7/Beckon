@@ -238,6 +238,12 @@ impl Confirm {
             .map(|(_, n, _)| needed.saturating_sub(n))
     }
 
+    /// The item waiting for more presses, and how many.
+    fn waiting(&self) -> Option<(Item, u32)> {
+        ALL.iter()
+            .find_map(|(it, _)| self.remaining(key(*it)).map(|n| (*it, n)))
+    }
+
     pub fn clear(&mut self) {
         self.armed = None;
     }
@@ -311,6 +317,10 @@ pub fn draw(
         }
         out.push((r, it));
     }
+    // Picked in the ☰ pop-up, and not on the row to show it there.
+    if let Some((it, n)) = confirm.waiting().filter(|(it, _)| !items.contains(it)) {
+        label = Some((prompt(it.label(), n), true));
+    }
     if let Some((text, strong)) = label {
         let left = group_x - 8.0;
         let lr = RectF::new(label_from, area.y, (left - label_from).max(0.0), area.h);
@@ -328,8 +338,20 @@ pub fn draw(
 
 /// Whether `draw` will show a label (so callers can keep that space clear).
 pub fn has_label(items: &[Item], hover: Option<Item>, confirm: &Confirm, menu_hover: bool) -> bool {
-    menu_hover
-        || items
-            .iter()
-            .any(|it| confirm.remaining(key(*it)).is_some() || hover == Some(*it))
+    menu_hover || confirm.waiting().is_some() || items.iter().any(|it| hover == Some(*it))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_what_waits_for_more_presses() {
+        let mut c = Confirm::default();
+        assert!(c.waiting().is_none());
+        assert!(matches!(c.press(key(Item::Restart), true), Press::Armed));
+        assert_eq!(c.waiting(), Some((Item::Restart, 2)));
+        c.clear();
+        assert!(c.waiting().is_none());
+    }
 }

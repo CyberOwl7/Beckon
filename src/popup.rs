@@ -383,6 +383,7 @@ fn open_level(items: Vec<Item>, place: Place) {
     };
     let s = dpi as f32 / 96.0;
     let (wd, tops, full_h) = layout(&items);
+    let checked = items.iter().position(|i| i.kind == Kind::Checked);
     // Long menus scroll: show at most MAX_ROWS rows' worth,
     // and never more than the screen has room for.
     let hd = full_h
@@ -486,6 +487,9 @@ fn open_level(items: Vec<Item>, place: Place) {
             last_mouse: -1,
         })
     });
+    if let Some(i) = checked {
+        scroll_into_view(depth, i);
+    }
     paint(hwnd);
     unsafe {
         let _ = ShowWindow(

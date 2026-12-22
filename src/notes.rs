@@ -878,6 +878,11 @@ fn act(t: Target) {
                     (false, 1) => (y - 1, 12),
                     (false, m) => (y, m - 1),
                 };
+                // Events are read for the shown month: pick a day in it.
+                let (y, m) = p.cal_month;
+                let (ty, tm, td) = crate::calendar::today();
+                let d = if (ty, tm) == (y, m) { td } else { 1 };
+                p.cal_sel = crate::calendar::days_from_civil(y, m, d);
             });
         }
         Target::CalToday => {
