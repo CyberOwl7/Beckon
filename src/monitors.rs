@@ -40,6 +40,19 @@ pub fn dpi_of_window(hwnd: HWND) -> u32 {
     dx
 }
 
+fn info(h: HMONITOR) -> Option<MONITORINFO> {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(h, &mut mi).as_bool() }.then_some(mi)
+}
+
+/// The part of the monitor no docked bar holds, as it is now.
+pub fn work_area(h: HMONITOR) -> Option<RECT> {
+    info(h).map(|mi| mi.rcWork)
+}
+
 pub fn all() -> Vec<Monitor> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     unsafe {
@@ -53,11 +66,7 @@ pub fn all() -> Vec<Monitor> {
     let mut out: Vec<Monitor> = handles
         .into_iter()
         .filter_map(|h| {
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            unsafe { GetMonitorInfoW(h, &mut mi).as_bool() }.then_some(())?;
+            let mi = info(h)?;
             let (mut dx, mut dy) = (96u32, 96u32);
             unsafe {
                 let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);

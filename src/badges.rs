@@ -57,6 +57,8 @@ struct State {
     shell_msg: u32,
     /// Whether the task band property points at us.
     taken: bool,
+    /// The listed windows that were told their taskbar button is there.
+    told: Vec<isize>,
     badges_on: bool,
     progress_on: bool,
     attention_on: bool,
@@ -404,15 +406,44 @@ fn give_back_band() {
 }
 
 fn ask_apps_to_resend() {
+    with(|s| s.told.clear());
+    tell_buttons_created();
+}
+
+/// Called when windows changed. Apps wait for the taskbar to say that a
+/// window's button is there before they set a badge, progress or preview
+/// buttons. As the shell there is no Explorer to tell windows opened later.
+pub fn windows_changed() {
+    if crate::shell::active() && with(|s| s.taken) {
+        tell_buttons_created();
+    }
+}
+
+/// Sends TaskbarButtonCreated to the listed windows that didn't get it yet.
+fn tell_buttons_created() {
+    let now = crate::winlist::handles();
+    let new = with(|s| newly_listed(&mut s.told, now));
+    if new.is_empty() {
+        return;
+    }
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
         if msg == 0 {
             return;
         }
-        for w in crate::winlist::windows() {
-            let _ = SendNotifyMessageW(w.hwnd, msg, WPARAM(0), LPARAM(0));
+        for h in new {
+            let h = crate::util::isize_to_hwnd(h);
+            let _ = SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// Makes `told` the windows listed `now`, and returns those that are new. One
+/// that comes back from the tray gets a new button, so it counts as new.
+fn newly_listed(told: &mut Vec<isize>, now: Vec<isize>) -> Vec<isize> {
+    let new = now.iter().copied().filter(|h| !told.contains(h)).collect();
+    *told = now;
+    new
 }
 
 fn request_repaint() {
@@ -591,5 +622,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newly_listed;
+
+    #[test]
+    fn each_window_is_told_once_per_button() {
+        let mut told = Vec::new();
+        assert_eq!(newly_listed(&mut told, vec![1, 2]), [1, 2]);
+        assert!(newly_listed(&mut told, vec![1, 2]).is_empty());
+        assert_eq!(newly_listed(&mut told, vec![2, 3]), [3]);
+        // Back from the tray: a new button.
+        assert_eq!(newly_listed(&mut told, vec![1, 2, 3]), [1]);
     }
 }
