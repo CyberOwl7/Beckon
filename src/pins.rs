@@ -40,6 +40,8 @@ pub fn is_dir(target: &str) -> bool {
     slow_dir::is_dir(target)
 }
 
+pub use slow_dir::may_be_slow;
+
 mod slow_dir {
     use std::collections::HashMap;
     use std::sync::mpsc;

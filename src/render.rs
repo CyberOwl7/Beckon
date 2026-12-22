@@ -568,13 +568,14 @@ thread_local! {
     static UI: std::cell::Cell<(f32, f32, f32)> = const { std::cell::Cell::new((1.0, 1.0, 16.0)) };
 }
 
-/// Sets the user's text scale (1.0 = 100%), row density factor and bar icon size.
+/// Sets the user's text scale (1.0 = 100%), row density factor and bar icon
+/// size, within what Settings offers.
 pub fn set_ui(text_scale: f32, density: f32, bar_icon: f32) {
     UI.with(|u| {
         u.set((
-            text_scale.clamp(0.85, 1.3),
+            text_scale.clamp(0.8, 1.5),
             density.clamp(0.8, 1.3),
-            bar_icon.clamp(16.0, 32.0),
+            bar_icon.clamp(12.0, 48.0),
         ))
     });
 }
