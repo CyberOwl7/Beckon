@@ -228,18 +228,22 @@ impl Pins {
             .any(|p| p.target.eq_ignore_ascii_case(target))
     }
 
-    /// Whether the start grid has this app: by its target, or by a shortcut of
+    /// The start grid's pins for this app: by its target, or by a shortcut of
     /// its name (pinned while Windows' app list didn't have it yet).
-    pub fn has_start_app(&self, app: &crate::apps::App) -> bool {
-        self.is_start_pinned(&app.target)
-            || self.start.iter().any(|p| {
-                let path = std::path::Path::new(&p.target);
-                path.extension()
+    pub fn start_pins_of<'a>(
+        &'a self,
+        app: &'a crate::apps::App,
+    ) -> impl Iterator<Item = &'a Pin> + 'a {
+        self.start.iter().filter(|p| {
+            let path = std::path::Path::new(&p.target);
+            p.target.eq_ignore_ascii_case(&app.target)
+                || path
+                    .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
                     && path
                         .file_stem()
                         .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&app.name))
-            })
+        })
     }
 
     /// Adds to the start grid unless it is already there. Returns true if added.
@@ -418,6 +422,21 @@ mod tests {
         assert_eq!(for_path(r"C:\x\Firefox.lnk").name, "Firefox");
         assert_eq!(for_path(r"C:\x\notes.txt").name, "notes.txt");
         assert_eq!(for_path(r"C:\Projects").name, "Projects");
+    }
+
+    #[test]
+    fn finds_an_apps_pins_under_any_name() {
+        let app = crate::apps::App {
+            name: "Discord".into(),
+            target: "shell:AppsFolder\\com.discord".into(),
+        };
+        let mut p = Pins::default();
+        assert_eq!(p.start_pins_of(&app).count(), 0);
+        p.add_start(for_path(r"C:\x\Discord.lnk"));
+        p.start[0].name = "Chat".into();
+        p.add_start(for_path(r"C:\x\Steam.lnk"));
+        let names: Vec<_> = p.start_pins_of(&app).map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Chat"]);
     }
 
     #[test]

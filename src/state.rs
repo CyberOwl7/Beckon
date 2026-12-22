@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +27,21 @@ pub struct State {
     pub package_manifest: Option<String>,
     /// Sign-ins in a row where Beckon, started as the shell, never got ready.
     pub shell_unready_starts: u32,
+}
+
+/// Held while the file is read, changed and written back, so that two threads
+/// don't undo each other's change. Gives up waiting after a second: a crash
+/// can stop a thread that holds it, and the taskbar must still come back.
+fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    for _ in 0..100 {
+        match LOCK.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    None
 }
 
 impl State {
@@ -65,12 +82,21 @@ impl State {
     /// keeps its copy for the whole run while the guard, the updater and the
     /// installer write other fields: saving the whole copy would undo those.
     pub fn save_mine(&mut self) {
+        let _one = one_at_a_time();
         let mut disk = State::load();
         disk.taskbar_hidden = self.taskbar_hidden;
         disk.original_autohide = self.original_autohide;
         disk.clean_exit = self.clean_exit;
         *self = disk;
         self.save();
+    }
+
+    /// Changes the file as it is now, from any thread.
+    pub fn change(f: impl FnOnce(&mut State)) {
+        let _one = one_at_a_time();
+        let mut disk = State::load();
+        f(&mut disk);
+        disk.save();
     }
 
     /// Records a crash now and returns how many crashes fall inside `window_secs`.

@@ -1173,6 +1173,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::snapshot::prune();
                 crate::bar::repaint_all();
             }
+            crate::shellkeys::windows_changed();
             crate::startwin::check();
             LRESULT(0)
         }
