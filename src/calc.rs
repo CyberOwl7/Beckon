@@ -251,12 +251,49 @@ impl Parser {
         if self.i == start {
             return None;
         }
-        let text: String = self.s[start..self.i]
-            .iter()
-            .filter(|c| **c != ',')
-            .collect();
-        text.parse().ok()
+        let text: String = self.s[start..self.i].iter().collect();
+        plain_number(&text)?.parse().ok()
     }
+}
+
+/// A typed number with a point for its decimals and no thousands separators.
+/// A comma separates thousands where groups of three follow it ("1,000"), and
+/// the decimals otherwise ("1,5", "1.234,5"). None if it can't be read.
+fn plain_number(text: &str) -> Option<String> {
+    let (num, exp) = text.split_at(text.find(['e', 'E']).unwrap_or(text.len()));
+    let grouped = |s: &str, sep: char| {
+        let mut parts = s.split(sep);
+        let first = parts.next().unwrap_or("");
+        let mut rest: Vec<&str> = parts.collect();
+        let last = rest.pop();
+        // The middle groups may be pairs (12,34,567).
+        (1..=3).contains(&first.len())
+            && !first.starts_with('0')
+            && last.is_some_and(|g| g.len() == 3)
+            && rest.iter().all(|g| (2..=3).contains(&g.len()))
+    };
+    let num = match num.rsplit_once(',') {
+        None => num.to_string(),
+        // Decimals after a comma, perhaps with points between the thousands.
+        Some((whole, dec)) if !whole.contains(',') && !dec.contains('.') => {
+            if grouped(num, ',') {
+                num.replace(',', "")
+            } else if !whole.contains('.') || grouped(whole, '.') {
+                format!("{}.{dec}", whole.replace('.', ""))
+            } else {
+                return None;
+            }
+        }
+        // Thousands after commas, perhaps with decimals after a point.
+        Some(_) => {
+            let (whole, dec) = num.split_once('.').unwrap_or((num, ""));
+            if !grouped(whole, ',') || dec.contains(',') {
+                return None;
+            }
+            format!("{}.{dec}", whole.replace(',', ""))
+        }
+    };
+    Some(num + exp)
 }
 
 // ---------- units ----------
@@ -521,6 +558,13 @@ mod tests {
         assert_eq!(val("-3+5").as_deref(), Some("2"));
         assert_eq!(val("1,000*2").as_deref(), Some("2000"));
         assert_eq!(val("42"), None);
+        assert_eq!(val("1,5*2").as_deref(), Some("3"));
+        assert_eq!(val("0,125*8").as_deref(), Some("1"));
+        assert_eq!(val("1.234,5+0").as_deref(), Some("1234.5"));
+        assert_eq!(val("1,234.5+0").as_deref(), Some("1234.5"));
+        assert_eq!(val("1,234,567+0").as_deref(), Some("1234567"));
+        assert_eq!(val("1,5e3+0").as_deref(), Some("1500"));
+        assert_eq!(val("1,2,3+0"), None);
         assert_eq!(val("firefox"), None);
         assert_eq!(val("x-ray"), None);
     }
@@ -528,6 +572,7 @@ mod tests {
     #[test]
     fn units() {
         assert_eq!(val("5 km to m").as_deref(), Some("5000 m"));
+        assert_eq!(val("2,5 km to m").as_deref(), Some("2500 m"));
         assert_eq!(val("100 c to f").as_deref(), Some("212 °F"));
         assert_eq!(val("1 mi in km").as_deref(), Some("1.609344 km"));
         assert_eq!(val("2gb to mb").as_deref(), Some("2000 MB"));

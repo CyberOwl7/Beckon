@@ -810,6 +810,8 @@ fn draw_calendar(
                 for (i, e) in day.iter().take(3).enumerate() {
                     let when = if e.all_day {
                         "All day".to_string()
+                    } else if let Some(t) = e.until {
+                        format!("Until {:02}:{:02}", t / 60, t % 60)
                     } else {
                         format!("{:02}:{:02}", e.minute / 60, e.minute % 60)
                     };

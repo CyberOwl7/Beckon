@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -42,15 +42,29 @@ fn set_ours(on: bool) -> bool {
     on
 }
 
+/// How long after Windows refused a change it is tried again.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// Turns Do not disturb on or off. False if Windows didn't do it.
+fn switch(on: bool) -> bool {
+    match crate::toggles::dnd() {
+        Some(now) => now == on || crate::toggles::toggle_dnd(),
+        None => false,
+    }
+}
+
 fn watch() {
     let mut ours = ours_marker().exists();
     // As if it was wanted while ours, so it goes off once it no longer is.
     let mut wanted = ours;
+    // Windows refused a change: when to try it again.
+    let mut retry: Option<Instant> = None;
     loop {
         let Some(cfg) = CFG.lock().ok().and_then(|c| c.clone()) else {
             // Turned off: undo our own change, then stop.
-            if ours && crate::toggles::dnd() == Some(true) {
-                crate::toggles::toggle_dnd();
+            if ours && !switch(false) {
+                std::thread::sleep(RETRY);
+                continue;
             }
             ours = set_ours(false);
             wanted = false;
@@ -64,19 +78,23 @@ fn watch() {
         };
         let want = (cfg.schedule && in_schedule(&cfg))
             || (cfg.fullscreen && crate::gamemode::fullscreen_now());
-        if want != wanted {
-            let now = crate::toggles::dnd();
-            if want && now == Some(false) {
-                ours = set_ours(crate::toggles::toggle_dnd());
-                tracing::info!("do not disturb on (schedule or full screen): {ours}");
-            } else if !want && ours {
-                if now == Some(true) {
-                    crate::toggles::toggle_dnd();
-                    tracing::info!("do not disturb off (schedule or full screen ended)");
+        if want != wanted && retry.is_none_or(|t| Instant::now() >= t) {
+            // On by hand already: leave it, then and at the end.
+            let by_hand = want && crate::toggles::dnd() == Some(true);
+            let done = if by_hand || !(want || ours) {
+                true
+            } else {
+                let ok = switch(want);
+                tracing::info!(ok, on = want, "do not disturb (schedule or full screen)");
+                if ok {
+                    ours = set_ours(want);
                 }
-                ours = set_ours(false);
+                ok
+            };
+            if done {
+                wanted = want;
             }
-            wanted = want;
+            retry = (!done).then(|| Instant::now() + RETRY);
         }
         std::thread::sleep(Duration::from_secs(5));
     }
