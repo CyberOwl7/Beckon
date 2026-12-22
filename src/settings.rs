@@ -306,6 +306,8 @@ struct Settings {
     recording: Option<String>,
     /// A problem to show next to a hotkey (config key, text).
     hotkey_warn: Option<(String, String)>,
+    /// `recording` and `hotkey_warn` as the rows show them.
+    hotkey_shown: (Option<String>, Option<(String, String)>),
     /// A pin being renamed and the text typed so far.
     editing: Option<(EditTarget, crate::textbox::TextField)>,
     /// The monitor whose layout the Bar page shows (its number).
@@ -475,6 +477,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             tracking: false,
             recording: None,
             hotkey_warn: None,
+            hotkey_shown: (None, None),
             editing: None,
             bar_monitor: 1,
             search: crate::textbox::TextField::new(""),
@@ -917,6 +920,7 @@ impl Settings {
 
     fn rebuild(&mut self) {
         self.rows = self.build_rows();
+        self.hotkey_shown = (self.recording.clone(), self.hotkey_warn.clone());
     }
 
     fn build_rows(&self) -> Vec<Row> {
@@ -3433,7 +3437,7 @@ pub fn open_profiles() {
 
 fn paint() {
     let ok = with_settings(|s| {
-        s.rebuild_if_recording();
+        s.rebuild_hotkeys();
         s.render()
     });
     if ok == Some(false) {
@@ -3443,8 +3447,11 @@ fn paint() {
 }
 
 impl Settings {
-    fn rebuild_if_recording(&mut self) {
-        if self.page == Page::Hotkeys {
+    /// Hotkey rows show the recording as it goes, on every page that has them
+    /// (Hotkeys, Profiles, search results).
+    fn rebuild_hotkeys(&mut self) {
+        let (recording, warn) = &self.hotkey_shown;
+        if self.recording != *recording || self.hotkey_warn != *warn {
             self.rebuild();
         }
     }

@@ -725,7 +725,8 @@ impl Bar {
                 .round()
                 .clamp(16.0, 48.0)
         } else {
-            self.icon_size.clamp(12, 48) as f32
+            // Bigger ones would be cut off by the bar's edges.
+            self.icon_size.clamp(12, 48).min(self.clamped_height() - 4) as f32
         }
     }
 }
@@ -842,6 +843,22 @@ mod tests {
         assert_eq!(back.hotkeys.windows, "Alt+Shift+W");
         assert_eq!(back.mouse.menu_click(), MenuClick::Right);
         assert!(back.mouse.desktop_right_click);
+    }
+
+    #[test]
+    fn chosen_icon_size_fits_the_bar() {
+        let icon = |height, icon_size| {
+            Bar {
+                height,
+                icon_size,
+                auto_icon_size: false,
+                ..Default::default()
+            }
+            .effective_icon()
+        };
+        assert_eq!(icon(64, 48), 48.0);
+        assert_eq!(icon(40, 48), 36.0);
+        assert_eq!(icon(24, 12), 12.0);
     }
 
     #[test]

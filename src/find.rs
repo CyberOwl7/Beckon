@@ -1475,30 +1475,44 @@ mod index {
     const MAX: usize = 150_000;
 
     fn roots() -> Vec<PathBuf> {
-        let Ok(home) = std::env::var("USERPROFILE") else {
-            return Vec::new();
-        };
-        let home = PathBuf::from(home);
+        // Asked from Windows: people move these to another drive.
         let mut out: Vec<PathBuf> = [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            "Pictures",
-            "Music",
-            "Videos",
+            &FOLDERID_Desktop,
+            &FOLDERID_Documents,
+            &FOLDERID_Downloads,
+            &FOLDERID_Pictures,
+            &FOLDERID_Music,
+            &FOLDERID_Videos,
         ]
-        .iter()
-        .map(|d| home.join(d))
+        .into_iter()
+        .filter_map(crate::startmenu::folder)
         .collect();
         // OneDrive folders ("OneDrive", "OneDrive - Company").
-        if let Ok(rd) = std::fs::read_dir(&home) {
+        let home = std::env::var("USERPROFILE").map(std::fs::read_dir);
+        if let Ok(Ok(rd)) = home {
             for e in rd.flatten() {
                 if e.file_name().to_string_lossy().starts_with("OneDrive") {
                     out.push(e.path());
                 }
             }
         }
-        out.retain(|p| p.is_dir());
+        // Not from a network: too slow to list, and searches would wait while
+        // that computer doesn't answer.
+        out.retain(|p| !crate::pins::may_be_slow(&p.to_string_lossy()) && p.is_dir());
+        outermost(out)
+    }
+
+    /// `paths` without repeats and folders inside another one of them (as
+    /// Documents kept in OneDrive is).
+    fn outermost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        paths.sort_by_key(|p| p.components().count());
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if !out.iter().any(|o| lower(&p).starts_with(lower(o))) {
+                out.push(p);
+            }
+        }
         out
     }
 
@@ -1612,6 +1626,31 @@ mod index {
             .take(limit)
             .filter_map(|(s, e)| file_found(&ix.path(e)).map(|f| (s.saturating_sub(100), f)))
             .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn folders_are_listed_once() {
+            let paths = |list: &[&str]| -> Vec<PathBuf> { list.iter().map(Into::into).collect() };
+            let found = outermost(paths(&[
+                r"C:\Users\A\OneDrive\Documents",
+                r"D:\Downloads",
+                r"C:\Users\a\OneDrive",
+                r"d:\downloads",
+                r"C:\Users\A\OneDrive - Work",
+            ]));
+            assert_eq!(
+                found,
+                paths(&[
+                    r"D:\Downloads",
+                    r"C:\Users\a\OneDrive",
+                    r"C:\Users\A\OneDrive - Work"
+                ])
+            );
+        }
     }
 }
 
