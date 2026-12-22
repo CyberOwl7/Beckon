@@ -63,23 +63,37 @@ fn desktop_focused() -> bool {
     }
 }
 
-/// The character for a plain letter or digit key, or None.
-fn typed_char(vk: VIRTUAL_KEY) -> Option<char> {
-    let shift = key_held(VK_SHIFT);
-    match vk.0 {
-        0x41..=0x5A => {
-            let c = char::from(vk.0 as u8);
-            let caps = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
-            Some(if shift ^ caps {
-                c
-            } else {
-                c.to_ascii_lowercase()
-            })
-        }
-        0x30..=0x39 if !shift => Some(char::from(vk.0 as u8)),
-        0x60..=0x69 => Some(char::from(b'0' + (vk.0 - 0x60) as u8)),
-        _ => None,
+/// Whether the key can type a letter or digit on some keyboard layout.
+fn may_type(vk: VIRTUAL_KEY) -> bool {
+    // Letters, digits, the number pad's digits, and the keys whose meaning
+    // is up to the layout.
+    matches!(vk.0, 0x41..=0x5A | 0x30..=0x39 | 0x60..=0x69 | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// The letter or digit a key types with the keyboard layout of the window in
+/// front, or None. Shift and Caps Lock count; Ctrl, Alt and Win are up.
+fn typed_char(vk: VIRTUAL_KEY, scan: u32) -> Option<char> {
+    if let 0x60..=0x69 = vk.0 {
+        return Some(char::from(b'0' + (vk.0 - 0x60) as u8));
     }
+    let mut keys = [0u8; 256];
+    if key_held(VK_SHIFT) {
+        keys[VK_SHIFT.0 as usize] = 0x80;
+    }
+    let mut buf = [0u16; 8];
+    let n = unsafe {
+        if (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 {
+            keys[VK_CAPITAL.0 as usize] = 1;
+        }
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None));
+        // 4: leave the keyboard's state (a waiting accent) alone.
+        ToUnicodeEx(vk.0 as u32, scan, &keys, &mut buf, 4, Some(layout))
+    };
+    // Negative: a dead key (an accent waiting for its letter).
+    let typed = String::from_utf16(buf.get(..usize::try_from(n).ok()?)?).ok()?;
+    let mut chars = typed.chars();
+    let c = chars.next().filter(|c| c.is_alphanumeric())?;
+    chars.next().is_none().then_some(c)
 }
 
 pub struct WinKeyHook(HHOOK);
@@ -215,6 +229,8 @@ thread_local! {
     static TAB_SHIFT: Cell<bool> = const { Cell::new(false) };
     /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
     static SWALLOWED: Cell<u16> = const { Cell::new(0) };
+    /// When it was last reported down (tick count).
+    static SWALLOWED_AT: Cell<u32> = const { Cell::new(0) };
     /// Win+T was pressed during this Windows key press; releasing Win switches.
     static STEPPING: Cell<bool> = const { Cell::new(false) };
 }
@@ -340,11 +356,27 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
             ALT_TABBING.with(|c| c.set(false));
             TAB_SHIFT.with(|c| c.set(false));
             // Its release comes after tabbing ended: keep that from apps too.
-            SWALLOWED.with(|c| c.set(vk.0));
+            swallow(vk);
         }
         post(WM_BECKON_ALTTAB, op as usize, arg);
     }
     Some(LRESULT(1))
+}
+
+/// Keyboards repeat a held key within a second at the slowest setting.
+const REPEAT_MS: u32 = 1100;
+
+/// Shortcuts that go on while their key is held: stepping through the tasks
+/// (Win+T) and moving windows (Win+Arrows).
+fn may_repeat(vk: VIRTUAL_KEY) -> bool {
+    vk.0 == b'T' as u16 || matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)
+}
+
+/// Beckon took this key press: its repeats and its release are its own too.
+fn swallow(vk: VIRTUAL_KEY) {
+    SWALLOWED.with(|c| c.set(vk.0));
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+    SWALLOWED_AT.with(|c| c.set(now));
 }
 
 /// The Win key is no longer held, though its release was never seen.
@@ -398,6 +430,13 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             crate::system::note_press(k.flags.0 & LLKHF_INJECTED.0 != 0);
         }
         if down && !injected_by_us && SWALLOWED.with(|c| c.get()) == vk.0 {
+            let since = k
+                .time
+                .wrapping_sub(SWALLOWED_AT.with(|c| c.replace(k.time)));
+            if since <= REPEAT_MS && !may_repeat(vk) {
+                // Still held down: once is enough.
+                return LRESULT(1);
+            }
             // Pressed again: the release it waited for went to an admin window
             // or the lock screen. Don't take this press's release instead.
             SWALLOWED.with(|c| c.set(0));
@@ -412,12 +451,12 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             && !key_held(VK_MENU)
             && !key_held(VK_LWIN)
             && !key_held(VK_RWIN)
+            && may_type(vk)
+            && desktop_focused()
         {
-            if let Some(c) = typed_char(vk) {
-                if desktop_focused() {
-                    post(WM_BECKON_TYPED, c as usize, 0);
-                    return LRESULT(1);
-                }
+            if let Some(c) = typed_char(vk, k.scanCode) {
+                post(WM_BECKON_TYPED, c as usize, 0);
+                return LRESULT(1);
             }
         }
         let o = OVERRIDES.with(|c| c.get());
@@ -484,7 +523,7 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                         .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
                         .flatten();
                 if let Some(k) = shell_key {
-                    SWALLOWED.with(|c| c.set(vk.0));
+                    swallow(vk);
                     send_mask();
                     post(crate::shellkeys::WM_BECKON_SHELLKEY, k as usize, 0);
                     return LRESULT(1);
@@ -492,7 +531,7 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 if let Some((s, n)) = shortcut_for(vk, &o) {
                     // Keep the key from Windows, and press the unassigned mask key
                     // so releasing Win doesn't open Windows Start.
-                    SWALLOWED.with(|c| c.set(vk.0));
+                    swallow(vk);
                     send_mask();
                     if s == Shortcut::TaskStep {
                         STEPPING.with(|c| c.set(true));

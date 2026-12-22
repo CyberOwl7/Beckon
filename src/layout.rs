@@ -87,6 +87,16 @@ pub fn place(hwnd: HWND, area: RECT, frac: Frac, gap: i32) {
 /// Moves `hwnd` so its visible frame is exactly `target`. Windows 10/11 windows have
 /// invisible resize borders, so the window rect is grown by their size.
 pub fn place_rect(hwnd: HWND, target: RECT) {
+    let before = crate::monitors::dpi_of_window(hwnd);
+    place_once(hwnd, target);
+    // On a monitor with another scale the app sizes itself anew, and its
+    // borders change: place it once more now that it is there.
+    if crate::monitors::dpi_of_window(hwnd) != before {
+        place_once(hwnd, target);
+    }
+}
+
+fn place_once(hwnd: HWND, target: RECT) {
     // A busy or hung app gets the same requests queued, and does them when it
     // answers again: waiting for it would freeze Beckon.
     let busy = !crate::winlist::responsive(hwnd);

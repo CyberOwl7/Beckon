@@ -39,6 +39,8 @@ thread_local! {
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
     /// Window currently being moved or resized by the user (0 if none).
     static MOVING: Cell<isize> = const { Cell::new(0) };
+    /// The last drag ended with the button still down (Esc).
+    static DRAG_CANCELLED: Cell<bool> = const { Cell::new(false) };
     static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -243,6 +245,11 @@ pub fn moving_window() -> Option<HWND> {
     (v != 0).then(|| crate::util::isize_to_hwnd(v))
 }
 
+/// Whether the last window drag was cancelled with Esc.
+pub fn drag_cancelled() -> bool {
+    DRAG_CANCELLED.with(|c| c.get())
+}
+
 fn post(action: Action, pt: POINT) {
     let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
     crate::app::post_action(target, action, pt);
@@ -420,6 +427,8 @@ unsafe extern "system" fn movesize_proc(
         EVENT_SYSTEM_MOVESIZESTART => MOVING.with(|c| c.set(hwnd.0 as isize)),
         EVENT_SYSTEM_MOVESIZEEND => {
             MOVING.with(|c| c.set(0));
+            // Letting go ends a drag; still holding, it was Esc.
+            DRAG_CANCELLED.with(|c| c.set(left_really_down()));
             let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
             let _ = PostMessageW(
                 Some(target),

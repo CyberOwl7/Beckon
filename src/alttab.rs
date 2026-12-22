@@ -183,9 +183,13 @@ fn start(back: bool) {
         crate::winkey::end_alt_tab();
         return;
     }
-    // Start on the previous window (or the last one with Shift).
+    // Start on the previous window (or the last one with Shift): the second,
+    // unless the first is not in front either (the desktop is, say).
+    let fg = unsafe { GetForegroundWindow() };
     with(|s| {
-        let pos = if n == 1 {
+        let all: Vec<HWND> = s.items.iter().map(|i| i.hwnd).collect();
+        let in_front = crate::winlist::listed_for(fg, &all).is_some();
+        let pos = if n == 1 || !(back || in_front) {
             0
         } else if back {
             n - 1

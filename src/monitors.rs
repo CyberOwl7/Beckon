@@ -1,9 +1,10 @@
 //! Monitor enumeration, numbered left to right starting at 1.
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -27,6 +28,16 @@ unsafe extern "system" fn collect(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LP
     let out = &mut *(data.0 as *mut Vec<HMONITOR>);
     out.push(h);
     BOOL(1)
+}
+
+/// The scale (as DPI) of the monitor a window is on.
+pub fn dpi_of_window(hwnd: HWND) -> u32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    dx
 }
 
 pub fn all() -> Vec<Monitor> {
