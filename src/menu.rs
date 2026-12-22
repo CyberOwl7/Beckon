@@ -60,6 +60,8 @@ const PAD: f32 = 8.0;
 const SEARCH_H: f32 = 40.0;
 const HEADER_H: f32 = 26.0;
 const ROW_H: f32 = 36.0;
+/// Where the rows start, under the search box.
+const ROWS_TOP: f32 = PAD + SEARCH_H + PAD;
 const SLIDER_H: f32 = 44.0;
 const TILES_H: f32 = 66.0;
 const NOW_H: f32 = 52.0;
@@ -124,8 +126,9 @@ const COMMANDS: [(Command, &str, &str); 9] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderId {
     Volume,
-    /// An app's volume: index into QUICK_APPS.
-    App(usize),
+    /// An app's volume, by `app_id` of its key: the list is sorted anew on
+    /// every rebuild, also in the middle of a drag.
+    App(u64),
     /// Brightness of the monitor with this HMONITOR.
     Brightness(isize),
 }
@@ -328,6 +331,10 @@ struct Menu {
     /// The slider row being dragged with the mouse.
     dragging: Option<usize>,
     row_rects: Vec<RectF>,
+    /// How far the rows are scrolled, when not all fit.
+    scroll: f32,
+    /// The selected row at the last paint: a new one is scrolled into view.
+    scrolled_to: usize,
     tracking: bool,
     caret_on: bool,
     visible: bool,
@@ -499,6 +506,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.found_extra.clear();
         m.found_query.clear();
         m.dragging = None;
+        m.scroll = 0.0;
         m.caret_on = true;
         m.anchor = at;
         m.place_for(at);
@@ -636,6 +644,8 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             search: crate::config::Search::default(),
             dragging: None,
             row_rects: Vec::new(),
+            scroll: 0.0,
+            scrolled_to: 0,
             tracking: false,
             caret_on: true,
             visible: false,
@@ -1269,6 +1279,48 @@ impl Menu {
         }
     }
 
+    /// How much of the rows fits, and how far they can scroll.
+    fn rows_view(&self) -> (f32, f32) {
+        let h = self.size_px.1 as f32 / self.scale();
+        let view = (h - footer_h(self.footer.len()) - self.pins_h() - ROWS_TOP).max(0.0);
+        let over = self.content_height() - h;
+        // Less than a pixel over is rounding, not a hidden row.
+        (view, if over < 1.0 { 0.0 } else { over })
+    }
+
+    /// Where row `i` starts (its heading, if any) and ends, unscrolled.
+    fn row_span(&self, i: usize) -> (f32, f32) {
+        let header = |r: &Row| if r.header.is_some() { HEADER_H } else { 0.0 };
+        let mut y = 0.0;
+        for r in self.rows.iter().take(i) {
+            y += header(r) + r.kind.height();
+        }
+        let end = self
+            .rows
+            .get(i)
+            .map_or(y, |r| y + header(r) + r.kind.height());
+        (y, end)
+    }
+
+    /// Keeps the scroll position valid, and a newly selected row in view.
+    fn settle_scroll(&mut self) {
+        let (view, max) = self.rows_view();
+        if std::mem::replace(&mut self.scrolled_to, self.selected) != self.selected {
+            let (top, end) = self.row_span(self.selected);
+            // Notes above the first row that can be selected come along.
+            let first = (0..self.selected).all(|i| !self.selectable(i));
+            let top = if first { 0.0 } else { top };
+            self.scroll = self.scroll.max(end + PAD - view).min(top);
+        }
+        self.scroll = self.scroll.clamp(0.0, max);
+    }
+
+    /// Scrolls the rows by `by`. True if they moved.
+    fn scroll_rows(&mut self, by: f32) -> bool {
+        let to = (self.scroll + by).clamp(0.0, self.rows_view().1);
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+
     /// Scrolls the pin strip by `rows`. True if it moved.
     fn scroll_pins(&mut self, rows: i32) -> bool {
         let max = self.pin_rows_total().saturating_sub(PIN_ROWS);
@@ -1319,6 +1371,8 @@ impl Menu {
     }
 
     fn render(&mut self) -> bool {
+        self.settle_scroll();
+        let (scroll, (rows_view, rows_max)) = (self.scroll, self.rows_view());
         let (wp, hp) = self.size_px;
         if self.surface.is_none() {
             match Surface::new(self.hwnd, wp as u32, hp as u32) {
@@ -1418,8 +1472,8 @@ impl Menu {
                 },
             );
 
-            let mut y = PAD + SEARCH_H + PAD;
-            p.push_clip(RectF::new(0.0, y, w, (h - fh - ph - y).max(0.0)));
+            let mut y = ROWS_TOP - scroll;
+            p.push_clip(RectF::new(0.0, ROWS_TOP, w, rows_view));
             for (i, row) in rows.iter().enumerate() {
                 if let Some(hdr) = row.header {
                     p.text(
@@ -1435,7 +1489,7 @@ impl Menu {
                 let r = RectF::new(PAD, y, w - 2.0 * PAD, row.kind.height());
                 rects.push(r);
                 y += r.h;
-                if y > h + r.h {
+                if r.y > h || y < ROWS_TOP {
                     continue;
                 }
                 match &row.kind {
@@ -1591,6 +1645,13 @@ impl Menu {
                 }
             }
             p.pop_clip();
+            p.scroll_thumb(
+                RectF::new(w - 5.0, ROWS_TOP, 3.0, rows_view),
+                scroll,
+                rows_view,
+                rows_view + rows_max,
+                theme.text_dim.with_alpha(0.6),
+            );
 
             // The bar's pins, in a strip above the footer.
             if pins_shown {
@@ -1751,6 +1812,7 @@ impl Menu {
 
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
         if self.footer_at(x, y).is_some()
+            || y < ROWS_TOP
             || y >= self.size_px.1 as f32 / self.scale()
                 - footer_h(self.footer.len())
                 - self.pins_h()
@@ -1797,12 +1859,10 @@ impl Menu {
         }
         *v = value;
         match *id {
-            SliderId::Volume => system::set_volume(value),
-            SliderId::App(i) => QUICK_APPS.with(|q| {
-                if let Some(a) = q.borrow().get(i) {
-                    a.set_volume(value as f32 / 100.0);
-                }
-            }),
+            SliderId::Volume => crate::audio::set_master(value),
+            SliderId::App(id) => {
+                quick_app(id, |a| a.set_volume(value as f32 / 100.0));
+            }
             SliderId::Brightness(mon) => system::set_brightness(self.main, mon, value),
         }
     }
@@ -1951,11 +2011,7 @@ fn draw_slider(
     };
     let gr = RectF::new(r.x + 10.0, r.y, 24.0, r.h);
     let app = match id {
-        SliderId::App(i) => QUICK_APPS.with(|q| {
-            q.borrow()
-                .get(i)
-                .map(|a| (a.exe.clone(), a.muted(), a.playing))
-        }),
+        SliderId::App(id) => quick_app(id, |a| (a.exe.clone(), a.muted(), a.playing)),
         _ => None,
     };
     match app {
@@ -1997,7 +2053,7 @@ fn draw_slider(
     let fill = t.w * value as f32 / 100.0;
     p.fill_round_rect(t, 2.0, theme.text_dim.with_alpha(0.35));
     let muted = match id {
-        SliderId::App(i) => QUICK_APPS.with(|q| q.borrow().get(i).is_some_and(|a| a.muted())),
+        SliderId::App(id) => quick_app(id, |a| a.muted()).unwrap_or(false),
         SliderId::Volume => system::muted(),
         SliderId::Brightness(_) => false,
     };
@@ -2224,7 +2280,7 @@ fn run_tile(id: TileId) {
     };
     match id {
         TileId::Mute => {
-            system::toggle_mute();
+            crate::audio::toggle_master_mute();
             refresh();
         }
         TileId::Mixer => {
@@ -2425,6 +2481,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let changed = crate::textbox::key(&mut m.query, vk, typed)?;
                 m.caret_on = true;
                 if changed {
+                    m.scroll = 0.0;
                     m.rebuild_rows();
                 }
                 Some(changed)
@@ -2521,6 +2578,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return false;
                 }
                 m.caret_on = true;
+                m.scroll = 0.0;
                 m.rebuild_rows();
                 true
             });
@@ -2564,7 +2622,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     match m.rows[i].kind {
                         Kind::Slider(SliderId::App(a), _) => toggle_app_slider(a),
-                        Kind::Slider(SliderId::Volume, _) => system::toggle_mute(),
+                        Kind::Slider(SliderId::Volume, _) => crate::audio::toggle_master_mute(),
                         _ => return None,
                     }
                     m.selected = i;
@@ -2595,7 +2653,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            // The wheel adjusts the slider under the pointer.
+            // The wheel adjusts the slider under the pointer, else scrolls.
             let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let delta = crate::util::wheel_delta(wparam);
@@ -2611,9 +2669,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     return moved.then_some(());
                 }
-                let i = m.hit_row(x, y)?;
-                m.nudge_slider(i, if delta > 0 { 2 } else { -2 })
-                    .then_some(())
+                if let Some(i) = m.hit_row(x, y) {
+                    if m.nudge_slider(i, if delta > 0 { 2 } else { -2 }) {
+                        return Some(());
+                    }
+                }
+                let moved = m.scroll_rows(-delta as f32 / 120.0 * 3.0 * ROW_H);
+                if moved {
+                    m.hover = None;
+                }
+                moved.then_some(())
             })
             .flatten();
             if changed.is_some() {
@@ -2825,9 +2890,11 @@ fn app_sliders() -> Vec<Row> {
     apps.truncate(MAX);
     let rows: Vec<Row> = apps
         .iter()
-        .enumerate()
-        .map(|(i, a)| Row {
-            kind: Kind::Slider(SliderId::App(i), (a.volume() * 100.0).round() as u32),
+        .map(|a| Row {
+            kind: Kind::Slider(
+                SliderId::App(app_id(&a.key)),
+                (a.volume() * 100.0).round() as u32,
+            ),
             title: a.name.clone(),
             subtitle: String::new(),
             header: None,
@@ -2846,13 +2913,21 @@ fn app_sliders() -> Vec<Row> {
     rows
 }
 
+fn app_id(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// Does something with the app behind a quick settings slider, if it is there.
+fn quick_app<R>(id: u64, f: impl FnOnce(&crate::audio::App) -> R) -> Option<R> {
+    QUICK_APPS.with(|q| q.borrow().iter().find(|a| app_id(&a.key) == id).map(f))
+}
+
 /// Mutes or unmutes the app behind a quick settings slider.
-fn toggle_app_slider(i: usize) {
-    QUICK_APPS.with(|q| {
-        if let Some(a) = q.borrow().get(i) {
-            a.set_muted(!a.muted());
-        }
-    });
+fn toggle_app_slider(id: u64) {
+    quick_app(id, |a| a.set_muted(!a.muted()));
 }
 
 /// After a popup of ours closes: close the menu too if the popup was dismissed
