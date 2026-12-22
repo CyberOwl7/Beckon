@@ -60,6 +60,7 @@ mod shellkeys;
 mod snapshot;
 mod start;
 mod startup;
+mod startwin;
 mod state;
 mod stats;
 mod system;

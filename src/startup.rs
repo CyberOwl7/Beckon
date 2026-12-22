@@ -320,9 +320,22 @@ fn app_for_task(manifest: &str, task_id: &str) -> Option<String> {
     Some(tag[id_at..id_end].to_string())
 }
 
-/// Store apps' startup tasks ("Startup" switches for packaged apps).
-/// State 2 = on, 4 = on by policy.
+/// Starts Store apps' startup tasks. Each app starts as if it was clicked:
+/// only Explorer can tell an app that this is a startup launch, so some open
+/// their window (`startwin` puts it away).
 fn run_tasks() {
+    each_task(|family, task, manifest| {
+        if let Some(app) = app_for_task(manifest, task) {
+            tracing::info!(%family, %task, "startup task started");
+            open_here(&format!("shell:AppsFolder\\{family}!{app}"));
+        }
+    });
+}
+
+/// Calls `f` with the package family, task id and app manifest of every Store
+/// startup task ("Startup" switches for packaged apps) that is on.
+/// State 2 = on, 4 = on by policy.
+fn each_task(mut f: impl FnMut(&str, &str, &str)) {
     let Some(root) = open(HKEY_CURRENT_USER, TASKS, KEY_READ) else {
         return;
     };
@@ -347,12 +360,90 @@ fn run_tasks() {
             let Ok(manifest) = std::fs::read_to_string(dir.join("AppxManifest.xml")) else {
                 continue;
             };
-            if let Some(app) = app_for_task(&manifest, &task) {
-                tracing::info!(%family, %task, "startup task started");
-                open_here(&format!("shell:AppsFolder\\{family}!{app}"));
+            f(&family, &task, &manifest);
+        }
+    }
+}
+
+/// The program file name a Run-key command line starts. Squirrel apps (Discord)
+/// go through "Update.exe --processStart App.exe": that is the app.
+fn exe_of_command(line: &str) -> Option<String> {
+    let line = expand(line.trim());
+    let lower = line.to_ascii_lowercase();
+    let (text, low) = match lower.find("--processstart ") {
+        Some(i) => {
+            let at = i + "--processstart ".len();
+            (&line[at..], &lower[at..])
+        }
+        None => (line.as_str(), lower.as_str()),
+    };
+    let end = low.find(".exe")? + 4;
+    let path = text[..end].trim_start().trim_start_matches('"');
+    path.rsplit(['\\', '/']).next().map(str::to_string)
+}
+
+/// The program of the app that holds the startup task `task_id`.
+fn exe_for_task(manifest: &str, task_id: &str) -> Option<String> {
+    let at = manifest.find(&format!("TaskId=\"{task_id}\""))?;
+    let app = manifest[..at].rfind("<Application ")?;
+    // The startup extension may name its own program; it is the last one
+    // before the task, after the app's.
+    let from = manifest[app..at].rfind("Executable=\"")? + app + "Executable=\"".len();
+    let end = manifest[from..].find('"')? + from;
+    manifest[from..end]
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::to_string)
+}
+
+/// Programs that never are the app itself: they start it, or belong to Windows.
+const NOT_APPS: &[&str] = &[
+    "beckon.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "rundll32.exe",
+    "securityhealthsystray.exe",
+    "wscript.exe",
+];
+
+/// The program file names of the startup apps that are on, sorted, for the
+/// Startup apps page in Settings.
+pub fn programs() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (root, path, list) in [
+        (HKEY_LOCAL_MACHINE, RUN, "Run"),
+        (HKEY_LOCAL_MACHINE, RUN_32, "Run32"),
+        (HKEY_CURRENT_USER, RUN, "Run"),
+    ] {
+        let Some(k) = open(root, path, KEY_READ) else {
+            continue;
+        };
+        for (name, kind, data) in values(&k) {
+            if (kind == REG_SZ || kind == REG_EXPAND_SZ) && !turned_off(list, &name) {
+                out.extend(exe_of_command(&as_string(&data)));
             }
         }
     }
+    for (dir, list) in startup_folders() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if turned_off(list, &name) {
+                continue;
+            }
+            if name.to_ascii_lowercase().ends_with(".lnk") {
+                out.extend(
+                    crate::jumplist::shortcut_target(&e.path()).and_then(|t| exe_of_command(&t)),
+                );
+            } else {
+                out.extend(exe_of_command(&name));
+            }
+        }
+    }
+    each_task(|_, task, manifest| out.extend(exe_for_task(manifest, task)));
+    out.retain(|e| !NOT_APPS.contains(&e.to_lowercase().as_str()));
+    out.sort_by_key(|e| e.to_lowercase());
+    out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    out
 }
 
 /// True the first time it is called in this sign-in.
@@ -385,6 +476,7 @@ pub fn run_once_per_sign_in() {
         tracing::info!("startup apps already ran this sign-in");
         return;
     }
+    crate::startwin::start();
     std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(|| {
@@ -406,4 +498,37 @@ pub fn run_once_per_sign_in() {
             tracing::info!("startup apps done");
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_of_a_command_line() {
+        let e = |s: &str| exe_of_command(s).unwrap_or_default();
+        assert_eq!(
+            e(r#""C:\Program Files\Steam\steam.exe" -silent"#),
+            "steam.exe"
+        );
+        assert_eq!(e(r"C:\Program Files\App\My App.exe --x"), "My App.exe");
+        assert_eq!(
+            e(r#""C:\D\Update.exe" --processStart Discord.exe"#),
+            "Discord.exe"
+        );
+        assert_eq!(e("notes.txt"), "");
+    }
+
+    #[test]
+    fn program_of_a_startup_task() {
+        let m = r#"<Application Id="App" Executable="WaveLink\Elgato.WaveLink.exe"><Extensions>
+            <desktop:Extension Category="windows.startupTask"><desktop:StartupTask TaskId="T1"/>
+            </desktop:Extension></Extensions></Application>"#;
+        assert_eq!(
+            exe_for_task(m, "T1").as_deref(),
+            Some("Elgato.WaveLink.exe")
+        );
+        assert_eq!(app_for_task(m, "T1").as_deref(), Some("App"));
+        assert_eq!(exe_for_task(m, "T2"), None);
+    }
 }

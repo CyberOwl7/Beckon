@@ -1024,6 +1024,7 @@ pub fn click(id: u64, kind: Click, anchor: POINT) {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if kind != Click::Hover {
             let _ = AllowSetForegroundWindow(pid);
+            crate::startwin::user_opened(&icon.exe);
         }
     }
     let v4 = icon.version >= 4;

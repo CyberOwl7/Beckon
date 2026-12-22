@@ -141,6 +141,7 @@ unsafe fn enumerate() -> windows::core::Result<Vec<App>> {
 pub fn launch(app: &App) {
     let target = format!("shell:AppsFolder\\{}", app.id);
     let name = app.name.clone();
+    crate::startwin::user_launched(&target, "");
     on_launcher(move || {
         if let Err(e) = shell_open(&target, "") {
             tracing::error!(app = %name, "launch failed: {e}");
@@ -156,6 +157,7 @@ pub fn open(target: &str) {
 /// Starts `file` with command-line `args` (e.g. "control.exe", "mmsys.cpl,,1").
 /// Returns at once: the shell is asked on the launcher thread.
 pub fn run(file: &str, args: &str) {
+    crate::startwin::user_launched(file, args);
     let (file, args) = (file.to_string(), args.to_string());
     on_launcher(move || run_now(&file, &args));
 }

@@ -42,12 +42,13 @@ enum Page {
     Zones,
     Tray,
     Notifications,
+    Startup,
     Rules,
     Profiles,
     About,
 }
 
-const PAGES: [(Page, &str, char); 12] = [
+const PAGES: [(Page, &str, char); 13] = [
     (Page::Bar, "Bar", '\u{E75B}'),
     (Page::Start, "Start menu", '\u{E8FC}'),
     (Page::Pins, "Pins", '\u{E718}'),
@@ -57,6 +58,7 @@ const PAGES: [(Page, &str, char); 12] = [
     (Page::Zones, "Zones", '\u{E80A}'),
     (Page::Tray, "Tray", '\u{E9E9}'),
     (Page::Notifications, "Notifications", '\u{E7E7}'),
+    (Page::Startup, "Startup apps", '\u{E7E8}'),
     (Page::Rules, "App rules", '\u{E767}'),
     (Page::Profiles, "Profiles", '\u{E77B}'),
     (Page::About, "General and about", '\u{E946}'),
@@ -115,6 +117,8 @@ enum Act {
     QuietRemove(String),
     /// Add a program to that list: from running apps, or by browsing.
     QuietAdd,
+    /// Add a program to the Startup apps page, the same way.
+    StartupAdd,
     /// A profile's buttons (Switch, Update, Rename, Delete), by name.
     Profile(String),
     ProfileSave,
@@ -181,6 +185,10 @@ fn keywords(r: &Row) -> String {
             "efficiency mode ecoqos priority background game gaming performance",
         ),
         ("volume", "sound audio"),
+        (
+            "sign-in",
+            "startup autostart boot login log-in tray minimize",
+        ),
         ("accent", "theme color colour wallpaper highlight"),
         ("colour", "color hex accent theme"),
         (
@@ -712,14 +720,9 @@ pub fn set_quiet_app(exe: &str, on: bool) {
     write_value(&path(&["general", "quiet_apps"]), Some(str_array(&list)));
 }
 
-/// A menu of running apps (windows and tray icons) not on the quiet list yet.
-fn pick_running_app(cfg: &Config) -> Option<String> {
-    let listed: Vec<String> = cfg
-        .general
-        .quiet_apps
-        .iter()
-        .map(|a| crate::quiet::key(a))
-        .collect();
+/// A menu of running apps (windows and tray icons) that aren't `listed` yet.
+fn pick_running_app(cfg: &Config, listed: &[String]) -> Option<String> {
+    let listed: Vec<String> = listed.iter().map(|a| crate::quiet::key(a)).collect();
     let (shown, hidden) = crate::tray::icons();
     let mut names: Vec<String> = crate::winlist::windows()
         .into_iter()
@@ -748,6 +751,26 @@ fn pick_running_app(cfg: &Config) -> Option<String> {
     let theme = Theme::current(cfg.bar.theme, false);
     let i = crate::popup::show(items, theme)?;
     names.get(i.checked_sub(1)?).cloned()
+}
+
+/// The startup apps that are on. Read again after half a minute at most: the
+/// settings search asks on every key typed.
+fn startup_programs() -> Vec<String> {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: RefCell<Option<(Instant, Vec<String>)>> = const { RefCell::new(None) };
+    }
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        match &*l {
+            Some((at, list)) if at.elapsed() < Duration::from_secs(30) => list.clone(),
+            _ => {
+                let list = crate::startup::programs();
+                *l = Some((Instant::now(), list.clone()));
+                list
+            }
+        }
+    })
 }
 
 fn str_array(list: &[String]) -> toml_edit::Value {
@@ -1873,6 +1896,7 @@ impl Settings {
                     ));
                 }
             }
+            Page::Startup => self.startup_rows(&mut r),
             Page::Rules => {
                 r.push(row(
                     "When an app opens its sound",
@@ -2231,6 +2255,69 @@ impl Settings {
         r
     }
 
+    /// Every startup app, plus the ones with a choice or a window at the last
+    /// sign-in, each with what happens to its window.
+    fn startup_rows(&self, r: &mut Vec<Row>) {
+        use crate::startwin::Rule;
+        let rules = &self.cfg.startup.apps;
+        r.push(row(
+            "Windows that open at sign-in",
+            "What Beckon does with each app's first window in the 5 minutes after you sign in, when Beckon is your shell. Apps you open yourself are left alone",
+            Ctl::Note,
+            Act::None,
+        ));
+        let seen = crate::startwin::last_sign_in();
+        let mut apps: Vec<String> = startup_programs();
+        for exe in seen.iter().map(|s| &s.exe).chain(rules.keys()) {
+            if !apps
+                .iter()
+                .any(|a| crate::quiet::key(a) == crate::quiet::key(exe))
+            {
+                apps.push(exe.clone());
+            }
+        }
+        // The ones that opened a window come first, in the order they did.
+        apps.sort_by_key(|a| {
+            let k = crate::quiet::key(a);
+            (
+                seen.iter().position(|s| s.exe == k).unwrap_or(usize::MAX),
+                k,
+            )
+        });
+        if apps.is_empty() {
+            r.push(row("No startup apps found", "", Ctl::Note, Act::None));
+        }
+        for exe in &apps {
+            let k = crate::quiet::key(exe);
+            let desc = seen.iter().find(|s| s.exe == k).map_or_else(
+                || "No window at the last sign-in".to_string(),
+                |s| s.describe(),
+            );
+            // Keep the spelling a hand-written entry has, so it is changed
+            // rather than doubled.
+            let entry = rules
+                .keys()
+                .find(|a| crate::quiet::key(a) == k)
+                .cloned()
+                .unwrap_or(k);
+            r.push(row(
+                exe,
+                &desc,
+                Ctl::Choice(
+                    opts(&Rule::OPTIONS),
+                    crate::startwin::rule_for(rules, exe).name().to_string(),
+                ),
+                Act::Set(vec!["startup".into(), "apps".into(), entry]),
+            ));
+        }
+        r.push(row(
+            "Add an app",
+            "For apps that something else starts, like a scheduled task. It starts as Minimized. Close to tray is for apps that keep running when you close their window",
+            Ctl::Buttons(vec!["Running apps…".into(), "Browse…".into()]),
+            Act::StartupAdd,
+        ));
+    }
+
     fn row_height(r: &Row) -> f32 {
         match r.ctl {
             Ctl::Header => HEADER_H,
@@ -2326,12 +2413,15 @@ impl Settings {
             hits.push((sb, Hit::Search));
 
             let mut y = 104.0;
+            // Closer together when the window is low, to stay clear of the
+            // "Show bar" switch below.
+            let step = ((h - 64.0 - y) / PAGES.len() as f32).clamp(28.0, 40.0);
             for (i, (pg, label, g)) in PAGES.iter().enumerate() {
-                let r = RectF::new(12.0, y, NAV_W - 24.0, 38.0);
-                y += 40.0;
+                let r = RectF::new(12.0, y, NAV_W - 24.0, step - 2.0);
+                y += step;
                 if *pg == page && !searching {
                     p.fill_round_rect(r, 6.0, theme.hover);
-                    p.fill_round_rect(RectF::new(r.x, r.y + 11.0, 3.0, 16.0), 1.5, theme.accent);
+                    p.fill_round_rect(RectF::new(r.x, r.y + (r.h - 16.0) / 2.0, 3.0, 16.0), 1.5, theme.accent);
                 } else if hover == Some(Hit::Nav(i)) {
                     p.fill_round_rect(r, 6.0, theme.hover.fade(0.6));
                 }
@@ -3118,7 +3208,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::QuietRemove(exe), _) => set_quiet_app(exe, false),
         (Act::QuietAdd, _) => {
             let picked = if part == 0 {
-                pick_running_app(cfg)
+                pick_running_app(cfg, &cfg.general.quiet_apps)
             } else {
                 pick(hwnd, false)
             };
@@ -3129,6 +3219,29 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 } else {
                     crate::install::show_message(&format!(
                         "{k} is part of Windows or Beckon, so it can't be quieted."
+                    ));
+                }
+            }
+        }
+        (Act::StartupAdd, _) => {
+            let picked = if part == 0 {
+                let mut listed = startup_programs();
+                listed.extend(cfg.startup.apps.keys().cloned());
+                listed.extend(crate::startwin::last_sign_in().into_iter().map(|s| s.exe));
+                pick_running_app(cfg, &listed)
+            } else {
+                pick(hwnd, false)
+            };
+            if let Some(p) = picked {
+                let k = crate::quiet::key(&p);
+                if crate::quiet::allowed(&k) {
+                    let listed = cfg.startup.apps.keys().any(|a| crate::quiet::key(a) == k);
+                    if !listed {
+                        write_value(&path(&["startup", "apps", &k]), Some("minimized".into()));
+                    }
+                } else {
+                    crate::install::show_message(&format!(
+                        "{k} is part of Windows or Beckon, so its window can't be changed."
                     ));
                 }
             }
