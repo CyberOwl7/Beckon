@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
+use windows::Win32::UI::Shell::{
+    AssocQueryStringW, ASSOCF, ASSOCF_IS_PROTOCOL, ASSOCF_NONE, ASSOCSTR_EXECUTABLE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::quiet::key;
@@ -249,8 +251,10 @@ enum Opens {
     Program(String),
     /// A shortcut file: whatever that starts.
     Shortcut,
-    /// The program registered for this extension, address scheme or kind.
+    /// The program registered for this extension or kind.
     With(String),
+    /// The user's default program for this address scheme.
+    Scheme(String),
     /// An item of the shell's own (AppsFolder ids are matched by name).
     Unknown,
 }
@@ -263,7 +267,7 @@ fn opens(target: &str, args: &str) -> Opens {
             return if scheme.eq_ignore_ascii_case("shell") {
                 Opens::Unknown
             } else {
-                Opens::With(scheme.to_lowercase())
+                Opens::Scheme(scheme.to_lowercase())
             };
         }
     }
@@ -290,18 +294,21 @@ fn program_of(target: &str, args: &str, depth: u32) -> Option<String> {
             let e = crate::jumplist::shortcut(std::path::Path::new(target))?;
             program_of(&e.target, &e.args, depth + 1)
         }
-        Opens::With(kind) => handler_of(&kind),
+        Opens::With(kind) => handler_of(&kind, ASSOCF_NONE),
+        // Without the flag Windows looks the scheme up as a file type, which
+        // passes over the default browser the user chose.
+        Opens::Scheme(scheme) => handler_of(&scheme, ASSOCF_IS_PROTOCOL),
         _ => None,
     }
 }
 
 /// The program registered to open an extension (".docx") or scheme ("https").
-fn handler_of(kind: &str) -> Option<String> {
+fn handler_of(kind: &str, flags: ASSOCF) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe {
         AssocQueryStringW(
-            ASSOCF_NONE,
+            flags,
             ASSOCSTR_EXECUTABLE,
             &HSTRING::from(kind),
             w!("open"),
@@ -572,7 +579,10 @@ mod tests {
     fn launches_lead_to_their_program() {
         let with = |s: &str| Opens::With(s.into());
         assert_eq!(opens(r"C:\Docs\report.DOCX", ""), with(".docx"));
-        assert_eq!(opens("https://example.com/a.exe", ""), with("https"));
+        assert_eq!(
+            opens("https://example.com/a.exe", ""),
+            Opens::Scheme("https".into())
+        );
         assert_eq!(opens(r"C:\Docs", ""), with("Directory"));
         assert_eq!(opens(r"C:\Menu\Wave Link.lnk", ""), Opens::Shortcut);
         assert_eq!(opens(r"shell:AppsFolder\A.B_c!App", ""), Opens::Unknown);
