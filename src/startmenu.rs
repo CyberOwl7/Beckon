@@ -102,7 +102,8 @@ pub fn apps(found: Vec<PathBuf>, known: &mut Known) -> Vec<App> {
     out
 }
 
-fn folder(id: &GUID) -> Option<PathBuf> {
+/// Where one of Windows' known folders is on this PC.
+pub fn folder(id: &GUID) -> Option<PathBuf> {
     let p = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()? };
     let s = unsafe { take_pwstr(p) };
     (!s.is_empty()).then(|| s.into())
