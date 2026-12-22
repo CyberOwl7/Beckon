@@ -3746,11 +3746,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
             .danger(),
     );
     match run_popup(bar, items) {
-        Some(CMD_NEW) => {
-            if let Some(p) = &pin {
-                crate::apps::open(&p.target);
-            }
-        }
+        Some(CMD_NEW) => crate::appgroup::new_window(target),
         Some(CMD_MIN) if minimized => crate::winlist::activate(target),
         Some(CMD_MIN) => crate::winlist::minimize(target),
         Some(CMD_MAX) => crate::winlist::toggle_maximize(target),
