@@ -948,7 +948,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let s = p.popup.scale();
                 let (i, _) = audio_hit(p, pt.x as f32 / s, pt.y as f32 / s)?;
                 let a = p.cells[i].audio.as_ref()?;
-                let step = if delta > 0 { 0.02 } else { -0.02 };
+                let step = delta as f32 / 120.0 * 0.02;
                 a.set_volume((a.volume() + step).clamp(0.0, 1.0));
                 Some(())
             })

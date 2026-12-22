@@ -653,7 +653,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam);
+            let rows = crate::util::wheel_steps(wparam, 3.0);
             // The wheel goes to the focused (first) list; scroll the one under the pointer.
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -662,11 +662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut l = l.borrow_mut();
                 let lv = l.iter_mut().find(|v| v.hwnd == target)?;
                 let max = lv.entries.len().saturating_sub(MAX_ROWS);
-                let next = if delta > 0 {
-                    lv.scroll.saturating_sub(3)
-                } else {
-                    (lv.scroll + 3).min(max)
-                };
+                let next = lv.scroll.saturating_add_signed(-rows as isize).min(max);
                 (next != lv.scroll).then(|| {
                     lv.scroll = next;
                     lv.hwnd

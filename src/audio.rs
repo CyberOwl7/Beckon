@@ -580,7 +580,13 @@ pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     if let Some(k) = KEYS.with(|c| c.borrow().get(&id).cloned()) {
         return k;
     }
-    let k = crate::util::exe_of_pid(pid).map(|e| e.to_lowercase());
+    // A Store app's sound comes from its own process, not from the one that
+    // owns the frame around its window.
+    let app = crate::icons::app_process_window(hwnd);
+    if app == hwnd && crate::util::class_name(hwnd) == "ApplicationFrameWindow" {
+        return None; // still starting, or put away: asked again next time
+    }
+    let k = crate::icons::exe_path(app).map(|e| e.to_lowercase());
     KEYS.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() > 512 {

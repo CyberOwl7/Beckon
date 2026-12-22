@@ -446,8 +446,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam);
-            crate::audio::nudge_master(if delta > 0 { STEP } else { -STEP });
+            crate::audio::nudge_master(crate::util::wheel_steps(wparam, STEP as f32));
             let now = current();
             with(|o| o.last = now);
             paint();

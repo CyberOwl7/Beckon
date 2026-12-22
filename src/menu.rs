@@ -2668,7 +2668,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let h = m.size_px.1 as f32 / s;
                 let strip_top = h - footer_h(m.footer.len()) - m.pins_h();
                 if m.pins_shown() && y >= strip_top && y < h - footer_h(m.footer.len()) {
-                    let moved = m.scroll_pins(if delta > 0 { -1 } else { 1 });
+                    let moved = m.scroll_pins(-crate::util::wheel_steps(wparam, 1.0));
                     if moved {
                         m.pin_hover = None;
                     }
@@ -2677,8 +2677,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // A slider that scrolls in under the pointer is left alone.
                 let scrolling = m.wheel_scrolled.is_some_and(|t| t.elapsed() < WHEEL_PAUSE);
                 if let Some(i) = m.hit_row(x, y).filter(|_| !scrolling) {
-                    if m.nudge_slider(i, if delta > 0 { 2 } else { -2 }) {
-                        return Some(());
+                    if matches!(m.rows[i].kind, Kind::Slider(..)) {
+                        let by = crate::util::wheel_steps(wparam, 2.0);
+                        return (by != 0 && m.nudge_slider(i, by)).then_some(());
                     }
                 }
                 if m.rows_view().1 > 0.0 {

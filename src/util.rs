@@ -140,6 +140,20 @@ pub fn whole_steps(part: &mut f32, by: f32) -> isize {
     whole as isize
 }
 
+/// The whole steps in a WM_MOUSEWHEEL turn, with `per_notch` of them to a
+/// notch of a plain wheel; up is positive. For what moves in steps: what is
+/// left over counts toward the next turn.
+pub fn wheel_steps(wparam: WPARAM, per_notch: f32) -> i32 {
+    thread_local! {
+        // One wheel turns over one thing at a time.
+        static PART: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    }
+    let mut part = PART.get();
+    let steps = whole_steps(&mut part, wheel_delta(wparam) as f32 / 120.0 * per_notch);
+    PART.set(part);
+    steps as i32
+}
+
 /// Reads a registry value into `out`; returns the byte count read.
 fn reg_read(
     root: HKEY,
@@ -415,7 +429,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod rewrite_tests {
-    use super::{keep_inside, may_rewrite, split_command, whole_steps};
+    use super::{keep_inside, may_rewrite, split_command, wheel_steps, whole_steps, WPARAM};
 
     #[test]
     fn small_wheel_turns_add_up() {
@@ -489,5 +503,18 @@ mod rewrite_tests {
             (r"C:\My Notes\ä.txt", "")
         );
         assert_eq!(split_command(""), ("", ""));
+    }
+
+    #[test]
+    fn small_wheel_turns_add_up_to_a_notch() {
+        let turn = |delta: i16| WPARAM((delta as u16 as usize) << 16);
+        assert_eq!(wheel_steps(turn(120), 2.0), 2);
+        assert_eq!(wheel_steps(turn(-240), 1.0), -2);
+        let small: Vec<i32> = (0..8).map(|_| wheel_steps(turn(-30), 1.0)).collect();
+        assert_eq!(small, [0, 0, 0, -1, 0, 0, 0, -1]);
+        // Turning back starts over.
+        assert_eq!(wheel_steps(turn(-90), 1.0), 0);
+        assert_eq!(wheel_steps(turn(60), 1.0), 0);
+        assert_eq!(wheel_steps(turn(60), 1.0), 1);
     }
 }
