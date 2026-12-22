@@ -110,6 +110,9 @@ pub fn drag_ended() {
     }
     let result = with(|o| (o.target, o.target_rect)).unwrap_or((HWND::default(), None));
     close();
+    if crate::mouse::drag_cancelled() {
+        return;
+    }
     if let (h, Some(r)) = result {
         if !h.is_invalid() {
             layout::place_rect(h, r);
