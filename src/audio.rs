@@ -897,6 +897,13 @@ pub fn set_mic_muted(m: bool) {
 }
 
 /// The default output's volume as 0..=100, and sets it directly.
+/// One output's volume by device ID. False if the device isn't there.
+pub fn set_device_volume(id: &str, v: u32) -> bool {
+    let ok = crate::system::set_device_volume(id, v);
+    invalidate();
+    ok
+}
+
 pub fn set_master(v: u32) {
     crate::system::set_volume(v.min(100));
     invalidate();

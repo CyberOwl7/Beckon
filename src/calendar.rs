@@ -114,7 +114,37 @@ pub struct Event {
     pub day: i64,
     pub minute: u32,
     pub all_day: bool,
+    /// The last day of a longer event: when it ends, in minutes after midnight.
+    pub until: Option<u32>,
     pub title: String,
+}
+
+/// The days (from `first` on, `count` of them) an event covers, each as (day,
+/// minute, all day, until). `start` and `end` are local, in ticks since 1970.
+fn days_of(
+    start: i64,
+    end: i64,
+    all_day: bool,
+    first: i64,
+    count: i64,
+) -> Vec<(i64, u32, bool, Option<u32>)> {
+    let minute = |t: i64| (t.rem_euclid(TICKS_PER_DAY) / 600_000_000) as u32;
+    let from = start.div_euclid(TICKS_PER_DAY);
+    // An event that ends at midnight doesn't reach into that day.
+    let to = (end - 1).div_euclid(TICKS_PER_DAY).max(from);
+    (from.max(first)..=to.min(first + count - 1))
+        .map(|d| {
+            if all_day {
+                (d, 0, true, None)
+            } else if d == from {
+                (d, minute(start), false, None)
+            } else if d == to && minute(end) != 0 {
+                (d, 0, false, Some(minute(end)))
+            } else {
+                (d, 0, true, None)
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -277,15 +307,22 @@ fn fetch_events(y: i32, m: u32) -> Result<Vec<Event>, String> {
         } else {
             raw + local_offset(raw)
         };
-        let since = local - EPOCH_1601;
-        let day = since.div_euclid(TICKS_PER_DAY);
-        let minute = (since.rem_euclid(TICKS_PER_DAY) / 600_000_000) as u32;
-        out.push(Event {
+        let length = a.Duration().map_or(0, |d| d.duration).max(0);
+        let end = if all_day {
+            // Whole days, also when the clocks change in between.
+            local + (length + TICKS_PER_DAY / 2) / TICKS_PER_DAY * TICKS_PER_DAY
+        } else {
+            raw + length + local_offset(raw + length)
+        };
+        let title = a.Subject().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let days = days_of(local - EPOCH_1601, end - EPOCH_1601, all_day, first, 49);
+        out.extend(days.into_iter().map(|(day, minute, all_day, until)| Event {
             day,
             minute,
             all_day,
-            title: a.Subject().map(|s| s.to_string_lossy()).unwrap_or_default(),
-        });
+            until,
+            title: title.clone(),
+        }));
     }
     out.sort_by_key(|e| (e.day, !e.all_day, e.minute));
     Ok(out)
@@ -458,5 +495,30 @@ pub fn describe(code: u32) -> (char, &'static str) {
         71 | 73 | 75 | 77 | 85 | 86 => (CLOUD, "Snow"),
         95 | 96 | 99 => (CLOUD, "Thunderstorm"),
         _ => (CLOUD, "Cloudy"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_events_show_on_every_day() {
+        let at = |day: i64, hour: i64| day * TICKS_PER_DAY + hour * (TICKS_PER_DAY / 24);
+        // 22:00 to 10:00 two days later.
+        assert_eq!(
+            days_of(at(5, 22), at(7, 10), false, 0, 49),
+            [
+                (5, 1320, false, None),
+                (6, 0, true, None),
+                (7, 0, false, Some(600))
+            ]
+        );
+        // Ending at midnight, or without a length: one day.
+        assert_eq!(days_of(at(5, 22), at(6, 0), false, 0, 49).len(), 1);
+        assert_eq!(days_of(at(5, 0), at(5, 0), false, 0, 49).len(), 1);
+        // A long trip shows only on the days asked for.
+        let trip = days_of(at(-10, 0), at(100, 0), true, 0, 49);
+        assert_eq!((trip.len(), trip[0].0), (49, 0));
     }
 }
