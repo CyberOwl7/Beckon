@@ -27,7 +27,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
+use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use crate::winlist::WindowInfo;
@@ -723,6 +723,47 @@ pub fn open_app(aumid: &str) {
     }
 }
 
+/// Whether two windows are the same app's.
+pub fn same_app(a: HWND, b: HWND) -> bool {
+    let (a, b) = (of_window(a), of_window(b));
+    !a.is_empty() && a.key() == b.key()
+}
+
+/// A pin for the app behind `hwnd`. A packaged (Store) app is pinned by its
+/// ID: its program can't be started by itself, and moves with every update.
+pub fn pin_of(hwnd: HWND) -> Option<crate::pins::Pin> {
+    let exe = crate::icons::exe_path(hwnd);
+    let id = window_aumid(hwnd);
+    if is_packaged(&id) {
+        let target = crate::pins::app_target(&id);
+        if let Some(name) = shell_name(&target) {
+            return Some(crate::pins::Pin {
+                name,
+                target,
+                ..Default::default()
+            });
+        }
+    }
+    exe.map(|e| crate::pins::for_path(&e))
+}
+
+/// Whether an AppUserModelID is a package's: `<package family>!<app>`.
+fn is_packaged(aumid: &str) -> bool {
+    aumid
+        .split_once('!')
+        .is_some_and(|(family, app)| family.contains('_') && !app.is_empty())
+        && !aumid.contains('\\')
+}
+
+/// What the shell calls an item, or None if there is no such item.
+fn shell_name(target: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        Some(take_pwstr(name)).filter(|n| !n.is_empty())
+    }
+}
+
 /// Starts another window of the app behind `hwnd` (middle-click on its entry).
 pub fn new_window(hwnd: HWND) {
     let id = of_window(hwnd);
@@ -741,6 +782,14 @@ mod tests {
     use super::*;
 
     const WIN: &str = "c:\\windows\\";
+
+    #[test]
+    fn only_packages_are_pinned_by_id() {
+        assert!(is_packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(!is_packaged("Valve.Steam.Client"));
+        assert!(!is_packaged("Hello!"));
+        assert!(!is_packaged(""));
+    }
 
     #[test]
     fn steam_helper_goes_to_steam() {

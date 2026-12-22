@@ -229,6 +229,10 @@ fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
         if let Some(v) = value {
             if let Some(e) = s.progress.get_mut(&target) {
                 e.1 = v;
+                if e.0 == TBPF_INDETERMINATE {
+                    // As in Windows: a value ends the unknown length.
+                    e.0 = TBPF_NORMAL;
+                }
             }
         }
         true

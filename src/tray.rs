@@ -401,6 +401,7 @@ pub fn stop() {
     let tray = TRAY.with(|t| t.borrow_mut().take());
     if let Some(t) = tray {
         for i in &t.icons {
+            crate::icons::forget_key(i.cache_key());
             if i.icon != 0 {
                 unsafe {
                     let _ = DestroyIcon(HICON(i.icon as *mut _));
