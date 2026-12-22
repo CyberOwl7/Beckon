@@ -44,6 +44,14 @@ pub fn windows() -> Vec<WindowInfo> {
     TRACKER.with(|t| t.borrow().windows.clone())
 }
 
+/// The tracked windows' handles (without copying the whole list).
+pub fn handles() -> Vec<isize> {
+    TRACKER.with(|t| {
+        let t = t.borrow();
+        t.windows.iter().map(|w| w.hwnd.0 as isize).collect()
+    })
+}
+
 /// The title of one tracked window (without copying the whole list).
 pub fn title_of(hwnd: HWND) -> Option<String> {
     TRACKER.with(|t| {

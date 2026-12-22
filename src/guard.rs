@@ -23,9 +23,12 @@ use crate::util;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// How long Beckon may go without answering before it counts as hung.
 const HANG_TIMEOUT_MS: u32 = 5000;
-/// Crash limit for automatic restarts.
 /// How long Beckon may take to exit after closing its main window.
 const SHUTDOWN_GRACE_MS: u32 = 10_000;
+/// How long to wait for an ended Beckon to be gone. Usually an instant, but a
+/// thread stuck in a driver call holds the process up.
+const GONE_MS: u32 = 30_000;
+/// Crash limit for automatic restarts.
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW_SECS: u64 = 5 * 60;
 
@@ -64,6 +67,18 @@ impl Drop for Proc {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Ends Beckon and waits until it is gone. TerminateProcess returns before
+/// that, and a new Beckon that starts while the old one is still there takes
+/// it for a running one and quits: as the shell, that leaves an empty screen.
+fn end(beckon: &Proc) {
+    unsafe {
+        let _ = TerminateProcess(beckon.0, 0xBEC0);
+        if WaitForSingleObject(beckon.0, GONE_MS) != WAIT_OBJECT_0 {
+            tracing::error!("Beckon is still there {GONE_MS} ms after ending it");
         }
     }
 }
@@ -121,9 +136,7 @@ pub fn run(pid: u32, hwnd: isize) {
             tracing::error!(
                 "Beckon did not exit {SHUTDOWN_GRACE_MS} ms after closing its window; ending it"
             );
-            unsafe {
-                let _ = TerminateProcess(handle.0, 0xBEC0);
-            }
+            end(&handle);
             break exit_outcome();
         }
         let mut result = 0usize;
@@ -155,9 +168,7 @@ pub fn run(pid: u32, hwnd: isize) {
             ms = since.elapsed().as_millis() as u64,
             "Beckon stopped responding; ending it"
         );
-        unsafe {
-            let _ = TerminateProcess(handle.0, 0xBEC0);
-        }
+        end(&handle);
         break Outcome::Hung;
     };
 
