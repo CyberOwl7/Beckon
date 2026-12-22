@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, HSTRING, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, ASSOCF, ASSOCF_IS_PROTOCOL, ASSOCF_NONE, ASSOCSTR_EXECUTABLE,
@@ -479,7 +479,7 @@ unsafe extern "system" fn on_timer(_: HWND, _: u32, _: usize, _: u32) {
             None => {
                 tracing::info!(app = %j.exe, rule = j.rule.name(), "startup window: putting it away");
                 match j.rule {
-                    Rule::Tray => close(hwnd),
+                    Rule::Tray => crate::winlist::close(hwnd),
                     _ => crate::winlist::minimize(hwnd),
                 }
                 j.acted = Some(Instant::now());
@@ -525,23 +525,6 @@ fn outcome(hwnd: HWND, j: &Job) -> Outcome {
         Outcome::Tray
     } else {
         Outcome::Minimized
-    }
-}
-
-/// Like clicking the window's X. Windows of apps running as admin refuse
-/// WM_CLOSE from Beckon, but may take the system command (see `winlist::show_cmd`).
-fn close(hwnd: HWND) {
-    unsafe {
-        if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
-            if let Err(e) = PostMessageW(
-                Some(hwnd),
-                WM_SYSCOMMAND,
-                WPARAM(SC_CLOSE as usize),
-                LPARAM(0),
-            ) {
-                tracing::info!("startup window: close refused ({e})");
-            }
-        }
     }
 }
 

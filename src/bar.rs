@@ -838,7 +838,7 @@ fn app_volume(hwnd: HWND, h: isize, delta: Option<i32>) {
         return;
     };
     let level = match delta {
-        Some(d) => crate::audio::nudge_app(&key, if d > 0 { 2 } else { -2 }),
+        Some(d) => crate::audio::nudge_app(&key, d),
         None => crate::audio::toggle_app_mute(&key),
     };
     let tip = match level {
@@ -3275,17 +3275,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // The wheel over the desktop button switches desktops.
             let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-            let delta = crate::util::wheel_delta(wparam);
             let on = with_bar(hwnd, |b| {
                 let s = b.scale();
                 b.hit(pt.x as f32 / s, pt.y as f32 / s)
             })
             .flatten();
             match on {
-                Some(Hit::Desktops) => crate::vdesk::step(if delta > 0 { -1 } else { 1 }),
-                Some(Hit::Task(h)) if alt_down() => app_volume(hwnd, h, Some(delta)),
+                Some(Hit::Desktops) => match crate::util::wheel_steps(wparam, 1.0) {
+                    0 => {}
+                    n => crate::vdesk::step(-n.signum()),
+                },
+                Some(Hit::Task(h)) if alt_down() => {
+                    app_volume(hwnd, h, Some(crate::util::wheel_steps(wparam, 2.0)))
+                }
                 Some(Hit::Volume) => {
-                    crate::audio::nudge_master(if delta > 0 { 2 } else { -2 });
+                    crate::audio::nudge_master(crate::util::wheel_steps(wparam, 2.0));
                     repaint_all();
                     if let Some((v, m)) = crate::audio::master() {
                         let tip = if m {
