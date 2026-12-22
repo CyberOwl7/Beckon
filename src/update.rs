@@ -48,12 +48,10 @@ fn now() -> u64 {
 
 /// Checks if the last check is a day old (or `force`), on a background thread.
 pub fn check(notify: HWND, force: bool) {
-    let mut state = crate::state::State::load();
+    let state = crate::state::State::load();
     if !force && now().saturating_sub(state.last_update_check) < DAY {
         return;
     }
-    state.last_update_check = now();
-    state.save();
     let notify = notify.0 as isize;
     let _ = std::thread::Builder::new()
         .name("beckon-update".into())
@@ -61,6 +59,10 @@ pub fn check(notify: HWND, force: bool) {
             let result = latest();
             let found = match result {
                 Ok(r) => {
+                    // Only now: a failed check is tried again at the next chance.
+                    let mut state = crate::state::State::load();
+                    state.last_update_check = now();
+                    state.save();
                     if let Ok(mut e) = LAST_ERROR.lock() {
                         *e = None;
                     }

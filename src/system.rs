@@ -51,12 +51,31 @@ pub fn volume_and_mute() -> Option<(u32, bool)> {
 
 pub fn set_volume(percent: u32) {
     if let Some(ep) = endpoint() {
-        unsafe {
-            let _ =
-                ep.SetMasterVolumeLevelScalar(percent.min(100) as f32 / 100.0, std::ptr::null());
-            if percent > 0 {
-                let _ = ep.SetMute(false, std::ptr::null());
-            }
+        set_volume_on(&ep, percent);
+    }
+}
+
+/// Sets one device's volume, the default or not. False if it isn't there.
+pub fn set_device_volume(id: &str, percent: u32) -> bool {
+    let ep = unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+            .and_then(|e| e.GetDevice(&windows::core::HSTRING::from(id)))
+            .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+    };
+    match ep {
+        Ok(ep) => {
+            set_volume_on(&ep, percent);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn set_volume_on(ep: &IAudioEndpointVolume, percent: u32) {
+    unsafe {
+        let _ = ep.SetMasterVolumeLevelScalar(percent.min(100) as f32 / 100.0, std::ptr::null());
+        if percent > 0 {
+            let _ = ep.SetMute(false, std::ptr::null());
         }
     }
 }

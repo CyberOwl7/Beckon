@@ -220,14 +220,19 @@ pub fn apply(name: &str) {
     if !p.config.is_empty() {
         write_config(&p.config);
     }
-    if let Some(id) = &p.output {
-        crate::audio::set_default(id);
-    }
+    let output = p
+        .output
+        .as_deref()
+        .filter(|id| crate::audio::set_default(id));
     if let Some(id) = &p.input {
         crate::audio::set_default(id);
     }
     if let Some(v) = p.volume {
-        crate::audio::set_master(v.min(100));
+        // On the device itself: Windows may take a moment to switch, and the
+        // volume would land on the one before.
+        if !output.is_some_and(|id| crate::audio::set_device_volume(id, v)) {
+            crate::audio::set_master(v);
+        }
     }
     if let Some(r) = &p.rules {
         crate::apprules::save(r.clone());

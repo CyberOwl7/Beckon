@@ -406,6 +406,8 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
 /// at the next start.
 fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
     tracing::info!("updating while Beckon is the shell");
+    // Beckon may be running from somewhere else, with nothing installed yet.
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let old = dir.join(format!("beckon.old-{}.exe", std::process::id()));
     let moved = exe.exists();
     if moved {
@@ -580,19 +582,26 @@ pub fn uninstall() {
         let _ = std::fs::remove_dir_all(crate::paths::data_dir().join("package"));
     }
 
-    // This exe may be the installed one, so delete the folder once it has exited.
+    message("Beckon has been removed.", MB_OK | MB_ICONINFORMATION);
+    // This exe may be the installed one: the folder can only go once it has
+    // exited, so this comes after the message, right before the end.
     let dir = install_dir();
     if dir.exists() {
-        let cmd = format!(
-            "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"",
-            dir.display()
-        );
         let _ = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", &cmd])
+            .raw_arg(delete_command(&dir))
+            // Not in the folder it deletes.
+            .current_dir(std::env::temp_dir())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
-    message("Beckon has been removed.", MB_OK | MB_ICONINFORMATION);
+}
+
+/// cmd.exe's arguments to delete `dir` in two seconds, and once more later if
+/// something still used it. Passed as they are: cmd doesn't understand the \"
+/// that Rust puts around quoted arguments.
+fn delete_command(dir: &Path) -> String {
+    let rm = format!("rmdir /s /q \"{}\"", dir.display());
+    format!("/d /s /c \"ping 127.0.0.1 -n 3 > nul & {rm} & ping 127.0.0.1 -n 6 > nul & {rm}\"")
 }
 
 /// First run from somewhere else: offer to install. Returns true if Beckon was
