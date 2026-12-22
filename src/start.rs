@@ -452,7 +452,8 @@ impl Start {
         }
         let s = self.scale();
         let gap = (10.0 * s) as i32;
-        let wp = (self.opts.width.clamp(420, 1000) as f32 * s).round() as i32;
+        let wp = ((self.opts.width.clamp(420, 1000) as f32 * s).round() as i32)
+            .min(self.work.right - self.work.left - 2 * gap);
         let avail = (self.work.bottom - self.work.top) - 2 * gap;
         let hp = ((self.opts.height.clamp(400, 1200) as f32 * s).round() as i32).min(avail);
         let mid = (self.work.top + self.work.bottom) / 2;
@@ -463,14 +464,9 @@ impl Start {
         } else {
             self.work.left + ((self.work.right - self.work.left) - wp) / 2
         };
-        let x = left.clamp(
-            self.work.left + gap,
-            (self.work.right - gap - wp).max(self.work.left),
-        );
-        let y = if above { at.y - gap - hp } else { at.y + gap }.clamp(
-            self.work.top + gap,
-            (self.work.bottom - gap - hp).max(self.work.top),
-        );
+        let x = util::keep_inside(left, wp, self.work.left, self.work.right, gap);
+        let top = if above { at.y - gap - hp } else { at.y + gap };
+        let y = util::keep_inside(top, hp, self.work.top, self.work.bottom, gap);
         self.size_px = (wp, hp);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, wp, hp, SWP_NOACTIVATE);
@@ -1771,6 +1767,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
+            LRESULT(0)
+        }
+        // Alt+F4: only hide, this window is used again.
+        WM_CLOSE => {
+            hide();
             LRESULT(0)
         }
         WM_CHAR => {

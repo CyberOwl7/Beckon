@@ -97,7 +97,7 @@ fn list_height(entries: usize, scale: f32) -> i32 {
 
 /// Keeps a list `h` tall inside the work area.
 fn clamp_y(y: i32, h: i32, work: &RECT) -> i32 {
-    y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top))
+    crate::util::keep_inside(y, h, work.top, work.bottom, 4)
 }
 
 /// WM_BECKON_FOLDER_LISTED: fills in the open lists whose folders have now
@@ -348,7 +348,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
             (x, r.top - (PAD * s) as i32)
         }
     };
-    let x = x.clamp(work.left + 4, (work.right - w - 4).max(work.left));
+    let x = crate::util::keep_inside(x, w, work.left, work.right, 4);
     let y = clamp_y(y, h, &work);
     let depth = LEVELS.with(|l| l.borrow().len());
     // The first list takes focus (so a click elsewhere closes it); sublists don't,

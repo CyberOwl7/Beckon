@@ -40,6 +40,14 @@ pub fn isize_to_hwnd(v: isize) -> HWND {
     HWND(v as *mut core::ffi::c_void)
 }
 
+/// Where to put something `size` long that should start at `pos`, so that it
+/// stays between `lo` and `hi` with `gap` to spare. Too big for that, it
+/// starts at (or near) `lo`. Unlike a bare `clamp`, any numbers will do.
+pub fn keep_inside(pos: i32, size: i32, lo: i32, hi: i32, gap: i32) -> i32 {
+    let max = (hi - size - gap).max(lo);
+    pos.clamp((lo + gap).min(max), max)
+}
+
 /// A window's title ("" if it has none).
 pub fn window_text(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
@@ -376,7 +384,19 @@ mod save_tests {
 
 #[cfg(test)]
 mod rewrite_tests {
-    use super::may_rewrite;
+    use super::{keep_inside, may_rewrite};
+
+    #[test]
+    fn keeps_things_inside() {
+        assert_eq!(keep_inside(50, 100, 0, 1000, 4), 50);
+        assert_eq!(keep_inside(-50, 100, 0, 1000, 4), 4);
+        assert_eq!(keep_inside(990, 100, 0, 1000, 4), 896);
+        // Hardly fits, exactly as big, too big, on a monitor to the left.
+        assert_eq!(keep_inside(50, 998, 0, 1000, 4), 0);
+        assert_eq!(keep_inside(50, 1000, 0, 1000, 4), 0);
+        assert_eq!(keep_inside(50, 1940, 0, 1000, 4), 0);
+        assert_eq!(keep_inside(0, 3000, -1920, 0, 4), -1920);
+    }
 
     #[derive(serde::Deserialize)]
     #[allow(dead_code)]

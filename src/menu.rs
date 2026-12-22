@@ -1302,20 +1302,14 @@ impl Menu {
         let max_h = ((self.work.bottom - self.work.top) as f32 * 0.85) as i32;
         let h = ((self.content_height() * s).round() as i32).min(max_h);
         let gap = (12.0 * s) as i32;
-        let mut x = self.anchor.x - w / 2;
-        let mut y = if self.above {
+        let x = self.anchor.x - w / 2;
+        let y = if self.above {
             self.anchor.y - gap - h
         } else {
             self.anchor.y + gap
         };
-        x = x.clamp(
-            self.work.left + gap,
-            (self.work.right - gap - w).max(self.work.left),
-        );
-        y = y.clamp(
-            self.work.top + gap,
-            (self.work.bottom - gap - h).max(self.work.top),
-        );
+        let x = util::keep_inside(x, w, self.work.left, self.work.right, gap);
+        let y = util::keep_inside(y, h, self.work.top, self.work.bottom, gap);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
@@ -2509,6 +2503,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
+            LRESULT(0)
+        }
+        // Alt+F4: only hide, this window is used again.
+        WM_CLOSE => {
+            hide();
             LRESULT(0)
         }
         WM_CHAR => {
