@@ -1,24 +1,29 @@
 //! Installed apps, read from the shell's Applications folder (shell:AppsFolder),
-//! which lists desktop programs and Store apps alike.
+//! which lists desktop programs and Store apps alike, and from the Start
+//! Menu's shortcuts, for apps that folder doesn't have (yet).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
+use crate::startmenu::{self, Known, Link};
+
 pub const WM_BECKON_APPS_READY: u32 = WM_APP + 8;
 
 #[derive(Debug, Clone)]
 pub struct App {
     pub name: String,
-    /// Parsing name inside shell:AppsFolder (an AppUserModelID or a path).
-    pub id: String,
+    /// What opens it: `shell:AppsFolder\<app id>`, or a shortcut's path.
+    pub target: String,
 }
 
 static LOADED: Mutex<Option<Vec<App>>> = Mutex::new(None);
@@ -53,10 +58,7 @@ pub fn ensure_loaded(notify: HWND) {
             let t = std::time::Instant::now();
             let apps = unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let list = enumerate().unwrap_or_else(|e| {
-                    tracing::error!("could not list apps: {e}");
-                    Vec::new()
-                });
+                let list = installed();
                 CoUninitialize();
                 list
             };
@@ -98,13 +100,86 @@ pub fn all() -> Vec<App> {
     STATE.with(|s| s.borrow().apps.clone())
 }
 
-unsafe fn take_pwstr(p: windows::core::PWSTR) -> String {
+pub(crate) unsafe fn take_pwstr(p: windows::core::PWSTR) -> String {
     let s = p.to_string().unwrap_or_default();
     CoTaskMemFree(Some(p.0 as *const _));
     s
 }
 
-unsafe fn enumerate() -> windows::core::Result<Vec<App>> {
+/// All apps: Windows' list, and those only the Start Menu's shortcuts have.
+unsafe fn installed() -> Vec<App> {
+    let listed = enumerate().unwrap_or_else(|e| {
+        tracing::error!("could not list apps: {e}");
+        Vec::new()
+    });
+    let mut known = Known::default();
+    for (app, _, _) in &listed {
+        known.add(&app.name, &Link::default());
+    }
+    let extra = startmenu::unlisted(&known);
+    if !extra.is_empty() {
+        // They may still be listed under another name.
+        let links = links_of(&listed);
+        for ((app, _, _), link) in listed.iter().zip(&links) {
+            known.add(&app.name, link);
+        }
+    }
+    let extra = startmenu::apps(extra, &mut known);
+    if !extra.is_empty() {
+        tracing::info!(
+            count = extra.len(),
+            "apps found only in the start menu folders"
+        );
+    }
+    let mut out: Vec<App> = listed
+        .into_iter()
+        .filter(|(app, _, _)| !is_noise(&app.name))
+        .map(|(app, _, _)| app)
+        .chain(extra)
+        .collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out.dedup_by(|a, b| a.name == b.name && a.target == b.target);
+    out
+}
+
+/// What each of Windows' apps starts. Asking takes a while for a few hundred
+/// apps and the list is read on every menu open, so answers are kept.
+unsafe fn links_of(listed: &[(App, String, IShellItem)]) -> Vec<Link> {
+    static KEPT: Mutex<Option<HashMap<String, Link>>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut old = kept.take().unwrap_or_default();
+    let links: Vec<Link> = listed
+        .iter()
+        .map(|(_, id, item)| old.remove(id).unwrap_or_else(|| link_of(id, item)))
+        .collect();
+    let ids = listed.iter().map(|(_, id, _)| id.clone());
+    *kept = Some(ids.zip(links.iter().cloned()).collect());
+    links
+}
+
+unsafe fn link_of(id: &str, item: &IShellItem) -> Link {
+    let text = |key| {
+        item.cast::<IShellItem2>()
+            .and_then(|i| i.GetString(key))
+            .map(|p| take_pwstr(p))
+            .unwrap_or_default()
+    };
+    Link {
+        target: text(&PKEY_Link_TargetParsingPath),
+        args: text(&PKEY_Link_Arguments),
+        aumid: id.to_string(),
+    }
+}
+
+/// Entries Windows lists that aren't apps to start.
+fn is_noise(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("uninstall") || lower.contains("readme") || lower.ends_with(" help")
+}
+
+/// Everything in shell:AppsFolder, with its name in there (an AppUserModelID
+/// or a path).
+unsafe fn enumerate() -> windows::core::Result<Vec<(App, String, IShellItem)>> {
     let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
     let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
     let mut out = Vec::new();
@@ -126,20 +201,15 @@ unsafe fn enumerate() -> windows::core::Result<Vec<App>> {
         if name.is_empty() || id.is_empty() {
             continue;
         }
-        let lower = name.to_lowercase();
-        if lower.starts_with("uninstall") || lower.contains("readme") || lower.ends_with(" help") {
-            continue;
-        }
-        out.push(App { name, id });
+        let target = crate::pins::app_target(&id);
+        out.push((App { name, target }, id, item));
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
-    out.dedup_by(|a, b| a.name == b.name && a.id == b.id);
     Ok(out)
 }
 
 /// Starts an app through the shell, so Store and desktop apps work the same way.
 pub fn launch(app: &App) {
-    let target = format!("shell:AppsFolder\\{}", app.id);
+    let target = app.target.clone();
     let name = app.name.clone();
     on_launcher(move || {
         if let Err(e) = shell_open(&target, "") {

@@ -1559,7 +1559,7 @@ impl Menu {
                     Kind::Window(hw) => {
                         crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(icon))
                     }
-                    Kind::App(a) => crate::icons::for_app(&a.id, p.px(icon)),
+                    Kind::App(a) => crate::icons::for_target(&a.target, true, p.px(icon)),
                     Kind::Found(crate::find::Found::File { path, .. }) => {
                         crate::icons::for_target(path, true, p.px(icon))
                     }

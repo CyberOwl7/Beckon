@@ -188,7 +188,7 @@ The start menu always opens centered on its monitor, just above (or below) the b
 
 The start menu and the cursor menu search the same things:
 
-- **Apps, pins and open windows**, as you type.
+- **Apps, pins and open windows**, as you type. Apps come from Windows' own list and from the shortcuts in the Start Menu folders, so a freshly installed app shows up even when Windows hasn't listed it yet. The list is read again each time you open search.
 - **Sums and conversions:** type "12*(3+4)", "sqrt 2", "2^10", "5!", "15% of 80" or "5 km to mi", "70 f in c", "2 gb to mb", "3 cups to ml". The answer shows first; Enter copies it. Units cover length, weight, volume, area, time, speed, data and temperature. Trig works in degrees. There's no currency (it would need live rates).
 - **Settings and Control Panel:** "wifi", "screen saver", "refresh rate", "environment variables", "device manager", "uninstall" and so on open the matching Windows Settings page, Control Panel task or system tool. Beckon knows every Settings page by its common names, the classic tools (Device Manager, Services, Event Viewer, Registry Editor, Power Options, Network Connections and more), and reads Windows' own list of Control Panel tasks (in your Windows language) in the background. Each result says whether it's Settings, Control Panel or a tool.
 - **Browser tabs** open in Edge, Chrome, Brave, Vivaldi, Opera and Firefox. Picking one brings its window forward and switches to that tab.

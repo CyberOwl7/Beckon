@@ -547,7 +547,7 @@ impl Start {
             }
         }
         for (i, a) in self.apps.iter().enumerate() {
-            if self.pins.is_start_pinned(&pins::app_target(&a.id)) {
+            if self.pins.has_start_app(a) {
                 continue; // already listed as a pin
             }
             if let Some(sc) = search::score(&q, &a.name) {
@@ -942,7 +942,7 @@ impl Start {
                     let ir = RectF::new(r.x + 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
                     let bmp = match res {
                         Res::Pin(j) => self.pins.start.get(*j).and_then(|pin| pin_icon(pin, p.px(ir.w))),
-                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_app(&a.id, p.px(ir.w))),
+                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_target(&a.target, true, p.px(ir.w))),
                         Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(ir.w)),
                         Res::Command(_) => None,
                         Res::Found(j) => match self.found.get(*j) {
@@ -1104,7 +1104,7 @@ impl Start {
                                 let a = &self.apps[*i];
                                 state(Hit::App(*i), r);
                                 let ir = RectF::new(r.x + 10.0, r.y + (rh - 22.0) / 2.0, 22.0, 22.0);
-                                match crate::icons::for_app(&a.id, p.px(ir.w)) {
+                                match crate::icons::for_target(&a.target, true, p.px(ir.w)) {
                                     Some(b) => p.bitmap(&b, ir, 1.0),
                                     None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.3)),
                                 }

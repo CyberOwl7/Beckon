@@ -59,6 +59,7 @@ mod shell;
 mod shellkeys;
 mod snapshot;
 mod start;
+mod startmenu;
 mod startup;
 mod state;
 mod stats;
