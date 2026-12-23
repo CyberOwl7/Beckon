@@ -76,6 +76,8 @@ struct Mixer {
     tracking: bool,
     /// How far the rows are scrolled, when not all fit.
     scroll: f32,
+    /// The levels the last meter tick saw (see `levels`).
+    levels: Vec<(u16, u16, bool)>,
 }
 
 thread_local! {
@@ -163,6 +165,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
             dragging: None,
             tracking: false,
             scroll: 0.0,
+            levels: Vec::new(),
         })
     });
     place();
@@ -333,6 +336,24 @@ impl Mixer {
                 }
             }
         }
+    }
+
+    /// Every row's volume, live level and mute, in steps about a pixel wide.
+    fn levels(&self) -> Vec<(u16, u16, bool)> {
+        let step = |v: f32| (v.clamp(0.0, 1.0) * 400.0).round() as u16;
+        let row = |vol: f32, muted: bool, peak: f32| {
+            // A muted row shows no live level.
+            let live = if muted { 0.0 } else { vol * peak };
+            (step(vol), step(live), muted)
+        };
+        let mut out = Vec::new();
+        for d in &self.devices {
+            out.push(row(d.volume(), d.muted(), d.peak()));
+            for a in &d.apps {
+                out.push(row(a.volume(), a.muted(), a.peak()));
+            }
+        }
+        out
     }
 
     /// Re-reads devices and apps, keeping the selection where it can.
@@ -926,7 +947,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_METER => {
             let _probe = crate::stats::probe("mixer meters");
-            paint();
+            let changed = with(|m| {
+                let now = m.levels();
+                std::mem::replace(&mut m.levels, now) != m.levels
+            });
+            if changed == Some(true) {
+                paint();
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_RELOAD => {

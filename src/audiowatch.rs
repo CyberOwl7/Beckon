@@ -232,7 +232,8 @@ struct Watch {
     /// The default output and its volume callback.
     endpoint: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
     managers: Vec<(IAudioSessionManager2, IAudioSessionNotification, bool)>,
-    sessions: Vec<(IAudioSessionControl, IAudioSessionEvents)>,
+    /// Each session, its callback and whether it records.
+    sessions: Vec<(IAudioSessionControl, IAudioSessionEvents, bool)>,
     /// Generations the registrations were made for.
     devices_seen: u64,
     sessions_seen: (u64, u64),
@@ -253,6 +254,28 @@ pub fn default_endpoint() -> Option<IAudioEndpointVolume> {
         w.borrow()
             .as_ref()
             .and_then(|w| w.endpoint.as_ref().map(|(e, _)| e.clone()))
+    })
+}
+
+/// Whether any playback session is muted, asked of the sessions watched here
+/// already (no device is opened, no program looked up). None while nothing
+/// is watched.
+pub fn any_muted() -> Option<bool> {
+    use windows::Win32::Media::Audio::{AudioSessionStateExpired, ISimpleAudioVolume};
+    if !live() {
+        return None;
+    }
+    // A session may have come since the last message.
+    refresh();
+    WATCH.with(|w| {
+        let w = w.try_borrow().ok()?;
+        Some(w.as_ref()?.sessions.iter().any(|(s, _, capture)| unsafe {
+            !capture
+                && s.cast::<ISimpleAudioVolume>()
+                    .and_then(|v| v.GetMute())
+                    .is_ok_and(|m| m.as_bool())
+                && s.GetState().ok() != Some(AudioSessionStateExpired)
+        }))
     })
 }
 
@@ -312,7 +335,9 @@ pub fn on_message() -> bool {
 
 fn refresh() {
     WATCH.with(|w| {
-        let mut w = w.borrow_mut();
+        let Ok(mut w) = w.try_borrow_mut() else {
+            return; // under way further up the stack
+        };
         let Some(w) = w.as_mut() else { return };
         let dev = devices_gen();
         if w.devices_seen != dev {
@@ -332,7 +357,7 @@ fn refresh() {
 
 fn unregister_devices(w: &mut Watch) {
     unsafe {
-        for (s, e) in w.sessions.drain(..) {
+        for (s, e, _) in w.sessions.drain(..) {
             let _ = s.UnregisterAudioSessionNotification(&e);
         }
         for (m, n, _) in w.managers.drain(..) {
@@ -377,7 +402,7 @@ fn register_devices(w: &mut Watch) {
 /// (Re-)registers for changes of every session. Sessions already watched
 /// keep their registration; gone ones are dropped.
 fn register_sessions(w: &mut Watch) {
-    let mut keep: Vec<(IAudioSessionControl, IAudioSessionEvents)> = Vec::new();
+    let mut keep: Vec<(IAudioSessionControl, IAudioSessionEvents, bool)> = Vec::new();
     let mut old = std::mem::take(&mut w.sessions);
     unsafe {
         for (mgr, _, capture) in &w.managers {
@@ -391,17 +416,17 @@ fn register_sessions(w: &mut Watch) {
                     continue;
                 };
                 let raw = ctl.as_raw();
-                if let Some(pos) = old.iter().position(|(c, _)| c.as_raw() == raw) {
+                if let Some(pos) = old.iter().position(|(c, ..)| c.as_raw() == raw) {
                     keep.push(old.swap_remove(pos));
                     continue;
                 }
                 let e: IAudioSessionEvents = SessionEvents { capture }.into();
                 if ctl.RegisterAudioSessionNotification(&e).is_ok() {
-                    keep.push((ctl, e));
+                    keep.push((ctl, e, capture));
                 }
             }
         }
-        for (s, e) in old {
+        for (s, e, _) in old {
             let _ = s.UnregisterAudioSessionNotification(&e);
         }
     }

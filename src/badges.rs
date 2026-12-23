@@ -69,6 +69,8 @@ struct State {
     flashing: Vec<isize>,
     seq: u64,
     repaint_posted: bool,
+    /// The posted repaint has to work out what the bars show, not just draw.
+    repaint_full: bool,
 }
 
 thread_local! {
@@ -216,11 +218,20 @@ pub fn draw_attention(p: &crate::render::Painter, r: RectF, windows: &[isize]) {
     }
 }
 
+/// What the bar draws of a progress, in steps finer than a pixel of the
+/// button: apps report far smaller ones.
+fn drawn_step((state, value): (u32, u32)) -> (u32, u32) {
+    const STEPS: u64 = 400;
+    let step = value as u64 * STEPS / PROGRESS_MAX as u64;
+    (state, step.min(STEPS) as u32)
+}
+
 fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
-    let on = with(|s| {
+    let changed = with(|s| {
         if !s.progress_on {
             return false;
         }
+        let before = s.progress.get(&target).copied().map(drawn_step);
         let e = s.progress.entry(target).or_insert((TBPF_NORMAL, 0));
         if let Some(st) = state {
             e.0 = st;
@@ -237,12 +248,13 @@ fn set_progress(target: isize, state: Option<u32>, value: Option<u32>) {
                 }
             }
         }
-        true
+        s.progress.get(&target).copied().map(drawn_step) != before
     });
-    if on {
+    if changed {
         sync_spin();
+        // Windows and pins stay as they are: only the drawing changes.
+        ask_repaint(false);
     }
-    request_repaint();
 }
 
 /// Runs the repaint timer for moving stripes only while some window's
@@ -447,7 +459,14 @@ fn newly_listed(told: &mut Vec<isize>, now: Vec<isize>) -> Vec<isize> {
 }
 
 fn request_repaint() {
+    ask_repaint(true);
+}
+
+/// Repaints shortly, once for a burst. `full`: the bars work out anew what
+/// they show, instead of only drawing it again.
+fn ask_repaint(full: bool) {
     let post = with(|s| {
+        s.repaint_full |= full;
         let p = !s.repaint_posted && s.hwnd.is_some();
         if p {
             s.repaint_posted = true;
@@ -568,8 +587,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if crate::thumbbar::handle(m, wparam, lparam) => LRESULT(0),
         m if (TBL_FIRST..=TBL_LAST).contains(&m) => LRESULT(0),
         WM_REPAINT => {
-            with(|s| s.repaint_posted = false);
-            crate::bar::repaint_all();
+            let full = with(|s| {
+                s.repaint_posted = false;
+                std::mem::take(&mut s.repaint_full)
+            });
+            if full {
+                crate::bar::repaint_all();
+            } else {
+                crate::bar::repaint_all_light();
+            }
             crate::menu::repaint_if_visible();
             LRESULT(0)
         }
@@ -627,7 +653,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::newly_listed;
+    use super::{drawn_step, newly_listed};
+
+    #[test]
+    fn progress_repaints_only_for_a_visible_step() {
+        assert_eq!(drawn_step((2, 1000)), drawn_step((2, 1050)));
+        assert_ne!(drawn_step((2, 1000)), drawn_step((2, 1200)));
+        assert_ne!(drawn_step((2, 1000)), drawn_step((4, 1000)));
+        assert_eq!(drawn_step((2, u32::MAX)), drawn_step((2, 65534)));
+    }
 
     #[test]
     fn each_window_is_told_once_per_button() {
