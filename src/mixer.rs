@@ -70,6 +70,7 @@ struct Mixer {
     tracking: bool,
     /// How far the rows are scrolled, when not all fit.
     scroll: f32,
+    coast: crate::anim::Coast,
     /// The levels the last meter tick saw (see `levels`).
     levels: Vec<(u16, u16, bool)>,
 }
@@ -138,6 +139,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
             dragging: None,
             tracking: false,
             scroll: 0.0,
+            coast: Default::default(),
             levels: Vec::new(),
         })
     });
@@ -216,7 +218,11 @@ impl Mixer {
 
     /// Scrolls by `by`, as far as there are rows. True if it moved.
     fn scroll_by(&mut self, by: f32) -> bool {
-        let to = (self.scroll + by).clamp(0.0, self.max_scroll());
+        let want = self.scroll + by;
+        let to = want.clamp(0.0, self.max_scroll());
+        if to != want {
+            self.coast.stop(); // at the end
+        }
         std::mem::replace(&mut self.scroll, to) != to
     }
 
@@ -999,8 +1005,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = with(|m| {
+                let by = m.coast.step(hwnd)?;
+                let moved = m.scroll_by(by);
+                if moved {
+                    m.hover = None;
+                }
+                moved.then_some(())
+            });
+            if moved.flatten().is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam) as f32;
+            let turned = crate::util::wheel_delta(wparam);
+            let delta = turned as f32;
             let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let changed = with(|m| {
@@ -1009,7 +1030,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Over the name it scrolls, if there is anything to scroll.
                 // At the end of the list too: turning on must not change a volume.
                 if part == Part::Name && m.max_scroll() > 0.0 {
-                    let moved = m.scroll_by(-delta / 120.0 * APP_H);
+                    let by = m.coast.turn(hwnd, turned, -delta / 120.0 * APP_H);
+                    let moved = m.scroll_by(by);
                     if moved {
                         m.hover = None;
                     }

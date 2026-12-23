@@ -19,6 +19,9 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+mod highlight;
+pub use highlight::Mark;
+
 /// Shared GPU objects, one set per UI thread.
 pub struct Gfx {
     d3d: ID3D11Device,
@@ -365,6 +368,7 @@ pub struct Surface {
     content: IDCompositionVisual,
     /// How the drawing as a whole fades (made when it first does).
     fade: std::rc::Rc<Fade>,
+    highlights: RefCell<highlight::Highlights>,
     width: u32,
     height: u32,
     /// Direct2D's view of the back buffer, made once (and again after a
@@ -429,6 +433,7 @@ impl Surface {
                 root,
                 content,
                 fade: Default::default(),
+                highlights: Default::default(),
                 width,
                 height,
                 target: RefCell::new(None),
@@ -508,6 +513,30 @@ impl Surface {
             gfx: self.gfx.clone(),
             content: self.content.clone(),
             fade: self.fade.clone(),
+        }
+    }
+
+    /// Puts the highlight at `mark`, or takes it away. The compositor lays it
+    /// over the drawing and fades it, so nothing is drawn again. Not while
+    /// drawing on a surface.
+    pub fn highlight(&self, mark: Option<Mark>, scale: f32) {
+        let done = self
+            .highlights
+            .borrow_mut()
+            .show(&self.gfx, &self.content, mark, scale);
+        if let Err(e) = done {
+            tracing::warn!("highlight failed: {e}");
+        }
+    }
+
+    /// Makes exactly these things pulse, for a few seconds at most.
+    pub fn pulse(&self, marks: &[Mark], scale: f32) {
+        let done = self
+            .highlights
+            .borrow_mut()
+            .pulse(&self.gfx, &self.content, marks, scale);
+        if let Err(e) = done {
+            tracing::warn!("pulse failed: {e}");
         }
     }
 
@@ -818,6 +847,28 @@ impl Painter<'_> {
             ..Default::default()
         };
         unsafe { self.gfx.dc.SetTransform(&m) };
+    }
+
+    /// Draws `what` scaled by `k` around the middle of `r`, on top of a shift
+    /// that is in place.
+    pub fn scaled(&self, r: RectF, k: f32, what: impl FnOnce()) {
+        if k == 1.0 {
+            return what();
+        }
+        let (cx, cy) = ((r.x + r.w / 2.0) * (1.0 - k), (r.y + r.h / 2.0) * (1.0 - k));
+        let mut was = windows_numerics::Matrix3x2::default();
+        unsafe { self.gfx.dc.GetTransform(&mut was) };
+        let m = windows_numerics::Matrix3x2 {
+            m11: k * was.m11,
+            m12: k * was.m12,
+            m21: k * was.m21,
+            m22: k * was.m22,
+            m31: cx * was.m11 + cy * was.m21 + was.m31,
+            m32: cx * was.m12 + cy * was.m22 + was.m32,
+        };
+        unsafe { self.gfx.dc.SetTransform(&m) };
+        what();
+        unsafe { self.gfx.dc.SetTransform(&was) };
     }
 
     fn brush(&self, c: Rgba) -> Option<ID2D1SolidColorBrush> {

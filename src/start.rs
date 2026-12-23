@@ -159,6 +159,7 @@ struct Start {
     search: crate::config::Search,
     selected: usize,
     scroll: f32,
+    coast: crate::anim::Coast,
     /// Turning of the wheel that didn't make a whole row yet.
     wheel_part: f32,
     content_h: f32,
@@ -278,6 +279,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.selected = 0;
         m.first_result = 0;
         m.pin_row = 0;
+        m.coast.stop();
         m.scroll = 0.0;
         m.jump = false;
         m.confirm.clear();
@@ -382,6 +384,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             search: crate::config::Search::default(),
             selected: 0,
             scroll: 0.0,
+            coast: Default::default(),
             wheel_part: 0.0,
             content_h: 0.0,
             first_result: 0,
@@ -604,7 +607,8 @@ impl Start {
     }
 
     /// Scrolls what is under (x, y) by `steps` turns of the wheel.
-    fn wheel(&mut self, x: f32, y: f32, steps: f32) {
+    fn wheel(&mut self, x: f32, y: f32, delta: i32) {
+        let steps = -delta as f32 / 120.0;
         // Positions in whole rows; `render` ends them.
         let part = &mut self.wheel_part;
         let mut by =
@@ -616,8 +620,17 @@ impl Start {
         } else if self.rects.grid.contains(x, y) {
             self.pin_row = by(self.pin_row, steps);
         } else {
-            self.scroll += steps * row_h() * 3.0;
-            self.clamp_scroll();
+            let by = self.coast.turn(self.hwnd, delta, steps * row_h() * 3.0);
+            self.scroll_list(by);
+        }
+    }
+
+    fn scroll_list(&mut self, by: f32) {
+        let to = self.scroll + by;
+        self.scroll = to;
+        self.clamp_scroll();
+        if self.scroll != to {
+            self.coast.stop(); // at the end
         }
     }
 
@@ -650,6 +663,7 @@ impl Start {
             }
             y += if app.is_some() { row_h() } else { letter_h() };
         }
+        self.coast.stop();
         self.scroll = y;
         self.clamp_scroll();
         self.jump = false;
@@ -1894,13 +1908,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = with_start(|m| {
+                let by = m.coast.step(hwnd)?;
+                m.scroll_list(by);
+                m.visible.then_some(())
+            });
+            if moved.flatten().is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam) as f32;
+            let delta = crate::util::wheel_delta(wparam);
             let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             with_start(|m| {
                 let s = m.scale();
-                m.wheel(pt.x as f32 / s, pt.y as f32 / s, -delta / 120.0);
+                m.wheel(pt.x as f32 / s, pt.y as f32 / s, delta);
             });
             paint();
             LRESULT(0)
