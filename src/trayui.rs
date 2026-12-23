@@ -5,10 +5,6 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_WINDOW_CORNER_PREFERENCE,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -93,6 +89,11 @@ impl Popup {
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize(1, 1);
         }
+    }
+
+    /// A handle to fade the popup with, once it has been drawn.
+    pub fn motion(&self) -> Option<crate::render::Motion> {
+        self.surface.as_ref().map(Surface::motion)
     }
 
     /// The drawing surface at the popup's size, made or resized as needed.
@@ -216,13 +217,7 @@ pub(crate) fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<
             Some(GetModuleHandleW(None)?.into()),
             None,
         )?;
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
+        crate::panel::round(h);
         Ok(h)
     }
 }
@@ -244,15 +239,7 @@ pub(crate) fn monitor_at(p: POINT) -> (RECT, u32) {
 
 /// Places a popup of `w`×`h` pixels centered on `anchor.x`, above the anchor
 /// when `above`, else below, kept inside the work area.
-pub(crate) fn place(
-    hwnd: HWND,
-    anchor: POINT,
-    above: bool,
-    w: i32,
-    h: i32,
-    gap: i32,
-    flags: SET_WINDOW_POS_FLAGS,
-) -> POINT {
+pub(crate) fn place(hwnd: HWND, anchor: POINT, above: bool, w: i32, h: i32, gap: i32) -> POINT {
     let (work, _) = monitor_at(anchor);
     let x = crate::util::keep_inside(anchor.x - w / 2, w, work.left, work.right, 4);
     let y = if above {
@@ -262,7 +249,7 @@ pub(crate) fn place(
     };
     let y = crate::util::keep_inside(y, h, work.top, work.bottom, 4);
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
     POINT { x, y }
 }
@@ -350,14 +337,13 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
                 }
             });
         }
-        place(
+        place(p.hwnd, anchor, above, w, h, (10.0 * s) as i32);
+        crate::panel::show(
             p.hwnd,
-            anchor,
-            above,
-            w,
-            h,
-            (10.0 * s) as i32,
-            SWP_SHOWWINDOW,
+            SW_SHOWNOACTIVATE,
+            p.motion(),
+            0.0,
+            crate::anim::TIP_MS,
         );
         *shown = Some(text.to_string());
     });
@@ -368,9 +354,7 @@ pub fn hide_tip() {
         if let Ok(mut t) = t.try_borrow_mut() {
             if let Some((p, shown)) = t.as_mut() {
                 if shown.take().is_some() {
-                    unsafe {
-                        let _ = ShowWindow(p.hwnd, SW_HIDE);
-                    }
+                    crate::panel::leave(p.hwnd, p.motion(), crate::anim::TIP_MS);
                 }
             }
         }
@@ -430,7 +414,7 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
         rows as f32 * CELL + 2.0 * PAD + FOOTER,
     );
     let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
-    let origin = place(hwnd, anchor, above, w, h, (10.0 * s) as i32, SWP_SHOWWINDOW);
+    let origin = place(hwnd, anchor, above, w, h, (10.0 * s) as i32);
     FLY.with(|f| {
         *f.borrow_mut() = Some(Flyout {
             popup: Popup {
@@ -451,6 +435,9 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
         })
     });
     paint_flyout();
+    let motion = FLY.with(|f| f.borrow().as_ref()?.popup.motion());
+    let rise = crate::panel::rise(hwnd, anchor.y, dpi);
+    crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
     start_watch(hwnd);
     crate::winlist::activate(hwnd);
 }

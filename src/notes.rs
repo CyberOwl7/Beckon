@@ -4,16 +4,11 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
-};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -162,6 +157,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
         (mi.rcWork, dx.max(96))
     };
     apply_theme(hwnd, theme.dark);
+    crate::panel::dress(hwnd);
     PANEL.with(|p| {
         *p.borrow_mut() = Some(Panel {
             hwnd,
@@ -196,9 +192,9 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
         notify::fetch(main);
     }
     layout_and_paint();
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+    let motion = PANEL.with(|p| p.borrow().as_ref()?.surface.as_ref().map(Surface::motion));
+    let rise = crate::panel::rise_dressed(hwnd, anchor.y, dpi);
+    crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
     crate::winlist::activate(hwnd);
 }
 
@@ -230,27 +226,6 @@ fn create() -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )?;
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            4,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &kind as *const _ as *const _,
-            4,
-        );
         Ok(hwnd)
     }
 }
@@ -355,6 +330,7 @@ impl Panel {
         } else {
             Rgba::hex(0xF7F7F7, 0.88)
         };
+        let panel = crate::panel::fill(panel, theme.dark);
         let card_bg = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
         let mut targets: Vec<(RectF, Target)> = Vec::new();
         let hover = self.hover.clone();

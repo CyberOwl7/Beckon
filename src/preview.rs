@@ -383,6 +383,7 @@ struct Preview {
     tracking: bool,
     /// The window Windows is peeking at.
     peeking: Option<HWND>,
+    pictures: crate::panel::Pictures,
     /// Where the shown strip is anchored, and whether it opens above.
     anchor: POINT,
     above: bool,
@@ -421,6 +422,7 @@ fn ensure() -> Option<HWND> {
             drag: None,
             tracking: false,
             peeking: None,
+            pictures: Default::default(),
             anchor: POINT::default(),
             above: true,
         })
@@ -500,7 +502,10 @@ fn pointer_left() {
         p.btn_tip = None;
         end_peek(p);
     });
-    leave();
+    // One that is closing must not call off the next one.
+    if is_visible() {
+        leave();
+    }
 }
 
 fn drop_thumbs(p: &mut Preview) {
@@ -513,24 +518,31 @@ fn drop_thumbs(p: &mut Preview) {
     }
 }
 
-/// Closes the preview now.
+/// Closes the preview now (it fades out, but takes no more input).
 pub fn hide() {
     crate::app::schedule_trim();
-    with(|p| {
+    let popup = with(|p| {
         end_peek(p);
         p.pending = None;
-        p.shown = None;
+        let was_shown = p.shown.take().is_some();
         p.hover = None;
         p.audio_hover = None;
         p.drag = None;
-        drop_thumbs(p);
+        let thumbs = p.cells.drain(..).map(|c| c.thumb).collect();
+        if was_shown {
+            p.pictures
+                .leave(p.popup.hwnd, thumbs, crate::anim::POPUP_OUT_MS);
+        }
         unsafe {
             let _ = KillTimer(Some(p.popup.hwnd), TIMER_METER);
             let _ = KillTimer(Some(p.popup.hwnd), TIMER_SHOW);
             let _ = KillTimer(Some(p.popup.hwnd), TIMER_HIDE);
-            let _ = ShowWindow(p.popup.hwnd, SW_HIDE);
         }
+        (p.popup.hwnd, p.popup.motion())
     });
+    if let Some((hwnd, motion)) = popup {
+        crate::panel::leave(hwnd, motion, crate::anim::POPUP_OUT_MS);
+    }
 }
 
 fn show_pending() {
@@ -563,6 +575,7 @@ fn show_pending() {
     let extra_h = if any_audio { AUDIO_H } else { 0.0 } + if any_buttons { BTN_H } else { 0.0 };
     let shown = with(|p| {
         drop_thumbs(p);
+        p.pictures.enter(p.popup.hwnd, crate::anim::POPUP_IN_MS);
         let mut cells = Vec::new();
         let mut x = PAD;
         let mut sizes = Vec::new();
@@ -622,15 +635,7 @@ fn show_pending() {
         p.hover = None;
         p.anchor = anchor;
         p.above = above;
-        trayui::place(
-            p.popup.hwnd,
-            anchor,
-            above,
-            w,
-            h,
-            (8.0 * s) as i32,
-            SWP_SHOWWINDOW,
-        );
+        trayui::place(p.popup.hwnd, anchor, above, w, h, (8.0 * s) as i32);
         for (c, (tw, th)) in cells.iter_mut().zip(sizes) {
             c.rect.h = hd;
             if any_buttons && !crate::thumbbar::buttons(c.hwnd).is_empty() {
@@ -657,7 +662,7 @@ fn show_pending() {
                     | DWM_TNP_OPACITY
                     | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: dest,
-                opacity: 255,
+                opacity: p.pictures.opacity(),
                 fVisible: true.into(),
                 fSourceClientAreaOnly: false.into(),
                 ..Default::default()
@@ -675,15 +680,27 @@ fn show_pending() {
                 let _ = KillTimer(Some(p.popup.hwnd), TIMER_METER);
             }
         }
-        true
+        p.popup.hwnd
     });
-    if shown == Some(true) {
+    if let Some(hwnd) = shown {
         paint();
+        let motion = with(|p| p.popup.motion()).flatten();
+        crate::panel::show(
+            hwnd,
+            SW_SHOWNOACTIVATE,
+            motion,
+            0.0,
+            crate::anim::POPUP_IN_MS,
+        );
     }
 }
 
 fn paint() {
     with(|p| {
+        if p.shown.is_none() {
+            // Fading out: it keeps showing what it showed.
+            return;
+        }
         let (w, h) = p.popup.size;
         let s = p.popup.scale();
         let (wd, hd) = (w as f32 / s, h as f32 / s);
@@ -871,6 +888,16 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // On its way out it is only a picture.
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL
+            if !is_visible() =>
+        {
+            LRESULT(0)
+        }
+        crate::anim::WM_FRAME => {
+            with(|p| p.pictures.frame(hwnd, p.cells.iter().map(|c| c.thumb)));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_SHOW => {
             let _ = KillTimer(Some(hwnd), TIMER_SHOW);
             show_pending();

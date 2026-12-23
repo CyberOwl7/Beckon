@@ -11,16 +11,10 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -126,29 +120,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
         )
     };
     let Ok(hwnd) = hwnd else { return };
-    unsafe {
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &kind as *const _ as *const _,
-            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
-    }
+    crate::panel::dress(hwnd);
     MIXER.with(|m| {
         *m.borrow_mut() = Some(Mixer {
             hwnd,
@@ -172,8 +144,14 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
     place();
     paint();
     crate::bar::hold(true);
+    let (motion, dpi) = MIXER.with(|m| {
+        m.borrow().as_ref().map_or((None, 96), |m| {
+            (m.surface.as_ref().map(Surface::motion), m.dpi)
+        })
+    });
+    let rise = crate::panel::rise_dressed(hwnd, anchor.y, dpi);
+    crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
         crate::winlist::activate(hwnd);
         let _ = SetFocus(Some(hwnd));
         SetTimer(Some(hwnd), TIMER_METER, 50, None);
@@ -458,11 +436,12 @@ fn place() {
 }
 
 fn panel(theme: &Theme) -> Rgba {
-    if theme.dark {
+    let c = if theme.dark {
         Rgba::hex(0x202020, 0.85)
     } else {
         Rgba::hex(0xF7F7F7, 0.88)
-    }
+    };
+    crate::panel::fill(c, theme.dark)
 }
 
 fn paint() {

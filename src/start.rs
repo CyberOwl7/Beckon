@@ -6,16 +6,11 @@ use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
-};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -306,13 +301,17 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     });
     let Some(hwnd) = hwnd else { return };
     apply_window_theme(hwnd, theme.dark);
+    crate::panel::dress(hwnd);
     paint();
-    with_start(|m| {
+    let (motion, dpi) = with_start(|m| {
         m.visible = true;
         m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    });
+        (m.surface.as_ref().map(Surface::motion), m.dpi)
+    })
+    .unwrap_or((None, 96));
+    let rise = crate::panel::rise_dressed(hwnd, at.y, dpi);
+    crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
     }
     winlist::activate(hwnd);
@@ -358,27 +357,6 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             None,
         )?;
         DragAcceptFiles(hwnd, true);
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &kind as *const _ as *const _,
-            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
         let (user_name, user_pic) = crate::user::current();
         Ok(Start {
             hwnd,
@@ -827,6 +805,7 @@ impl Start {
         } else {
             Rgba::hex(0xF3F3F3, 0.88)
         };
+        let panel = crate::panel::fill(panel, theme.dark);
         let field = if theme.dark {
             Rgba::hex(0xFFFFFF, 0.06)
         } else {
