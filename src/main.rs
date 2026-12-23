@@ -31,6 +31,7 @@ mod footer;
 mod gamemode;
 mod glide;
 mod guard;
+mod hooks;
 mod hotkey;
 mod icons;
 mod install;

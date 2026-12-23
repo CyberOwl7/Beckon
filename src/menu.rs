@@ -2,6 +2,7 @@
 //! open windows, apps and commands. Fully keyboard driven.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -361,10 +362,11 @@ pub fn is_visible() -> bool {
     with_menu(|m| m.visible).unwrap_or(false)
 }
 
+/// The menu window while it is shown, else 0. For the mouse hook, which runs on
+/// a thread of its own.
+static SHOWN: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
-    /// The menu window while it is shown, else 0. Read by the mouse hook,
-    /// which must not borrow `MENU` (it can run while the menu code holds it).
-    static SHOWN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// When a click outside last closed the menu (GetTickCount64), else 0.
     static CLICKED_AWAY_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -378,7 +380,7 @@ fn now_ms() -> u64 {
 /// (which never takes focus), or anywhere while the menu never got focus. The
 /// press itself still goes through. Must stay cheap: it runs in the hook.
 pub fn pointer_pressed(pt: POINT) {
-    let h = SHOWN.with(|c| c.get());
+    let h = SHOWN.load(Relaxed);
     if h == 0 || crate::popup::is_open() {
         return;
     }
@@ -393,11 +395,8 @@ pub fn pointer_pressed(pt: POINT) {
         {
             return;
         }
-        // The window previews the menu's pins open belong to the menu.
-        if crate::preview::contains(pt) {
-            return;
-        }
-        let _ = PostMessageW(Some(hwnd), WM_MENU_CLICKAWAY, WPARAM(0), LPARAM(0));
+        let at = crate::app::pack_point(pt);
+        let _ = PostMessageW(Some(hwnd), WM_MENU_CLICKAWAY, WPARAM(0), at);
     }
 }
 
@@ -528,7 +527,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         (m.surface.as_ref().map(Surface::motion), m.dpi)
     })
     .unwrap_or((None, 96));
-    SHOWN.with(|c| c.set(hwnd.0 as isize));
+    SHOWN.store(hwnd.0 as isize, Relaxed);
     let rise = crate::panel::rise_dressed(hwnd, at.y, dpi);
     crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
     unsafe {
@@ -559,7 +558,7 @@ pub fn hide() {
     // Re-read installed apps next time, to pick up installs and uninstalls.
     apps::invalidate();
     crate::preview::hide();
-    SHOWN.with(|c| c.set(0));
+    SHOWN.store(0, Relaxed);
     let hwnd = with_menu(|m| {
         m.visible = false;
         m.hwnd
@@ -2433,7 +2432,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MENU_CLICKAWAY => {
-            if is_visible() && !crate::popup::is_open() {
+            // The window previews the menu's pins open belong to the menu.
+            let on_preview = crate::preview::contains(crate::app::unpack_point(lparam));
+            if is_visible() && !crate::popup::is_open() && !on_preview {
                 CLICKED_AWAY_AT.with(|c| c.set(now_ms()));
                 hide();
             }
