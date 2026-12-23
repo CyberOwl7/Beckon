@@ -2,6 +2,7 @@
 //! or floating (a rounded bar above windows with a gap around it).
 
 use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, MutexGuard};
 
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -40,8 +41,9 @@ const WM_BAR_WORK_AREA: u32 = WM_APP + 22;
 const TIMER_CLOCK: usize = 1;
 /// Posted to a bar whose slide can start: what it shows is up to date by now.
 const WM_BAR_SLIDE: u32 = WM_APP + 23;
-/// Posted to a bar to run its pointer check now instead of at the next tick.
-const WM_BAR_CHECK: u32 = WM_APP + 24;
+/// Posted to a sleeping bar by the mouse hook: a `Woken` in wParam, the
+/// pointer's place in lParam.
+const WM_BAR_WAKE: u32 = WM_APP + 24;
 /// The end of a slide.
 const TIMER_ANIM: usize = 2;
 /// Auto-hide: watches the pointer while the bar hides itself.
@@ -622,12 +624,6 @@ thread_local! {
     static VOLUME_SEEN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
     /// A point whose monitor's bar should come up once the bar list is free.
     static PENDING_REVEAL: Cell<Option<POINT>> = const { Cell::new(None) };
-    /// Auto-hiding bars that are hidden and idle: they check once a second
-    /// instead of ten times, and the mouse hook wakes them at their edge.
-    /// (bar window, its monitor, bottom edge)
-    static SLEEPING: RefCell<Vec<(isize, Wake)>> = const { RefCell::new(Vec::new()) };
-    /// Where the pointer rested when typing hid a bar, until it moves.
-    static TYPED_AT: Cell<Option<POINT>> = const { Cell::new(None) };
     /// Where the mouse hook just saw the pointer touch a sleeping bar's edge.
     static AT_EDGE: Cell<Option<(POINT, std::time::Instant)>> = const { Cell::new(None) };
     /// When a typing key was last pressed.
@@ -640,6 +636,23 @@ thread_local! {
     static START_ENDED: Cell<bool> = const { Cell::new(false) };
     /// The thread timer of a deferred `repaint_all`, 0 when none is pending.
     static REPAINT_TIMER: Cell<usize> = const { Cell::new(0) };
+}
+
+// The mouse hook reads these two on its own thread. It never waits for them,
+// so they are only locked for a moment.
+
+/// Bars with nothing to watch: they check once a second instead of ten times,
+/// until what the entry says wakes them.
+static SLEEPING: Mutex<Vec<(isize, Wake)>> = Mutex::new(Vec::new());
+/// Where the pointer rested when typing hid a bar, until it moves.
+static TYPED_AT: Mutex<Option<POINT>> = Mutex::new(None);
+
+fn sleeping() -> MutexGuard<'static, Vec<(isize, Wake)>> {
+    SLEEPING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn typed_at() -> MutexGuard<'static, Option<POINT>> {
+    TYPED_AT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A bar that shows without being asked for (it doesn't auto-hide, or smart
@@ -656,32 +669,26 @@ const POLL_SLOW_MS: u32 = 1000;
 /// The check while something holds a shown bar open.
 const POLL_HELD_MS: u32 = 250;
 
-/// Puts a sleeping bar back on the fast check.
-fn wake(hwnd: HWND) {
-    let was = SLEEPING
-        .with(|s| {
-            s.try_borrow_mut().ok().map(|mut v| {
-                let n = v.len();
-                v.retain(|(h, _)| *h != hwnd.0 as isize);
-                v.len() != n
-            })
-        })
-        .unwrap_or(false);
-    if was {
+/// Puts the sleeping bars that `which` picks back on the fast check.
+fn wake(which: impl Fn(isize, &Wake) -> bool) {
+    let mut woken = Vec::new();
+    sleeping().retain(|(h, w)| {
+        let wakes = which(*h, w);
+        if wakes {
+            woken.push(*h);
+        }
+        !wakes
+    });
+    for h in woken {
         unsafe {
-            SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
+            SetTimer(Some(HWND(h as *mut _)), TIMER_POLL, POLL_FAST_MS, None);
         }
     }
 }
 
 /// Wakes every sleeping bar (a reveal is pending for one of them).
 fn wake_all() {
-    let all: Vec<isize> = SLEEPING
-        .with(|s| s.try_borrow().map(|v| v.iter().map(|x| x.0).collect()))
-        .unwrap_or_default();
-    for h in all {
-        wake(HWND(h as *mut _));
-    }
+    wake(|_, _| true);
 }
 
 /// What wakes a bar whose check has slowed down to once a second.
@@ -699,6 +706,43 @@ enum Wake {
     },
     /// Docked bar: the focus changes (a game may have taken it).
     Focus,
+}
+
+/// Why the mouse hook woke a bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Woken {
+    /// The pointer moved after typing had hidden a bar.
+    Moved = 0,
+    /// The pointer left the bar.
+    Left = 1,
+    /// The pointer touches the bar's screen edge.
+    AtEdge = 2,
+}
+
+impl Wake {
+    /// Whether a pointer at `pt` wakes the bar.
+    fn by_pointer(self, pt: POINT) -> Option<Woken> {
+        let on_edge = |m, bottom, shared| {
+            if shared {
+                pt
+            } else {
+                pushed_back(m, bottom, pt)
+            }
+        };
+        match self {
+            Wake::AtEdge { m, bottom, shared } => {
+                let px = if shared { SHARED_EDGE_PX } else { 2 };
+                in_edge_strip(m, bottom, px, on_edge(m, bottom, shared)).then_some(Woken::AtEdge)
+            }
+            Wake::Leaves {
+                r,
+                m,
+                bottom,
+                shared,
+            } => (!keeps_up(r, m, bottom, on_edge(m, bottom, shared))).then_some(Woken::Left),
+            Wake::Focus => None,
+        }
+    }
 }
 
 /// Whether a pointer at `pt` keeps a shown auto-hide bar up: on the bar, in
@@ -752,20 +796,9 @@ fn moved(from: POINT, to: POINT) -> bool {
 
 /// True while the pointer still rests where it was when typing hid a bar.
 fn rests_since_typing(pt: POINT) -> bool {
-    TYPED_AT.with(|c| {
-        let rests = c.get().is_some_and(|at| !moved(at, pt));
-        if !rests {
-            c.set(None);
-        }
-        rests
-    })
-}
-
-/// From the keyboard hook: a typing key was pressed. Returns whether there is
-/// a bar it may hide.
-pub fn key_typed() -> bool {
-    LAST_TYPED.with(|c| c.set(Some(std::time::Instant::now())));
-    typing_may_hide()
+    let mut at = typed_at();
+    at.take_if(|at| moved(*at, pt));
+    at.is_some()
 }
 
 /// Whether a typing key was pressed within the last moment.
@@ -782,9 +815,13 @@ fn typing_may_hide() -> bool {
     })
 }
 
-/// A key was typed. If it went to another app, the bar on that app's monitor
-/// slides away, unless something opened from a bar holds it.
+/// A typing key was pressed. If it went to another app, the bar on that app's
+/// monitor slides away, unless something opened from a bar holds it.
 pub fn typed() {
+    LAST_TYPED.with(|c| c.set(Some(std::time::Instant::now())));
+    if !typing_may_hide() {
+        return;
+    }
     let monitor = unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || crate::gamemode::is_ours(fg) || crate::gamemode::is_desktop(fg) {
@@ -795,7 +832,7 @@ pub fn typed() {
             windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
         )
     };
-    if !typing_may_hide() || held_by_panel() {
+    if held_by_panel() {
         return;
     }
     let mut pt = POINT::default();
@@ -819,7 +856,7 @@ pub fn typed() {
     let Some((hwnd, pointer_here)) = hidden else {
         return;
     };
-    TYPED_AT.with(|c| c.set(Some(pt)));
+    *typed_at() = Some(pt);
     if pointer_here {
         // The tip and preview belong to the bar under the pointer.
         crate::trayui::hide_tip();
@@ -828,58 +865,73 @@ pub fn typed() {
     paint_light(hwnd);
 }
 
-/// From the mouse hook: the pointer moved. Wakes a sleeping bar whose screen
-/// edge the pointer touches, so edge reveal stays instant, and a shown bar the
-/// pointer just left, so its hide delay starts now.
+/// From the mouse hook, on its thread: the pointer moved. Wakes a sleeping bar
+/// whose screen edge the pointer touches, so edge reveal stays instant, and a
+/// shown bar the pointer just left, so its hide delay starts now.
 pub fn pointer_moved(pt: POINT) {
-    if TYPED_AT.with(|c| c.get()).is_some() && !rests_since_typing(pt) {
-        // A bar hidden by typing may come back now.
-        wake_all();
-    }
-    let hit = SLEEPING.with(|s| {
-        let v = s.try_borrow().ok()?;
-        v.iter()
-            .find(|(_, w)| match *w {
-                Wake::AtEdge { m, bottom, shared } => {
-                    let px = if shared { SHARED_EDGE_PX } else { 2 };
-                    let pt = if shared {
-                        pt
-                    } else {
-                        pushed_back(m, bottom, pt)
-                    };
-                    in_edge_strip(m, bottom, px, pt)
-                }
-                Wake::Leaves {
-                    r,
-                    m,
-                    bottom,
-                    shared,
-                } => {
-                    let pt = if shared {
-                        pt
-                    } else {
-                        pushed_back(m, bottom, pt)
-                    };
-                    !keeps_up(r, m, bottom, pt)
-                }
-                Wake::Focus => false,
-            })
-            .map(|x| (x.0, matches!(x.1, Wake::Leaves { .. })))
-    });
-    if let Some((h, left)) = hit {
-        let hwnd = HWND(h as *mut _);
-        if left {
-            // It was on the bar until this move.
-            with_bar(hwnd, |b| b.last_inside = std::time::Instant::now());
-        }
-        wake(hwnd);
-        if !left {
-            // The bar comes up now, not when its check is due. Windows moves
-            // the pointer only after this hook, so the check gets the place.
-            AT_EDGE.with(|c| c.set(Some((pt, std::time::Instant::now()))));
+    // Busy: the next move, or the bar's slow check, does it.
+    let (Ok(mut bars), Ok(mut typed)) = (SLEEPING.try_lock(), TYPED_AT.try_lock()) else {
+        return;
+    };
+    // A bar hidden by typing may come back now.
+    let typing_over = typed.take_if(|at| moved(*at, pt)).is_some();
+    bars.retain(|&(h, w)| {
+        let why = w
+            .by_pointer(pt)
+            .or_else(|| typing_over.then_some(Woken::Moved));
+        if let Some(why) = why {
+            let at = crate::app::pack_point(pt);
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_BAR_CHECK, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(h as *mut _)),
+                    WM_BAR_WAKE,
+                    WPARAM(why as usize),
+                    at,
+                );
             }
+        }
+        why.is_none()
+    });
+}
+
+/// The mouse hook woke this bar.
+fn woken(hwnd: HWND, why: usize, at: POINT) {
+    // It may have gone back to sleep since the hook looked.
+    sleeping().retain(|(h, _)| *h != hwnd.0 as isize);
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
+    }
+    let now = std::time::Instant::now();
+    if why == Woken::Left as usize {
+        // It was on the bar until this move.
+        with_bar(hwnd, |b| b.last_inside = now);
+    } else if why == Woken::AtEdge as usize {
+        // The bar comes up now, not when its check is due. Windows may move
+        // the pointer only after the hook, so the check gets the place.
+        AT_EDGE.with(|c| c.set(Some((at, now))));
+        check(hwnd);
+    }
+}
+
+/// One check of a bar: whether it comes up or goes away, and when to look next.
+fn check(hwnd: HWND) {
+    let _probe = crate::stats::probe("bar poll");
+    let polled = shared(|s| {
+        let changed = with_bar(hwnd, |b| {
+            let changed = b.poll(&s.cfg);
+            b.pace_poll(&s.cfg);
+            changed
+        });
+        (changed, s.cfg.volume_icon)
+    });
+    if let Some((changed, volume_icon)) = polled {
+        // A bar that starts to move repaints by itself if it has to.
+        if changed != Some(true)
+            && ((!crate::audiowatch::live()
+                && ((volume_icon && volume_changed()) || crate::audio::muted_changed()))
+                || crate::privacy::take_changed())
+        {
+            repaint_all();
         }
     }
 }
@@ -901,19 +953,7 @@ fn pushed_back(m: RECT, bottom: bool, mut pt: POINT) -> POINT {
 /// the hook that would wake it.
 pub fn focus_changed() {
     let blind = util::admin_in_front();
-    let docked: Vec<isize> = SLEEPING
-        .with(|s| {
-            s.try_borrow().map(|v| {
-                v.iter()
-                    .filter(|(_, w)| blind || matches!(w, Wake::Focus))
-                    .map(|x| x.0)
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-    for h in docked {
-        wake(HWND(h as *mut _));
-    }
+    wake(|_, w| blind || matches!(w, Wake::Focus));
 }
 
 /// Keeps auto-hiding bars shown while a popup opened from them is up.
@@ -1127,11 +1167,7 @@ pub fn count() -> usize {
 
 /// Destroys every bar and releases the screen space they reserved.
 pub fn destroy_all() {
-    SLEEPING.with(|s| {
-        if let Ok(mut v) = s.try_borrow_mut() {
-            v.clear();
-        }
-    });
+    sleeping().clear();
     let bars = BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     for bar in bars {
         unregister_appbar(bar.hwnd);
@@ -1882,7 +1918,7 @@ impl Bar {
     /// Slides the bar to `show_target`. The slide itself starts from a posted
     /// message, after whatever is repainting the bar right now is done.
     fn start_slide(&mut self) {
-        wake(self.hwnd);
+        self.wake();
         if !self.animating {
             self.animating = true;
             // Sliding only moves the drawing, so raise the bar above other
@@ -1971,7 +2007,7 @@ impl Bar {
     /// Brings the bar up for a menu opened by key or gesture, even over a
     /// fullscreen app, and keeps it on top while the menu is open.
     fn force_reveal(&mut self) {
-        wake(self.hwnd);
+        self.wake();
         self.last_inside = std::time::Instant::now();
         if self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = false;
@@ -2130,6 +2166,11 @@ impl Bar {
         false
     }
 
+    /// Back to the fast check, if the bar sleeps.
+    fn wake(&self) {
+        wake(|h, _| h == self.hwnd.0 as isize);
+    }
+
     /// After a check: a bar with nothing to watch slows its check down to once
     /// a second, and an event speeds it up again: a hidden auto-hide bar wakes
     /// when the pointer touches its edge, a shown one when the pointer leaves
@@ -2140,7 +2181,7 @@ impl Bar {
         }
         let (m, bottom) = (self.monitor.rect, self.edge == Edge::Bottom);
         let wake = if !self.auto_hides(cfg) {
-            if self.typed_away && typing_now() && TYPED_AT.with(|c| c.get()).is_none() {
+            if self.typed_away && typing_now() && typed_at().is_none() {
                 // Coming back as soon as typing pauses.
                 return;
             }
@@ -2183,27 +2224,26 @@ impl Bar {
             }
         };
         let h = self.hwnd.0 as isize;
-        let added = SLEEPING
-            .with(|s| {
-                s.try_borrow_mut().ok().map(|mut v| {
-                    v.retain(|(x, _)| unsafe { IsWindow(Some(HWND(*x as *mut _))).as_bool() });
-                    match v.iter_mut().find(|x| x.0 == h) {
-                        Some(e) => {
-                            e.1 = wake;
-                            false
-                        }
-                        None => {
-                            v.push((h, wake));
-                            true
-                        }
-                    }
-                })
-            })
-            .unwrap_or(false);
-        if added {
-            unsafe {
-                SetTimer(Some(self.hwnd), TIMER_POLL, POLL_SLOW_MS, None);
-            }
+        let mut bars = sleeping();
+        if let Some(e) = bars.iter_mut().find(|x| x.0 == h) {
+            e.1 = wake;
+            return;
+        }
+        bars.retain(|x| unsafe { IsWindow(Some(HWND(x.0 as *mut _))).as_bool() });
+        bars.push((h, wake));
+        drop(bars);
+        // The pointer may have got there just before the hook knew to look.
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let missed = wake.by_pointer(pt).is_some() && typed_at().is_none();
+        if missed {
+            sleeping().retain(|x| x.0 != h);
+        }
+        let ms = if missed { POLL_FAST_MS } else { POLL_SLOW_MS };
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_POLL, ms, None);
         }
     }
 
@@ -3994,26 +4034,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_BAR_CHECK | WM_TIMER if msg == WM_BAR_CHECK || wparam.0 == TIMER_POLL => {
-            let _probe = crate::stats::probe("bar poll");
-            let polled = shared(|s| {
-                let changed = with_bar(hwnd, |b| {
-                    let changed = b.poll(&s.cfg);
-                    b.pace_poll(&s.cfg);
-                    changed
-                });
-                (changed, s.cfg.volume_icon)
-            });
-            if let Some((changed, volume_icon)) = polled {
-                // A bar that starts to move repaints by itself if it has to.
-                if changed != Some(true)
-                    && ((!crate::audiowatch::live()
-                        && ((volume_icon && volume_changed()) || crate::audio::muted_changed()))
-                        || crate::privacy::take_changed())
-                {
-                    repaint_all();
-                }
-            }
+        WM_BAR_WAKE => {
+            woken(hwnd, wparam.0, crate::app::unpack_point(lparam));
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_POLL => {
+            check(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_PERF => {
@@ -5168,11 +5194,50 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_wakes_a_sleeping_bar() {
+        use super::{Wake, Woken, POINT, RECT};
+        let at = |x, y| POINT { x, y };
+        let m = RECT {
+            left: 0,
+            top: 0,
+            right: 3440,
+            bottom: 1440,
+        };
+        let hidden = |shared| Wake::AtEdge {
+            m,
+            bottom: true,
+            shared,
+        };
+        assert_eq!(hidden(false).by_pointer(at(50, 1439)), Some(Woken::AtEdge));
+        assert_eq!(hidden(false).by_pointer(at(50, 1400)), None);
+        // The mouse was pushed on past the edge, or over the next monitor.
+        assert_eq!(hidden(false).by_pointer(at(50, 1500)), Some(Woken::AtEdge));
+        assert_eq!(hidden(true).by_pointer(at(50, 1500)), None);
+        assert_eq!(hidden(false).by_pointer(at(4000, 1439)), None);
+
+        let shown = Wake::Leaves {
+            r: RECT {
+                left: 1000,
+                top: 1384,
+                right: 2440,
+                bottom: 1436,
+            },
+            m,
+            bottom: true,
+            shared: false,
+        };
+        assert_eq!(shown.by_pointer(at(1500, 1400)), None);
+        assert_eq!(shown.by_pointer(at(1500, 1500)), None);
+        assert_eq!(shown.by_pointer(at(1500, 1300)), Some(Woken::Left));
+        assert_eq!(Wake::Focus.by_pointer(at(1500, 1439)), None);
+    }
+
+    #[test]
     fn a_resting_pointer_keeps_a_bar_hidden_by_typing_away() {
-        use super::{rests_since_typing, POINT, TYPED_AT};
+        use super::{rests_since_typing, typed_at, POINT};
         let at = |x, y| POINT { x, y };
         assert!(!rests_since_typing(at(5, 5)));
-        TYPED_AT.with(|c| c.set(Some(at(100, 1439))));
+        *typed_at() = Some(at(100, 1439));
         assert!(rests_since_typing(at(100, 1439)));
         assert!(rests_since_typing(at(103, 1437)));
         assert!(!rests_since_typing(at(104, 1439)));

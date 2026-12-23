@@ -180,7 +180,8 @@ pub fn count_many(name: &'static str, n: u64) {
 }
 
 fn add(name: &'static str, calls: u64, cycles: u64, wall_us: u64) {
-    if let Ok(mut t) = TALLIES.lock() {
+    // A count may get lost, but the input hooks never wait for another thread.
+    if let Ok(mut t) = TALLIES.try_lock() {
         let i = match t.iter().position(|(n, _)| *n == name) {
             Some(i) => i,
             None => {

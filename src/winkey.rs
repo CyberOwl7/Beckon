@@ -14,6 +14,7 @@
 //! desktop and sent to Beckon, which opens the start menu with it.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -21,16 +22,23 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{Action, WM_BECKON_ACTION};
 
+/// The main window.
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+static HOOK_LIVE: AtomicBool = AtomicBool::new(false);
+/// Beckon's Alt+Tab switcher is up (Alt still held).
+static ALT_TABBING: AtomicBool = AtomicBool::new(false);
+
+// What only the hook uses, on its own thread (see `hooks`).
 thread_local! {
-    static TARGET: Cell<isize> = const { Cell::new(0) };
     static WIN_DOWN: Cell<bool> = const { Cell::new(false) };
     static OTHER: Cell<bool> = const { Cell::new(false) };
-    static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
     static TYPE_DESKTOP: Cell<bool> = const { Cell::new(false) };
     static HIDE_TYPING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Posted to the main window with the typed character in wParam.
+/// Posted to the main window when a letter or digit was typed on the desktop:
+/// see `typed`.
 pub const WM_BECKON_TYPED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 41;
 
 /// Posted to the main window when a key was typed that may hide a bar. Which
@@ -83,21 +91,29 @@ fn edits_text(vk: VIRTUAL_KEY) -> bool {
         || matches!(vk.0, 0x6A..=0x6F)
 }
 
+/// The character a WM_BECKON_TYPED message is about. For the main thread: Caps
+/// Lock is not kept up to date for the hook's.
+pub fn typed(wparam: WPARAM, lparam: LPARAM) -> Option<char> {
+    let vk = VIRTUAL_KEY((wparam.0 & 0xFFFF) as u16);
+    let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
+    typed_char(vk, lparam.0 as u32, wparam.0 >> 16 != 0, caps)
+}
+
 /// The letter or digit a key types with the keyboard layout of the window in
-/// front, or None. Shift and Caps Lock count; Ctrl, Alt and Win are up.
-fn typed_char(vk: VIRTUAL_KEY, scan: u32) -> Option<char> {
+/// front, or None. Ctrl, Alt and Win are up.
+fn typed_char(vk: VIRTUAL_KEY, scan: u32, shift: bool, caps: bool) -> Option<char> {
     if let 0x60..=0x69 = vk.0 {
         return Some(char::from(b'0' + (vk.0 - 0x60) as u8));
     }
     let mut keys = [0u8; 256];
-    if key_held(VK_SHIFT) {
+    if shift {
         keys[VK_SHIFT.0 as usize] = 0x80;
+    }
+    if caps {
+        keys[VK_CAPITAL.0 as usize] = 1;
     }
     let mut buf = [0u16; 8];
     let n = unsafe {
-        if (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 {
-            keys[VK_CAPITAL.0 as usize] = 1;
-        }
         let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None));
         // 4: leave the keyboard's state (a waiting accent) alone.
         ToUnicodeEx(vk.0 as u32, scan, &keys, &mut buf, 4, Some(layout))
@@ -236,8 +252,6 @@ thread_local! {
         numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
         alt_tab: false, volume: false, shell: false,
     }) };
-    /// Beckon's Alt+Tab switcher is up (Alt still held).
-    static ALT_TABBING: Cell<bool> = const { Cell::new(false) };
     /// Shift was pressed during Alt+Tab and kept from apps (its release is kept too).
     static TAB_SHIFT: Cell<bool> = const { Cell::new(false) };
     /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
@@ -275,7 +289,7 @@ fn shortcut_for(vk: VIRTUAL_KEY, o: &Overrides) -> Option<(Shortcut, isize)> {
 /// The switcher closed by itself (mouse click, nothing to show): stop
 /// treating keys as Alt+Tab keys.
 pub fn end_alt_tab() {
-    ALT_TABBING.with(|c| c.set(false));
+    ALT_TABBING.store(false, Relaxed);
 }
 
 fn is_alt(vk: VIRTUAL_KEY) -> bool {
@@ -285,11 +299,11 @@ fn is_alt(vk: VIRTUAL_KEY) -> bool {
 /// Alt+Tab handling. Returns Some to keep the key from Windows and apps.
 fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     use crate::alttab::{Op, WM_BECKON_ALTTAB};
-    let mut tabbing = ALT_TABBING.with(|c| c.get());
+    let mut tabbing = ALT_TABBING.load(Relaxed);
     if tabbing && !is_alt(vk) && !key_held(VK_MENU) {
         // Alt was released where the hook couldn't see it (e.g. the secure
         // desktop): end the switcher instead of swallowing keys system-wide.
-        ALT_TABBING.with(|c| c.set(false));
+        ALT_TABBING.store(false, Relaxed);
         TAB_SHIFT.with(|c| c.set(false));
         post(WM_BECKON_ALTTAB, Op::Cancel as usize, 0);
         tabbing = false;
@@ -319,7 +333,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
                 if !fg.is_invalid() && crate::gamemode::active_on(mon) {
                     return None;
                 }
-                ALT_TABBING.with(|c| c.set(true));
+                ALT_TABBING.store(true, Relaxed);
                 // Keeps the app from entering its menu bar mode when Alt is released.
                 send_mask();
             }
@@ -333,7 +347,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     }
     if is_alt(vk) {
         if !down {
-            ALT_TABBING.with(|c| c.set(false));
+            ALT_TABBING.store(false, Relaxed);
             TAB_SHIFT.with(|c| c.set(false));
             post(WM_BECKON_ALTTAB, Op::Commit as usize, 0);
         }
@@ -366,7 +380,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
     let (op, arg) = op?;
     if down {
         if matches!(op, Op::Cancel | Op::Commit) {
-            ALT_TABBING.with(|c| c.set(false));
+            ALT_TABBING.store(false, Relaxed);
             TAB_SHIFT.with(|c| c.set(false));
             // Its release comes after tabbing ended: keep that from apps too.
             swallow(vk);
@@ -402,14 +416,15 @@ fn win_lost() {
 }
 
 /// Forgets held keys. Called when the session is unlocked or the PC wakes:
-/// releases that happened on the lock screen never reach the hook.
+/// releases that happened on the lock screen never reach the hook. On the
+/// hook's thread (`hooks::forget_keys` gets it there).
 pub fn reset_held() {
     if WIN_DOWN.with(|c| c.get()) && !key_held(VK_LWIN) && !key_held(VK_RWIN) {
         win_lost();
     }
     SWALLOWED.with(|c| c.set(0));
-    if ALT_TABBING.with(|c| c.get()) && !key_held(VK_MENU) {
-        ALT_TABBING.with(|c| c.set(false));
+    if ALT_TABBING.load(Relaxed) && !key_held(VK_MENU) {
+        ALT_TABBING.store(false, Relaxed);
         TAB_SHIFT.with(|c| c.set(false));
         post(
             crate::alttab::WM_BECKON_ALTTAB,
@@ -421,11 +436,21 @@ pub fn reset_held() {
 
 /// How many times the keyboard hook has run (for the hook watchdog).
 pub fn hook_calls() -> u32 {
-    HOOK_CALLS.with(|c| c.get())
+    HOOK_CALLS.load(Relaxed)
+}
+
+/// True while the keyboard hook is installed.
+pub fn hook_live() -> bool {
+    HOOK_LIVE.load(Relaxed)
+}
+
+/// The window that gets what the hook sees.
+pub fn set_target(main: HWND) {
+    TARGET.store(main.0 as isize, Relaxed);
 }
 
 fn post(msg: u32, w: usize, l: isize) {
-    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
+    let target = crate::util::isize_to_hwnd(TARGET.load(Relaxed));
     unsafe {
         let _ = PostMessageW(Some(target), msg, WPARAM(w), LPARAM(l));
     }
@@ -433,7 +458,7 @@ fn post(msg: u32, w: usize, l: isize) {
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _probe = crate::stats::probe("keyboard hook");
-    HOOK_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
+    HOOK_CALLS.fetch_add(1, Relaxed);
     if code >= 0 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;
@@ -467,8 +492,10 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             && may_type(vk)
             && desktop_focused()
         {
-            if let Some(c) = typed_char(vk, k.scanCode) {
-                post(WM_BECKON_TYPED, c as usize, 0);
+            let shift = key_held(VK_SHIFT);
+            if typed_char(vk, k.scanCode, shift, false).is_some() {
+                let key = vk.0 as usize | (shift as usize) << 16;
+                post(WM_BECKON_TYPED, key, k.scanCode as isize);
                 return LRESULT(1);
             }
         }
@@ -565,7 +592,6 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
                 .into_iter()
                 .any(key_held)
-            && crate::bar::key_typed()
         {
             post(WM_BECKON_TYPING, 0, 0);
         }
@@ -573,31 +599,43 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// What the keyboard hook is for.
+#[derive(Clone, Copy)]
+pub struct KeyOptions {
+    /// The Windows key shortcuts Beckon takes over.
+    pub overrides: Overrides,
+    /// Typing on the desktop starts a search.
+    pub type_desktop: bool,
+    /// Typing in an app hides the bar on its monitor.
+    pub hide_typing: bool,
+}
+
+impl KeyOptions {
+    pub fn any(&self) -> bool {
+        self.overrides.any() || self.type_desktop || self.hide_typing
+    }
+}
+
 impl WinKeyHook {
-    /// `overrides`: the Windows key shortcuts Beckon takes over. `type_desktop`:
-    /// typing on the desktop starts a search. `hide_typing`: typing in an app
-    /// hides the bar on its monitor.
-    pub fn install(
-        target: HWND,
-        overrides: Overrides,
-        type_desktop: bool,
-        hide_typing: bool,
-    ) -> windows::core::Result<WinKeyHook> {
-        TARGET.with(|c| c.set(target.0 as isize));
-        OVERRIDES.with(|c| c.set(overrides));
-        TYPE_DESKTOP.with(|c| c.set(type_desktop));
-        HIDE_TYPING.with(|c| c.set(hide_typing));
+    /// Installs the hook on the calling thread, which must pump messages.
+    pub fn install(o: KeyOptions) -> windows::core::Result<WinKeyHook> {
+        OVERRIDES.with(|c| c.set(o.overrides));
+        TYPE_DESKTOP.with(|c| c.set(o.type_desktop));
+        HIDE_TYPING.with(|c| c.set(o.hide_typing));
         WIN_DOWN.with(|c| c.set(false));
         SWALLOWED.with(|c| c.set(0));
         STEPPING.with(|c| c.set(false));
-        ALT_TABBING.with(|c| c.set(false));
+        ALT_TABBING.store(false, Relaxed);
         TAB_SHIFT.with(|c| c.set(false));
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), None, 0).map(WinKeyHook) }
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), None, 0)? };
+        HOOK_LIVE.store(true, Relaxed);
+        Ok(WinKeyHook(hook))
     }
 }
 
 impl Drop for WinKeyHook {
     fn drop(&mut self) {
+        HOOK_LIVE.store(false, Relaxed);
         unsafe {
             let _ = UnhookWindowsHookEx(self.0);
         }

@@ -6,9 +6,12 @@
 //!   Explorer's desktop stays Explorer's)
 //! - hold left while dragging a window, then click right: toggles zones
 //!
-//! The hook only reads button state and posts a message; nothing slow runs here.
+//! The hook only reads button state and posts a message; nothing slow runs
+//! here. It runs on a thread of its own (see `hooks`).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -26,22 +29,27 @@ use crate::winkey::key_held;
 /// dwExtraInfo on any mouse input Beckon synthesizes, so the hook skips it.
 pub const BECKON_INPUT_TAG: usize = 0xBEC0_0001;
 
+/// The main window.
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+/// A `MenuClick`.
+static MENU_CLICK: AtomicU8 = AtomicU8::new(MenuClick::Right as u8);
+static DESKTOP_RIGHT: AtomicBool = AtomicBool::new(true);
+static ZONES_ENABLED: AtomicBool = AtomicBool::new(true);
+/// The last press of the menu's button that could start a double-click.
+static LAST_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+/// Window currently being moved or resized by the user (0 if none).
+static MOVING: AtomicIsize = AtomicIsize::new(0);
+/// The last drag ended with the button still down (Esc).
+static DRAG_CANCELLED: AtomicBool = AtomicBool::new(false);
+static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+static HOOK_LIVE: AtomicBool = AtomicBool::new(false);
+
+// What only the hooks use.
 thread_local! {
-    static TARGET: Cell<isize> = const { Cell::new(0) };
-    static MENU_CLICK: Cell<MenuClick> = const { Cell::new(MenuClick::Right) };
-    static DESKTOP_RIGHT: Cell<bool> = const { Cell::new(true) };
-    static ZONES_ENABLED: Cell<bool> = const { Cell::new(true) };
-    /// The last press of the menu's button that could start a double-click.
-    static LAST_DOWN_TIME: Cell<u32> = const { Cell::new(0) };
     static LAST_DOWN_PT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static SWALLOW_MUP: Cell<bool> = const { Cell::new(false) };
     static SWALLOW_RUP: Cell<bool> = const { Cell::new(false) };
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
-    /// Window currently being moved or resized by the user (0 if none).
-    static MOVING: Cell<isize> = const { Cell::new(0) };
-    /// The last drag ended with the button still down (Esc).
-    static DRAG_CANCELLED: Cell<bool> = const { Cell::new(false) };
-    static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// A right-press on Explorer's desktop, held back while Explorer is asked
@@ -61,55 +69,67 @@ enum Held {
     UpOwed,
 }
 
-thread_local! {
-    static HELD: Cell<Held> = const { Cell::new(Held::None) };
-    /// Where the held press was: an answer about an older press is ignored.
-    static HELD_AT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+/// The held press and where it was: an answer about an older press is ignored.
+/// Never locked while sending input: that waits for the hook, which needs it.
+static HELD: Mutex<(Held, (i32, i32))> = Mutex::new((Held::None, (0, 0)));
+
+fn held() -> MutexGuard<'static, (Held, (i32, i32))> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Explorer has an icon under the right-press held back at `at`: give it the
 /// press there. Still held, only the press goes, so the real release (or a
 /// right-drag to Copy/Move) reaches Explorer too; already released, a whole
-/// click. Main thread only, like the hook that tracks the button.
+/// click.
 pub fn hand_press_to_explorer(at: POINT) {
-    if HELD_AT.with(|c| c.get()) != (at.x, at.y) {
-        return;
-    }
+    let was = {
+        let mut h = held();
+        if h.1 != (at.x, at.y) {
+            return;
+        }
+        let was = h.0;
+        h.0 = match was {
+            Held::Down => Held::Handed,
+            Held::Clicked => Held::None,
+            other => other,
+        };
+        was
+    };
     let (down, up) = right_button();
-    match HELD.with(|h| h.get()) {
-        Held::Down => {
-            HELD.with(|h| h.set(Held::Handed));
-            inject_at(at, &[down]);
-        }
-        Held::Clicked => {
-            HELD.with(|h| h.set(Held::None));
-            inject_at(at, &[down, up]);
-        }
+    match was {
+        Held::Down => inject_at(at, &[down]),
+        Held::Clicked => inject_at(at, &[down, up]),
         _ => {}
     }
 }
 
 /// The hook saw Beckon's own right-press go by.
 fn own_right_down() {
-    match HELD.with(|h| h.get()) {
-        Held::Handed => HELD.with(|h| h.set(Held::Passed)),
-        Held::UpOwed => {
-            HELD.with(|h| h.set(Held::None));
-            send(&[button(right_button().1)]);
+    let owed = {
+        let mut h = held();
+        let was = h.0;
+        match was {
+            Held::Handed => h.0 = Held::Passed,
+            Held::UpOwed => h.0 = Held::None,
+            _ => {}
         }
-        _ => {}
+        was == Held::UpOwed
+    };
+    if owed {
+        send(&[button(right_button().1)]);
     }
 }
 
 /// A right release: whether to swallow it, or None if it isn't a held one.
 fn held_right_up() -> Option<bool> {
-    let (next, eat) = match HELD.with(|h| h.get()) {
+    let mut h = held();
+    let (next, eat) = match h.0 {
         Held::Down => (Held::Clicked, true),
         Held::Handed => (Held::UpOwed, true),
         Held::Passed => (Held::None, false),
         _ => return None,
     };
-    HELD.with(|h| h.set(next));
+    h.0 = next;
     Some(eat)
 }
 
@@ -188,16 +208,29 @@ pub struct MouseHooks {
 }
 
 pub fn set_options(menu: MenuClick, desktop_right: bool, zones: bool) {
-    MENU_CLICK.with(|c| c.set(menu));
-    DESKTOP_RIGHT.with(|c| c.set(desktop_right));
-    ZONES_ENABLED.with(|c| c.set(zones));
-    LAST_DOWN_TIME.with(|c| c.set(0));
+    MENU_CLICK.store(menu as u8, Relaxed);
+    DESKTOP_RIGHT.store(desktop_right, Relaxed);
+    ZONES_ENABLED.store(zones, Relaxed);
+    LAST_DOWN_TIME.store(0, Relaxed);
+}
+
+/// The window that gets what the hooks see.
+pub fn set_target(main: HWND) {
+    TARGET.store(main.0 as isize, Relaxed);
+}
+
+fn target() -> HWND {
+    crate::util::isize_to_hwnd(TARGET.load(Relaxed))
+}
+
+fn opens_menu(click: MenuClick) -> bool {
+    MENU_CLICK.load(Relaxed) == click as u8
 }
 
 /// True when this press is the second of a double-click with the last one.
 /// Otherwise remembers it as a possible first click.
 fn second_click(info: &MSLLHOOKSTRUCT) -> bool {
-    let last_t = LAST_DOWN_TIME.with(|c| c.get());
+    let last_t = LAST_DOWN_TIME.load(Relaxed);
     let (lx, ly) = LAST_DOWN_PT.with(|c| c.get());
     let (dt, dx, dy) = unsafe {
         (
@@ -208,10 +241,10 @@ fn second_click(info: &MSLLHOOKSTRUCT) -> bool {
     };
     let close = (info.pt.x - lx).abs() <= dx && (info.pt.y - ly).abs() <= dy;
     if last_t != 0 && info.time.wrapping_sub(last_t) <= dt && close {
-        LAST_DOWN_TIME.with(|c| c.set(0));
+        LAST_DOWN_TIME.store(0, Relaxed);
         return true;
     }
-    LAST_DOWN_TIME.with(|c| c.set(info.time.max(1)));
+    LAST_DOWN_TIME.store(info.time.max(1), Relaxed);
     LAST_DOWN_PT.with(|c| c.set((info.pt.x, info.pt.y)));
     false
 }
@@ -241,28 +274,23 @@ fn desktop_at(pt: POINT) -> Option<bool> {
 
 /// Window the user is dragging right now, if any.
 pub fn moving_window() -> Option<HWND> {
-    let v = MOVING.with(|c| c.get());
+    let v = MOVING.load(Relaxed);
     (v != 0).then(|| crate::util::isize_to_hwnd(v))
 }
 
 /// Whether the last window drag was cancelled with Esc.
 pub fn drag_cancelled() -> bool {
-    DRAG_CANCELLED.with(|c| c.get())
+    DRAG_CANCELLED.load(Relaxed)
 }
 
 fn post(action: Action, pt: POINT) {
-    let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
-    crate::app::post_action(target, action, pt);
+    crate::app::post_action(target(), action, pt);
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Moves arrive hundreds of times a second: count every call, but time only
     // one in 64 (timing itself costs two system calls).
-    let n = HOOK_CALLS.with(|c| {
-        let n = c.get().wrapping_add(1);
-        c.set(n);
-        n
-    });
+    let n = HOOK_CALLS.fetch_add(1, Relaxed).wrapping_add(1);
     // Counted 64 at a time: the counters sit behind a lock, and this runs
     // for every mouse move on the PC.
     let batch = n.is_multiple_of(64);
@@ -325,7 +353,7 @@ fn left_really_down() -> bool {
 
 /// How many times the mouse hook has run (for the hook watchdog).
 pub fn hook_calls() -> u32 {
-    HOOK_CALLS.with(|c| c.get())
+    HOOK_CALLS.load(Relaxed)
 }
 
 /// Returns Some(true) when the event must be swallowed.
@@ -341,14 +369,14 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         WM_MBUTTONDOWN => SWALLOW_MUP.with(|c| c.set(false)),
         WM_RBUTTONDOWN => {
             SWALLOW_RUP.with(|c| c.set(false));
-            HELD.with(|h| h.set(after_lost_release(h.get())));
+            let mut h = held();
+            h.0 = after_lost_release(h.0);
         }
         _ => {}
     }
     match msg {
         WM_MBUTTONDOWN
-            if MENU_CLICK.with(|c| c.get()) == MenuClick::Wheel
-                && !crate::gamemode::blocks_menu_click(info.pt) =>
+            if opens_menu(MenuClick::Wheel) && !crate::gamemode::blocks_menu_click(info.pt) =>
         {
             if second_click(info) {
                 // Second click of a double-click: swallow it and its release.
@@ -359,15 +387,12 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         }
         WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
         WM_RBUTTONDOWN => {
-            if ZONES_ENABLED.with(|c| c.get())
-                && left_really_down()
-                && MOVING.with(|c| c.get()) != 0
-            {
+            if ZONES_ENABLED.load(Relaxed) && left_really_down() && MOVING.load(Relaxed) != 0 {
                 SWALLOW_RUP.with(|c| c.set(true));
                 post(Action::ZonesToggle, info.pt);
                 return Some(true);
             }
-            if DESKTOP_RIGHT.with(|c| c.get()) {
+            if DESKTOP_RIGHT.load(Relaxed) {
                 // Shift+right-click on Explorer's desktop is left to Explorer,
                 // so its own desktop menu stays in reach.
                 let desktop = desktop_at(info.pt).filter(|ours| *ours || !shift_down());
@@ -375,19 +400,18 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                     // One right-click on the desktop is enough. Explorer's
                     // desktop is checked for an icon under the pointer first;
                     // a press on an icon is handed back to Explorer.
-                    LAST_DOWN_TIME.with(|c| c.set(0));
+                    LAST_DOWN_TIME.store(0, Relaxed);
                     if ours {
                         SWALLOW_RUP.with(|c| c.set(true));
                         post(Action::Menu(crate::app::MenuSection::Full), info.pt);
                     } else {
-                        HELD.with(|h| h.set(Held::Down));
-                        HELD_AT.with(|c| c.set((info.pt.x, info.pt.y)));
+                        *held() = (Held::Down, (info.pt.x, info.pt.y));
                         post(Action::DesktopRightClick, info.pt);
                     }
                     return Some(true);
                 }
             }
-            if MENU_CLICK.with(|c| c.get()) == MenuClick::Right
+            if opens_menu(MenuClick::Right)
                 && !crate::gamemode::blocks_menu_click(info.pt)
                 && second_click(info)
             {
@@ -424,14 +448,13 @@ unsafe extern "system" fn movesize_proc(
         return;
     }
     match event {
-        EVENT_SYSTEM_MOVESIZESTART => MOVING.with(|c| c.set(hwnd.0 as isize)),
+        EVENT_SYSTEM_MOVESIZESTART => MOVING.store(hwnd.0 as isize, Relaxed),
         EVENT_SYSTEM_MOVESIZEEND => {
-            MOVING.with(|c| c.set(0));
+            MOVING.store(0, Relaxed);
             // Letting go ends a drag; still holding, it was Esc.
-            DRAG_CANCELLED.with(|c| c.set(left_really_down()));
-            let target = crate::util::isize_to_hwnd(TARGET.with(|c| c.get()));
+            DRAG_CANCELLED.store(left_really_down(), Relaxed);
             let _ = PostMessageW(
-                Some(target),
+                Some(target()),
                 WM_BECKON_ACTION,
                 WPARAM(Action::DragEnded.to_wparam()),
                 LPARAM(0),
@@ -442,9 +465,8 @@ unsafe extern "system" fn movesize_proc(
 }
 
 impl MouseHooks {
-    /// Installs both hooks on the calling (UI) thread, which must pump messages.
-    pub fn install(target: HWND) -> windows::core::Result<MouseHooks> {
-        TARGET.with(|c| c.set(target.0 as isize));
+    /// Installs both hooks on the calling thread, which must pump messages.
+    pub fn install() -> windows::core::Result<MouseHooks> {
         unsafe {
             let ll = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_proc), None, 0)?;
             let movesize = SetWinEventHook(
@@ -456,24 +478,20 @@ impl MouseHooks {
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
-            HOOK_LIVE.with(|c| c.set(true));
+            HOOK_LIVE.store(true, Relaxed);
             Ok(MouseHooks { ll, movesize })
         }
     }
 }
 
-thread_local! {
-    static HOOK_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// True while the low-level mouse hook is installed on this thread.
+/// True while the low-level mouse hook is installed.
 pub fn hook_live() -> bool {
-    HOOK_LIVE.with(|c| c.get())
+    HOOK_LIVE.load(Relaxed)
 }
 
 impl Drop for MouseHooks {
     fn drop(&mut self) {
-        HOOK_LIVE.with(|c| c.set(false));
+        HOOK_LIVE.store(false, Relaxed);
         unsafe {
             let _ = UnhookWindowsHookEx(self.ll);
             if !self.movesize.is_invalid() {
@@ -491,7 +509,7 @@ mod tests {
     fn a_lost_release_does_not_touch_the_next_click() {
         // As the hook runs it: a new press, then its release.
         let next_release = |held| {
-            HELD.with(|h| h.set(after_lost_release(held)));
+            super::held().0 = after_lost_release(held);
             held_right_up()
         };
         for held in [Held::None, Held::Down, Held::Handed, Held::Passed] {

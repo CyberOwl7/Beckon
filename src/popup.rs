@@ -9,6 +9,7 @@
 //! a letter jumps to the next item starting with it.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -194,12 +195,14 @@ struct Level {
     last_mouse: isize,
 }
 
+/// A menu is up. The mouse hook asks too, on its own thread.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static LEVELS: RefCell<Vec<Level>> = const { RefCell::new(Vec::new()) };
     static THEME: Cell<Option<Theme>> = const { Cell::new(None) };
     static DONE: Cell<bool> = const { Cell::new(false) };
     static RESULT: Cell<Option<usize>> = const { Cell::new(None) };
-    static OPEN: Cell<bool> = const { Cell::new(false) };
     /// The last menu closed because another window took focus.
     static LOST: Cell<bool> = const { Cell::new(false) };
 }
@@ -212,7 +215,7 @@ pub fn lost_focus() -> bool {
 
 /// True while a Beckon right-click menu is up.
 pub fn is_open() -> bool {
-    OPEN.with(|o| o.get())
+    OPEN.load(Relaxed)
 }
 
 /// Closes an open Beckon right-click menu as if another app took focus, so
@@ -273,7 +276,7 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
     if is_open() || items.iter().all(|i| !i.selectable()) || register().is_err() {
         return None;
     }
-    OPEN.with(|o| o.set(true));
+    OPEN.store(true, Relaxed);
     THEME.with(|t| t.set(Some(theme)));
     DONE.with(|d| d.set(false));
     LOST.with(|l| l.set(false));
@@ -320,7 +323,7 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
         }
     }
     close_from(0);
-    OPEN.with(|o| o.set(false));
+    OPEN.store(false, Relaxed);
     RESULT.with(|r| r.take())
 }
 
