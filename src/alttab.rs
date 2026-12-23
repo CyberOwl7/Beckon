@@ -89,6 +89,7 @@ struct Switcher {
     chips: Option<(RectF, RectF)>,
     /// Work area of the monitor the switcher is on, in pixels.
     work: RECT,
+    pictures: crate::panel::Pictures,
 }
 
 thread_local! {
@@ -134,6 +135,7 @@ fn ensure() -> Option<HWND> {
             heads: Vec::new(),
             chips: None,
             work: RECT::default(),
+            pictures: Default::default(),
         })
     });
     Some(hwnd)
@@ -373,11 +375,14 @@ fn show() {
                 y,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
         }
         let s = sw.popup.scale();
         let host = sw.popup.hwnd;
+        if !sw.shown {
+            sw.pictures.enter(host, crate::anim::TIP_MS);
+        }
         for it in sw.items.iter_mut() {
             // A minimized window with no saved picture: Windows usually keeps
             // its last frame for previews, sized as the restored window.
@@ -414,7 +419,7 @@ fn show() {
                     right: ((tx + tw) * s).round() as i32,
                     bottom: ((ty + th) * s).round() as i32,
                 },
-                opacity: 255,
+                opacity: sw.pictures.opacity(),
                 fVisible: true.into(),
                 fSourceClientAreaOnly: false.into(),
                 ..Default::default()
@@ -424,6 +429,9 @@ fn show() {
         sw.shown = true;
     });
     paint();
+    if let Some((hwnd, motion)) = with(|sw| (sw.popup.hwnd, sw.popup.motion())) {
+        crate::panel::show(hwnd, SW_SHOWNOACTIVATE, motion, 0.0, crate::anim::TIP_MS);
+    }
 }
 
 /// Where the thumbnail goes inside a cell.
@@ -680,6 +688,10 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        crate::anim::WM_FRAME => {
+            with(|sw| sw.pictures.frame(hwnd, sw.items.iter().map(|i| i.thumb)));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_SHOW => {
             let _ = KillTimer(Some(hwnd), TIMER_SHOW);
             if is_active() {

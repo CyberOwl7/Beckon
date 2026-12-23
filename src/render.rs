@@ -154,6 +154,24 @@ impl Gfx {
         }
     }
 
+    /// A compositor animation of one number.
+    fn animation(
+        &self,
+        from: f32,
+        to: f32,
+        ms: u32,
+        curve: crate::anim::Curve,
+    ) -> windows::core::Result<IDCompositionAnimation> {
+        let secs = ms.max(1) as f32 / 1000.0;
+        let (t1, t2, t3) = curve.factors(to - from, secs);
+        unsafe {
+            let a = self.dcomp.CreateAnimation()?;
+            a.AddCubic(0.0, from, t1, t2, t3)?;
+            a.End(secs as f64, to)?;
+            Ok(a)
+        }
+    }
+
     /// A cached text format. `size` is in DIPs (before the user's text scale).
     pub fn text_format(&self, size: f32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
         self.format_for(size, weight, center, false)
@@ -243,6 +261,99 @@ impl Gfx {
     }
 }
 
+#[derive(Default)]
+struct Fade {
+    group: std::cell::OnceCell<IDCompositionEffectGroup>,
+    /// The last fade, to go on from where it is.
+    run: std::cell::Cell<Option<crate::anim::Run>>,
+}
+
+/// Moves and fades a surface's drawing as a whole. The compositor does the
+/// work, so a panel comes up smoothly while it is still filling itself in.
+#[derive(Clone)]
+pub struct Motion {
+    gfx: std::rc::Rc<Gfx>,
+    content: IDCompositionVisual,
+    fade: std::rc::Rc<Fade>,
+}
+
+impl Motion {
+    fn group(&self) -> windows::core::Result<&IDCompositionEffectGroup> {
+        if let Some(g) = self.fade.group.get() {
+            return Ok(g);
+        }
+        let g = unsafe {
+            let g = self.gfx.dcomp.CreateEffectGroup()?;
+            self.content.SetEffect(&g)?;
+            g
+        };
+        Ok(self.fade.group.get_or_init(|| g))
+    }
+
+    /// Puts the drawing `dy` pixels below its place, at this opacity.
+    pub fn set(&self, opacity: f32, dy: f32) {
+        self.fade.run.set(Some(crate::anim::Run::new(
+            opacity,
+            opacity,
+            0,
+            crate::anim::Curve::Out,
+        )));
+        let done = || unsafe {
+            // A drawing that never faded needs no effect to stay as it is.
+            if opacity < 1.0 || self.fade.group.get().is_some() {
+                self.group()?.SetOpacity2(opacity)?;
+            }
+            self.content.SetOffsetY2(dy)?;
+            self.gfx.dcomp.Commit()
+        };
+        if let Err(e) = done() {
+            tracing::warn!("fade failed: {e}");
+        }
+    }
+
+    /// Fades in while moving up from `dy` pixels below its place.
+    pub fn enter(&self, dy: f32, ms: u32) {
+        let curve = crate::anim::Curve::Out;
+        let started = self.fade_to(1.0, ms).and_then(|()| unsafe {
+            if dy != 0.0 {
+                let a = self.gfx.animation(dy, 0.0, ms, curve)?;
+                self.content.SetOffsetY(&a)?;
+            }
+            self.gfx.dcomp.Commit()
+        });
+        if let Err(e) = started {
+            tracing::warn!("fade in failed: {e}");
+            self.set(1.0, 0.0);
+        }
+    }
+
+    /// Fades out from where it is.
+    pub fn fade_out(&self, ms: u32) {
+        let started = self
+            .fade_to(0.0, ms)
+            .and_then(|()| unsafe { self.gfx.dcomp.Commit() });
+        if let Err(e) = started {
+            tracing::warn!("fade out failed: {e}");
+        }
+    }
+
+    /// Whether it is fading out, or has.
+    pub fn leaving(&self) -> bool {
+        self.fade.run.get().is_some_and(|r| r.end() == 0.0)
+    }
+
+    fn fade_to(&self, to: f32, ms: u32) -> windows::core::Result<()> {
+        let curve = crate::anim::Curve::Out;
+        let from = self.fade.run.get().map_or(1.0, |r| r.now());
+        let a = self.gfx.animation(from, to, ms, curve)?;
+        unsafe { self.group()?.SetOpacity(&a)? };
+        self.fade
+            .run
+            .set(Some(crate::anim::Run::new(from, to, ms, curve)));
+        Ok(())
+    }
+}
+
 /// One window's swap chain and composition visual.
 pub struct Surface {
     gfx: std::rc::Rc<Gfx>,
@@ -252,6 +363,8 @@ pub struct Surface {
     root: IDCompositionVisual,
     /// Holds the drawing; offset to slide it within the window.
     content: IDCompositionVisual,
+    /// How the drawing as a whole fades (made when it first does).
+    fade: std::rc::Rc<Fade>,
     width: u32,
     height: u32,
     /// Direct2D's view of the back buffer, made once (and again after a
@@ -315,6 +428,7 @@ impl Surface {
                 _target: target,
                 root,
                 content,
+                fade: Default::default(),
                 width,
                 height,
                 target: RefCell::new(None),
@@ -376,18 +490,24 @@ impl Surface {
     /// `set_offset` but over `ms`. Windows' compositor does the moving, at the
     /// monitor's full rate, whatever this thread is busy with meanwhile.
     pub fn slide_y(&self, from: f32, to: f32, ms: u32, curve: crate::anim::Curve) {
-        let secs = ms as f32 / 1000.0;
         let started = || unsafe {
-            let a = self.gfx.dcomp.CreateAnimation()?;
-            let (t1, t2, t3) = curve.factors(to - from, secs);
-            a.AddCubic(0.0, from, t1, t2, t3)?;
-            a.End(secs as f64, to)?;
+            let a = self.gfx.animation(from, to, ms, curve)?;
             self.content.SetOffsetY(&a)?;
             self.gfx.dcomp.Commit()
         };
         if let Err(e) = started() {
             tracing::warn!("slide failed: {e}");
             self.set_offset(0.0, to);
+        }
+    }
+
+    /// A handle to move and fade the drawing with, without holding on to the
+    /// surface (showing a window calls back into code that uses it).
+    pub fn motion(&self) -> Motion {
+        Motion {
+            gfx: self.gfx.clone(),
+            content: self.content.clone(),
+            fade: self.fade.clone(),
         }
     }
 

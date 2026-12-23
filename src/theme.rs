@@ -76,6 +76,11 @@ pub fn wants_blur(bar_blur: bool) -> bool {
     }
 }
 
+/// Whether panels let the screen shine through (on Windows' acrylic).
+pub fn see_through() -> bool {
+    transparency_enabled() && OPTIONS.with(|o| o.borrow().translucency != "off")
+}
+
 /// How opaque the bar's fill is.
 fn bg_alpha(blur: bool) -> f32 {
     match OPTIONS.with(|o| o.borrow().translucency.clone()).as_str() {
