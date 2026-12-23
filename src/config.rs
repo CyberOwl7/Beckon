@@ -568,6 +568,9 @@ pub struct Bar {
     pub smart_hide: bool,
     /// How long after the pointer leaves before the bar hides, in milliseconds.
     pub hide_delay_ms: u32,
+    /// Typing in another app slides a centered or floating bar on that monitor
+    /// away at once, until the pointer asks for it again.
+    pub hide_while_typing: bool,
     /// Widest a centered bar grows, as a percentage of the monitor width.
     pub centered_max_width_pct: u32,
     /// Folder and group pins open their list on hover instead of on click.
@@ -645,6 +648,7 @@ impl Default for Bar {
             auto_hide: true,
             smart_hide: false,
             hide_delay_ms: 1000,
+            hide_while_typing: true,
             centered_max_width_pct: 60,
             folder_open_on_hover: false,
             icon_size: 16,

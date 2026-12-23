@@ -27,10 +27,15 @@ thread_local! {
     static OTHER: Cell<bool> = const { Cell::new(false) };
     static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
     static TYPE_DESKTOP: Cell<bool> = const { Cell::new(false) };
+    static HIDE_TYPING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Posted to the main window with the typed character in wParam.
 pub const WM_BECKON_TYPED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 41;
+
+/// Posted to the main window when a key was typed that may hide a bar. Which
+/// key it was is not passed on.
+pub const WM_BECKON_TYPING: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 48;
 
 /// Whether the key (or mouse button) is down right now, as Windows sees it.
 pub fn key_held(vk: VIRTUAL_KEY) -> bool {
@@ -68,6 +73,14 @@ fn may_type(vk: VIRTUAL_KEY) -> bool {
     // Letters, digits, the number pad's digits, and the keys whose meaning
     // is up to the layout.
     matches!(vk.0, 0x41..=0x5A | 0x30..=0x39 | 0x60..=0x69 | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// Whether pressing the key edits text: a character, Space, Enter or Backspace.
+fn edits_text(vk: VIRTUAL_KEY) -> bool {
+    may_type(vk)
+        || matches!(vk, VK_SPACE | VK_RETURN | VK_BACK | VK_PACKET)
+        // The number pad's operators and decimal point.
+        || matches!(vk.0, 0x6A..=0x6F)
 }
 
 /// The letter or digit a key types with the keyboard layout of the window in
@@ -544,21 +557,36 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 return LRESULT(1);
             }
         }
+        // Here the key goes on to the app in front: a bar may be in the way.
+        if !injected_by_us
+            && down
+            && HIDE_TYPING.with(|c| c.get())
+            && edits_text(vk)
+            && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(key_held)
+            && crate::bar::key_typed()
+        {
+            post(WM_BECKON_TYPING, 0, 0);
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
 impl WinKeyHook {
     /// `overrides`: the Windows key shortcuts Beckon takes over. `type_desktop`:
-    /// typing on the desktop starts a search.
+    /// typing on the desktop starts a search. `hide_typing`: typing in an app
+    /// hides the bar on its monitor.
     pub fn install(
         target: HWND,
         overrides: Overrides,
         type_desktop: bool,
+        hide_typing: bool,
     ) -> windows::core::Result<WinKeyHook> {
         TARGET.with(|c| c.set(target.0 as isize));
         OVERRIDES.with(|c| c.set(overrides));
         TYPE_DESKTOP.with(|c| c.set(type_desktop));
+        HIDE_TYPING.with(|c| c.set(hide_typing));
         WIN_DOWN.with(|c| c.set(false));
         SWALLOWED.with(|c| c.set(0));
         STEPPING.with(|c| c.set(false));
@@ -572,6 +600,34 @@ impl Drop for WinKeyHook {
     fn drop(&mut self) {
         unsafe {
             let _ = UnhookWindowsHookEx(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_keys_edit_text_and_others_do_not() {
+        for vk in [VK_A, VK_Z, VK_0, VK_NUMPAD5, VK_OEM_COMMA, VK_DECIMAL] {
+            assert!(edits_text(vk), "{vk:?}");
+        }
+        for vk in [VK_SPACE, VK_RETURN, VK_BACK, VK_PACKET] {
+            assert!(edits_text(vk), "{vk:?}");
+        }
+        for vk in [
+            VK_LEFT,
+            VK_ESCAPE,
+            VK_TAB,
+            VK_F5,
+            VK_LSHIFT,
+            VK_LCONTROL,
+            VK_LWIN,
+            VK_VOLUME_UP,
+            MASK_KEY,
+        ] {
+            assert!(!edits_text(vk), "{vk:?}");
         }
     }
 }
