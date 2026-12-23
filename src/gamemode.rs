@@ -246,13 +246,13 @@ unsafe fn covers(fg: HWND, mon: HMONITOR) -> bool {
         && r.bottom >= m.bottom
 }
 
-unsafe fn is_ours(hwnd: HWND) -> bool {
+pub unsafe fn is_ours(hwnd: HWND) -> bool {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     pid == std::process::id()
 }
 
-unsafe fn is_desktop(hwnd: HWND) -> bool {
+pub unsafe fn is_desktop(hwnd: HWND) -> bool {
     let name = crate::util::class_name(hwnd);
     name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
 }

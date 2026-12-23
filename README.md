@@ -630,6 +630,7 @@ task_labels = true          # false for icon-only buttons
 auto_hide = true            # centered and floating bars slide away when not in use
 smart_hide = false          # with auto_hide: only hide while a window overlaps the bar
 hide_delay_ms = 1000        # how long after the pointer leaves before the bar hides
+hide_while_typing = true    # typing in another app hides a centered or floating bar at once
 centered_max_width_pct = 60 # widest a centered bar grows, as a share of the monitor
 auto_icon_size = true       # icons grow with the bar height (about 60% of it)
 icon_size = 16              # 12 to 48, used when auto_icon_size = false
@@ -658,6 +659,8 @@ A centered bar (the default) is one compact pill in the middle of the bottom edg
 A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. All of them hide while a full-screen app covers their monitor.
 
 With `auto_hide`, centered and floating bars slide off the screen one second after the pointer leaves them. Touch the bottom edge of the monitor (or press a menu hotkey) to bring them back. They stay up while a menu, flyout or panel opened from them is open. With `smart_hide` the bar only hides while a window overlaps it, so it stays visible over an empty desktop.
+
+With `hide_while_typing` (on by default, "Hide while typing" on the Bar page), typing in another app slides the centered or floating bar on that app's monitor away at once, even with the pointer resting on it, so it doesn't cover the field you type in. It comes back when you move the pointer to the screen edge, or, for a bar that doesn't auto-hide, as soon as you move the pointer. Shortcuts with Ctrl, Alt or Win don't count, and neither does typing in Beckon itself. The bar stays while a Beckon menu, panel or Settings holds it open. Windows can't reliably tell whether a text field has the cursor, so any typing key counts, single-key shortcuts included. Beckon only notes that a key was pressed, never which one. Keys typed into apps running as administrator can't be seen, so the bar stays there.
 
 ## Back up and update
 

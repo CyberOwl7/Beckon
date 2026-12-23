@@ -1135,6 +1135,12 @@ impl Settings {
                     5000,
                     250,
                 ));
+                r.push(toggle(
+                    "Hide while typing",
+                    "Typing in another app slides a centered or floating bar on that monitor away at once",
+                    c.bar.hide_while_typing,
+                    &["bar", "hide_while_typing"],
+                ));
                 r.push(header("Look"));
                 r.push(choice(
                     "Theme",

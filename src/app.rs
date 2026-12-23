@@ -583,7 +583,8 @@ impl App {
         );
         let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
         let type_desktop = self.config.search.type_on_desktop;
-        let want_winkey = (overrides.any() || type_desktop) && !self.paused;
+        let hide_typing = self.config.bar.hide_while_typing;
+        let want_winkey = (overrides.any() || type_desktop || hide_typing) && !self.paused;
         // Re-install so the hook picks up which shortcuts are on. An open Alt+Tab
         // switcher would miss its Alt release meanwhile: close it.
         if crate::alttab::is_active() {
@@ -592,9 +593,10 @@ impl App {
         }
         self.winkey = None;
         if want_winkey {
-            self.winkey = crate::winkey::WinKeyHook::install(self.hwnd, overrides, type_desktop)
-                .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
-                .ok();
+            self.winkey =
+                crate::winkey::WinKeyHook::install(self.hwnd, overrides, type_desktop, hide_typing)
+                    .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
+                    .ok();
         }
     }
 
@@ -1086,6 +1088,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
                 }
             }
+            LRESULT(0)
+        }
+        crate::winkey::WM_BECKON_TYPING => {
+            crate::bar::typed();
             LRESULT(0)
         }
         WM_BECKON_CONFIG_CHANGED => {
