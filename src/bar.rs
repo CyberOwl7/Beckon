@@ -3516,16 +3516,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_PERF => {
             let _probe = crate::stats::probe("bar perf widget");
-            if shared(|s| s.cfg.perf_widget).unwrap_or(false) {
+            // Not for a hidden bar: the sampling rests while no bar asks.
+            if shared(|s| s.cfg.perf_widget).unwrap_or(false) && IsWindowVisible(hwnd).as_bool() {
                 let text = crate::perf::label(&crate::perf::sample());
                 let changed = with_bar(hwnd, |b| {
                     let changed = b.perf_text != text;
                     b.perf_text = text;
+                    b.all_changed |= changed;
                     changed
                 })
                 .unwrap_or(true);
                 if changed {
-                    paint(hwnd);
+                    paint_light(hwnd);
                 }
             }
             LRESULT(0)
@@ -3621,6 +3623,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_BAR_SHOWN => {
+            if shared(|s| s.cfg.perf_widget).unwrap_or(false) {
+                crate::perf::sample(); // fresh numbers by the next look
+            }
             if with_bar(hwnd, |b| std::mem::take(&mut b.stale)) == Some(true) {
                 paint(hwnd);
             }

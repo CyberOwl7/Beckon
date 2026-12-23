@@ -730,7 +730,13 @@ pub fn app_muted(key: &str) -> bool {
         });
     if stale {
         let mut keys = Vec::new();
-        for d in devices(true) {
+        // Mostly no app is muted. Only then is it worth opening every device
+        // and looking up every app to see which one it is.
+        let list = match crate::audiowatch::any_muted() {
+            Some(false) => Vec::new(),
+            _ => devices(true),
+        };
+        for d in list {
             for a in d.apps {
                 if !a.system && a.muted() && !keys.contains(&a.key) {
                     keys.push(a.key.clone());

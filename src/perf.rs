@@ -216,8 +216,6 @@ fn ram() -> (f32, f32, f32) {
 /// Takes a new sample if the last one is older than 1.5 s; returns the latest.
 /// Latest sample, written by the sampling thread.
 static LATEST: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
-/// When the bar last asked for numbers (seconds); the thread stops when nobody does.
-static WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn take_sample(s: &mut State) -> Sample {
@@ -235,11 +233,32 @@ fn take_sample(s: &mut State) -> Sample {
     s.sample
 }
 
+/// Set, and the thread woken, whenever the bar asks for numbers.
+static ASKED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+/// The bar asks this often while it is up; the thread samples in step.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// Nobody asked for this long: no bar with the widget is up. The thread rests.
+const REST_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+/// It ends after resting this long.
+const END_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Waits until somebody asks, `max` at most. False if nobody did.
+fn asked_within(max: std::time::Duration) -> bool {
+    let guard = ASKED.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut guard, _) = ASKED
+        .1
+        .wait_timeout_while(guard, max, |asked| !*asked)
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
 /// Asks for fresh numbers and returns the latest. Sampling (the GPU counters
 /// can take a while) runs on its own thread, never on the bar's.
 pub fn sample() -> Sample {
     use std::sync::atomic::Ordering;
-    WANTED.store(crate::util::now_secs(), Ordering::Relaxed);
+    *ASKED.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    ASKED.1.notify_all();
     if !RUNNING.swap(true, Ordering::SeqCst) {
         let spawned = std::thread::Builder::new()
             .name("beckon-perf".into())
@@ -251,12 +270,16 @@ pub fn sample() -> Sample {
                         if let Ok(mut l) = LATEST.lock() {
                             *l = Some(smp);
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(1500));
-                        let idle =
-                            crate::util::now_secs().saturating_sub(WANTED.load(Ordering::Relaxed));
-                        if idle > 10 {
+                        std::thread::sleep(EVERY);
+                        if asked_within(REST_AFTER - EVERY) {
+                            continue;
+                        }
+                        if !asked_within(END_AFTER) {
                             break;
                         }
+                        // Back after a rest: count from now, not from before it.
+                        take_sample(&mut st);
+                        std::thread::sleep(std::time::Duration::from_millis(500));
                     }
                     if let Some((q, _)) = st.query.take() {
                         unsafe {
