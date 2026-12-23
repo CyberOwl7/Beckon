@@ -260,6 +260,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         hide();
         return;
     }
+    let _probe = crate::stats::probe("open start menu");
     if START.with(|m| m.borrow().is_none()) {
         match create(main) {
             Ok(s) => START.with(|m| *m.borrow_mut() = Some(s)),

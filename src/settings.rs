@@ -190,6 +190,7 @@ fn keywords(r: &Row) -> String {
             "startup autostart boot login log-in tray minimize",
         ),
         ("accent", "theme color colour wallpaper highlight"),
+        ("animation", "motion smooth slide fade effects speed reduce"),
         ("colour", "color hex accent theme"),
         (
             "translucen",
@@ -349,6 +350,7 @@ pub fn open(main: HWND) {
         crate::winlist::activate(h);
         return;
     }
+    let _probe = crate::stats::probe("open settings");
     match create(main) {
         Ok(s) => {
             let hwnd = s.hwnd;
@@ -1510,6 +1512,13 @@ impl Settings {
                     ],
                     &c.theme.translucency,
                     &["theme", "translucency"],
+                ));
+                r.push(choice(
+                    "Animations",
+                    "Bars slide, panels and highlights fade. Windows follows its animation effects switch",
+                    &[("on", "On"), ("windows", "Windows"), ("off", "Off")],
+                    &name_of(&c.general.animations),
+                    &["general", "animations"],
                 ));
                 r.push(header("Sizes"));
                 r.push(choice(

@@ -6,6 +6,7 @@ compile_error!("Beckon only builds for Windows targets.");
 
 mod aimp;
 mod alttab;
+mod anim;
 mod app;
 mod appbars;
 mod appgroup;

@@ -136,6 +136,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
         close();
         return;
     }
+    let _probe = crate::stats::probe("open notifications");
     let access = notify::access();
     if access == Access::NoIdentity {
         crate::system::open_notification_center();

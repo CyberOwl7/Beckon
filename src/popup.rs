@@ -318,8 +318,10 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
                     msg.hwnd = root;
                 }
             }
+            let bill = crate::stats::message_got(&msg);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            crate::stats::message_done(bill);
         }
     }
     close_from(0);
@@ -363,6 +365,7 @@ fn layout(items: &[Item]) -> (f32, Vec<f32>, f32) {
 }
 
 fn open_level(items: Vec<Item>, place: Place) {
+    let _probe = crate::stats::probe("open pop-up menu");
     let point = match place {
         Place::Point(p) | Place::Edge(p, _) => p,
         Place::Beside(r) => POINT {

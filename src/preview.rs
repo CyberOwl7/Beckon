@@ -545,6 +545,7 @@ fn show_pending() {
         hide();
         return;
     }
+    let _probe = crate::stats::probe("open preview");
     let (work, dpi) = trayui::monitor_at(anchor);
     let s = dpi as f32 / 96.0;
     // Shrink the cells when many windows would not fit across the screen.

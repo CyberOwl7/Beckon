@@ -205,6 +205,7 @@ pub fn toggle(index: usize, pin: &Pin, anchor: POINT, above: bool, theme: Theme)
         return;
     }
     close_all();
+    let _probe = crate::stats::probe("open folder list");
     if register().is_err() {
         return;
     }
