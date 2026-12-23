@@ -2358,7 +2358,7 @@ fn run_tile(id: TileId) {
                 refresh();
             } else {
                 hide();
-                apps::open("ms-settings:display-advancedcolor");
+                apps::open("ms-settings:display-hdr");
             }
         }
         TileId::Zone(i) => {
