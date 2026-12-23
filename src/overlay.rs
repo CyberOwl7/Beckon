@@ -146,15 +146,21 @@ pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
     close();
     let Some(m) = monitor_at(at) else { return };
     if let Some(h) = open(Mode::Editor, m, theme, gap, HWND::default()) {
+        with(|o| o.cursor = cursor());
+        paint();
+        fade_in(h, SW_SHOW);
         unsafe {
-            let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
             let _ = SetFocus(Some(h));
         }
         winlist::activate(h);
-        with(|o| o.cursor = cursor());
-        paint();
     }
+}
+
+/// Shows the overlay, once it has been drawn.
+fn fade_in(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+    let motion = with(|o| o.surface.as_ref().map(Surface::motion)).flatten();
+    crate::panel::show(hwnd, cmd, motion, 0.0, crate::anim::TIP_MS);
 }
 
 fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32, target: HWND) -> Option<HWND> {
@@ -188,11 +194,6 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32, target: HWND) -> Option<
     };
     o.update_rects();
     OVERLAY.with(|s| *s.borrow_mut() = Some(o));
-    if mode == Mode::Drag {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
     Some(hwnd)
 }
 
@@ -499,10 +500,13 @@ fn tick() {
         let changed = sel != o.selection || o.surface.is_none();
         o.selection = sel;
         o.target_rect = rect;
-        changed
+        changed.then_some((o.hwnd, o.surface.is_none()))
     });
-    if changed == Some(true) {
+    if let Some((hwnd, first)) = changed.flatten() {
         paint();
+        if first {
+            fade_in(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
 }
 

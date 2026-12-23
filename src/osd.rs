@@ -207,31 +207,35 @@ fn show() {
         with(|o| o.device = Some((name, Instant::now())));
     }
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         SetTimer(Some(hwnd), TIMER_HIDE, STAY_MS, None);
     }
     paint();
+    let motion = with(|o| o.popup.motion()).flatten();
+    let rise = crate::panel::rise_up(s);
+    crate::panel::show(
+        hwnd,
+        SW_SHOWNOACTIVATE,
+        motion,
+        rise,
+        crate::anim::POPUP_IN_MS,
+    );
 }
 
 pub fn hide() {
     crate::app::schedule_trim();
-    with(|o| {
+    let popup = with(|o| {
         o.visible = false;
         o.hover = None;
         o.dragging = false;
         unsafe {
             let _ = KillTimer(Some(o.popup.hwnd), TIMER_HIDE);
-            let _ = ShowWindow(o.popup.hwnd, SW_HIDE);
         }
+        (o.popup.hwnd, o.popup.motion())
     });
+    if let Some((hwnd, motion)) = popup {
+        crate::panel::leave(hwnd, motion, crate::anim::POPUP_OUT_MS);
+    }
 }
 
 fn parts() -> (RectF, RectF) {
@@ -371,6 +375,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !keep {
                 hide();
             }
+            LRESULT(0)
+        }
+        // On its way out it is only a picture.
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL
+            if with(|o| o.visible) != Some(true) =>
+        {
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

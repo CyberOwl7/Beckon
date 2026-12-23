@@ -31,6 +31,8 @@ pub const POLL_MS: u32 = 3000;
 
 struct Toast {
     popup: Popup,
+    /// Shown and not on its way out.
+    up: bool,
     note: Option<Note>,
     more: usize,
     /// A new notification waiting for the banner check.
@@ -223,6 +225,7 @@ fn ensure() -> Option<HWND> {
     TOAST.with(|t| {
         *t.borrow_mut() = Some(Toast {
             popup,
+            up: false,
             note: None,
             more: 0,
             pending: None,
@@ -246,28 +249,36 @@ fn show(note: Note, more: usize) {
         t.popup.size = (w, h);
         t.note = Some(note);
         t.more = more;
+        t.up = true;
     });
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         SetTimer(Some(hwnd), TIMER_HIDE, STAY_MS, None);
     }
     paint();
+    let motion = with(|t| t.popup.motion()).flatten();
+    let rise = crate::panel::rise_up(s);
+    crate::panel::show(
+        hwnd,
+        SW_SHOWNOACTIVATE,
+        motion,
+        rise,
+        crate::anim::PANEL_IN_MS,
+    );
 }
 
 fn hide() {
     crate::app::schedule_trim();
-    with(|t| unsafe {
-        let _ = KillTimer(Some(t.popup.hwnd), TIMER_HIDE);
-        let _ = ShowWindow(t.popup.hwnd, SW_HIDE);
+    let popup = with(|t| {
+        unsafe {
+            let _ = KillTimer(Some(t.popup.hwnd), TIMER_HIDE);
+        }
+        t.up = false;
+        (t.popup.hwnd, t.popup.motion())
     });
+    if let Some((hwnd, motion)) = popup {
+        crate::panel::leave(hwnd, motion, crate::anim::POPUP_OUT_MS);
+    }
 }
 
 fn paint() {
@@ -334,6 +345,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             LRESULT(0)
         }
+        // On its way out it is only a picture: a double click must not open
+        // the notifications and close them again.
+        WM_LBUTTONUP | WM_RBUTTONUP if with(|t| t.up) != Some(true) => LRESULT(0),
         WM_LBUTTONUP => {
             hide();
             if with(|t| t.note.as_ref().is_some_and(|n| n.id == BALLOON_ID)) == Some(true) {

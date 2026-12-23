@@ -46,6 +46,7 @@ mod notes;
 mod notify;
 mod osd;
 mod overlay;
+mod panel;
 mod paths;
 mod perf;
 mod pins;

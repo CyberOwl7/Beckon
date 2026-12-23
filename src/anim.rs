@@ -62,6 +62,13 @@ pub const BAR_IN_MS: u32 = 170;
 pub const BAR_OUT_MS: u32 = 140;
 /// Icons moving to new places on a bar.
 pub const GLIDE_MS: u32 = 170;
+/// Start, menus and other panels coming up. They close at once.
+pub const PANEL_IN_MS: u32 = 150;
+/// Pop-ups that come and go by themselves: volume, notifications, previews.
+pub const POPUP_IN_MS: u32 = 100;
+pub const POPUP_OUT_MS: u32 = 150;
+/// Button names, and the Alt+Tab switcher coming up.
+pub const TIP_MS: u32 = 80;
 
 // ---------- Curves ----------
 
@@ -126,6 +133,15 @@ impl Run {
 
     pub fn now(&self) -> f32 {
         self.after(self.start.elapsed())
+    }
+
+    pub fn done(&self) -> bool {
+        self.start.elapsed().as_millis() >= self.ms as u128
+    }
+
+    /// Where it ends.
+    pub fn end(&self) -> f32 {
+        self.to
     }
 }
 

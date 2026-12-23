@@ -12,16 +12,10 @@ use std::cell::{Cell, RefCell};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -451,28 +445,10 @@ fn open_level(items: Vec<Item>, place: Place) {
         }
         return;
     };
-    unsafe {
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let kind: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &kind as *const _ as *const _,
-            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
+    if depth == 0 {
+        crate::panel::dress(hwnd);
+    } else {
+        crate::panel::round(hwnd);
     }
     LEVELS.with(|l| {
         l.borrow_mut().push(Level {
@@ -494,15 +470,19 @@ fn open_level(items: Vec<Item>, place: Place) {
         scroll_into_view(depth, i);
     }
     paint(hwnd);
+    let motion = LEVELS.with(|l| {
+        let l = l.borrow();
+        let level = l.iter().find(|x| x.hwnd == hwnd)?;
+        level.surface.as_ref().map(Surface::motion)
+    });
+    // A submenu comes up beside its row: it only fades.
+    let (cmd, rise) = if depth == 0 {
+        (SW_SHOW, crate::panel::rise_dressed(hwnd, point.y, dpi))
+    } else {
+        (SW_SHOWNOACTIVATE, 0.0)
+    };
+    crate::panel::show(hwnd, cmd, motion, rise, crate::anim::PANEL_IN_MS);
     unsafe {
-        let _ = ShowWindow(
-            hwnd,
-            if depth == 0 {
-                SW_SHOW
-            } else {
-                SW_SHOWNOACTIVATE
-            },
-        );
         if depth == 0 {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
@@ -537,9 +517,9 @@ fn panel(theme: &Theme, depth: usize) -> Rgba {
     // Submenus are inactive windows, where the acrylic backdrop doesn't show,
     // so they are drawn solid.
     match (theme.dark, depth) {
-        (true, 0) => Rgba::hex(0x202020, 0.82),
+        (true, 0) => crate::panel::fill(Rgba::hex(0x202020, 0.82), true),
         (true, _) => Rgba::hex(0x2B2B2B, 1.0),
-        (false, 0) => Rgba::hex(0xF7F7F7, 0.85),
+        (false, 0) => crate::panel::fill(Rgba::hex(0xF7F7F7, 0.85), false),
         (false, _) => Rgba::hex(0xF9F9F9, 1.0),
     }
 }

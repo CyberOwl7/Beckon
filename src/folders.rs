@@ -5,10 +5,6 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_WINDOW_CORNER_PREFERENCE,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -376,15 +372,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
         )
     };
     let Ok(hwnd) = hwnd else { return };
-    unsafe {
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-    }
+    crate::panel::round(hwnd);
     LEVELS.with(|l| {
         l.borrow_mut().push(Level {
             hwnd,
@@ -406,16 +394,17 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
         })
     });
     paint(hwnd);
-    unsafe {
-        let _ = ShowWindow(
-            hwnd,
-            if depth == 0 {
-                SW_SHOW
-            } else {
-                SW_SHOWNOACTIVATE
-            },
-        );
-    }
+    let motion = LEVELS.with(|l| {
+        let l = l.borrow();
+        let level = l.iter().find(|x| x.hwnd == hwnd)?;
+        level.surface.as_ref().map(Surface::motion)
+    });
+    let (cmd, rise) = match place {
+        Place::Bar(a, _) => (SW_SHOW, crate::panel::rise(hwnd, a.y, dpi)),
+        // A list in a list comes up beside its row: it only fades.
+        Place::Beside(_) => (SW_SHOWNOACTIVATE, 0.0),
+    };
+    crate::panel::show(hwnd, cmd, motion, rise, crate::anim::PANEL_IN_MS);
     if depth == 0 {
         crate::winlist::activate(hwnd);
     }
