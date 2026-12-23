@@ -1235,6 +1235,7 @@ fn run(rx: Receiver<Request>) {
 }
 
 fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
+    let asked = Instant::now();
     // Quick answers first: each slower source adds to what is shown.
     let ask_index = |ix: &Option<index::Index>| {
         ix.as_ref()
@@ -1260,7 +1261,20 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
         return;
     }
     publish(&req, &mut sent, &[&tabs_found, &own], false);
-    if index.is_none() {
+    // Beckon's own index is built again when it is over a minute old (about
+    // a second), so files made since then are found. Before Windows Search,
+    // which can take three. Not while somebody types: the next search would
+    // have to wait for it.
+    if index.as_ref().is_none_or(|ix| ix.older_than(INDEX_AGE)) {
+        while index.is_some() && asked.elapsed() < Duration::from_millis(400) {
+            if stale(req.gen) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stale(req.gen) {
+            return;
+        }
         index::refresh_if_older(index, INDEX_AGE);
         own = ask_index(index);
         publish(&req, &mut sent, &[&tabs_found, &own], false);
@@ -1273,21 +1287,6 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
         Vec::new()
     });
     publish(&req, &mut sent, &[&tabs_found, &own, &windows], true);
-    // Beckon's own index is built again when it is over a minute old
-    // (about a second), so files made since then are found. Not while
-    // somebody types: the next search would have to wait for it.
-    if index.as_ref().is_some_and(|ix| ix.older_than(INDEX_AGE)) {
-        let paused = Instant::now();
-        while paused.elapsed() < Duration::from_millis(400) {
-            if stale(req.gen) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        index::refresh_if_older(index, INDEX_AGE);
-        own = ask_index(index);
-        publish(&req, &mut sent, &[&tabs_found, &own, &windows], true);
-    }
 }
 
 /// How old Beckon's own file index may get before a search builds it again.
@@ -1369,7 +1368,12 @@ fn stale(gen: u64) -> bool {
 
 // ---------- Files: Windows Search ----------
 
+/// None for one that is gone: both indexes can still list it for a while.
 fn file_found(path: &Path) -> Option<Found> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if path.symlink_metadata().is_err_and(|e| gone(&e)) {
+        return None;
+    }
     let name = path.file_name()?.to_string_lossy().to_string();
     Some(Found::File {
         path: path.display().to_string(),
@@ -1627,8 +1631,8 @@ mod index {
             .collect();
         hits.sort_by_key(|(s, e)| (std::cmp::Reverse(*s), e.lower_len));
         hits.into_iter()
-            .take(limit)
             .filter_map(|(s, e)| file_found(&ix.path(e)).map(|f| (s.saturating_sub(100), f)))
+            .take(limit)
             .collect()
     }
 
@@ -1824,6 +1828,15 @@ mod tests {
     fn page_exists(uri: &str) -> bool {
         uri.strip_prefix("ms-settings:")
             .is_some_and(|page| page.is_empty() || PAGES.lines().any(|p| p == page))
+    }
+
+    #[test]
+    fn deleted_files_are_not_found() {
+        let path = std::env::temp_dir().join(format!("beckon-gone-{}", std::process::id()));
+        std::fs::write(&path, "x").unwrap();
+        assert!(file_found(&path).is_some());
+        std::fs::remove_file(&path).unwrap();
+        assert!(file_found(&path).is_none());
     }
 
     #[test]
