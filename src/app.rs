@@ -17,7 +17,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Config;
 use crate::hotkey::Hotkeys;
-use crate::mouse::MouseHooks;
 use crate::state::State;
 use crate::{taskbar, util};
 
@@ -258,7 +257,6 @@ struct App {
     hotkeys: Hotkeys,
     /// Profile names by the index their hotkey was registered with.
     profile_names: Vec<String>,
-    mouse: Option<MouseHooks>,
     /// What the input hooks had seen at the last watchdog check.
     hook_seen: Option<HookSeen>,
     /// The settings files as last read (see `reload_config`).
@@ -267,7 +265,6 @@ struct App {
     hook_retry: bool,
     /// When the hooks were last installed again.
     hook_fixed: Option<std::time::Instant>,
-    winkey: Option<crate::winkey::WinKeyHook>,
     show_hook: HWINEVENTHOOK,
     paused: bool,
     /// Set when no bar could be created; the stock taskbar stays so the user is never left without one.
@@ -497,15 +494,20 @@ impl App {
     }
 
     /// Windows removes a low-level hook that answers too slowly a few times
-    /// (a stalled UI thread), without telling its owner: double right-click,
+    /// (a stalled thread), without telling its owner: double right-click,
     /// zones, the Win shortcuts and edge reveal would then be dead until
     /// Beckon restarts. Every few seconds this compares what the hooks saw
     /// with what happened: the pointer moved but the mouse hook did not run,
     /// or there was input and neither hook ran. Then the hooks are installed
-    /// again. Input to an admin window or the lock screen is hidden from the
-    /// hooks too and looks the same, so one try is made per blind spell.
+    /// again. Input to an admin window is hidden from the hooks too, so with
+    /// one in front there is nothing to tell. The lock screen hides input as
+    /// well and looks the same, so one try is made per blind spell.
     fn watch_hooks(&mut self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        if util::admin_in_front() {
+            self.hook_seen = None;
+            return;
+        }
         let mut li = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
@@ -530,10 +532,10 @@ impl App {
                 return;
             }
         }
-        let mouse_blind =
-            self.mouse.is_some() && now.pos != before.pos && now.mouse == before.mouse;
-        let all_blind = self.mouse.is_some()
-            && self.winkey.is_some()
+        let mouse_live = crate::mouse::hook_live();
+        let mouse_blind = mouse_live && now.pos != before.pos && now.mouse == before.mouse;
+        let all_blind = mouse_live
+            && crate::winkey::hook_live()
             && now.input != before.input
             && now.mouse == before.mouse
             && now.keys == before.keys;
@@ -553,11 +555,7 @@ impl App {
             all_blind,
             "the input hooks saw nothing while there was input; installing them again"
         );
-        // Unhook first: a second live hook would double every gesture.
-        self.mouse = None;
-        self.mouse = MouseHooks::install(self.hwnd)
-            .map_err(|e| tracing::error!("mouse hook failed: {e}"))
-            .ok();
+        crate::hooks::renew_mouse();
         self.register_hooks();
         self.hook_seen = None;
     }
@@ -582,23 +580,18 @@ impl App {
             self.config.mouse.desktop_right_click && !self.paused,
             self.config.mouse.zone_right_click && !self.paused,
         );
-        let overrides = crate::winkey::Overrides::from_config(&self.config.windows_shortcuts);
-        let type_desktop = self.config.search.type_on_desktop;
-        let hide_typing = self.config.bar.hide_while_typing;
-        let want_winkey = (overrides.any() || type_desktop || hide_typing) && !self.paused;
+        let keys = crate::winkey::KeyOptions {
+            overrides: crate::winkey::Overrides::from_config(&self.config.windows_shortcuts),
+            type_desktop: self.config.search.type_on_desktop,
+            hide_typing: self.config.bar.hide_while_typing,
+        };
         // Re-install so the hook picks up which shortcuts are on. An open Alt+Tab
         // switcher would miss its Alt release meanwhile: close it.
         if crate::alttab::is_active() {
             crate::winkey::end_alt_tab();
             crate::alttab::handle(crate::alttab::Op::Cancel, 0);
         }
-        self.winkey = None;
-        if want_winkey {
-            self.winkey =
-                crate::winkey::WinKeyHook::install(self.hwnd, overrides, type_desktop, hide_typing)
-                    .map_err(|e| tracing::error!("keyboard hook failed: {e}"))
-                    .ok();
-        }
+        crate::hooks::set_keys((keys.any() && !self.paused).then_some(keys));
     }
 
     /// Something in the config folder changed. Only the files that really
@@ -764,8 +757,7 @@ impl App {
         crate::audiowatch::stop();
         crate::bar::destroy_all();
         self.hotkeys.unregister(self.hwnd);
-        self.mouse = None;
-        self.winkey = None;
+        crate::hooks::stop();
         if !self.show_hook.is_invalid() {
             unsafe {
                 let _ = UnhookWinEvent(self.show_hook);
@@ -895,7 +887,7 @@ pub fn post_action(main: HWND, action: Action, at: POINT) {
     }
 }
 
-fn unpack_point(l: LPARAM) -> POINT {
+pub fn unpack_point(l: LPARAM) -> POINT {
     let v = l.0 as u64;
     POINT {
         x: (v & 0xFFFF_FFFF) as u32 as i32,
@@ -1079,7 +1071,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::winkey::WM_BECKON_TYPED => {
-            if let Some(c) = char::from_u32(wparam.0 as u32) {
+            if let Some(c) = crate::winkey::typed(wparam, lparam) {
                 if crate::start::is_visible() {
                     crate::start::type_char(c);
                 } else {
@@ -1368,7 +1360,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // Unlocked, or awake again: key releases on the lock screen never
         // reached the keyboard hook.
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
-            crate::winkey::reset_held();
+            crate::hooks::forget_keys();
             with_app(|a| a.hook_seen = None);
             LRESULT(0)
         }
@@ -1378,7 +1370,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
             ) =>
         {
-            crate::winkey::reset_held();
+            crate::hooks::forget_keys();
             with_app(|a| a.hook_seen = None);
             LRESULT(1)
         }
@@ -1654,9 +1646,7 @@ pub fn run() -> Result<(), String> {
     crate::clipboard::listen(hwnd);
     // Before the bars and the volume pop-up, so they can skip polling.
     crate::audiowatch::start(hwnd);
-    let mouse = MouseHooks::install(hwnd)
-        .map_err(|e| tracing::error!("mouse hook failed: {e}"))
-        .ok();
+    crate::hooks::start(hwnd);
     let show_hook = watch_taskbar();
 
     let mut app = App {
@@ -1664,8 +1654,6 @@ pub fn run() -> Result<(), String> {
         config,
         state,
         hotkeys: Hotkeys::default(),
-        mouse,
-        winkey: None,
         hook_seen: None,
         stamps: FileStamps::read(),
         hook_retry: false,
