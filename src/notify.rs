@@ -137,8 +137,17 @@ static FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 /// twenty every 5 minutes. A read that keeps failing (the notification
 /// service is not there for a shell other than Explorer) used to be
 /// retried every 3 s all day.
-pub fn check_gap_ms() -> u32 {
-    match FAILS.load(std::sync::atomic::Ordering::Relaxed) {
+///
+/// `quiet`: nothing found now would pop up (do not disturb, a full-screen
+/// app). Then every 30 s is enough for the bell's count. A read is not cheap:
+/// about 70 ms of CPU in Windows' own threads, 2% of a core at every 3 s.
+pub fn check_gap_ms(quiet: bool) -> u32 {
+    gap_ms(FAILS.load(std::sync::atomic::Ordering::Relaxed), quiet)
+}
+
+fn gap_ms(fails: u32, quiet: bool) -> u32 {
+    match fails {
+        0..=4 if quiet => 30_000,
         0..=4 => 3000,
         5..=19 => 30_000,
         _ => 300_000,
@@ -178,26 +187,20 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut reader = Reader::default();
-    // Windows' own change event, if it lets a desktop app have it. Right after
-    // sign-in (Beckon as the shell) the notification service may not be up
-    // yet and the subscription fails; then try again after 30 s, 2 min and
-    // every 10 min, so the 3-second checks stop once it works.
-    let mut subscribed = false;
-    let mut next_try = std::time::Instant::now();
-    let mut tries = 0usize;
+    // Windows' own change event, if it lets a desktop app have it. Asked for
+    // once at most, and never as the shell: the logs of a real PC show
+    // Windows' notification service going down at nearly every request there
+    // ("the remote procedure call failed", then reads that fail until it is
+    // back up). Asked again every 10 minutes, it went down for good after a
+    // few hours, and with it the notifications of every app.
+    let mut ask = !crate::shell::active();
     // The read can fail every 3 s for hours (shell mode without the
     // notification service): log a failure once, until it changes or works.
     let mut failing: Option<(String, usize)> = None;
     while let Ok(first) = rx.recv() {
-        if !subscribed && std::time::Instant::now() >= next_try {
-            subscribed = reader.subscribe(first.target).is_some();
-            if !subscribed {
-                // A listener from before the service was up may be broken.
-                reader.listener = None;
-                let wait = [30, 120, 600][tries.min(2)];
-                tries += 1;
-                next_try = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-            }
+        if std::mem::take(&mut ask) && !reader.subscribe(first.target) {
+            // The listener may be broken now.
+            reader.listener = None;
         }
         // Requests that piled up while reading count as one.
         let mut target = first.target;
@@ -269,11 +272,13 @@ impl Reader {
     }
 
     /// Asks Windows for change events. Desktop apps are often refused; then
-    /// the shell-mode timer keeps checking.
+    /// the timer keeps checking. False if refused.
     /// Only once an event has really arrived does the timer stop (a refused
     /// subscription can also look like a silent one).
-    fn subscribe(&mut self, target: isize) -> Option<i64> {
-        let l = self.listener().ok()?;
+    fn subscribe(&mut self, target: isize) -> bool {
+        let Ok(l) = self.listener() else {
+            return false;
+        };
         let handler = windows::Foundation::TypedEventHandler::new(move |_, _| {
             if !EVENTS_LIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!("notification change events arrive; timed check off");
@@ -283,15 +288,13 @@ impl Reader {
             Ok(())
         });
         match l.NotificationChanged(&handler) {
-            Ok(token) => {
+            Ok(_) => {
                 tracing::info!("notification change events subscribed");
-                Some(token)
+                true
             }
             Err(e) => {
-                tracing::info!(
-                    "notification change events unavailable ({e}); checking on a timer, will retry"
-                );
-                None
+                tracing::info!("notification change events unavailable ({e}); checking on a timer");
+                false
             }
         }
     }
@@ -455,5 +458,18 @@ pub fn age(time: i64) -> String {
         60..=1439 => format!("{} h", mins / 60),
         1440..=2879 => "Yesterday".into(),
         _ => format!("{} days", mins / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gap_ms;
+
+    #[test]
+    fn checks_less_often_when_quiet_or_failing() {
+        assert_eq!(gap_ms(0, false), 3000);
+        assert_eq!(gap_ms(0, true), 30_000);
+        assert_eq!(gap_ms(5, false), 30_000);
+        assert_eq!(gap_ms(20, true), 300_000);
     }
 }
