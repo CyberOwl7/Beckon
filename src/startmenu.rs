@@ -272,7 +272,7 @@ fn has_drive(path: &str) -> bool {
 
 /// Whether the program is gone (a shortcut its uninstaller left behind). Only
 /// asked of built-in drives: others may be unplugged, or slow to answer.
-fn is_gone(target: &str) -> bool {
+pub fn is_gone(target: &str) -> bool {
     const DRIVE_FIXED: u32 = 3;
     has_drive(target)
         && unsafe { GetDriveTypeW(&HSTRING::from(&target[..3])) } == DRIVE_FIXED
