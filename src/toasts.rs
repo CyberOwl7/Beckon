@@ -103,8 +103,9 @@ pub fn tick(main: HWND) -> u32 {
     // With Windows' change events the worker hears about new notes itself.
     if needed() && !crate::notify::events_live() {
         crate::notify::check(main);
-        // Slower while reading keeps failing.
-        crate::notify::check_gap_ms()
+        // Slower while nothing would pop up, or while reading keeps failing.
+        let quiet = crate::gamemode::fullscreen_now() || crate::toggles::dnd() == Some(true);
+        crate::notify::check_gap_ms(quiet)
     } else if crate::notify::events_live() {
         // Nothing to ask for, and that stays so: look again rarely.
         60_000
