@@ -22,8 +22,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::anim::{self, Curve, Run};
 use crate::app::{Action, MenuSection, WM_BECKON_REBUILD};
 use crate::config::{self, BarMode, Edge, TaskScope};
+use crate::glide::Glide;
 use crate::monitors::{self, Monitor};
 use crate::render::{RectF, Surface};
 use crate::theme::Theme;
@@ -36,7 +38,11 @@ const WM_BAR_SHOWN: u32 = WM_APP + 21;
 /// Posted to a bar when the free part of a screen changed.
 const WM_BAR_WORK_AREA: u32 = WM_APP + 22;
 const TIMER_CLOCK: usize = 1;
-/// Slide and resize animation frames.
+/// Posted to a bar whose slide can start: what it shows is up to date by now.
+const WM_BAR_SLIDE: u32 = WM_APP + 23;
+/// Posted to a bar to run its pointer check now instead of at the next tick.
+const WM_BAR_CHECK: u32 = WM_APP + 24;
+/// The end of a slide.
 const TIMER_ANIM: usize = 2;
 /// Auto-hide: watches the pointer while the bar hides itself.
 const TIMER_POLL: usize = 3;
@@ -44,7 +50,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Samples the performance widget (when it's on).
 const TIMER_PERF: usize = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Beckon,
     Clock,
@@ -72,6 +78,27 @@ enum Hit {
     Perf,
     /// The microphone/camera in-use indicator.
     Privacy,
+}
+
+/// The centered bar itself and the line on it, among the things that glide.
+const PILL: u64 = 1;
+const DIVIDER: u64 = 2;
+
+/// What `hit` is called among the things that glide. (Not for pins: their
+/// index is their place, see `pin_spot`.)
+fn spot(hit: Hit) -> u64 {
+    key_of(&hit)
+}
+
+fn pin_spot(pin: &crate::pins::Pin) -> u64 {
+    key_of(&(&pin.target, &pin.name))
+}
+
+fn key_of(what: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    what.hash(&mut h);
+    h.finish()
 }
 
 /// Apps using the microphone or camera, when the indicator is on.
@@ -279,12 +306,20 @@ struct Bar {
     forced: bool,
     time: String,
     date: String,
-    /// Centered bar: current (animated) and wanted window width, in DIPs.
+    /// Centered bar: the window's width in DIPs.
     cur_w: f32,
-    want_w: f32,
-    /// Auto-hide: 1.0 fully shown, 0.0 slid away; animates toward `show_target`.
+    /// Where things on the bar were last drawn, so they glide to new places.
+    glide: Glide,
+    /// Something is still gliding: the next frame draws it further on.
+    gliding: bool,
+    /// The window goes to `rect` together with the next frame.
+    move_pending: bool,
+    /// Auto-hide: 1.0 fully shown, 0.0 slid away; where the bar is when it
+    /// doesn't move.
     shown: f32,
+    /// Where it should be, and the slide taking it there.
     show_target: f32,
+    slide: Option<Run>,
     /// Typing slid the bar away: it waits for the pointer to move.
     typed_away: bool,
     /// Last time the pointer was on the bar (or something held it open).
@@ -578,6 +613,8 @@ thread_local! {
     static SLEEPING: RefCell<Vec<(isize, Wake)>> = const { RefCell::new(Vec::new()) };
     /// Where the pointer rested when typing hid a bar, until it moves.
     static TYPED_AT: Cell<Option<POINT>> = const { Cell::new(None) };
+    /// Where the mouse hook just saw the pointer touch a sleeping bar's edge.
+    static AT_EDGE: Cell<Option<(POINT, std::time::Instant)>> = const { Cell::new(None) };
     /// When a typing key was last pressed.
     static LAST_TYPED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     /// Win+T: the window button picked so far, and the bar it is on.
@@ -635,7 +672,12 @@ enum Wake {
     AtEdge { m: RECT, bottom: bool, shared: bool },
     /// Shown auto-hide bar with the pointer on it: the pointer leaves the
     /// area that keeps it up (then the hide delay starts).
-    Leaves { r: RECT, m: RECT, bottom: bool },
+    Leaves {
+        r: RECT,
+        m: RECT,
+        bottom: bool,
+        shared: bool,
+    },
     /// Docked bar: the focus changes (a game may have taken it).
     Focus,
 }
@@ -751,7 +793,7 @@ pub fn typed() {
         bar.hover = None;
         bar.tracking = false;
         bar.edge_since = None;
-        bar.start_anim();
+        bar.start_slide();
         Some((bar.hwnd, bar.on_monitor(pt)))
     });
     let Some((hwnd, pointer_here)) = hidden else {
@@ -780,9 +822,26 @@ pub fn pointer_moved(pt: POINT) {
             .find(|(_, w)| match *w {
                 Wake::AtEdge { m, bottom, shared } => {
                     let px = if shared { SHARED_EDGE_PX } else { 2 };
+                    let pt = if shared {
+                        pt
+                    } else {
+                        pushed_back(m, bottom, pt)
+                    };
                     in_edge_strip(m, bottom, px, pt)
                 }
-                Wake::Leaves { r, m, bottom } => !keeps_up(r, m, bottom, pt),
+                Wake::Leaves {
+                    r,
+                    m,
+                    bottom,
+                    shared,
+                } => {
+                    let pt = if shared {
+                        pt
+                    } else {
+                        pushed_back(m, bottom, pt)
+                    };
+                    !keeps_up(r, m, bottom, pt)
+                }
                 Wake::Focus => false,
             })
             .map(|x| (x.0, matches!(x.1, Wake::Leaves { .. })))
@@ -794,16 +853,39 @@ pub fn pointer_moved(pt: POINT) {
             with_bar(hwnd, |b| b.last_inside = std::time::Instant::now());
         }
         wake(hwnd);
+        if !left {
+            // The bar comes up now, not when its check is due. Windows moves
+            // the pointer only after this hook, so the check gets the place.
+            AT_EDGE.with(|c| c.set(Some((pt, std::time::Instant::now()))));
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_BAR_CHECK, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
-/// The focus moved to another window: docked bars check for games now.
+/// `pt` on the monitor if it lies past the bar's screen edge: the hook reports
+/// where the mouse was pushed to, which can be beyond the edge the pointer
+/// stops at.
+fn pushed_back(m: RECT, bottom: bool, mut pt: POINT) -> POINT {
+    if bottom {
+        pt.y = pt.y.min(m.bottom - 1);
+    } else {
+        pt.y = pt.y.max(m.top);
+    }
+    pt
+}
+
+/// The focus moved to another window: docked bars check for games now. If it
+/// moved to an admin window, no bar can sleep: Windows hides the pointer from
+/// the hook that would wake it.
 pub fn focus_changed() {
+    let blind = util::admin_in_front();
     let docked: Vec<isize> = SLEEPING
         .with(|s| {
             s.try_borrow().map(|v| {
                 v.iter()
-                    .filter(|(_, w)| matches!(w, Wake::Focus))
+                    .filter(|(_, w)| blind || matches!(w, Wake::Focus))
                     .map(|x| x.0)
                     .collect()
             })
@@ -1269,9 +1351,12 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         time: String::new(),
         date: String::new(),
         cur_w: 300.0,
-        want_w: 300.0,
+        glide: Glide::default(),
+        gliding: false,
+        move_pending: false,
         shown: 1.0,
         show_target: 1.0,
+        slide: None,
         typed_away: false,
         last_inside: std::time::Instant::now(),
         shared_edge,
@@ -1563,12 +1648,12 @@ impl Bar {
         self.monitor.scale()
     }
 
-    /// Computes the window rectangle and, for docked bars, reserves the space.
-    fn position(&mut self, cfg: &config::Bar) {
+    /// The window's rectangle; docked bars also reserve the space.
+    fn wanted_rect(&self, cfg: &config::Bar) -> RECT {
         let s = self.scale();
         let h = (cfg.clamped_height() as f32 * s).round() as i32;
         let m = self.monitor.rect;
-        let rect = match self.mode {
+        match self.mode {
             BarMode::Docked | BarMode::Off => {
                 let mut abd = appbar_data(self.hwnd);
                 abd.uEdge = if self.edge == Edge::Top {
@@ -1629,13 +1714,19 @@ impl Bar {
                     bottom: top + h,
                 }
             }
-        };
-        self.full_rect = rect;
-        let off = self.slide_offset(rect);
-        self.rect = rect;
-        if let Some(surface) = self.surface.as_ref() {
-            surface.set_offset(0.0, off as f32);
         }
+    }
+
+    /// Computes the window rectangle and moves the window there.
+    fn position(&mut self, cfg: &config::Bar) {
+        self.rect = self.wanted_rect(cfg);
+        self.full_rect = self.rect;
+        self.rest_offset();
+        self.move_window();
+    }
+
+    fn move_window(&self) {
+        let rect = self.rect;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1649,15 +1740,21 @@ impl Bar {
         }
     }
 
-    /// How far the drawing is slid toward the screen edge, in pixels.
+    /// Where on its way a sliding bar is, or where a resting one is.
+    fn shown_now(&self) -> f32 {
+        self.slide.map_or(self.shown, |r| r.now())
+    }
+
+    /// How far the drawing is moved toward the screen edge when the bar is
+    /// `shown` (0 to 1), in pixels.
     /// Sliding moves the drawing inside the window, never the window: a
     /// window pushed past the screen edge shows on the monitor next to it,
     /// and window regions don't clip composition content.
-    fn slide_offset(&self, rect: RECT) -> i32 {
-        if self.mode == BarMode::Docked || self.shown >= 1.0 {
-            return 0;
+    fn slide_offset(&self, shown: f32) -> f32 {
+        if self.mode == BarMode::Docked || shown >= 1.0 {
+            return 0.0;
         }
-        let m = self.monitor.rect;
+        let (rect, m) = (self.full_rect, self.monitor.rect);
         // Slide toward (and past) the screen edge.
         let travel = rect.bottom - rect.top
             + if self.edge == Edge::Bottom {
@@ -1665,13 +1762,18 @@ impl Bar {
             } else {
                 rect.top - m.top
             };
-        let t = 1.0 - self.shown;
-        let eased = t * t * (3.0 - 2.0 * t);
-        let off = (eased * travel as f32).round() as i32;
-        if self.edge != Edge::Bottom {
-            -off
-        } else {
+        let off = (1.0 - shown) * travel as f32;
+        if self.edge == Edge::Bottom {
             off
+        } else {
+            -off
+        }
+    }
+
+    /// Puts the drawing where a bar that isn't sliding has it.
+    fn rest_offset(&self) {
+        if let (Some(surface), None) = (self.surface.as_ref(), self.slide) {
+            surface.set_offset(0.0, self.slide_offset(self.shown).round());
         }
     }
 
@@ -1731,9 +1833,13 @@ impl Bar {
         std::mem::replace(&mut self.monitor.work, work) != work
     }
 
-    /// Moves the window to match `cur_w` and `shown`, resizing the surface to fit.
+    /// Moves the window to where it belongs, resizing the surface to fit.
     fn place(&mut self, cfg: &config::Bar) {
         self.position(cfg);
+        self.fit_surface();
+    }
+
+    fn fit_surface(&mut self) {
         let (w, h) = (
             self.rect.right - self.rect.left,
             self.rect.bottom - self.rect.top,
@@ -1743,12 +1849,23 @@ impl Bar {
         }
     }
 
-    fn start_anim(&mut self) {
+    /// Like `place`, while drawing a frame: the window itself moves right
+    /// before that frame is shown, so the two change together.
+    fn place_with_frame(&mut self, cfg: &config::Bar) {
+        self.rect = self.wanted_rect(cfg);
+        self.full_rect = self.rect;
+        self.fit_surface();
+        self.move_pending = true;
+    }
+
+    /// Slides the bar to `show_target`. The slide itself starts from a posted
+    /// message, after whatever is repainting the bar right now is done.
+    fn start_slide(&mut self) {
         wake(self.hwnd);
         if !self.animating {
             self.animating = true;
-            // Slide frames only move the drawing, so raise the bar above other
-            // topmost windows once, here (frames used to do it every time).
+            // Sliding only moves the drawing, so raise the bar above other
+            // topmost windows once, here.
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -1760,8 +1877,49 @@ impl Bar {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
+        }
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_BAR_SLIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Hands the slide to the compositor and sets the timer for its end.
+    fn run_slide(&mut self) {
+        let (from, to) = (self.shown_now(), self.show_target);
+        let far = (to - from).abs();
+        if !self.animating || far == 0.0 || !anim::enabled() {
+            return self.end_slide();
+        }
+        let (full, curve) = if to > from {
+            (anim::BAR_IN_MS, Curve::Out)
+        } else {
+            (anim::BAR_OUT_MS, Curve::In)
+        };
+        // Turned around midway: less far to go, but never a jerk.
+        let ms = (full as f32 * far.max(0.5)) as u32;
+        if let Some(surface) = self.surface.as_ref() {
+            surface.slide_y(self.slide_offset(from), self.slide_offset(to), ms, curve);
+        }
+        self.slide = Some(Run::new(from, to, ms, curve));
+        unsafe {
+            // A little later: the compositor starts at its next frame.
+            SetTimer(Some(self.hwnd), TIMER_ANIM, ms + 30, None);
+        }
+    }
+
+    /// The bar is where it was going.
+    fn end_slide(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+        }
+        self.slide = None;
+        self.shown = self.show_target;
+        self.animating = false;
+        self.rest_offset();
+        if self.shown <= 0.0 && self.visible {
+            self.visible = false;
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER_ANIM, 15, None);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
     }
@@ -1779,11 +1937,13 @@ impl Bar {
         self.typed_away = false;
         if !self.visible {
             self.visible = true;
+            // What changed meanwhile is in place when the bar comes up.
+            self.glide.clear();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         }
-        self.start_anim();
+        self.start_slide();
         true
     }
 
@@ -1817,51 +1977,6 @@ impl Bar {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-    }
-
-    /// One animation frame. Returns (still moving, width changed): only a
-    /// width change needs a redraw; a slide just moves the drawing.
-    fn anim_step(&mut self, cfg: &config::Bar) -> (bool, bool) {
-        let mut busy = false;
-        let w0 = self.cur_w;
-        let animate = crate::anim::enabled();
-        let dw = self.want_w - self.cur_w;
-        if dw.abs() > 0.5 && animate {
-            self.cur_w += dw * 0.35;
-            if (self.want_w - self.cur_w).abs() <= 0.5 {
-                self.cur_w = self.want_w;
-            }
-            busy = true;
-        } else {
-            self.cur_w = self.want_w;
-        }
-        let step = if animate { 1.0 / 9.0 } else { 1.0 }; // about 135 ms per slide
-        if self.shown < self.show_target {
-            self.shown = (self.shown + step).min(self.show_target);
-            busy = true;
-        } else if self.shown > self.show_target {
-            self.shown = (self.shown - step).max(self.show_target);
-            busy = true;
-        }
-        let resized = self.cur_w != w0;
-        if resized {
-            self.place(cfg);
-        } else if let Some(surface) = self.surface.as_ref() {
-            surface.set_offset(0.0, self.slide_offset(self.full_rect) as f32);
-        }
-        if self.shown <= 0.0 && self.show_target <= 0.0 && self.visible {
-            self.visible = false;
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-        }
-        if !busy {
-            self.animating = false;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
-            }
-        }
-        (busy, resized)
     }
 
     /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
@@ -1927,6 +2042,19 @@ impl Bar {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        // Fresh from the mouse hook: Windows may not have moved the pointer
+        // there yet.
+        if let Some((at, when)) = AT_EDGE.with(|c| c.get()) {
+            if when.elapsed().as_millis() > 50 {
+                AT_EDGE.with(|c| c.set(None));
+            } else if self.on_monitor(pushed_back(
+                self.monitor.rect,
+                self.edge == Edge::Bottom,
+                at,
+            )) {
+                pt = pushed_back(self.monitor.rect, self.edge == Edge::Bottom, at);
+            }
+        }
         if self.typed_away && rests_since_typing(pt) {
             return false;
         }
@@ -1975,7 +2103,7 @@ impl Bar {
         if idle && (!cfg.smart_hide || self.overlapped()) {
             self.show_target = 0.0;
             crate::trayui::hide_tip();
-            self.start_anim();
+            self.start_slide();
             return true;
         }
         false
@@ -1996,7 +2124,7 @@ impl Bar {
                 return;
             }
             Wake::Focus
-        } else if cfg.smart_hide || !crate::mouse::hook_live() {
+        } else if cfg.smart_hide || !crate::mouse::hook_live() || util::admin_in_front() {
             return;
         } else if self.show_target <= 0.0 {
             if self.edge_since.is_some() {
@@ -2030,6 +2158,7 @@ impl Bar {
                 r: self.full_rect,
                 m,
                 bottom,
+                shared: self.shared_edge,
             }
         };
         let h = self.hwnd.0 as isize;
@@ -2223,6 +2352,13 @@ impl Bar {
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
+        let now = std::time::Instant::now();
+        let mut glide = std::mem::take(&mut self.glide);
+        // Icons and window buttons glide to new places (measured from the
+        // middle of the bar).
+        let mut at = |p: &crate::render::Painter, key: u64, r: RectF| {
+            p.begin_shift(r, glide.place(key, r.x + r.w / 2.0 - w / 2.0, now))
+        };
         let hover = self.hover;
         let pressed = self.pressed;
         let date = self.date.clone();
@@ -2343,12 +2479,14 @@ impl Bar {
             for icon in tray_shown.iter().rev() {
                 let r = RectF::new(x - tw, pad, tw, h - 2.0 * pad);
                 x -= tw;
+                at(p, spot(Hit::Tray(icon.id)), r);
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
                     p.bitmap(&b, ir, 1.0);
                 }
+                p.end_shift();
                 crate::tray::set_rect(
                     icon.id,
                     RECT {
@@ -2415,6 +2553,7 @@ impl Bar {
                 let hit = Hit::Task(t.hwnd.0 as isize);
                 let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
+                at(p, spot(hit), r);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
@@ -2455,6 +2594,7 @@ impl Bar {
                     r.y
                 };
                 draw_running(p, r, py, grp.len(), is_active, 16.0, 6.0, &theme);
+                p.end_shift();
                 task_rects.push((r, t.hwnd.0 as isize));
             }
             if cfg.hide_clock {
@@ -2481,6 +2621,8 @@ impl Bar {
             }
             draw_drag(p, self.drag, &pin_rects, h, &theme);
         });
+        self.gliding = glide.end_frame(now);
+        self.glide = glide;
         self.layout = Layout {
             beckon,
             clock,
@@ -2594,14 +2736,32 @@ impl Bar {
             (min_task, k.min(n), true)
         };
         let want = (fixed + shown_n as f32 * task_w + if more { cell } else { 0.0 }).round();
+        if self.surface.is_none() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let mut glide = std::mem::take(&mut self.glide);
+        // The pill's edges glide along with what is on it. The window has its
+        // final size from the first frame, or keeps the old one until the pill
+        // is done shrinking. With blur it is the window that shows behind the
+        // icons, so there its edges move at once.
+        let drawn = if crate::theme::wants_blur(cfg.blur) {
+            want
+        } else {
+            want + 2.0 * glide.place(PILL, want / 2.0, now).dx
+        };
+        let need = if drawn > want + 0.5 {
+            self.cur_w.max(want)
+        } else {
+            want
+        };
         if !self.placed {
             self.placed = true;
             self.cur_w = want;
-            self.want_w = want;
             self.place(cfg);
-        } else if (want - self.want_w).abs() > 0.5 {
-            self.want_w = want;
-            self.start_anim();
+        } else if (need - self.cur_w).abs() > 0.5 {
+            self.cur_w = need;
+            self.place_with_frame(cfg);
         }
 
         let (w, _) = self.size_dips();
@@ -2615,8 +2775,18 @@ impl Bar {
         let edge_bottom = self.edge == Edge::Bottom;
         let time = self.time.clone();
         let mut layout = Layout::default();
+        // Where things belong, from the middle of the bar (the window's width
+        // changes around it).
+        let mut at = |p: &crate::render::Painter, key: u64, r: RectF| {
+            p.begin_shift(r, glide.place(key, r.x + r.w / 2.0 - w / 2.0, now))
+        };
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
-            let bg = RectF::new(0.0, 0.0, w, h);
+            let pill = if (drawn - want).abs() < 0.5 {
+                w
+            } else {
+                drawn.min(w)
+            };
+            let bg = RectF::new((w - pill) / 2.0, 0.0, pill, h);
             p.fill_round_rect(bg, 8.0, theme.bar_bg);
             let fill_state = |hit: Hit, r: RectF| {
                 if pressed == Some(hit) {
@@ -2628,6 +2798,7 @@ impl Bar {
             let mut x = x0 + pad;
 
             let beckon = RectF::new(x, pad, cell, cell);
+            at(p, spot(Hit::Beckon), beckon);
             fill_state(Hit::Beckon, beckon);
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
             p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
@@ -2635,11 +2806,13 @@ impl Bar {
             if crate::update::available().is_some() {
                 p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
             }
+            p.end_shift();
             layout.beckon = beckon;
             x += cell + 4.0;
             for (i, pin) in bar_pins.iter().enumerate() {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
+                at(p, pin_spot(pin), r);
                 if open_pin == Some(i) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
                 } else {
@@ -2652,6 +2825,7 @@ impl Bar {
                 crate::badges::draw_attention(p, r, running);
                 draw_pin(p, pin, r, &theme);
                 draw_pin_running(p, r, running, active, edge_bottom, 12.0, &theme);
+                p.end_shift();
                 layout.pins.push((r, i));
             }
             if !bar_pins.is_empty() {
@@ -2660,8 +2834,10 @@ impl Bar {
             if let Some((_, cur)) = desk {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell + 4.0;
+                at(p, spot(Hit::Desktops), r);
                 fill_state(Hit::Desktops, r);
                 draw_desktops(p, r, cur, &theme);
+                p.end_shift();
                 layout.desktops = Some(r);
             }
 
@@ -2671,6 +2847,7 @@ impl Bar {
                 let hit = Hit::Task(t.hwnd.0 as isize);
                 let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
+                at(p, spot(hit), r);
                 if is_active && hover != Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
@@ -2696,13 +2873,16 @@ impl Bar {
                     r.y - 0.5
                 };
                 draw_running(p, r, py, grp.len(), is_active, 12.0, 4.0, &theme);
+                p.end_shift();
                 layout.tasks.push((r, t.hwnd.0 as isize));
             }
             if more {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
+                at(p, spot(Hit::TaskMore), r);
                 fill_state(Hit::TaskMore, r);
                 p.glyph('\u{E712}', r, 12.0, theme.text);
+                p.end_shift();
                 layout.task_more = Some(r);
                 layout.task_hidden = tasks[shown_n..]
                     .iter()
@@ -2712,38 +2892,45 @@ impl Bar {
             if let Some(np) = &player {
                 let r = RectF::new(x + 6.0, pad, PLAYER_W, cell);
                 x += PLAYER_W + 6.0;
+                at(p, spot(Hit::MediaInfo), r);
                 layout.player = Some(draw_player(p, r, np, hover, &theme));
+                p.end_shift();
             }
             if let Some(t) = &perf {
                 let r = RectF::new(x + 6.0, pad, perf_w - 6.0, cell);
                 x += perf_w;
+                at(p, spot(Hit::Perf), r);
                 draw_perf(p, r, t, hover, &theme);
+                p.end_shift();
                 layout.perf = Some(r);
             }
 
-            p.fill_round_rect(
-                RectF::new(x + 4.0, pad + cell * 0.2, 1.0, cell * 0.6),
-                0.5,
-                theme.bar_border,
-            );
+            let line = RectF::new(x + 4.0, pad + cell * 0.2, 1.0, cell * 0.6);
+            at(p, DIVIDER, line);
+            p.fill_round_rect(line, 0.5, theme.bar_border);
+            p.end_shift();
             x += divider;
 
             if let Some(u) = &privacy {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
+                at(p, spot(Hit::Privacy), r);
                 draw_privacy(p, r, u, hover, &theme);
+                p.end_shift();
                 layout.privacy = Some(r);
             }
             let tw = tray_slot();
             for icon in tray_shown {
                 let r = RectF::new(x, pad, tw, cell);
                 x += tw;
+                at(p, spot(Hit::Tray(icon.id)), r);
                 fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
                     p.bitmap(&b, ir, 1.0);
                 }
+                p.end_shift();
                 crate::tray::set_rect(
                     icon.id,
                     RECT {
@@ -2758,6 +2945,7 @@ impl Bar {
             if has_overflow {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
+                at(p, spot(Hit::Overflow), r);
                 fill_state(Hit::Overflow, r);
                 p.glyph(
                     if edge_bottom { '\u{E70E}' } else { '\u{E70D}' },
@@ -2765,17 +2953,21 @@ impl Bar {
                     11.0,
                     theme.text,
                 );
+                p.end_shift();
                 layout.overflow = Some(r);
             }
             if cfg.volume_icon {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
+                at(p, spot(Hit::Volume), r);
                 fill_state(Hit::Volume, r);
                 draw_volume(p, r, &theme);
+                p.end_shift();
                 layout.volume = Some(r);
             }
             let bell = RectF::new(x, pad, cell, cell);
             x += cell + 2.0;
+            at(p, spot(Hit::Bell), bell);
             fill_state(Hit::Bell, bell);
             p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text);
             if crate::notes::count() > 0 {
@@ -2786,15 +2978,20 @@ impl Bar {
                     theme.accent,
                 );
             }
+            p.end_shift();
             layout.bell = bell;
             let clock = RectF::new(x, pad, clock_w, cell);
+            at(p, spot(Hit::Clock), clock);
             fill_state(Hit::Clock, clock);
             if !cfg.hide_clock {
                 p.text(&time, clock, clock_size, 400, true, theme.text);
             }
+            p.end_shift();
             layout.clock = clock;
             draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
+        self.gliding = glide.end_frame(now);
+        self.glide = glide;
         layout.members.clone_from(members);
         layout.pin_windows.clone_from(pin_windows);
         self.layout = layout;
@@ -2881,6 +3078,7 @@ impl Bar {
     /// buttons changed, so it doesn't recompose the whole bar.
     fn render_and_present(&mut self) -> bool {
         let light = self.model.is_some();
+        let was_gliding = self.gliding;
         let before = light.then(|| self.layout.clone());
         if let Some(s) = self.surface.as_ref() {
             s.defer_present(true);
@@ -2900,7 +3098,13 @@ impl Bar {
             crate::folders::open_pin(),
         );
         let was = std::mem::replace(&mut self.painted, now);
-        let all = std::mem::take(&mut self.all_changed);
+        let all = std::mem::take(&mut self.all_changed) || was_gliding || self.gliding;
+        if self.gliding {
+            anim::next_frame(self.hwnd);
+        }
+        if std::mem::take(&mut self.move_pending) {
+            self.move_window();
+        }
         let dirty = match before {
             Some(old) if !all && old == self.layout && !now.2 && !was.2 && now.3 == was.3 => {
                 [was.0, was.1, now.0, now.1]
@@ -3613,19 +3817,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_ANIM => {
+        WM_BAR_SLIDE => {
             let _probe = crate::stats::probe("bar slide");
-            {
-                let resized = shared(|s| with_bar(hwnd, |b| b.anim_step(&s.cfg).1)).flatten();
-                // A slide only moves the drawing; the frame itself is unchanged
-                // (anything that changed while hidden repaints on reveal).
-                if resized != Some(false) {
-                    paint(hwnd);
-                }
+            // Shown again: bring it up to date before it comes into view.
+            if with_bar(hwnd, |b| std::mem::take(&mut b.stale)) == Some(true) {
+                paint(hwnd);
+            }
+            if with_bar(hwnd, |b| b.run_slide()).is_none() {
+                // The bar list is busy: try again in a moment.
+                SetTimer(Some(hwnd), TIMER_ANIM, 15, None);
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_POLL => {
+        WM_TIMER if wparam.0 == TIMER_ANIM => {
+            with_bar(hwnd, |b| {
+                // Still to start (see WM_BAR_SLIDE), or turned around since.
+                if b.slide.is_none_or(|r| r.now() != b.show_target) {
+                    b.run_slide();
+                } else {
+                    b.end_slide();
+                }
+            });
+            LRESULT(0)
+        }
+        anim::WM_FRAME => {
+            let _probe = crate::stats::probe("bar glide");
+            if with_bar(hwnd, |b| b.all_changed = true).is_some() {
+                paint_light(hwnd);
+            } else {
+                anim::next_frame(hwnd); // the bar list is busy
+            }
+            LRESULT(0)
+        }
+        WM_BAR_CHECK | WM_TIMER if msg == WM_BAR_CHECK || wparam.0 == TIMER_POLL => {
             let _probe = crate::stats::probe("bar poll");
             let polled = shared(|s| {
                 let changed = with_bar(hwnd, |b| {
@@ -3636,11 +3860,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 (changed, s.cfg.volume_icon)
             });
             if let Some((changed, volume_icon)) = polled {
-                if changed == Some(true) {
-                    paint(hwnd);
-                } else if (!crate::audiowatch::live()
-                    && ((volume_icon && volume_changed()) || crate::audio::muted_changed()))
-                    || crate::privacy::take_changed()
+                // A bar that starts to move repaints by itself if it has to.
+                if changed != Some(true)
+                    && ((!crate::audiowatch::live()
+                        && ((volume_icon && volume_changed()) || crate::audio::muted_changed()))
+                        || crate::privacy::take_changed())
                 {
                     repaint_all();
                 }

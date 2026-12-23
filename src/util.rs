@@ -36,6 +36,64 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
     h.0 as isize
 }
 
+/// Whether the window in front belongs to a program running as administrator.
+/// While it does, Windows keeps mouse and keyboard input from Beckon's hooks.
+pub fn admin_in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    thread_local! {
+        static LAST: std::cell::Cell<(isize, u32, bool)> = const { std::cell::Cell::new((0, 0, false)) };
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if hwnd.is_invalid() || pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let (h, p, known) = LAST.with(|c| c.get());
+        if (h, p) == (hwnd.0 as isize, pid) {
+            return known;
+        }
+        let admin = is_admin(pid) && !is_admin(std::process::id());
+        LAST.with(|c| c.set((hwnd.0 as isize, pid, admin)));
+        admin
+    }
+}
+
+/// Whether process `pid` runs with administrator rights.
+fn is_admin(pid: u32) -> bool {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    // An ordinary program may not even look at an administrator's token.
+    let denied = |e: windows::core::Error| e.code() == E_ACCESSDENIED;
+    unsafe {
+        let process = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) => return denied(e),
+        };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        if let Err(e) = opened {
+            return denied(e);
+        }
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut info as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && info.TokenIsElevated != 0
+    }
+}
+
 pub fn isize_to_hwnd(v: isize) -> HWND {
     HWND(v as *mut core::ffi::c_void)
 }
