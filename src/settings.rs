@@ -299,6 +299,7 @@ struct Settings {
     page: Page,
     rows: Vec<Row>,
     scroll: f32,
+    coast: crate::anim::Coast,
     content_h: f32,
     hover: Option<Hit>,
     hits: Vec<(RectF, Hit)>,
@@ -473,6 +474,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             page: Page::Bar,
             rows: Vec::new(),
             scroll: 0.0,
+            coast: Default::default(),
             content_h: 0.0,
             hover: None,
             hits: Vec::new(),
@@ -2632,6 +2634,15 @@ impl Settings {
         ok
     }
 
+    fn scroll_by(&mut self, by: f32) {
+        let to = self.scroll + by;
+        self.scroll = to;
+        self.clamp_scroll();
+        if self.scroll != to {
+            self.coast.stop(); // at the end
+        }
+    }
+
     fn clamp_scroll(&mut self) {
         let h = self.size_px.1 as f32 / self.scale();
         self.scroll = self.scroll.clamp(0.0, (self.content_h - h).max(0.0));
@@ -2647,6 +2658,7 @@ impl Settings {
 
     fn set_page(&mut self, page: Page) {
         self.page = page;
+        self.coast.stop();
         self.scroll = 0.0;
         self.search.clear();
         self.search_focus = false;
@@ -3521,13 +3533,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam) as f32;
-            with_settings(|s| {
-                s.scroll -= delta / 120.0 * 60.0;
-                s.clamp_scroll();
+        crate::anim::WM_FRAME => {
+            let moved = with_settings(|s| {
+                let by = s.coast.step(hwnd)?;
+                s.scroll_by(by);
+                Some(())
             });
-            paint();
+            if moved.flatten().is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = crate::util::wheel_delta(wparam);
+            let by = with_settings(|s| {
+                let by = s.coast.turn(hwnd, delta, -delta as f32 / 120.0 * 60.0);
+                s.scroll_by(by);
+                by
+            });
+            if by.is_some_and(|by| by != 0.0) {
+                paint();
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -3657,6 +3683,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some(changed) => {
                     if changed {
                         with_settings(|s| {
+                            s.coast.stop();
                             s.scroll = 0.0;
                             s.rebuild();
                         });
@@ -3667,6 +3694,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         s.search_focus = false;
                     }
                     s.search.clear();
+                    s.coast.stop();
                     s.scroll = 0.0;
                     s.rebuild();
                 })
@@ -3681,6 +3709,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let changed = with_settings(|s| crate::textbox::char_in(&mut s.search, ch));
             if changed == Some(true) {
                 with_settings(|s| {
+                    s.coast.stop();
                     s.scroll = 0.0;
                     s.rebuild();
                 });

@@ -67,6 +67,13 @@ pub const PANEL_IN_MS: u32 = 150;
 /// Pop-ups that come and go by themselves: volume, notifications, previews.
 pub const POPUP_IN_MS: u32 = 100;
 pub const POPUP_OUT_MS: u32 = 150;
+/// The highlight under the pointer, from button to button.
+pub const HOVER_MS: u32 = 80;
+/// A bar button giving way when pressed, and springing back.
+pub const PRESS_MS: u32 = 80;
+pub const RELEASE_MS: u32 = 150;
+/// What one turn of the wheel scrolls.
+pub const SCROLL_MS: u32 = 120;
 /// Button names, and the Alt+Tab switcher coming up.
 pub const TIP_MS: u32 = 80;
 
@@ -142,6 +149,64 @@ impl Run {
     /// Where it ends.
     pub fn end(&self) -> f32 {
         self.to
+    }
+}
+
+/// Spreads turns of the mouse wheel over a few frames: a list glides the
+/// distance it would have jumped. The window it is for calls `step` on every
+/// WM_FRAME and moves its list by the answer.
+#[derive(Default)]
+pub struct Coast {
+    run: Option<Run>,
+    /// How much of the run was handed out.
+    given: f32,
+}
+
+impl Coast {
+    /// The wheel turned by `delta` (120 to a notch), which is `by` for the
+    /// list. Returns what to move it by right now.
+    pub fn turn(&mut self, hwnd: HWND, delta: i32, by: f32) -> f32 {
+        // Touchpads and smooth wheels send many small turns: those glide by
+        // themselves.
+        if !enabled() || delta % 120 != 0 {
+            return by;
+        }
+        self.add(by);
+        next_frame(hwnd);
+        0.0
+    }
+
+    fn add(&mut self, by: f32) {
+        let left = self.run.map_or(0.0, |r| r.end() - self.given);
+        // Turning back takes effect at once, instead of after what is left.
+        let left = if left * by < 0.0 { 0.0 } else { left };
+        self.run = Some(Run::new(0.0, left + by, SCROLL_MS, Curve::Out));
+        self.given = 0.0;
+    }
+
+    /// How far to move the list for this frame. None: it isn't gliding.
+    pub fn step(&mut self, hwnd: HWND) -> Option<f32> {
+        let run = self.run?;
+        let by = self.take(run.now());
+        if run.done() {
+            self.run = None;
+        } else {
+            next_frame(hwnd);
+        }
+        Some(by)
+    }
+
+    fn take(&mut self, now: f32) -> f32 {
+        now - std::mem::replace(&mut self.given, now)
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The list is at its end, or shows something else.
+    pub fn stop(&mut self) {
+        self.run = None;
     }
 }
 
@@ -261,5 +326,26 @@ mod tests {
         assert!(half > 0.7 && half < 1.0, "past the middle early: {half}");
         // Nothing to wait for when animations are off.
         assert_eq!(Run::new(0.0, 1.0, 0, Curve::In).now(), 1.0);
+    }
+
+    #[test]
+    fn the_wheel_moves_a_list_exactly_as_far_as_before() {
+        let mut c = Coast::default();
+        c.add(90.0);
+        let mut moved = c.take(40.0);
+        // Another notch before the first is done: nothing gets lost.
+        c.add(90.0);
+        assert_eq!(c.run.unwrap().end(), 140.0);
+        moved += c.take(100.0);
+        moved += c.take(140.0);
+        assert_eq!(moved, 180.0);
+        // Turning back drops what was left.
+        c.add(-90.0);
+        assert_eq!(c.run.unwrap().end(), -90.0);
+        c.stop();
+        assert!(!c.gliding());
+        // Small turns and stopped animations move at once.
+        assert_eq!(c.turn(HWND::default(), 30, 22.5), 22.5);
+        assert!(!c.gliding());
     }
 }

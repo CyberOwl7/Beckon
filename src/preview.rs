@@ -19,7 +19,9 @@ use crate::trayui::{self, Popup};
 const CLASS: &str = "Beckon.Preview";
 const TIMER_SHOW: usize = 1;
 const TIMER_HIDE: usize = 2;
-const SHOW_DELAY: u32 = 400;
+const SHOW_DELAY: u32 = 300;
+/// The next one shows at once this soon after the pointer left the last (ms).
+const WARM: u64 = 300;
 const HIDE_DELAY: u32 = 250;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_METER: usize = 3;
@@ -391,6 +393,7 @@ struct Preview {
 
 thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
+    static LEFT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
@@ -451,11 +454,20 @@ pub fn hover(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme) {
             }
             // One preview is up already: swap without waiting.
             Some(_) => show_pending(),
+            None if just_left() => show_pending(),
             None => {
                 SetTimer(Some(hwnd), TIMER_SHOW, SHOW_DELAY, None);
             }
         }
     }
+}
+
+/// A preview closed a moment ago because the pointer left it.
+fn just_left() -> bool {
+    LEFT.with(|c| {
+        c.get()
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(WARM))
+    })
 }
 
 /// The pointer left the task buttons. The preview closes unless it moves onto it.
@@ -904,6 +916,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_HIDE => {
+            if is_visible() {
+                LEFT.with(|c| c.set(Some(std::time::Instant::now())));
+            }
             hide();
             LRESULT(0)
         }
