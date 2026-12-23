@@ -404,6 +404,7 @@ impl App {
             g.density.factor(),
             self.config.bar.effective_icon(),
         );
+        crate::anim::set(g.animations);
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
         crate::bt::set_enabled(self.config.mixer.bluetooth_battery);
@@ -1306,6 +1307,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             {
                 let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 500, None);
             }
+            if wparam.0 == SPI_SETCLIENTAREAANIMATION.0 as usize {
+                if let Some(mode) = with_app(|a| a.config.general.animations) {
+                    crate::anim::set(mode);
+                }
+            }
             if lparam.0 != 0 {
                 let area = PCWSTR(lparam.0 as *const u16)
                     .to_string()
@@ -1693,7 +1699,7 @@ pub fn run() -> Result<(), String> {
         crate::stats::mark("ready");
         // Starting up touches a lot once (fonts, icons, apps list): give it
         // back a minute later.
-        schedule_trim();
+        trim_after(TRIM_AFTER_START_MS);
         if crate::shell::active() {
             crate::shell::signal_ready();
             // signal_ready cleared the unready-starts count on disk; clear this
@@ -1705,11 +1711,12 @@ pub fn run() -> Result<(), String> {
             }
         }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if crate::qnotes::pre_translate(&msg) {
-                continue;
+            let bill = crate::stats::message_got(&msg);
+            if !crate::qnotes::pre_translate(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            crate::stats::message_done(bill);
         }
     }
     APP.with(|a| a.borrow_mut().take());
@@ -1779,14 +1786,22 @@ pub fn request_quit() {
     }
 }
 
-/// A panel closed: a minute from now (if nothing else closes meanwhile),
-/// hidden panels free their drawing buffers and the process gives unused
-/// memory back.
+const TRIM_AFTER_START_MS: u32 = 60_000;
+const TRIM_AFTER_USE_MS: u32 = 10 * 60_000;
+
+/// A panel closed: when Beckon's panels have been left alone for a while,
+/// hidden ones free their drawing buffers and the process gives unused memory
+/// back. Not sooner, because the next panel then opens more slowly (it makes
+/// its buffers again and Windows fetches Beckon's memory back page by page).
 pub fn schedule_trim() {
+    trim_after(TRIM_AFTER_USE_MS);
+}
+
+fn trim_after(ms: u32) {
     let h = main_hwnd();
     if !h.is_invalid() {
         unsafe {
-            let _ = SetTimer(Some(h), TIMER_TRIM, 60_000, None);
+            let _ = SetTimer(Some(h), TIMER_TRIM, ms, None);
         }
     }
 }

@@ -264,6 +264,10 @@ pub struct Surface {
     /// A full frame was shown since the buffers were made or resized (a
     /// partial present is only valid after one).
     full_shown: std::cell::Cell<bool>,
+    /// When the last frame was handed over, and the part it said had changed
+    /// (None = all of it).
+    last_present:
+        std::cell::Cell<Option<(std::time::Instant, Option<windows::Win32::Foundation::RECT>)>>,
 }
 
 impl Surface {
@@ -315,6 +319,7 @@ impl Surface {
                 defer: std::cell::Cell::new(false),
                 pending: std::cell::Cell::new(false),
                 full_shown: std::cell::Cell::new(false),
+                last_present: std::cell::Cell::new(None),
             })
         }
     }
@@ -476,6 +481,20 @@ impl Surface {
                 bottom: r.bottom.clamp(0, self.height as i32),
             })
             .filter(|r| r.right > r.left && r.bottom > r.top);
+        // This is the thread that answers the mouse and the keyboard, so a
+        // frame doesn't wait for the monitor (sync interval 0: the compositor
+        // still shows whole frames only, and a newer frame replaces one not
+        // shown yet). Frames in quick succession (dragging a slider with a
+        // fast mouse) do wait, or they would be drawn far more often than
+        // the monitor can show them.
+        let since = self.last_present.get().map(|(t, _)| t.elapsed());
+        let sync = u32::from(since.is_some_and(|d| d < MIN_FRAME));
+        // The frame before this one may be the one replaced: what changed in
+        // it still has to reach the screen.
+        let dirty = match (dirty, self.last_present.get()) {
+            (Some(r), Some((t, last))) if t.elapsed() < MAYBE_UNSHOWN => last.map(|l| union(r, l)),
+            (d, _) => d,
+        };
         let hr = unsafe {
             match dirty.as_ref() {
                 Some(r) => {
@@ -485,9 +504,9 @@ impl Surface {
                         pScrollRect: std::ptr::null_mut(),
                         pScrollOffset: std::ptr::null_mut(),
                     };
-                    self.swap.Present1(1, DXGI_PRESENT(0), &params)
+                    self.swap.Present1(sync, DXGI_PRESENT(0), &params)
                 }
-                None => self.swap.Present(1, DXGI_PRESENT(0)),
+                None => self.swap.Present(sync, DXGI_PRESENT(0)),
             }
         };
         if hr.is_err() {
@@ -498,7 +517,27 @@ impl Surface {
         if dirty.is_none() {
             self.full_shown.set(true);
         }
+        self.last_present
+            .set(Some((std::time::Instant::now(), dirty)));
         true
+    }
+}
+
+/// Frames closer together than this wait for the monitor.
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+/// A frame this recent may not have reached the screen yet.
+const MAYBE_UNSHOWN: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// The smallest rectangle around both.
+fn union(
+    a: windows::Win32::Foundation::RECT,
+    b: windows::Win32::Foundation::RECT,
+) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
     }
 }
 

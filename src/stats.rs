@@ -2,6 +2,7 @@
 //! on Settings > About. Startup phases are logged as they finish; memory is
 //! logged a minute after start and then every 30 minutes.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -128,6 +129,8 @@ struct Tally {
     calls: u64,
     cycles: u64,
     wall_us: u64,
+    /// The longest single call (several calls added at once don't count).
+    max_us: u64,
 }
 
 static TALLIES: Mutex<Vec<(&'static str, Tally)>> = Mutex::new(Vec::new());
@@ -189,6 +192,9 @@ fn add(name: &'static str, calls: u64, cycles: u64, wall_us: u64) {
         e.calls += calls;
         e.cycles += cycles;
         e.wall_us += wall_us;
+        if calls == 1 {
+            e.max_us = e.max_us.max(wall_us);
+        }
     }
 }
 
@@ -227,15 +233,119 @@ pub fn counters() -> String {
     let up_min = (up_ms / 60_000.0).max(1.0 / 60.0);
     for (name, t) in list {
         s.push_str(&format!(
-            "  {name}: {} calls ({:.1}/min), {:.1} M cycles ({:.2} M/min), {} ms wall\n",
+            "  {name}: {} calls ({:.1}/min), {:.1} M cycles ({:.2} M/min), {} ms wall, slowest {:.1} ms\n",
             t.calls,
             t.calls as f64 / up_min,
             t.cycles as f64 / 1e6,
             t.cycles as f64 / 1e6 / up_min,
-            t.wall_us / 1000
+            t.wall_us / 1000,
+            t.max_us as f64 / 1000.0
         ));
     }
+    s.push_str(&messages());
     s
+}
+
+// ---------- The main thread's messages ----------
+//
+// The probes only cover what someone thought of wrapping. The message loop
+// bills every cycle of the main thread to the message it was handling, or to
+// the wait before it (which is where Windows runs the input hooks and hands
+// over messages other programs send), so nothing stays unexplained.
+
+struct Messages {
+    /// Cycles and time at the last step of the loop.
+    at: u64,
+    at_time: Instant,
+    wait: u64,
+    /// By window class and message: calls, cycles, longest in microseconds.
+    by: HashMap<(usize, u32), (u64, u64, u64)>,
+    names: HashMap<usize, String>,
+}
+
+thread_local! {
+    static MESSAGES: std::cell::RefCell<Messages> = std::cell::RefCell::new(Messages {
+        at: thread_cycles(),
+        at_time: Instant::now(),
+        wait: 0,
+        by: HashMap::new(),
+        names: HashMap::new(),
+    });
+}
+
+/// What a message is billed to: its window's class and its number.
+#[derive(Clone, Copy)]
+pub struct Bill(usize, u32);
+
+/// Call when GetMessage came back with `msg`, before handling it (its window
+/// may be gone afterwards).
+pub fn message_got(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Bill {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassLongPtrW, GetClassNameW, GCW_ATOM};
+    let class = match msg.hwnd.is_invalid() {
+        true => 0,
+        false => unsafe { GetClassLongPtrW(msg.hwnd, GCW_ATOM) },
+    };
+    MESSAGES.with_borrow_mut(|m| {
+        let now = thread_cycles();
+        m.wait += now.saturating_sub(m.at);
+        m.at = now;
+        m.at_time = Instant::now();
+        m.names.entry(class).or_insert_with(|| {
+            let mut buf = [0u16; 128];
+            let n = match class {
+                0 => 0,
+                _ => unsafe { GetClassNameW(msg.hwnd, &mut buf) },
+            };
+            match n {
+                0 => "(no window)".into(),
+                n => String::from_utf16_lossy(&buf[..n as usize]),
+            }
+        });
+    });
+    Bill(class, msg.message)
+}
+
+/// Call when the message has been handled.
+pub fn message_done(bill: Bill) {
+    MESSAGES.with_borrow_mut(|m| {
+        let now = thread_cycles();
+        let spent = now.saturating_sub(m.at);
+        let took = m.at_time.elapsed().as_micros() as u64;
+        m.at = now;
+        m.at_time = Instant::now();
+        let e = m.by.entry((bill.0, bill.1)).or_default();
+        e.0 += 1;
+        e.1 += spent;
+        e.2 = e.2.max(took);
+    });
+}
+
+/// The costliest messages of the calling thread as text lines. Empty on a
+/// thread without the counted message loop.
+fn messages() -> String {
+    MESSAGES.with_borrow(|m| {
+        if m.by.is_empty() {
+            return String::new();
+        }
+        let total: u64 = m.by.values().map(|v| v.1).sum::<u64>() + m.wait;
+        let pct = |c: u64| c as f64 / total.max(1) as f64 * 100.0;
+        let mut s = format!(
+            "Main thread, {:.0} M cycles: {:.1}% waiting (input hooks and sent messages), rest by message:\n",
+            total as f64 / 1e6,
+            pct(m.wait)
+        );
+        let mut list: Vec<_> = m.by.iter().collect();
+        list.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        for ((class, msg), (calls, cycles, max)) in list.iter().take(16) {
+            s.push_str(&format!(
+                "  {} {msg:#06x}: {calls} calls, {:.1}%, slowest {:.1} ms\n",
+                m.names.get(class).map_or("?", String::as_str),
+                pct(*cycles),
+                *max as f64 / 1000.0
+            ));
+        }
+        s
+    })
 }
 
 // ---------- Per-thread CPU ----------

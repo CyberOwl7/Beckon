@@ -350,6 +350,9 @@ pub struct General {
     pub density: Density,
     /// Text size in percent (85 to 130).
     pub text_scale: u32,
+    /// Bars slide and panels fade: "on", "windows" (follow Windows' animation
+    /// effects switch) or "off".
+    pub animations: Animations,
     /// Keep the bar down and leave the middle mouse button to the app while a
     /// game or other full-screen app has the focus on that monitor.
     pub hide_in_fullscreen: bool,
@@ -380,6 +383,14 @@ impl Density {
             Density::Large => 1.2,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Animations {
+    On,
+    Windows,
+    Off,
 }
 
 /// The small icons at the bottom of the start menu and the cursor menu.
@@ -745,6 +756,7 @@ impl Default for General {
             confirm_presses: 3,
             density: Density::Normal,
             text_scale: 100,
+            animations: Animations::On,
             hide_in_fullscreen: true,
             middle_click_in_games: false,
             quiet_while_gaming: true,

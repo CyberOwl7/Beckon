@@ -1824,8 +1824,9 @@ impl Bar {
     fn anim_step(&mut self, cfg: &config::Bar) -> (bool, bool) {
         let mut busy = false;
         let w0 = self.cur_w;
+        let animate = crate::anim::enabled();
         let dw = self.want_w - self.cur_w;
-        if dw.abs() > 0.5 {
+        if dw.abs() > 0.5 && animate {
             self.cur_w += dw * 0.35;
             if (self.want_w - self.cur_w).abs() <= 0.5 {
                 self.cur_w = self.want_w;
@@ -1834,12 +1835,12 @@ impl Bar {
         } else {
             self.cur_w = self.want_w;
         }
-        const STEP: f32 = 1.0 / 9.0; // about 135 ms per slide
+        let step = if animate { 1.0 / 9.0 } else { 1.0 }; // about 135 ms per slide
         if self.shown < self.show_target {
-            self.shown = (self.shown + STEP).min(self.show_target);
+            self.shown = (self.shown + step).min(self.show_target);
             busy = true;
         } else if self.shown > self.show_target {
-            self.shown = (self.shown - STEP).max(self.show_target);
+            self.shown = (self.shown - step).max(self.show_target);
             busy = true;
         }
         let resized = self.cur_w != w0;

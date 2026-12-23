@@ -105,6 +105,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
         close();
         return;
     }
+    let _probe = crate::stats::probe("open mixer");
     if register().is_err() {
         return;
     }
