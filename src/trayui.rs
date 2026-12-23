@@ -413,6 +413,7 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
         close_flyout();
         return;
     }
+    let _probe = crate::stats::probe("open hidden icons");
     let (_, overflow) = tray::icons();
     if overflow.is_empty() || register(FLY_CLASS, Some(fly_proc)).is_err() {
         return;

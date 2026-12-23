@@ -572,6 +572,7 @@ restart_after_crash = true
 confirm_presses = 3         # presses for lock, sign out, restart, shut down and quit
 density = "normal"          # "compact" or "large": row heights in the menus
 text_scale = 100            # percent, 80 to 150
+animations = "on"           # bars slide, panels fade; "windows" follows Windows' switch, "off" jumps
 check_updates = true        # look for a newer release once a day (never installs by itself)
 
 [footer]                    # small icons at the bottom of the menus, in order

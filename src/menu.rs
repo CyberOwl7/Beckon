@@ -464,6 +464,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     if away != 0 && now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {
         return;
     }
+    let _probe = crate::stats::probe("open cursor menu");
     if MENU.with(|m| m.borrow().is_none()) {
         match create(main) {
             Ok(menu) => MENU.with(|m| *m.borrow_mut() = Some(menu)),
