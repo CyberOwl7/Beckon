@@ -21,6 +21,7 @@ mod calc;
 mod calendar;
 mod clipboard;
 mod config;
+mod cpltasks;
 mod crash;
 mod dnd;
 mod find;

@@ -44,7 +44,7 @@ pub enum Found {
     },
     /// A Settings page, Control Panel task or system tool.
     Setting {
-        /// An `ms-settings:` URI, a shell parsing name (`::{…}`) or a command line.
+        /// An address (`ms-settings:display`) or a command line.
         uri: String,
         name: String,
         /// "Settings", "Control Panel" or "Tool".
@@ -146,7 +146,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "do not disturb focus alerts",
         "ms-settings:notifications",
     ),
-    ("Focus", "focus assist do not disturb", "ms-settings:focus"),
+    (
+        "Focus",
+        "focus assist do not disturb",
+        "ms-settings:quiethours",
+    ),
     (
         "Power & battery",
         "sleep energy saver battery power mode",
@@ -188,11 +192,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "pointer speed scroll buttons",
         "ms-settings:mousetouchpad",
     ),
-    (
-        "Touchpad",
-        "gestures trackpad",
-        "ms-settings:devices-touchpad",
-    ),
+    ("Touchpad", "gestures trackpad", TOUCHPAD),
     ("Pen & Windows Ink", "pen stylus", "ms-settings:pen"),
     ("AutoPlay", "usb autoplay", "ms-settings:autoplay"),
     (
@@ -225,7 +225,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ),
     ("Themes", "theme", "ms-settings:themes"),
     ("Lock screen", "lock screen", "ms-settings:lockscreen"),
-    ("Fonts", "font", "ms-settings:fonts"),
+    ("Fonts", "font folder", "ms-settings:fonts"),
     ("Start", "start menu", "ms-settings:personalization-start"),
     ("Taskbar", "taskbar", "ms-settings:taskbar"),
     (
@@ -272,6 +272,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ),
     ("Typing", "keyboard autocorrect", "ms-settings:typing"),
     ("Speech", "voice microphone", "ms-settings:speech"),
+    (
+        "Voice access",
+        "speech recognition dictation voice typing",
+        "ms-settings:easeofaccess-speechrecognition",
+    ),
     ("Game Mode", "gaming", "ms-settings:gaming-gamemode"),
     ("Game Bar", "xbox capture", "ms-settings:gaming-gamebar"),
     (
@@ -331,11 +336,6 @@ const SETTINGS: &[(&str, &str, &str)] = &[
 /// More Settings pages, with the words people search for.
 const MORE_SETTINGS: &[(&str, &str, &str)] = &[
     (
-        "Screen saver",
-        "screensaver screen saver lock timeout",
-        "control.exe desk.cpl,,@screensaver",
-    ),
-    (
         "Scale and resolution",
         "dpi scaling resolution size text bigger",
         "ms-settings:display",
@@ -343,7 +343,7 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "Advanced display",
         "refresh rate hz monitor info",
-        "ms-settings:display-advanced",
+        "ms-settings:advanceddisplay",
     ),
     (
         "HDR",
@@ -418,7 +418,8 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "Data usage",
         "network usage metered",
-        "ms-settings:datausage",
+        // Windows 11 keeps it in here: "datausage" only opens Network & internet.
+        "ms-settings:network-advancedsettings",
     ),
     (
         "Wallpaper",
@@ -436,14 +437,9 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
         "ms-settings:colors",
     ),
     (
-        "Desktop icons",
-        "this pc recycle bin icons",
-        "ms-settings:personalization-desktopicons",
-    ),
-    (
         "Touch keyboard",
         "on-screen keyboard",
-        "ms-settings:personalization-touchkeyboard",
+        "ms-settings:personalization-textinput",
     ),
     ("Device usage", "personalize", "ms-settings:deviceusage"),
     (
@@ -496,7 +492,7 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
         "region format country",
         "ms-settings:regionformatting",
     ),
-    ("Keyboard", "keyboard layout input", "ms-settings:keyboard"),
+    ("Keyboard", "keyboard input", "ms-settings:devices-keyboard"),
     (
         "Captures",
         "game dvr recording clips",
@@ -555,7 +551,7 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "Windows Security",
         "defender antivirus virus protection",
-        "ms-settings:windowsdefender",
+        "windowsdefender:",
     ),
     ("Find my device", "lost device", "ms-settings:findmydevice"),
     (
@@ -567,11 +563,6 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
         "Diagnostics and feedback",
         "telemetry diagnostic data",
         "ms-settings:privacy-feedback",
-    ),
-    (
-        "Activity history",
-        "timeline",
-        "ms-settings:privacy-activityhistory",
     ),
     (
         "App permissions",
@@ -851,6 +842,18 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
         "Control Panel",
     ),
     (
+        "Screen saver",
+        "screensaver screen saver lock timeout",
+        "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,screensaver,@screensaver",
+        "Control Panel",
+    ),
+    (
+        "Desktop icons",
+        "this pc recycle bin icons",
+        "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,,0",
+        "Control Panel",
+    ),
+    (
         "Date and Time (Control Panel)",
         "timedate clock",
         "control.exe timedate.cpl",
@@ -860,12 +863,6 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
         "Region (Control Panel)",
         "intl formats",
         "control.exe intl.cpl",
-        "Control Panel",
-    ),
-    (
-        "Fonts folder",
-        "fonts",
-        "control.exe fonts",
         "Control Panel",
     ),
     (
@@ -895,7 +892,8 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "Devices and Printers",
         "printers devices",
-        "control.exe printers",
+        // "control.exe printers" opens Settings instead.
+        "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}",
         "Control Panel",
     ),
     (
@@ -907,7 +905,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "Backup and Restore (Windows 7)",
         "backup restore",
-        "control.exe /name Microsoft.BackupAndRestoreCenter",
+        "control.exe /name Microsoft.BackupAndRestore",
         "Control Panel",
     ),
     (
@@ -943,13 +941,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "Ease of Access Center",
         "accessibility",
-        "control.exe access.cpl",
-        "Control Panel",
-    ),
-    (
-        "Speech Recognition",
-        "speech",
-        "control.exe /name Microsoft.SpeechRecognition",
+        "control.exe /name Microsoft.EaseOfAccessCenter",
         "Control Panel",
     ),
     (
@@ -979,7 +971,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Windows' own list of Control Panel tasks (the "All Tasks" folder):
-/// (name, parsing name), read once in the background.
+/// (name, command line), read once in the background.
 static TASKS: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 static TASKS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -993,9 +985,8 @@ fn load_tasks() {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            match read_tasks() {
+            match crate::cpltasks::read() {
                 Ok(list) => {
-                    tracing::info!(n = list.len(), "control panel tasks read");
                     if let Ok(mut t) = TASKS.write() {
                         *t = list;
                     }
@@ -1005,84 +996,27 @@ fn load_tasks() {
         });
 }
 
-fn read_tasks() -> windows::core::Result<Vec<(String, String)>> {
-    unsafe {
-        let folder: IShellItem = SHCreateItemFromParsingName(
-            &HSTRING::from("shell:::{ED7BA470-8E54-465E-825C-99712043E01C}"),
-            None,
-        )?;
-        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
-        let mut out = Vec::new();
-        loop {
-            let mut got = [None];
-            let mut n = 0u32;
-            if items.Next(&mut got, Some(&mut n)).is_err() || n == 0 {
-                break;
-            }
-            let Some(item) = got[0].take() else { break };
-            let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| {
-                let s = p.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(p.0 as *const _));
-                s
-            });
-            let parse = item
-                .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
-                .ok()
-                .map(|p| {
-                    let s = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    s
-                });
-            if let (Some(name), Some(parse)) = (name, parse) {
-                if !name.is_empty() && !parse.is_empty() {
-                    out.push((name, parse));
-                }
-            }
-        }
-        Ok(out)
-    }
+/// Opens a Settings page, or runs a tool's or Control Panel task's command line.
+fn open_setting(uri: &str) {
+    let (program, args) = crate::cpltasks::split(uri);
+    crate::apps::run(program, args);
 }
 
-/// Opens a Settings page, a Control Panel task (by its shell parsing name)
-/// or runs a tool's command line.
-fn open_setting(uri: &str) {
-    if uri.starts_with("ms-settings:") || uri.starts_with("shell:") {
-        crate::apps::open(uri);
-        return;
+const TOUCHPAD: &str = "ms-settings:devices-touchpad";
+
+fn has_touchpad() -> bool {
+    use windows::Win32::UI::Controls::{POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_TOUCH_PAD};
+    use windows::Win32::UI::Input::Pointer::GetPointerDevices;
+    let mut n = 0u32;
+    if unsafe { GetPointerDevices(&mut n, None) }.is_err() || n == 0 {
+        return false;
     }
-    if uri.starts_with("::{") {
-        // A shell item: open it the way Explorer would (on the launcher
-        // thread, like every other launch).
-        let uri = uri.to_string();
-        crate::apps::on_launcher(move || unsafe {
-            let mut pidl = std::ptr::null_mut();
-            if SHParseDisplayName(&HSTRING::from(uri.as_str()), None, &mut pidl, 0, None).is_ok()
-                && !pidl.is_null()
-            {
-                let mut info = SHELLEXECUTEINFOW {
-                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                    fMask: SEE_MASK_INVOKEIDLIST,
-                    lpIDList: pidl as *mut _,
-                    nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
-                    ..Default::default()
-                };
-                if let Err(e) = ShellExecuteExW(&mut info) {
-                    tracing::error!(uri, "task open failed: {e}");
-                }
-                CoTaskMemFree(Some(pidl as *const _));
-                return;
-            }
-            if let Err(e) = crate::apps::open_now(&format!("shell:{uri}")) {
-                tracing::error!(uri, "open failed: {e}");
-            }
-        });
-        return;
-    }
-    let (exe, args) = match uri.split_once(' ') {
-        Some((e, a)) => (e, a),
-        None => (uri, ""),
-    };
-    crate::apps::run(exe, args);
+    let mut devices = vec![POINTER_DEVICE_INFO::default(); n as usize];
+    unsafe { GetPointerDevices(&mut n, Some(devices.as_mut_ptr())) }.is_ok()
+        && devices
+            .iter()
+            .take(n as usize)
+            .any(|d| d.pointerDeviceType == POINTER_DEVICE_TYPE_TOUCH_PAD)
 }
 
 /// Matches a name (full weight) and its extra words (a bit less, and not for
@@ -1110,7 +1044,17 @@ pub fn settings(q: &str) -> Vec<(u32, Found)> {
         return Vec::new();
     }
     let mut out: Vec<(u32, Found)> = Vec::new();
+    let shell_mode = crate::shell::active();
     let mut push = |s: u32, name: &str, uri: &str, kind: &'static str| {
+        let (uri, kind) = if shell_mode {
+            match crate::cpltasks::without_explorer(uri) {
+                Some(page) if page != uri => (page, "Settings"),
+                Some(_) => (uri, kind),
+                None => return,
+            }
+        } else {
+            (uri, kind)
+        };
         // One entry per name (the best one).
         if let Some(e) = out
             .iter_mut()
@@ -1132,19 +1076,26 @@ pub fn settings(q: &str) -> Vec<(u32, Found)> {
     };
     for (name, words, uri) in SETTINGS.iter().chain(MORE_SETTINGS) {
         if let Some(s) = setting_score(q, name, words) {
+            if *uri == TOUCHPAD && !has_touchpad() {
+                continue; // Settings has no such page then
+            }
             push(s, name, uri, "Settings");
         }
     }
     for (name, words, cmd, kind) in TOOLS {
         if let Some(s) = setting_score(q, name, words) {
+            // Some come only with other editions of Windows, or with Office.
+            if crate::cpltasks::leads_nowhere(cmd) {
+                continue;
+            }
             push(s, name, cmd, kind);
         }
     }
     if let Ok(tasks) = TASKS.read() {
-        for (name, parse) in tasks.iter() {
+        for (name, cmd) in tasks.iter() {
             // Task names are full sentences: match on their words, a little lower.
             if let Some(s) = setting_score(q, name, "") {
-                push(s.saturating_sub(30), name, parse, "Control Panel");
+                push(s.saturating_sub(30), name, cmd, "Control Panel");
             }
         }
     }
@@ -1806,4 +1757,61 @@ fn select_tab(hwnd: isize, title: &str) -> windows::core::Result<()> {
         break;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every page Settings can be asked for, from SystemSettings.dll of
+    /// Windows 11 25H2 (26200.10251). An address it doesn't know opens
+    /// Settings' home page, or nothing.
+    const PAGES: &str = include_str!("settings_uris.txt");
+
+    fn page_exists(uri: &str) -> bool {
+        uri.strip_prefix("ms-settings:")
+            .is_some_and(|page| page.is_empty() || PAGES.lines().any(|p| p == page))
+    }
+
+    #[test]
+    fn search_opens_settings_pages_that_exist() {
+        for (name, _, uri) in SETTINGS.iter().chain(MORE_SETTINGS) {
+            if uri.starts_with("ms-settings:") {
+                assert!(page_exists(uri), "{name}: {uri}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rest_of_beckon_opens_settings_pages_that_exist() {
+        for source in [
+            include_str!("bar.rs"),
+            include_str!("footer.rs"),
+            include_str!("menu.rs"),
+            include_str!("mixer.rs"),
+            include_str!("notes.rs"),
+            include_str!("settings.rs"),
+            include_str!("shellkeys.rs"),
+            include_str!("start.rs"),
+        ] {
+            for part in source.split("\"ms-settings:").skip(1) {
+                let page = part.split('"').next().unwrap_or_default();
+                assert!(page_exists(&format!("ms-settings:{page}")), "{page}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_name_means_one_place() {
+        // Search shows each name once, so a second place would never open.
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        let tools = TOOLS.iter().map(|(name, _, cmd, _)| (*name, *cmd));
+        let pages = SETTINGS.iter().chain(MORE_SETTINGS);
+        for (name, uri) in pages.map(|(name, _, uri)| (*name, *uri)).chain(tools) {
+            if let Some((_, first)) = seen.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                assert_eq!(*first, uri, "{name}");
+            }
+            seen.push((name, uri));
+        }
+    }
 }

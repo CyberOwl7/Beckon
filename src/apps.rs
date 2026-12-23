@@ -112,18 +112,12 @@ unsafe fn installed() -> Vec<App> {
         tracing::error!("could not list apps: {e}");
         Vec::new()
     });
+    let links = links_of(&listed);
     let mut known = Known::default();
-    for (app, _, _) in &listed {
-        known.add(&app.name, &Link::default());
+    for ((app, _, _), link) in listed.iter().zip(&links) {
+        known.add(&app.name, link);
     }
     let extra = startmenu::unlisted(&known);
-    if !extra.is_empty() {
-        // They may still be listed under another name.
-        let links = links_of(&listed);
-        for ((app, _, _), link) in listed.iter().zip(&links) {
-            known.add(&app.name, link);
-        }
-    }
     let extra = startmenu::apps(extra, &mut known);
     if !extra.is_empty() {
         tracing::info!(
@@ -133,8 +127,10 @@ unsafe fn installed() -> Vec<App> {
     }
     let mut out: Vec<App> = listed
         .into_iter()
-        .filter(|(app, _, _)| !is_noise(&app.name))
-        .map(|(app, _, _)| app)
+        .zip(&links)
+        // Windows keeps listing an app whose uninstaller left its shortcut.
+        .filter(|((app, _, _), link)| !is_noise(&app.name) && !startmenu::is_gone(&link.target))
+        .map(|((app, _, _), _)| app)
         .chain(extra)
         .collect();
     out.sort_by_key(|a| a.name.to_lowercase());
@@ -150,7 +146,12 @@ unsafe fn links_of(listed: &[(App, String, IShellItem)]) -> Vec<Link> {
     let mut old = kept.take().unwrap_or_default();
     let links: Vec<Link> = listed
         .iter()
-        .map(|(_, id, item)| old.remove(id).unwrap_or_else(|| link_of(id, item)))
+        .map(|(_, id, item)| {
+            old.remove(id)
+                // An update may have moved the program.
+                .filter(|kept| !startmenu::is_gone(&kept.target))
+                .unwrap_or_else(|| link_of(id, item))
+        })
         .collect();
     let ids = listed.iter().map(|(_, id, _)| id.clone());
     *kept = Some(ids.zip(links.iter().cloned()).collect());
