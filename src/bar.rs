@@ -285,6 +285,8 @@ struct Bar {
     /// Auto-hide: 1.0 fully shown, 0.0 slid away; animates toward `show_target`.
     shown: f32,
     show_target: f32,
+    /// Typing slid the bar away: it waits for the pointer to move.
+    typed_away: bool,
     /// Last time the pointer was on the bar (or something held it open).
     last_inside: std::time::Instant,
     /// Another monitor touches this bar's edge (see `SHARED_EDGE_PX`).
@@ -574,11 +576,19 @@ thread_local! {
     /// instead of ten times, and the mouse hook wakes them at their edge.
     /// (bar window, its monitor, bottom edge)
     static SLEEPING: RefCell<Vec<(isize, Wake)>> = const { RefCell::new(Vec::new()) };
+    /// Where the pointer rested when typing hid a bar, until it moves.
+    static TYPED_AT: Cell<Option<POINT>> = const { Cell::new(None) };
+    /// When a typing key was last pressed.
+    static LAST_TYPED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
     /// The thread timer of a deferred `repaint_all`, 0 when none is pending.
     static REPAINT_TIMER: Cell<usize> = const { Cell::new(0) };
 }
+
+/// A bar that shows without being asked for (it doesn't auto-hide, or smart
+/// hide sees nothing under it) comes back once typing has paused this long.
+const TYPING_PAUSE_MS: u128 = 1000;
 
 const POLL_FAST_MS: u32 = 100;
 /// An auto-hide edge shared with another monitor: the pointer can't stop at
@@ -674,10 +684,96 @@ fn edge_shared(m: RECT, bottom: bool) -> bool {
     })
 }
 
+/// Whether two points are apart by more than a nudge of the desk.
+fn moved(from: POINT, to: POINT) -> bool {
+    (from.x - to.x).abs() > 3 || (from.y - to.y).abs() > 3
+}
+
+/// True while the pointer still rests where it was when typing hid a bar.
+fn rests_since_typing(pt: POINT) -> bool {
+    TYPED_AT.with(|c| {
+        let rests = c.get().is_some_and(|at| !moved(at, pt));
+        if !rests {
+            c.set(None);
+        }
+        rests
+    })
+}
+
+/// From the keyboard hook: a typing key was pressed. Returns whether there is
+/// a bar it may hide.
+pub fn key_typed() -> bool {
+    LAST_TYPED.with(|c| c.set(Some(std::time::Instant::now())));
+    typing_may_hide()
+}
+
+/// Whether a typing key was pressed within the last moment.
+fn typing_now() -> bool {
+    LAST_TYPED
+        .with(|c| c.get())
+        .is_some_and(|t| t.elapsed().as_millis() < TYPING_PAUSE_MS)
+}
+
+fn typing_may_hide() -> bool {
+    BARS.with(|b| {
+        b.try_borrow()
+            .is_ok_and(|v| v.iter().any(Bar::hides_for_typing))
+    })
+}
+
+/// A key was typed. If it went to another app, the bar on that app's monitor
+/// slides away, unless something opened from a bar holds it.
+pub fn typed() {
+    let monitor = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || crate::gamemode::is_ours(fg) || crate::gamemode::is_desktop(fg) {
+            return;
+        }
+        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            fg,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    if !typing_may_hide() || held_by_panel() {
+        return;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let hidden = BARS.with(|b| {
+        let mut bars = b.try_borrow_mut().ok()?;
+        let bar = bars
+            .iter_mut()
+            .find(|x| x.monitor.handle == monitor && x.hides_for_typing())?;
+        bar.typed_away = true;
+        bar.show_target = 0.0;
+        bar.hover = None;
+        bar.tracking = false;
+        bar.edge_since = None;
+        bar.start_anim();
+        Some((bar.hwnd, bar.on_monitor(pt)))
+    });
+    let Some((hwnd, pointer_here)) = hidden else {
+        return;
+    };
+    TYPED_AT.with(|c| c.set(Some(pt)));
+    if pointer_here {
+        // The tip and preview belong to the bar under the pointer.
+        crate::trayui::hide_tip();
+        crate::preview::hide();
+    }
+    paint_light(hwnd);
+}
+
 /// From the mouse hook: the pointer moved. Wakes a sleeping bar whose screen
 /// edge the pointer touches, so edge reveal stays instant, and a shown bar the
 /// pointer just left, so its hide delay starts now.
 pub fn pointer_moved(pt: POINT) {
+    if TYPED_AT.with(|c| c.get()).is_some() && !rests_since_typing(pt) {
+        // A bar hidden by typing may come back now.
+        wake_all();
+    }
     let hit = SLEEPING.with(|s| {
         let v = s.try_borrow().ok()?;
         v.iter()
@@ -1176,6 +1272,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         want_w: 300.0,
         shown: 1.0,
         show_target: 1.0,
+        typed_away: false,
         last_inside: std::time::Instant::now(),
         shared_edge,
         edge_since: None,
@@ -1613,6 +1710,18 @@ impl Bar {
         cfg.auto_hide && matches!(self.mode, BarMode::Centered | BarMode::Floating)
     }
 
+    /// Whether typing on this monitor slides the bar away: it is up, floats
+    /// over windows (a docked bar has its own space), and isn't being used.
+    fn hides_for_typing(&self) -> bool {
+        self.show_target > 0.0
+            && matches!(self.mode, BarMode::Centered | BarMode::Floating)
+            && !self.hidden_for_fullscreen
+            && !self.hidden_for_game
+            && !self.forced
+            && self.pressed.is_none()
+            && self.drag.is_none()
+    }
+
     /// Reads the monitor's free area again (another program's docked bar came,
     /// went or moved). True if it changed.
     fn read_work_area(&mut self) -> bool {
@@ -1667,6 +1776,7 @@ impl Bar {
             return false;
         }
         self.show_target = 1.0;
+        self.typed_away = false;
         if !self.visible {
             self.visible = true;
             unsafe {
@@ -1809,16 +1919,27 @@ impl Bar {
                 }
             }
         }
-        if !self.auto_hides(cfg) || self.hidden_for_fullscreen {
+        if self.hidden_for_fullscreen {
             return false;
         }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        if self.typed_away && rests_since_typing(pt) {
+            return false;
+        }
         let now = std::time::Instant::now();
         let m = self.monitor.rect;
         let bottom = self.edge == Edge::Bottom;
+        // Using keys and mouse together must not slide the bar in and out.
+        let typing = self.typed_away && typing_now();
+        if !self.auto_hides(cfg) {
+            // Only typing slides this bar away, and the pointer moved since.
+            return self.show_target <= 0.0
+                && (!typing || keeps_up(self.full_rect, m, bottom, pt))
+                && self.reveal();
+        }
         let at_edge = if self.shared_edge {
             // The pointer only passes over this edge: wait for it to rest.
             if in_edge_strip(m, bottom, SHARED_EDGE_PX, pt) {
@@ -1841,7 +1962,7 @@ impl Bar {
             self.last_inside = now;
         }
         if self.show_target <= 0.0 {
-            let reveal = at_edge || (cfg.smart_hide && !self.overlapped());
+            let reveal = at_edge || (cfg.smart_hide && !typing && !self.overlapped());
             if reveal {
                 self.edge_since = None;
                 self.last_inside = now;
@@ -1869,6 +1990,10 @@ impl Bar {
         }
         let (m, bottom) = (self.monitor.rect, self.edge == Edge::Bottom);
         let wake = if !self.auto_hides(cfg) {
+            if self.typed_away && typing_now() && TYPED_AT.with(|c| c.get()).is_none() {
+                // Coming back as soon as typing pauses.
+                return;
+            }
             Wake::Focus
         } else if cfg.smart_hide || !crate::mouse::hook_live() {
             return;
@@ -2883,13 +3008,17 @@ impl Bar {
 
 /// Something opened from a bar is up, so auto-hiding bars stay shown.
 fn held() -> bool {
+    held_by_panel() || crate::preview::is_visible()
+}
+
+/// `held`, not counting a preview, which only follows the pointer.
+fn held_by_panel() -> bool {
     HOLD.with(|h| h.get()) > 0
         || crate::trayui::flyout_open()
         || crate::notes::is_open()
         || crate::menu::is_visible()
         || crate::start::is_visible()
         || crate::folders::is_open()
-        || crate::preview::is_visible()
         || crate::settings::keeps_bar()
         || crate::popup::is_open()
         || crate::mixer::is_open()
@@ -3047,6 +3176,9 @@ fn dip_point(hwnd: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Windows reports a move when the bar slides under a resting pointer:
+        // no hover, tip or preview for a bar that typing sent away.
+        WM_MOUSEMOVE if with_bar(hwnd, |b| b.typed_away) == Some(true) => LRESULT(0),
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 let dragging = with_bar(hwnd, |b| {
@@ -4635,5 +4767,18 @@ mod tests {
         let mut order = vec![1, 3, 4];
         move_button(&mut order, &[vec![1], vec![2], vec![3], vec![4]], 3, 1);
         assert_eq!(order, [1, 4, 3]);
+    }
+
+    #[test]
+    fn a_resting_pointer_keeps_a_bar_hidden_by_typing_away() {
+        use super::{rests_since_typing, POINT, TYPED_AT};
+        let at = |x, y| POINT { x, y };
+        assert!(!rests_since_typing(at(5, 5)));
+        TYPED_AT.with(|c| c.set(Some(at(100, 1439))));
+        assert!(rests_since_typing(at(100, 1439)));
+        assert!(rests_since_typing(at(103, 1437)));
+        assert!(!rests_since_typing(at(104, 1439)));
+        // Once it moved, coming back to the same spot counts as a move too.
+        assert!(!rests_since_typing(at(100, 1439)));
     }
 }
