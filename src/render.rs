@@ -264,6 +264,8 @@ pub struct Surface {
     /// A full frame was shown since the buffers were made or resized (a
     /// partial present is only valid after one).
     full_shown: std::cell::Cell<bool>,
+    /// The window's new size is set on `root` but not committed yet.
+    clip_changed: std::cell::Cell<bool>,
     /// When the last frame was handed over, and the part it said had changed
     /// (None = all of it).
     last_present:
@@ -319,6 +321,7 @@ impl Surface {
                 defer: std::cell::Cell::new(false),
                 pending: std::cell::Cell::new(false),
                 full_shown: std::cell::Cell::new(false),
+                clip_changed: std::cell::Cell::new(false),
                 last_present: std::cell::Cell::new(None),
             })
         }
@@ -351,8 +354,10 @@ impl Surface {
                 right: width as f32,
                 bottom: height as f32,
             })?;
-            self.gfx.dcomp.Commit()?;
         }
+        // Takes effect together with the first frame of the new size: the
+        // old frame must not be cut to it.
+        self.clip_changed.set(true);
         Ok(())
     }
 
@@ -364,6 +369,25 @@ impl Surface {
             let _ = self.content.SetOffsetX2(dx);
             let _ = self.content.SetOffsetY2(dy);
             let _ = self.gfx.dcomp.Commit();
+        }
+    }
+
+    /// Slides the drawing from `from` to `to` pixels below its place, like
+    /// `set_offset` but over `ms`. Windows' compositor does the moving, at the
+    /// monitor's full rate, whatever this thread is busy with meanwhile.
+    pub fn slide_y(&self, from: f32, to: f32, ms: u32, curve: crate::anim::Curve) {
+        let secs = ms as f32 / 1000.0;
+        let started = || unsafe {
+            let a = self.gfx.dcomp.CreateAnimation()?;
+            let (t1, t2, t3) = curve.factors(to - from, secs);
+            a.AddCubic(0.0, from, t1, t2, t3)?;
+            a.End(secs as f64, to)?;
+            self.content.SetOffsetY(&a)?;
+            self.gfx.dcomp.Commit()
+        };
+        if let Err(e) = started() {
+            tracing::warn!("slide failed: {e}");
+            self.set_offset(0.0, to);
         }
     }
 
@@ -433,7 +457,10 @@ impl Surface {
                 b: 0.0,
                 a: 0.0,
             }));
-            draw(&Painter { gfx: &self.gfx });
+            draw(&Painter {
+                gfx: &self.gfx,
+                opacity: std::cell::Cell::new(1.0),
+            });
             let end = dc.EndDraw(None, None);
             dc.SetTarget(None);
             if let Err(e) = end {
@@ -516,6 +543,9 @@ impl Surface {
         }
         if dirty.is_none() {
             self.full_shown.set(true);
+        }
+        if self.clip_changed.replace(false) {
+            let _ = unsafe { self.gfx.dcomp.Commit() };
         }
         self.last_present
             .set(Some((std::time::Instant::now(), dirty)));
@@ -636,10 +666,42 @@ pub fn bar_icon() -> f32 {
 /// Drawing helpers over the device context, all in DIPs.
 pub struct Painter<'a> {
     gfx: &'a Gfx,
+    /// Everything drawn is faded by this (see `begin_shift`).
+    opacity: std::cell::Cell<f32>,
 }
 
 impl Painter<'_> {
+    /// Until `end_shift`, draws what belongs in `r` moved, scaled around the
+    /// middle of `r` and faded.
+    pub fn begin_shift(&self, r: RectF, s: crate::glide::Shift) {
+        if s == crate::glide::Shift::NONE {
+            return;
+        }
+        let k = s.scale;
+        self.opacity.set(s.opacity.clamp(0.0, 1.0));
+        let m = windows_numerics::Matrix3x2 {
+            m11: k,
+            m12: 0.0,
+            m21: 0.0,
+            m22: k,
+            m31: (r.x + r.w / 2.0) * (1.0 - k) + s.dx,
+            m32: (r.y + r.h / 2.0) * (1.0 - k),
+        };
+        unsafe { self.gfx.dc.SetTransform(&m) };
+    }
+
+    pub fn end_shift(&self) {
+        self.opacity.set(1.0);
+        let m = windows_numerics::Matrix3x2 {
+            m11: 1.0,
+            m22: 1.0,
+            ..Default::default()
+        };
+        unsafe { self.gfx.dc.SetTransform(&m) };
+    }
+
     fn brush(&self, c: Rgba) -> Option<ID2D1SolidColorBrush> {
+        let c = c.fade(self.opacity.get());
         let mut cached = self.gfx.brush.borrow_mut();
         if let Some(b) = cached.as_ref() {
             unsafe { b.SetColor(&c.d2d()) };
@@ -751,6 +813,7 @@ impl Painter<'_> {
     /// a plain offset), and an icon loaded at the drawn size is copied 1:1
     /// instead of being resampled, so it stays sharp.
     pub fn bitmap(&self, b: &ID2D1Bitmap, r: RectF, opacity: f32) {
+        let opacity = opacity * self.opacity.get();
         let s = self.scale();
         let mut m = windows_numerics::Matrix3x2::default();
         unsafe { self.gfx.dc.GetTransform(&mut m) };
