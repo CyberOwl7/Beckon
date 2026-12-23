@@ -193,6 +193,9 @@ thread_local! {
     static FLY_HWND: Cell<isize> = const { Cell::new(0) };
     static WATCH: RefCell<Watch> = RefCell::new(Watch::default());
     static TIP: RefCell<Option<(Popup, Option<String>)>> = const { RefCell::new(None) };
+    static TIP_WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+    /// When the last tip went away.
+    static TIP_GONE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
 
@@ -264,8 +267,61 @@ pub(crate) fn panel(theme: &Theme) -> Rgba {
 
 // ---------- Tooltip ----------
 
+/// How long the pointer rests on a button before its name shows. Right after
+/// another name it shows at once.
+const TIP_DELAY: u32 = 300;
+
+/// A name that waits for the pointer to rest: what `show_tip` takes.
+struct Waiting {
+    text: String,
+    anchor: POINT,
+    above: bool,
+    theme: Theme,
+    timer: usize,
+}
+
+/// `show_tip` for the button the pointer just came onto, once it rests there.
+pub fn name_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
+    let up = TIP.with(|t| {
+        t.try_borrow()
+            .is_ok_and(|t| matches!(&*t, Some((_, Some(_)))))
+    });
+    let just_now = TIP_GONE.with(|c| {
+        c.get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(TIP_DELAY.into()))
+    });
+    if up || just_now {
+        return show_tip(text, anchor, above, theme);
+    }
+    forget_waiting();
+    let timer = unsafe { SetTimer(None, 0, TIP_DELAY, Some(tip_due)) };
+    TIP_WAITING.with(|w| {
+        *w.borrow_mut() = Some(Waiting {
+            text: text.to_string(),
+            anchor,
+            above,
+            theme,
+            timer,
+        })
+    });
+}
+
+fn forget_waiting() -> Option<Waiting> {
+    let w = TIP_WAITING.with(|w| w.borrow_mut().take())?;
+    let _ = unsafe { KillTimer(None, w.timer) };
+    Some(w)
+}
+
+unsafe extern "system" fn tip_due(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    if let Some(w) = forget_waiting() {
+        show_tip(&w.text, w.anchor, w.above, w.theme);
+    }
+}
+
 /// Shows `text` near `anchor` (screen pixels), above it when `above`.
 pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
+    forget_waiting();
     let _probe = crate::stats::probe("tooltip");
     // One tooltip window lives for the whole session: shown, moved, redrawn and
     // hidden, never re-created (a new window plus GPU surface per hover cost
@@ -350,10 +406,12 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
 }
 
 pub fn hide_tip() {
+    forget_waiting();
     TIP.with(|t| {
         if let Ok(mut t) = t.try_borrow_mut() {
             if let Some((p, shown)) = t.as_mut() {
                 if shown.take().is_some() {
+                    TIP_GONE.with(|c| c.set(Some(Instant::now())));
                     crate::panel::leave(p.hwnd, p.motion(), crate::anim::TIP_MS);
                 }
             }

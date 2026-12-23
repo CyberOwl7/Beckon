@@ -63,6 +63,7 @@ struct Panel {
     access: Access,
     loading: bool,
     scroll: f32,
+    coast: crate::anim::Coast,
     content_h: f32,
     hover: Option<Target>,
     hover_card: Option<u32>,
@@ -173,6 +174,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
             access,
             loading: access == Access::Allowed,
             scroll: 0.0,
+            coast: Default::default(),
             content_h: 0.0,
             hover: None,
             hover_card: None,
@@ -962,10 +964,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = with(|p| {
+                let by = p.coast.step(hwnd)?;
+                p.scroll += by;
+                Some(p.scroll)
+            });
+            if let Some(to) = moved.flatten() {
+                layout_and_paint();
+                with(|p| {
+                    if p.scroll != to {
+                        p.coast.stop(); // at the end
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam) as f32;
-            with(|p| p.scroll -= delta / 120.0 * 48.0);
-            layout_and_paint();
+            let delta = crate::util::wheel_delta(wparam);
+            let by = with(|p| {
+                let by = p.coast.turn(hwnd, delta, -delta as f32 / 120.0 * 48.0);
+                p.scroll += by;
+                by
+            });
+            if by.is_some_and(|by| by != 0.0) {
+                layout_and_paint();
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {

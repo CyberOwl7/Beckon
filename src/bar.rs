@@ -27,7 +27,7 @@ use crate::app::{Action, MenuSection, WM_BECKON_REBUILD};
 use crate::config::{self, BarMode, Edge, TaskScope};
 use crate::glide::Glide;
 use crate::monitors::{self, Monitor};
-use crate::render::{RectF, Surface};
+use crate::render::{Mark, RectF, Surface};
 use crate::theme::Theme;
 use crate::util;
 
@@ -101,6 +101,24 @@ fn key_of(what: &impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
+/// How small a pressed button's icon gets.
+const PRESSED: f32 = 0.86;
+
+/// Buttons whose icon shrinks while pressed. (Not the ones that are text.)
+fn gives_way(hit: Hit) -> bool {
+    !matches!(
+        hit,
+        Hit::Clock | Hit::Perf | Hit::Privacy | Hit::MediaInfo | Hit::MediaPlay | Hit::MediaMore
+    )
+}
+
+/// How large `hit`'s icon is drawn.
+fn press_scale(press: Option<(Hit, Run)>, hit: Hit) -> f32 {
+    press
+        .filter(|(h, _)| *h == hit)
+        .map_or(1.0, |(_, r)| r.now())
+}
+
 /// Apps using the microphone or camera, when the indicator is on.
 fn privacy_shown(cfg: &crate::config::Bar) -> Option<crate::privacy::InUse> {
     if !cfg.privacy_dot {
@@ -112,16 +130,7 @@ fn privacy_shown(cfg: &crate::config::Bar) -> Option<crate::privacy::InUse> {
 
 /// The in-use indicator: a camera or microphone (crossed out when muted) with
 /// an orange dot.
-fn draw_privacy(
-    p: &crate::render::Painter,
-    r: RectF,
-    u: &crate::privacy::InUse,
-    hover: Option<Hit>,
-    theme: &Theme,
-) {
-    if hover == Some(Hit::Privacy) {
-        p.fill_round_rect(r, 6.0, theme.hover);
-    }
+fn draw_privacy(p: &crate::render::Painter, r: RectF, u: &crate::privacy::InUse, theme: &Theme) {
     let g = if !u.mic.is_empty() {
         if crate::audio::mic_muted() == Some(true) {
             '\u{EC54}'
@@ -149,10 +158,7 @@ fn perf_shown(cfg: &crate::config::Bar) -> Option<String> {
 }
 
 /// Draws the performance widget text in `r`.
-fn draw_perf(p: &crate::render::Painter, r: RectF, text: &str, hover: Option<Hit>, theme: &Theme) {
-    if hover == Some(Hit::Perf) {
-        p.fill_round_rect(r, 6.0, theme.hover);
-    }
+fn draw_perf(p: &crate::render::Painter, r: RectF, text: &str, theme: &Theme) {
     p.text(text, r, PERF_SIZE, 400, true, theme.text_dim);
 }
 
@@ -178,7 +184,6 @@ fn draw_player(
     p: &crate::render::Painter,
     r: RectF,
     (np, others): &(crate::media::NowPlaying, usize),
-    hover: Option<Hit>,
     theme: &Theme,
 ) -> PlayerRects {
     let more_w = if *others > 0 { 28.0 } else { 0.0 };
@@ -186,16 +191,7 @@ fn draw_player(
     let btn = RectF::new(r.x + r.w - more_w - r.h, r.y, r.h, r.h);
     let info = RectF::new(r.x, r.y, btn.x - r.x, r.h);
     if let Some(m) = more {
-        if hover == Some(Hit::MediaMore) {
-            p.fill_round_rect(m, 6.0, theme.hover);
-        }
         p.text(&format!("+{others}"), m, 11.5, 600, true, theme.text_dim);
-    }
-    if hover == Some(Hit::MediaInfo) {
-        p.fill_round_rect(info, 6.0, theme.hover);
-    }
-    if hover == Some(Hit::MediaPlay) {
-        p.fill_round_rect(btn, 6.0, theme.hover);
     }
     let a = (r.h - 8.0).max(12.0);
     let art = RectF::new(r.x + 4.0, r.y + (r.h - a) / 2.0, a, a);
@@ -283,10 +279,10 @@ struct Bar {
     hwnd: HWND,
     /// What the bar shows; None after a change, rebuilt on the next paint.
     model: Option<std::rc::Rc<Model>>,
-    /// Hover, pressed, dragging and open folder as last shown (to tell the
+    /// Pressed button, dragging and open folder as last shown (to tell the
     /// compositor which buttons changed).
-    painted: (Option<Hit>, Option<Hit>, bool, Option<usize>),
-    /// The next light paint changes more than the hovered button.
+    painted: (Option<Hit>, bool, Option<usize>),
+    /// The next light paint changes more than the pressed button.
     all_changed: bool,
     /// Performance text this bar last painted (repaint only when it changes).
     perf_text: String,
@@ -298,6 +294,8 @@ struct Bar {
     layout: Layout,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// The button giving way under the pointer, or springing back: its scale.
+    press: Option<(Hit, Run)>,
     tracking: bool,
     hidden_for_fullscreen: bool,
     /// A docked bar hidden because a game has the focus on its monitor.
@@ -576,6 +574,23 @@ fn tray_slot() -> f32 {
 }
 
 /// Draws a bar pin's icon in `r`.
+/// A window button's icon with its badges, in `ir`.
+fn draw_task_icon(
+    p: &crate::render::Painter,
+    t: &crate::winlist::WindowInfo,
+    ir: RectF,
+    group: &[isize],
+    theme: &Theme,
+) {
+    let opacity = if t.minimized { 0.6 } else { 1.0 };
+    match crate::icons::for_window(t.hwnd, p.px(ir.w)) {
+        Some(b) => p.bitmap(&b, ir, opacity),
+        None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
+    }
+    draw_mute_badge(p, ir, t.hwnd, theme);
+    crate::badges::draw(p, ir, group, theme.bar_bg);
+}
+
 fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
     let ir = RectF::new(
         r.x + (r.w - crate::render::bar_icon()) / 2.0,
@@ -619,6 +634,10 @@ thread_local! {
     static LAST_TYPED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     /// Win+T: the window button picked so far, and the bar it is on.
     static STEP: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+    /// Apps opened from a pin that have no new window yet, and whether one of
+    /// them just stopped being that.
+    static STARTING: RefCell<Vec<Starting>> = const { RefCell::new(Vec::new()) };
+    static START_ENDED: Cell<bool> = const { Cell::new(false) };
     /// The thread timer of a deferred `repaint_all`, 0 when none is pending.
     static REPAINT_TIMER: Cell<usize> = const { Cell::new(0) };
 }
@@ -793,6 +812,7 @@ pub fn typed() {
         bar.hover = None;
         bar.tracking = false;
         bar.edge_since = None;
+        bar.show_marks();
         bar.start_slide();
         Some((bar.hwnd, bar.on_monitor(pt)))
     });
@@ -1368,7 +1388,8 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         visible: true,
         stale: false,
         model: None,
-        painted: (None, None, false, None),
+        press: None,
+        painted: (None, false, None),
         all_changed: false,
     };
     bar.position(cfg);
@@ -2316,6 +2337,7 @@ impl Bar {
     }
 
     fn render(&mut self) -> bool {
+        self.step_press();
         if self.mode == BarMode::Centered {
             return self.render_centered();
         }
@@ -2359,8 +2381,8 @@ impl Bar {
         let mut at = |p: &crate::render::Painter, key: u64, r: RectF| {
             p.begin_shift(r, glide.place(key, r.x + r.w / 2.0 - w / 2.0, now))
         };
-        let hover = self.hover;
-        let pressed = self.pressed;
+        let press = self.press;
+        let give = |hit: Hit| press_scale(press, hit);
         let date = self.date.clone();
         let mut clock = RectF::default();
         let mut task_rects: Vec<(RectF, isize)> = Vec::new();
@@ -2385,18 +2407,11 @@ impl Bar {
             // No outline: Yae doesn't want one.
             p.fill_round_rect(bg, radius, theme.bar_bg);
 
-            let fill_state = |hit: Hit, r: RectF| {
-                if pressed == Some(hit) {
-                    p.fill_round_rect(r, 6.0, theme.pressed);
-                } else if hover == Some(hit) {
-                    p.fill_round_rect(r, 6.0, theme.hover);
-                }
-            };
-
-            fill_state(Hit::Beckon, beckon);
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
-            p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
-            p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            p.scaled(beckon, give(Hit::Beckon), || {
+                p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
+                p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            });
             if crate::update::available().is_some() {
                 p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
             }
@@ -2406,15 +2421,13 @@ impl Bar {
                 pins_end = r.x + r.w;
                 if open_pin == Some(i) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
-                } else {
-                    fill_state(Hit::Pin(i), r);
                 }
                 let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                if group_active(running, active) && hover != Some(Hit::Pin(i)) {
+                if group_active(running, active) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 crate::badges::draw_attention(p, r, running);
-                draw_pin(p, pin, r, &theme);
+                p.scaled(r, give(Hit::Pin(i)), || draw_pin(p, pin, r, &theme));
                 draw_pin_running(
                     p,
                     r,
@@ -2429,8 +2442,7 @@ impl Bar {
             if let Some((_, cur)) = desk {
                 let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
                 pins_end = r.x + r.w;
-                fill_state(Hit::Desktops, r);
-                draw_desktops(p, r, cur, &theme);
+                p.scaled(r, give(Hit::Desktops), || draw_desktops(p, r, cur, &theme));
                 desk_rect = Some(r);
             }
 
@@ -2446,13 +2458,13 @@ impl Bar {
                 text_w.ceil() + 20.0
             };
             clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
-            fill_state(Hit::Clock, clock);
 
             // Right group, right to left: bell, tray icons, overflow chevron.
             let cell = (h - 2.0 * pad).clamp(24.0, (tray_icon() + 14.0).max(30.0));
             bell = RectF::new(clock.x - 2.0 - cell, pad, cell, h - 2.0 * pad);
-            fill_state(Hit::Bell, bell);
-            p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text);
+            p.scaled(bell, give(Hit::Bell), || {
+                p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
+            });
             if crate::notes::count() > 0 {
                 p.fill_circle(
                     bell.x + bell.w / 2.0 + 6.0,
@@ -2465,14 +2477,13 @@ impl Bar {
             if cfg.volume_icon {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
-                fill_state(Hit::Volume, r);
-                draw_volume(p, r, &theme);
+                p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
                 volume_rect = Some(r);
             }
             if let Some(u) = &privacy {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
-                draw_privacy(p, r, u, hover, &theme);
+                draw_privacy(p, r, u, &theme);
                 privacy_rect = Some(r);
             }
             let tw = tray_slot();
@@ -2480,11 +2491,10 @@ impl Bar {
                 let r = RectF::new(x - tw, pad, tw, h - 2.0 * pad);
                 x -= tw;
                 at(p, spot(Hit::Tray(icon.id)), r);
-                fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
-                    p.bitmap(&b, ir, 1.0);
+                    p.scaled(ir, give(Hit::Tray(icon.id)), || p.bitmap(&b, ir, 1.0));
                 }
                 p.end_shift();
                 crate::tray::set_rect(
@@ -2501,26 +2511,21 @@ impl Bar {
             if has_tray && !tray_hidden.is_empty() {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
-                fill_state(Hit::Overflow, r);
                 let up = self.edge == Edge::Bottom;
-                p.glyph(
-                    if up { '\u{E70E}' } else { '\u{E70D}' },
-                    r,
-                    11.0,
-                    theme.text,
-                );
+                let g = if up { '\u{E70E}' } else { '\u{E70D}' };
+                p.scaled(r, give(Hit::Overflow), || p.glyph(g, r, 11.0, theme.text));
                 overflow_rect = Some(r);
             }
             if let Some(np) = &player {
                 let r = RectF::new(x - PLAYER_W - 6.0, pad, PLAYER_W, h - 2.0 * pad);
                 x = r.x;
-                player_rects = Some(draw_player(p, r, np, hover, &theme));
+                player_rects = Some(draw_player(p, r, np, &theme));
             }
             if let Some(t) = &perf {
                 let pw = p.measure(t, PERF_SIZE, 400).ceil() + 16.0;
                 let r = RectF::new(x - pw - 6.0, pad, pw, h - 2.0 * pad);
                 x = r.x;
-                draw_perf(p, r, t, hover, &theme);
+                draw_perf(p, r, t, &theme);
                 perf_rect = Some(r);
             }
             let right_edge = x;
@@ -2554,10 +2559,9 @@ impl Bar {
                 let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
                 at(p, spot(hit), r);
-                if is_active && hover != Some(hit) {
+                if is_active {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
-                fill_state(hit, r);
                 crate::badges::draw_attention(p, r, grp);
                 let icon = crate::render::bar_icon();
                 let ix = if labels {
@@ -2565,18 +2569,8 @@ impl Bar {
                 } else {
                     r.x + (r.w - icon) / 2.0
                 };
-                let iy = r.y + (r.h - icon) / 2.0;
-                let opacity = if t.minimized { 0.6 } else { 1.0 };
-                match crate::icons::for_window(t.hwnd, p.px(icon)) {
-                    Some(b) => p.bitmap(&b, RectF::new(ix, iy, icon, icon), opacity),
-                    None => p.fill_round_rect(
-                        RectF::new(ix, iy, icon, icon),
-                        4.0,
-                        theme.text_dim.with_alpha(0.4),
-                    ),
-                }
-                draw_mute_badge(p, RectF::new(ix, iy, icon, icon), t.hwnd, &theme);
-                crate::badges::draw(p, RectF::new(ix, iy, icon, icon), grp, theme.bar_bg);
+                let ir = RectF::new(ix, r.y + (r.h - icon) / 2.0, icon, icon);
+                p.scaled(ir, give(hit), || draw_task_icon(p, t, ir, grp, &theme));
                 if labels {
                     let tx = ix + icon + 8.0;
                     let tr = RectF::new(tx, r.y, (r.x + r.w - 8.0) - tx, r.h);
@@ -2770,8 +2764,8 @@ impl Bar {
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
-        let hover = self.hover;
-        let pressed = self.pressed;
+        let press = self.press;
+        let give = |hit: Hit| press_scale(press, hit);
         let edge_bottom = self.edge == Edge::Bottom;
         let time = self.time.clone();
         let mut layout = Layout::default();
@@ -2788,21 +2782,15 @@ impl Bar {
             };
             let bg = RectF::new((w - pill) / 2.0, 0.0, pill, h);
             p.fill_round_rect(bg, 8.0, theme.bar_bg);
-            let fill_state = |hit: Hit, r: RectF| {
-                if pressed == Some(hit) {
-                    p.fill_round_rect(r, 6.0, theme.pressed);
-                } else if hover == Some(hit) {
-                    p.fill_round_rect(r, 6.0, theme.hover);
-                }
-            };
             let mut x = x0 + pad;
 
             let beckon = RectF::new(x, pad, cell, cell);
             at(p, spot(Hit::Beckon), beckon);
-            fill_state(Hit::Beckon, beckon);
             let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
-            p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
-            p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            p.scaled(beckon, give(Hit::Beckon), || {
+                p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
+                p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
+            });
             if crate::update::available().is_some() {
                 p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
             }
@@ -2815,15 +2803,13 @@ impl Bar {
                 at(p, pin_spot(pin), r);
                 if open_pin == Some(i) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
-                } else {
-                    fill_state(Hit::Pin(i), r);
                 }
                 let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                if group_active(running, active) && hover != Some(Hit::Pin(i)) {
+                if group_active(running, active) {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
                 crate::badges::draw_attention(p, r, running);
-                draw_pin(p, pin, r, &theme);
+                p.scaled(r, give(Hit::Pin(i)), || draw_pin(p, pin, r, &theme));
                 draw_pin_running(p, r, running, active, edge_bottom, 12.0, &theme);
                 p.end_shift();
                 layout.pins.push((r, i));
@@ -2835,8 +2821,7 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell + 4.0;
                 at(p, spot(Hit::Desktops), r);
-                fill_state(Hit::Desktops, r);
-                draw_desktops(p, r, cur, &theme);
+                p.scaled(r, give(Hit::Desktops), || draw_desktops(p, r, cur, &theme));
                 p.end_shift();
                 layout.desktops = Some(r);
             }
@@ -2848,10 +2833,9 @@ impl Bar {
                 let grp = group_of(members, t.hwnd);
                 let is_active = group_active(grp, active);
                 at(p, spot(hit), r);
-                if is_active && hover != Some(hit) {
+                if is_active {
                     p.fill_round_rect(r, 6.0, theme.hover);
                 }
-                fill_state(hit, r);
                 crate::badges::draw_attention(p, r, grp);
                 let icon = crate::render::bar_icon();
                 let ir = RectF::new(
@@ -2860,13 +2844,7 @@ impl Bar {
                     icon,
                     icon,
                 );
-                let opacity = if t.minimized { 0.6 } else { 1.0 };
-                match crate::icons::for_window(t.hwnd, p.px(icon)) {
-                    Some(b) => p.bitmap(&b, ir, opacity),
-                    None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.4)),
-                }
-                draw_mute_badge(p, ir, t.hwnd, &theme);
-                crate::badges::draw(p, ir, grp, theme.bar_bg);
+                p.scaled(ir, give(hit), || draw_task_icon(p, t, ir, grp, &theme));
                 let py = if edge_bottom {
                     r.y + r.h - 2.5
                 } else {
@@ -2880,8 +2858,9 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, spot(Hit::TaskMore), r);
-                fill_state(Hit::TaskMore, r);
-                p.glyph('\u{E712}', r, 12.0, theme.text);
+                p.scaled(r, give(Hit::TaskMore), || {
+                    p.glyph('\u{E712}', r, 12.0, theme.text)
+                });
                 p.end_shift();
                 layout.task_more = Some(r);
                 layout.task_hidden = tasks[shown_n..]
@@ -2893,14 +2872,14 @@ impl Bar {
                 let r = RectF::new(x + 6.0, pad, PLAYER_W, cell);
                 x += PLAYER_W + 6.0;
                 at(p, spot(Hit::MediaInfo), r);
-                layout.player = Some(draw_player(p, r, np, hover, &theme));
+                layout.player = Some(draw_player(p, r, np, &theme));
                 p.end_shift();
             }
             if let Some(t) = &perf {
                 let r = RectF::new(x + 6.0, pad, perf_w - 6.0, cell);
                 x += perf_w;
                 at(p, spot(Hit::Perf), r);
-                draw_perf(p, r, t, hover, &theme);
+                draw_perf(p, r, t, &theme);
                 p.end_shift();
                 layout.perf = Some(r);
             }
@@ -2915,7 +2894,7 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, spot(Hit::Privacy), r);
-                draw_privacy(p, r, u, hover, &theme);
+                draw_privacy(p, r, u, &theme);
                 p.end_shift();
                 layout.privacy = Some(r);
             }
@@ -2924,11 +2903,10 @@ impl Bar {
                 let r = RectF::new(x, pad, tw, cell);
                 x += tw;
                 at(p, spot(Hit::Tray(icon.id)), r);
-                fill_state(Hit::Tray(icon.id), r);
                 let ti = tray_icon();
                 let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
-                    p.bitmap(&b, ir, 1.0);
+                    p.scaled(ir, give(Hit::Tray(icon.id)), || p.bitmap(&b, ir, 1.0));
                 }
                 p.end_shift();
                 crate::tray::set_rect(
@@ -2946,13 +2924,8 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, spot(Hit::Overflow), r);
-                fill_state(Hit::Overflow, r);
-                p.glyph(
-                    if edge_bottom { '\u{E70E}' } else { '\u{E70D}' },
-                    r,
-                    11.0,
-                    theme.text,
-                );
+                let g = if edge_bottom { '\u{E70E}' } else { '\u{E70D}' };
+                p.scaled(r, give(Hit::Overflow), || p.glyph(g, r, 11.0, theme.text));
                 p.end_shift();
                 layout.overflow = Some(r);
             }
@@ -2960,16 +2933,16 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, spot(Hit::Volume), r);
-                fill_state(Hit::Volume, r);
-                draw_volume(p, r, &theme);
+                p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
                 p.end_shift();
                 layout.volume = Some(r);
             }
             let bell = RectF::new(x, pad, cell, cell);
             x += cell + 2.0;
             at(p, spot(Hit::Bell), bell);
-            fill_state(Hit::Bell, bell);
-            p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text);
+            p.scaled(bell, give(Hit::Bell), || {
+                p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
+            });
             if crate::notes::count() > 0 {
                 p.fill_circle(
                     bell.x + bell.w / 2.0 + 6.0,
@@ -2982,7 +2955,6 @@ impl Bar {
             layout.bell = bell;
             let clock = RectF::new(x, pad, clock_w, cell);
             at(p, spot(Hit::Clock), clock);
-            fill_state(Hit::Clock, clock);
             if !cfg.hide_clock {
                 p.text(&time, clock, clock_size, 400, true, theme.text);
             }
@@ -3072,10 +3044,93 @@ impl Bar {
         }
     }
 
-    /// Screen point on the bar's inner edge, centered on `hit`; popups open from here.
-    /// Draws the bar and shows it. When only hover or press state changed
-    /// (same content, same layout), tells the compositor that only those
-    /// buttons changed, so it doesn't recompose the whole bar.
+    /// Brings the pressed button's animation in line with what is pressed: it
+    /// gives way under the pointer and springs back when let go.
+    fn step_press(&mut self) {
+        let pressed = self.pressed.filter(|h| gives_way(*h));
+        self.press = match (pressed, self.press) {
+            _ if !anim::enabled() => None,
+            (Some(h), Some((was, run))) if was == h && run.end() < 1.0 => Some((h, run)),
+            (Some(h), was) => {
+                let from = press_scale(was, h);
+                Some((h, Run::new(from, PRESSED, anim::PRESS_MS, Curve::Out)))
+            }
+            (None, Some((h, run))) if run.end() < 1.0 => {
+                Some((h, Run::new(run.now(), 1.0, anim::RELEASE_MS, Curve::Out)))
+            }
+            (None, Some((_, run))) if run.done() => None,
+            (None, was) => was,
+        };
+    }
+
+    /// Whether the next frame shows the pressed button differently.
+    fn pressing(&self) -> bool {
+        self.press
+            .is_some_and(|(_, run)| !run.done() || run.end() == 1.0)
+    }
+
+    /// Puts the highlight on the button under the pointer, and pulses on the
+    /// pins of apps that are starting. The compositor shows both, so a pointer
+    /// wandering over the bar doesn't have it drawn again and again.
+    fn show_marks(&self) {
+        let (Some(s), Some(theme)) = (self.surface.as_ref(), shared(|s| s.theme)) else {
+            return;
+        };
+        let open = crate::folders::open_pin();
+        let hover = self.hover.and_then(|h| {
+            if matches!(h, Hit::Pin(i) if open == Some(i)) {
+                return None; // drawn as open
+            }
+            Some(Mark {
+                key: spot(h),
+                rect: self.hit_rect(h)?,
+                radius: 6.0,
+                color: if self.pressed == Some(h) {
+                    theme.pressed
+                } else {
+                    theme.hover
+                },
+            })
+        });
+        s.highlight(hover, self.scale());
+        let pulses = self.starting(theme.text.with_alpha(0.16));
+        s.pulse(&pulses, self.scale());
+    }
+
+    /// The pins of apps that are starting and have no new window yet.
+    fn starting(&self, color: crate::render::Rgba) -> Vec<Mark> {
+        STARTING.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.is_empty() {
+                return Vec::new();
+            }
+            let mut marks = Vec::new();
+            l.retain(|a| {
+                let Some(i) = pin_with(&a.target) else {
+                    return false; // unpinned
+                };
+                let windows = self.layout.pin_windows.get(i).map_or(0, Vec::len);
+                if a.over() || windows > a.windows_on(self.hwnd) {
+                    START_ENDED.with(|c| c.set(true));
+                    return false;
+                }
+                if let Some(rect) = self.hit_rect(Hit::Pin(i)) {
+                    marks.push(Mark {
+                        key: spot(Hit::Pin(i)),
+                        rect,
+                        radius: 6.0,
+                        color,
+                    });
+                }
+                true
+            });
+            marks
+        })
+    }
+
+    /// Draws the bar and shows it. When only press state changed (same
+    /// content, same layout), tells the compositor that only those buttons
+    /// changed, so it doesn't recompose the whole bar.
     fn render_and_present(&mut self) -> bool {
         let light = self.model.is_some();
         let was_gliding = self.gliding;
@@ -3092,22 +3147,21 @@ impl Bar {
             return false;
         }
         let now = (
-            self.hover,
-            self.pressed,
+            self.press.map(|(h, _)| h),
             self.drag.is_some_and(|d| d.active),
             crate::folders::open_pin(),
         );
         let was = std::mem::replace(&mut self.painted, now);
         let all = std::mem::take(&mut self.all_changed) || was_gliding || self.gliding;
-        if self.gliding {
+        if self.gliding || self.pressing() {
             anim::next_frame(self.hwnd);
         }
         if std::mem::take(&mut self.move_pending) {
             self.move_window();
         }
         let dirty = match before {
-            Some(old) if !all && old == self.layout && !now.2 && !was.2 && now.3 == was.3 => {
-                [was.0, was.1, now.0, now.1]
+            Some(old) if !all && old == self.layout && !now.1 && !was.1 && now.2 == was.2 => {
+                [was.0, now.0]
                     .into_iter()
                     .flatten()
                     .filter_map(|h| self.hit_rect(h))
@@ -3126,6 +3180,7 @@ impl Bar {
             right: ((r.x + r.w + 2.0) * sc).ceil() as i32,
             bottom: ((r.y + r.h + 2.0) * sc).ceil() as i32,
         });
+        self.show_marks();
         s.present(px)
     }
 
@@ -3165,6 +3220,7 @@ impl Bar {
         }
     }
 
+    /// Screen point on the bar's inner edge, centered on `hit`; popups open from here.
     fn anchor_for(&self, hit: Hit) -> POINT {
         let r = self.hit_rect(hit).unwrap_or_default();
         let s = self.scale();
@@ -3343,7 +3399,87 @@ fn paint(hwnd: HWND) {
     paint_light(hwnd);
 }
 
-/// Repaints after only hover, press or drag state changed: reuses the model.
+/// After only the hovered or pressed button changed.
+fn touched(hwnd: HWND) {
+    let press = with_bar(hwnd, |b| {
+        b.show_marks();
+        b.pressed.is_some() || b.press.is_some()
+    });
+    if press == Some(true) {
+        paint_light(hwnd);
+    }
+}
+
+/// An app was opened from a pin with this target: its button on the bars
+/// pulses until it has a new window, or for a few seconds.
+pub fn starting(target: &str) {
+    if !anim::enabled() || !has_windows(target) {
+        return;
+    }
+    let Some(i) = pin_with(target) else { return };
+    BARS.with(|b| {
+        let Ok(bars) = b.try_borrow() else { return };
+        let windows = bars
+            .iter()
+            .map(|b| {
+                let n = b.layout.pin_windows.get(i).map_or(0, Vec::len);
+                (b.hwnd.0 as isize, n)
+            })
+            .collect();
+        STARTING.with(|l| {
+            let mut l = l.borrow_mut();
+            l.retain(|a| a.target != target);
+            l.push(Starting {
+                target: target.to_string(),
+                since: std::time::Instant::now(),
+                windows,
+            });
+        });
+        for b in bars.iter() {
+            b.show_marks();
+        }
+    });
+}
+
+/// The place on the bars of the pin with this target.
+fn pin_with(target: &str) -> Option<usize> {
+    shared(|s| s.pins.iter().position(|p| p.target == target)).flatten()
+}
+
+/// An app that was opened and has no new window yet.
+struct Starting {
+    target: String,
+    since: std::time::Instant,
+    /// How many windows it had on each bar (by window) before.
+    windows: Vec<(isize, usize)>,
+}
+
+impl Starting {
+    /// It took too long, or opened no window: leave it be.
+    fn over(&self) -> bool {
+        self.since.elapsed() >= std::time::Duration::from_secs(5)
+    }
+
+    fn windows_on(&self, bar: HWND) -> usize {
+        let bar = bar.0 as isize;
+        self.windows
+            .iter()
+            .find(|(h, _)| *h == bar)
+            .map_or(0, |(_, n)| *n)
+    }
+}
+
+/// Whether opening `target` should bring up a window its pin can recognize:
+/// apps do, web addresses, folders and documents open in something else.
+fn has_windows(target: &str) -> bool {
+    let t = target.to_ascii_lowercase();
+    t.starts_with("shell:appsfolder")
+        || [".exe", ".lnk", ".appref-ms"]
+            .iter()
+            .any(|e| t.ends_with(e))
+}
+
+/// Repaints after only press or drag state changed: reuses the model.
 fn paint_light(hwnd: HWND) {
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         with_bar(hwnd, |b| b.stale = true);
@@ -3355,6 +3491,14 @@ fn paint_light(hwnd: HWND) {
 fn paint_now(hwnd: HWND) {
     let _probe = crate::stats::probe("bar paint");
     let ok = with_bar(hwnd, |b| b.render_and_present()).unwrap_or(true);
+    if START_ENDED.with(|c| c.take()) {
+        // Its window came up on this bar: the other bars stop waiting too.
+        BARS.with(|b| {
+            if let Ok(bars) = b.try_borrow() {
+                bars.iter().for_each(Bar::show_marks);
+            }
+        });
+    }
     if !ok {
         // Device lost (driver update, GPU reset): rebuild everything from scratch.
         crate::render::reset_gfx();
@@ -3499,7 +3643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             crate::tray::click(id, crate::tray::Click::Hover, anchor);
                             match (crate::tray::tip(id), shared(|s| s.theme)) {
                                 (Some(t), Some(theme)) => {
-                                    crate::trayui::show_tip(&t, anchor, above, theme)
+                                    crate::trayui::name_tip(&t, anchor, above, theme)
                                 }
                                 _ => crate::trayui::hide_tip(),
                             }
@@ -3519,12 +3663,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                 }
                             } else if let (Some(text), Some(theme)) = (text, shared(|s| s.theme)) {
-                                crate::trayui::show_tip(&text, anchor, above, theme);
+                                crate::trayui::name_tip(&text, anchor, above, theme);
                             }
                         }
                         Some((_, anchor, above, Some(text))) => {
                             if let Some(theme) = shared(|s| s.theme) {
-                                crate::trayui::show_tip(&text, anchor, above, theme);
+                                crate::trayui::name_tip(&text, anchor, above, theme);
                             }
                         }
                         _ if changed => crate::trayui::hide_tip(),
@@ -3534,7 +3678,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         crate::preview::leave();
                     }
                     if changed {
-                        paint_light(hwnd);
+                        touched(hwnd);
                     }
                 }
             }
@@ -3548,7 +3692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 b.hover = None;
                 b.pressed = None;
             });
-            paint_light(hwnd);
+            touched(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -3571,6 +3715,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            crate::trayui::hide_tip();
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 let capture = with_bar(hwnd, |b| {
                     b.pressed = b.hit(x, y);
@@ -3842,7 +3987,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         anim::WM_FRAME => {
             let _probe = crate::stats::probe("bar glide");
-            if with_bar(hwnd, |b| b.all_changed = true).is_some() {
+            if with_bar(hwnd, |b| b.all_changed |= b.gliding).is_some() {
                 paint_light(hwnd);
             } else {
                 anim::next_frame(hwnd); // the bar list is busy
@@ -4964,7 +5109,35 @@ fn pin_menu(bar: HWND, index: usize, running: Vec<HWND>) {
 
 #[cfg(test)]
 mod tests {
-    use super::move_button;
+    use super::*;
+
+    #[test]
+    fn only_apps_pulse_until_their_window_is_there() {
+        assert!(has_windows(r"C:\Apps\Steam.exe"));
+        assert!(has_windows(r"shell:AppsFolder\Valve.Steam"));
+        assert!(has_windows(r"C:\Links\Brave.LNK"));
+        assert!(!has_windows("https://example.com/a.exe?b"));
+        assert!(!has_windows(r"C:\Users"));
+        assert!(!has_windows(r"C:\notes.txt"));
+        let s = Starting {
+            target: String::new(),
+            since: std::time::Instant::now(),
+            windows: vec![(5, 2)],
+        };
+        assert!(!s.over());
+        assert_eq!(s.windows_on(HWND(5 as *mut _)), 2);
+        assert_eq!(s.windows_on(HWND(6 as *mut _)), 0);
+    }
+
+    #[test]
+    fn a_pressed_button_shrinks_alone() {
+        let run = Run::new(PRESSED, PRESSED, 0, Curve::Out);
+        let press = Some((Hit::Bell, run));
+        assert_eq!(press_scale(press, Hit::Bell), PRESSED);
+        assert_eq!(press_scale(press, Hit::Volume), 1.0);
+        assert_eq!(press_scale(None, Hit::Bell), 1.0);
+        assert!(gives_way(Hit::Pin(0)) && !gives_way(Hit::Clock));
+    }
 
     #[test]
     fn a_dropped_button_goes_where_the_line_was() {

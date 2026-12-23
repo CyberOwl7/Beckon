@@ -330,6 +330,7 @@ struct Menu {
     row_rects: Vec<RectF>,
     /// How far the rows are scrolled, when not all fit.
     scroll: f32,
+    coast: crate::anim::Coast,
     /// When the wheel last scrolled the rows.
     wheel_scrolled: Option<std::time::Instant>,
     /// The selected row at the last paint: a new one is scrolled into view.
@@ -506,6 +507,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.found_extra.clear();
         m.found_query.clear();
         m.dragging = None;
+        m.coast.stop();
         m.scroll = 0.0;
         m.caret_on = true;
         m.anchor = at;
@@ -627,6 +629,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             dragging: None,
             row_rects: Vec::new(),
             scroll: 0.0,
+            coast: Default::default(),
             wheel_scrolled: None,
             scrolled_to: 0,
             tracking: false,
@@ -1293,6 +1296,7 @@ impl Menu {
             // Notes above the first row that can be selected come along.
             let first = (0..self.selected).all(|i| !self.selectable(i));
             let top = if first { 0.0 } else { top };
+            self.coast.stop();
             self.scroll = self.scroll.max(end + PAD - view).min(top);
         }
         self.scroll = self.scroll.clamp(0.0, max);
@@ -1300,7 +1304,11 @@ impl Menu {
 
     /// Scrolls the rows by `by`. True if they moved.
     fn scroll_rows(&mut self, by: f32) -> bool {
-        let to = (self.scroll + by).clamp(0.0, self.rows_view().1);
+        let want = self.scroll + by;
+        let to = want.clamp(0.0, self.rows_view().1);
+        if to != want {
+            self.coast.stop(); // at the end
+        }
         std::mem::replace(&mut self.scroll, to) != to
     }
 
@@ -2465,6 +2473,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let changed = crate::textbox::key(&mut m.query, vk, typed)?;
                 m.caret_on = true;
                 if changed {
+                    m.coast.stop();
                     m.scroll = 0.0;
                     m.rebuild_rows();
                 }
@@ -2562,6 +2571,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return false;
                 }
                 m.caret_on = true;
+                m.coast.stop();
                 m.scroll = 0.0;
                 m.rebuild_rows();
                 true
@@ -2636,6 +2646,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = with_menu(|m| {
+                let by = m.coast.step(hwnd)?;
+                let moved = m.scroll_rows(by) && m.visible;
+                if moved {
+                    m.hover = None;
+                }
+                moved.then_some(())
+            });
+            if moved.flatten().is_some() {
+                paint();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             // The wheel adjusts the slider under the pointer, else scrolls.
             let mut pt = crate::util::lparam_point(lparam);
@@ -2664,7 +2688,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if m.rows_view().1 > 0.0 {
                     m.wheel_scrolled = Some(std::time::Instant::now());
                 }
-                let moved = m.scroll_rows(-delta as f32 / 120.0 * 3.0 * ROW_H);
+                let by = -delta as f32 / 120.0 * 3.0 * ROW_H;
+                let by = m.coast.turn(hwnd, delta, by);
+                let moved = m.scroll_rows(by);
                 if moved {
                     m.hover = None;
                 }

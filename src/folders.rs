@@ -163,7 +163,9 @@ struct Level {
     /// The entry whose sublist is open.
     open_child: Option<usize>,
     title_hover: bool,
-    scroll: usize,
+    /// The first row shown (part of one while the list glides).
+    scroll: f32,
+    coast: crate::anim::Coast,
     tracking: bool,
 }
 
@@ -389,7 +391,8 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
             hover: None,
             open_child: None,
             title_hover: false,
-            scroll: 0,
+            scroll: 0.0,
+            coast: Default::default(),
             tracking: false,
         })
     });
@@ -418,13 +421,35 @@ fn panel(theme: &Theme) -> Rgba {
     }
 }
 
-fn row_rect(i: usize, scroll: usize) -> RectF {
+impl Level {
+    /// Scrolls by `by` rows. True if that moved the list.
+    fn scroll_by(&mut self, by: f32) -> bool {
+        let max = self.entries.len().saturating_sub(MAX_ROWS) as f32;
+        let want = self.scroll + by;
+        let mut to = want.clamp(0.0, max);
+        if to != want {
+            self.coast.stop(); // at the end
+        }
+        if !self.coast.gliding() {
+            to = to.round(); // it comes to rest on whole rows
+        }
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+}
+
+fn row_rect(i: usize, scroll: f32) -> RectF {
     RectF::new(
         PAD,
-        TITLE_H + PAD + (i.saturating_sub(scroll)) as f32 * ROW_H,
+        TITLE_H + PAD + (i as f32 - scroll) * ROW_H,
         WIDTH - 2.0 * PAD,
         ROW_H,
     )
+}
+
+/// The row at height `y`, if the list reaches down to it.
+fn row_at(y: f32, scroll: f32) -> Option<usize> {
+    let down = (y - TITLE_H - PAD) / ROW_H;
+    (down < MAX_ROWS as f32).then(|| (scroll + down.max(0.0)).floor() as usize)
 }
 
 fn paint(hwnd: HWND) {
@@ -494,14 +519,17 @@ fn paint(hwnd: HWND) {
                     } else {
                         "Empty"
                     },
-                    row_rect(0, 0).inset(12.0, 0.0),
+                    row_rect(0, 0.0).inset(12.0, 0.0),
                     13.0,
                     400,
                     false,
                     theme.text_dim,
                 );
             }
-            for (i, e) in lv.entries.iter().enumerate().skip(lv.scroll).take(MAX_ROWS) {
+            // Rows partly out of view while the list glides.
+            p.push_clip(RectF::new(0.0, TITLE_H + PAD, wd, hd - TITLE_H - 2.0 * PAD));
+            let first = lv.scroll.floor() as usize;
+            for (i, e) in lv.entries.iter().enumerate().skip(first).take(MAX_ROWS + 1) {
                 let rr = row_rect(i, lv.scroll);
                 if lv.hover == Some(i) || lv.open_child == Some(i) {
                     p.fill_round_rect(rr, 6.0, theme.hover);
@@ -539,13 +567,13 @@ fn paint(hwnd: HWND) {
                     );
                 }
             }
+            p.pop_clip();
             let n = lv.entries.len();
             if n > MAX_ROWS {
                 // Scroll position.
                 let track = hd - TITLE_H - 2.0 * PAD;
                 let thumb = (track * MAX_ROWS as f32 / n as f32).max(16.0);
-                let top =
-                    TITLE_H + PAD + (track - thumb) * lv.scroll as f32 / (n - MAX_ROWS) as f32;
+                let top = TITLE_H + PAD + (track - thumb) * lv.scroll / (n - MAX_ROWS) as f32;
                 p.fill_round_rect(
                     RectF::new(wd - 5.0, top, 3.0, thumb),
                     1.5,
@@ -573,8 +601,8 @@ fn hit(hwnd: HWND, lparam: LPARAM) -> Option<(usize, Hit)> {
         if y < TITLE_H {
             return Some((depth, Hit::Title));
         }
-        let i = lv.scroll + ((y - TITLE_H - PAD) / ROW_H).floor().max(0.0) as usize;
-        (i < lv.entries.len() && i < lv.scroll + MAX_ROWS).then_some((depth, Hit::Row(i)))
+        let i = row_at(y, lv.scroll)?;
+        (i < lv.entries.len()).then_some((depth, Hit::Row(i)))
     })
 }
 
@@ -642,6 +670,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             close_all();
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = LEVELS.with(|l| {
+                let mut l = l.try_borrow_mut().ok()?;
+                let lv = l.iter_mut().find(|v| v.hwnd == hwnd)?;
+                let by = lv.coast.step(hwnd)?;
+                lv.scroll_by(by).then_some(())
+            });
+            if moved.is_some() {
+                paint(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let rows = crate::util::wheel_steps(wparam, 3.0);
             // The wheel goes to the focused (first) list; scroll the one under the pointer.
@@ -651,12 +691,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let changed = LEVELS.with(|l| {
                 let mut l = l.borrow_mut();
                 let lv = l.iter_mut().find(|v| v.hwnd == target)?;
-                let max = lv.entries.len().saturating_sub(MAX_ROWS);
-                let next = lv.scroll.saturating_add_signed(-rows as isize).min(max);
-                (next != lv.scroll).then(|| {
-                    lv.scroll = next;
-                    lv.hwnd
-                })
+                let max = lv.entries.len().saturating_sub(MAX_ROWS) as f32;
+                let room = match rows {
+                    0 => false,
+                    1.. => lv.scroll > 0.0,
+                    _ => lv.scroll < max,
+                };
+                if !room {
+                    return None;
+                }
+                // Whole rows, however finely the wheel turns.
+                let by = lv.coast.turn(lv.hwnd, 120 * rows, -rows as f32);
+                lv.scroll_by(by);
+                Some(lv.hwnd)
             });
             if let Some(h) = changed {
                 close_from(
@@ -726,5 +773,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_are_found_while_the_list_glides() {
+        let top = TITLE_H + PAD;
+        assert_eq!(row_at(top + 1.0, 3.0), Some(3));
+        assert_eq!(row_at(top + ROW_H - 1.0, 3.5), Some(4));
+        // Every row is where it is drawn.
+        let r = row_rect(7, 2.25);
+        assert_eq!(row_at(r.y + 1.0, 2.25), Some(7));
+        assert_eq!(row_at(top + MAX_ROWS as f32 * ROW_H, 0.0), None);
     }
 }

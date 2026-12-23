@@ -188,6 +188,7 @@ struct Level {
     hover: Option<usize>,
     open_child: Option<usize>,
     scroll: f32,
+    coast: crate::anim::Coast,
     tracking: bool,
     /// Last pointer position, so a move that isn't one doesn't steal the keyboard highlight.
     last_mouse: isize,
@@ -462,6 +463,7 @@ fn open_level(items: Vec<Item>, place: Place) {
             hover: None,
             open_child: None,
             scroll: 0.0,
+            coast: Default::default(),
             tracking: false,
             last_mouse: -1,
         })
@@ -724,6 +726,20 @@ fn pick(depth: usize, i: usize) {
     }
 }
 
+impl Level {
+    fn scroll_by(&mut self, by: f32) {
+        let full = self.tops.last().copied().unwrap_or(0.0)
+            + self.items.last().map_or(0.0, |i| i.height())
+            + PAD;
+        let max = (full - self.size.1 as f32 * 96.0 / self.dpi as f32).max(0.0);
+        let to = self.scroll + by;
+        self.scroll = to.clamp(0.0, max);
+        if self.scroll != to {
+            self.coast.stop(); // at the end
+        }
+    }
+}
+
 /// Keeps item `i` of the level at `depth` scrolled into view.
 fn scroll_into_view(depth: usize, i: usize) {
     LEVELS.with(|l| {
@@ -733,8 +749,10 @@ fn scroll_into_view(depth: usize, i: usize) {
             let top = lv.tops[i] - PAD;
             let bottom = top + lv.items[i].height();
             if top < lv.scroll {
+                lv.coast.stop();
                 lv.scroll = top;
             } else if bottom > lv.scroll + view {
+                lv.coast.stop();
                 lv.scroll = bottom - view;
             }
         }
@@ -874,8 +892,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        crate::anim::WM_FRAME => {
+            let moved = LEVELS.with(|l| {
+                let mut l = l.try_borrow_mut().ok()?;
+                let lv = l.iter_mut().find(|v| v.hwnd == hwnd)?;
+                let by = lv.coast.step(hwnd)?;
+                lv.scroll_by(by);
+                Some(())
+            });
+            if moved.is_some() {
+                paint(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
-            let delta = crate::util::wheel_delta(wparam) as f32;
+            let delta = crate::util::wheel_delta(wparam);
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let target = WindowFromPoint(pt);
@@ -884,12 +915,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             LEVELS.with(|l| {
                 if let Some(lv) = l.borrow_mut().get_mut(depth) {
-                    let s = lv.dpi as f32 / 96.0;
-                    let full = lv.tops.last().copied().unwrap_or(0.0)
-                        + lv.items.last().map_or(0.0, |i| i.height())
-                        + PAD;
-                    let max = (full - lv.size.1 as f32 / s).max(0.0);
-                    lv.scroll = (lv.scroll - delta / 120.0 * row_h() * 3.0).clamp(0.0, max);
+                    let by = -delta as f32 / 120.0 * row_h() * 3.0;
+                    let by = lv.coast.turn(lv.hwnd, delta, by);
+                    lv.scroll_by(by);
                 }
             });
             close_from(depth + 1);
