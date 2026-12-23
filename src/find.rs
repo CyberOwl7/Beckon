@@ -107,9 +107,18 @@ impl Found {
             Found::Setting { uri, .. } => open_setting(uri),
             Found::Tab { hwnd, title, .. } => {
                 crate::winlist::activate(crate::util::isize_to_hwnd(*hwnd));
-                if let Some(tx) = worker() {
-                    let _ = tx.send(Job::SelectTab(*hwnd, title.clone()));
-                }
+                // Not on the search worker: it may still be looking for files.
+                let (hwnd, title) = (*hwnd, title.clone());
+                let _ =
+                    std::thread::Builder::new()
+                        .name("beckon-tab".into())
+                        .spawn(move || unsafe {
+                            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                            if let Err(e) = select_tab(hwnd, &title) {
+                                tracing::warn!("could not switch to the tab: {e}");
+                            }
+                            CoUninitialize();
+                        });
             }
         }
     }
@@ -1106,11 +1115,6 @@ pub fn settings(q: &str) -> Vec<(u32, Found)> {
 
 // ---------- Worker ----------
 
-enum Job {
-    Search(Request),
-    SelectTab(isize, String),
-}
-
 struct Request {
     gen: u64,
     query: String,
@@ -1122,9 +1126,9 @@ struct Request {
 
 static GEN: AtomicU64 = AtomicU64::new(0);
 static RESULTS: Mutex<(u64, Vec<(u32, Found)>)> = Mutex::new((0, Vec::new()));
-static WORKER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+static WORKER: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
 
-fn worker() -> Option<Sender<Job>> {
+fn worker() -> Option<Sender<Request>> {
     let m = WORKER.get_or_init(|| {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new()
@@ -1174,14 +1178,14 @@ pub fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
         Vec::new()
     };
     if let Some(tx) = worker() {
-        let _ = tx.send(Job::Search(Request {
+        let _ = tx.send(Request {
             gen,
             query: q.to_string(),
             notify: notify.0 as isize,
             browsers,
             files,
             tabs,
-        }));
+        });
     }
     gen
 }
@@ -1199,7 +1203,7 @@ pub fn warm_up() {
     load_tasks();
 }
 
-fn run(rx: Receiver<Job>) {
+fn run(rx: Receiver<Request>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -1208,15 +1212,15 @@ fn run(rx: Receiver<Job>) {
     loop {
         // Ten minutes without a search: the file index (several MB) and the
         // tab lists are given back until the next one.
-        let mut job = match rx.recv_timeout(Duration::from_secs(600)) {
-            Ok(job) => job,
+        let mut req = match rx.recv_timeout(Duration::from_secs(600)) {
+            Ok(req) => req,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if files.take().is_some() {
                     tracing::info!("file index dropped (no search for a while)");
                 }
                 tabs = TabCache::default();
                 match rx.recv() {
-                    Ok(job) => job,
+                    Ok(req) => req,
                     Err(_) => return,
                 }
             }
@@ -1224,92 +1228,138 @@ fn run(rx: Receiver<Job>) {
         };
         // Only the newest search matters.
         while let Ok(next) = rx.try_recv() {
-            match (&job, &next) {
-                (Job::Search(_), Job::Search(_)) => job = next,
-                _ => {
-                    handle(job, &mut tabs, &mut files);
-                    job = next;
-                }
-            }
+            req = next;
         }
-        handle(job, &mut tabs, &mut files);
+        handle(req, &mut tabs, &mut files);
     }
 }
 
-fn handle(job: Job, tabs: &mut TabCache, index: &mut Option<index::Index>) {
-    match job {
-        Job::SelectTab(hwnd, title) => {
-            if let Err(e) = select_tab(hwnd, &title) {
-                tracing::warn!("could not switch to the tab: {e}");
-            }
-        }
-        Job::Search(req) => {
-            let mut out: Vec<(u32, Found)> = Vec::new();
-            if req.tabs {
-                tabs.refresh(&req.browsers);
-                for (hwnd, browser, titles) in &tabs.windows {
-                    let mut seen: Vec<&String> = Vec::new();
-                    for t in titles {
-                        // The same tab can show up twice in the UI tree.
-                        if seen.contains(&t) {
-                            continue;
-                        }
-                        seen.push(t);
-                        if let Some(s) = score(&req.query, t) {
-                            out.push((
-                                s,
-                                Found::Tab {
-                                    hwnd: *hwnd,
-                                    title: t.clone(),
-                                    browser: browser.clone(),
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
+fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
+    // Quick answers first: each slower source adds to what is shown.
+    let ask_index = |ix: &Option<index::Index>| {
+        ix.as_ref()
+            .map(|ix| index::search(ix, &req.query, 12))
+            .unwrap_or_default()
+    };
+    let mut sent = None;
+    let mut own = Vec::new();
+    if req.files && index.is_some() {
+        own = ask_index(index);
+        publish(&req, &mut sent, &[&own], false);
+    }
+    let mut tabs_found = Vec::new();
+    if req.tabs {
+        tabs.refresh(&req.browsers);
+        tabs_found = matching_tabs(tabs, &req.query);
+    }
+    if stale(req.gen) {
+        return;
+    }
+    if !req.files {
+        publish(&req, &mut sent, &[&tabs_found], true);
+        return;
+    }
+    publish(&req, &mut sent, &[&tabs_found, &own], false);
+    if index.is_none() {
+        index::refresh_if_older(index, INDEX_AGE);
+        own = ask_index(index);
+        publish(&req, &mut sent, &[&tabs_found, &own], false);
+    }
+    if stale(req.gen) {
+        return;
+    }
+    let windows = windows_search(&req.query, req.gen, 12).unwrap_or_else(|e| {
+        tracing::debug!("Windows Search query failed: {e}");
+        Vec::new()
+    });
+    publish(&req, &mut sent, &[&tabs_found, &own, &windows], true);
+    // Beckon's own index is built again when it is over a minute old
+    // (about a second), so files made since then are found. Not while
+    // somebody types: the next search would have to wait for it.
+    if index.as_ref().is_some_and(|ix| ix.older_than(INDEX_AGE)) {
+        let paused = Instant::now();
+        while paused.elapsed() < Duration::from_millis(400) {
             if stale(req.gen) {
                 return;
             }
-            if req.files {
-                // Rebuild Beckon's own index first if it is over a minute old
-                // (about a second), so files made since then are found.
-                index::refresh_if_older(index, Duration::from_secs(60));
-                if stale(req.gen) {
-                    return;
-                }
-                let mut files = index
-                    .as_ref()
-                    .map(|ix| index::search(ix, &req.query, 12))
-                    .unwrap_or_default();
-                match windows_search(&req.query, req.gen, 12) {
-                    Ok(more) => {
-                        for f in more {
-                            if !files.iter().any(|(_, x)| x == &f.1) {
-                                files.push(f);
-                            }
-                        }
-                    }
-                    Err(e) => tracing::debug!("Windows Search query failed: {e}"),
-                }
-                out.extend(files);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        index::refresh_if_older(index, INDEX_AGE);
+        own = ask_index(index);
+        publish(&req, &mut sent, &[&tabs_found, &own, &windows], true);
+    }
+}
+
+/// How old Beckon's own file index may get before a search builds it again.
+const INDEX_AGE: Duration = Duration::from_secs(60);
+
+fn matching_tabs(tabs: &TabCache, query: &str) -> Vec<(u32, Found)> {
+    let mut out = Vec::new();
+    for (hwnd, browser, titles) in &tabs.windows {
+        let mut seen: Vec<&String> = Vec::new();
+        for t in titles {
+            // The same tab can show up twice in the UI tree.
+            if seen.contains(&t) {
+                continue;
             }
-            if stale(req.gen) {
-                return;
-            }
-            out.sort_by_key(|x| std::cmp::Reverse(x.0));
-            if let Ok(mut r) = RESULTS.lock() {
-                *r = (req.gen, out);
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    Some(crate::util::isize_to_hwnd(req.notify)),
-                    WM_BECKON_FOUND,
-                    WPARAM(req.gen as usize),
-                    LPARAM(0),
-                );
+            seen.push(t);
+            if let Some(s) = score(query, t) {
+                out.push((
+                    s,
+                    Found::Tab {
+                        hwnd: *hwnd,
+                        title: t.clone(),
+                        browser: browser.clone(),
+                    },
+                ));
             }
         }
+    }
+    out
+}
+
+/// `lists` as one, best first. What two lists have in common is taken from
+/// the earlier one.
+fn merged(lists: &[&[(u32, Found)]]) -> Vec<(u32, Found)> {
+    let mut out: Vec<(u32, Found)> = Vec::new();
+    for (i, list) in lists.iter().enumerate() {
+        for f in list.iter() {
+            if !lists[..i].iter().any(|l| l.iter().any(|(_, x)| x == &f.1)) {
+                out.push(f.clone());
+            }
+        }
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.0));
+    out
+}
+
+/// Hands what was found so far to the menu that asked, unless it has just
+/// that already (`sent`) or asked for something else meanwhile. An empty
+/// answer only goes out when it is `complete`.
+fn publish(
+    req: &Request,
+    sent: &mut Option<Vec<(u32, Found)>>,
+    lists: &[&[(u32, Found)]],
+    complete: bool,
+) {
+    let out = merged(lists);
+    if sent.as_ref() == Some(&out) || (sent.is_none() && out.is_empty() && !complete) {
+        return;
+    }
+    if let Ok(mut r) = RESULTS.lock() {
+        if stale(req.gen) {
+            return;
+        }
+        *r = (req.gen, out.clone());
+    }
+    *sent = Some(out);
+    unsafe {
+        let _ = PostMessageW(
+            Some(crate::util::isize_to_hwnd(req.notify)),
+            WM_BECKON_FOUND,
+            WPARAM(req.gen as usize),
+            LPARAM(0),
+        );
     }
 }
 
@@ -1412,6 +1462,9 @@ mod index {
     }
 
     impl Index {
+        pub fn older_than(&self, age: Duration) -> bool {
+            self.built.elapsed() >= age
+        }
         fn name(&self, e: &Entry) -> &str {
             &self.names[e.name as usize..e.name as usize + e.name_len as usize]
         }
@@ -1479,7 +1532,7 @@ mod index {
     /// Builds the index again when it is older than `age` (or was never
     /// built, or was dropped).
     pub fn refresh_if_older(index: &mut Option<Index>, age: Duration) {
-        if index.as_ref().is_none_or(|ix| ix.built.elapsed() >= age) {
+        if index.as_ref().is_none_or(|ix| ix.older_than(age)) {
             // The old index goes first, so two never exist side by side.
             *index = None;
             *index = Some(build());
@@ -1771,6 +1824,17 @@ mod tests {
     fn page_exists(uri: &str) -> bool {
         uri.strip_prefix("ms-settings:")
             .is_some_and(|page| page.is_empty() || PAGES.lines().any(|p| p == page))
+    }
+
+    #[test]
+    fn merged_results_are_sorted_and_not_repeated() {
+        let f = |s: u32, name: &str| {
+            let (path, name) = (format!("C:\\{name}"), name.to_string());
+            let folder = false;
+            (s, Found::File { path, name, folder })
+        };
+        let (own, windows) = ([f(5, "a"), f(9, "b")], [f(1, "a"), f(7, "c")]);
+        assert_eq!(merged(&[&own, &windows]), [f(9, "b"), f(7, "c"), f(5, "a")]);
     }
 
     #[test]
