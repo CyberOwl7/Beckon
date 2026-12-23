@@ -237,7 +237,11 @@ struct Layout {
 /// What a bar shows, gathered once per real change and reused by repaints
 /// that only change hover or press state (gathering it means copying the
 /// window list, grouping windows by app and copying pins and tray icons).
+#[derive(Clone)]
 struct Model {
+    /// How many virtual desktops there are and which is shown, if the bar
+    /// has their button.
+    desk: Option<(usize, usize)>,
     cfg: config::Bar,
     theme: Theme,
     tasks: Vec<crate::winlist::WindowInfo>,
@@ -1002,6 +1006,45 @@ pub fn repaint_all_light() {
     for h in bar_windows().into_iter().flatten() {
         with_bar(h, |b| b.all_changed = true);
         paint_light(h);
+    }
+}
+
+/// Window titles changed and nothing else did: repaints only the bars that
+/// show titles.
+pub fn titles_changed() {
+    let labels = shared(|s| s.cfg.task_labels).unwrap_or(true);
+    let Some(hwnds) = bar_windows() else {
+        return repaint_soon();
+    };
+    for h in hwnds {
+        if labels && with_bar(h, |b| b.mode != BarMode::Centered) == Some(true) {
+            paint(h);
+        }
+    }
+}
+
+/// Tray icons changed and nothing else did: the bars keep what they worked
+/// out about windows and pins.
+pub fn tray_changed() {
+    let Some(hwnds) = bar_windows() else {
+        return repaint_soon();
+    };
+    for h in hwnds {
+        let shows = with_bar(h, |b| {
+            let Some(m) = b.model.as_mut() else {
+                return true; // worked out anew by the next paint
+            };
+            if m.cfg.hide_tray {
+                return false;
+            }
+            let m = std::rc::Rc::make_mut(m);
+            (m.tray_shown, m.tray_hidden) = crate::tray::icons();
+            b.all_changed = true;
+            true
+        });
+        if shows == Some(true) {
+            paint_light(h);
+        }
     }
 }
 
@@ -1793,7 +1836,8 @@ impl Bar {
         // the bar up anywhere along it, so a pointer resting on the edge keeps
         // it up too, even away from the (narrower) bar; otherwise the bar hid
         // after the delay and the edge brought it straight back.
-        if (self.show_target > 0.0 && keeps_up(self.full_rect, m, bottom, pt)) || held() {
+        // (`held` asks Windows for open menus, so not for a hidden bar.)
+        if self.show_target > 0.0 && (keeps_up(self.full_rect, m, bottom, pt) || held()) {
             self.last_inside = now;
         }
         if self.show_target <= 0.0 {
@@ -1829,8 +1873,8 @@ impl Bar {
         } else if cfg.smart_hide || !crate::mouse::hook_live() {
             return;
         } else if self.show_target <= 0.0 {
-            if held() || self.edge_since.is_some() {
-                // Held open, or the pointer is resting at a shared edge.
+            if self.edge_since.is_some() {
+                // The pointer is resting at a shared edge.
                 unsafe {
                     SetTimer(Some(self.hwnd), TIMER_POLL, POLL_FAST_MS, None);
                 }
@@ -2002,6 +2046,7 @@ impl Bar {
             shared(|s| s.pins.clone()).unwrap_or_default()
         };
         let m = std::rc::Rc::new(Model {
+            desk: desktops_shown(&cfg),
             cfg,
             theme,
             tasks,
@@ -2066,7 +2111,7 @@ impl Bar {
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
         let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
-        let desk = desktops_shown(cfg);
+        let desk = m.desk;
         let mut desk_rect: Option<RectF> = None;
         let player = player_shown(cfg);
         let mut player_rects: Option<PlayerRects> = None;
@@ -2373,7 +2418,7 @@ impl Bar {
         } else {
             bar_pins.len() as f32 * cell + 4.0
         };
-        let desk = desktops_shown(cfg);
+        let desk = m.desk;
         let desk_w = if desk.is_some() { cell + 4.0 } else { 0.0 };
         let player = player_shown(cfg);
         let player_w = if player.is_some() {
@@ -3449,13 +3494,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_POLL => {
             let _probe = crate::stats::probe("bar poll");
-            if let Some(cfg) = shared(|s| s.cfg.clone()) {
-                let changed = with_bar(hwnd, |b| b.poll(&cfg));
-                with_bar(hwnd, |b| b.pace_poll(&cfg));
+            let polled = shared(|s| {
+                let changed = with_bar(hwnd, |b| {
+                    let changed = b.poll(&s.cfg);
+                    b.pace_poll(&s.cfg);
+                    changed
+                });
+                (changed, s.cfg.volume_icon)
+            });
+            if let Some((changed, volume_icon)) = polled {
                 if changed == Some(true) {
                     paint(hwnd);
                 } else if (!crate::audiowatch::live()
-                    && ((cfg.volume_icon && volume_changed()) || crate::audio::muted_changed()))
+                    && ((volume_icon && volume_changed()) || crate::audio::muted_changed()))
                     || crate::privacy::take_changed()
                 {
                     repaint_all();

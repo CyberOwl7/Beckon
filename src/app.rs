@@ -56,6 +56,10 @@ const HOOK_WATCH_MS: u32 = 10_000;
 thread_local! {
     /// `tray::CHANGED_*` bits gathered until the tray debounce timer fires.
     static TRAY_DIRTY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The window list needs a full refresh, not just the changed titles.
+    static LIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the first window event came that is not refreshed for yet.
+    static DIRTY_SINCE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which part of the cursor menu a trigger opens.
@@ -1151,13 +1155,37 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::winlist::WM_BECKON_WINDOWS_DIRTY => {
-            // Window events come in bursts; refresh once per burst.
-            let _ = SetTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE, 30, None);
+            if wparam.0 != crate::winlist::TITLES_ONLY {
+                LIST_DIRTY.with(|d| d.set(true));
+            }
+            // Window events come in bursts; refresh once per burst. Each one
+            // starts the wait again, but a steady stream of them can't put
+            // the refresh off for more than 100 ms.
+            let since = DIRTY_SINCE.with(|d| d.get());
+            if since.is_none_or(|t| t.elapsed() < std::time::Duration::from_millis(100)) {
+                DIRTY_SINCE.with(|d| d.set(Some(since.unwrap_or_else(std::time::Instant::now))));
+                let _ = SetTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE, 30, None);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_WINDOWS_DEBOUNCE => {
             let _probe = crate::stats::probe("window list refresh");
             let _ = KillTimer(Some(hwnd), TIMER_WINDOWS_DEBOUNCE);
+            DIRTY_SINCE.with(|d| d.set(None));
+            let mut changed = false;
+            if !LIST_DIRTY.with(|d| d.replace(false)) {
+                let titles = crate::winlist::refresh_titles();
+                if titles != crate::winlist::Titles::More {
+                    if crate::winlist::take_icon_dropped() {
+                        crate::bar::repaint_all();
+                    } else if titles == crate::winlist::Titles::Changed {
+                        crate::bar::titles_changed();
+                    }
+                    crate::startwin::check();
+                    return LRESULT(0);
+                }
+                changed = true;
+            }
             if crate::tray::prune() {
                 crate::bar::repaint_all();
             }
@@ -1165,7 +1193,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::shell::hide_minimized();
             }
             let icons = crate::winlist::take_icon_dropped();
-            if crate::winlist::refresh() || icons {
+            if crate::winlist::refresh() || icons || changed {
                 crate::aimp::check();
                 let alive: Vec<HWND> = crate::winlist::windows().iter().map(|w| w.hwnd).collect();
                 crate::icons::retain(&alive);
@@ -1235,7 +1263,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let _ = KillTimer(Some(hwnd), TIMER_TRAY_DEBOUNCE);
             let dirty = TRAY_DIRTY.with(|d| d.replace(0));
             if dirty & crate::tray::CHANGED_BAR != 0 {
-                crate::bar::repaint_all();
+                crate::bar::tray_changed();
             }
             if dirty & crate::tray::CHANGED_FLYOUT != 0 {
                 crate::trayui::refresh_flyout();

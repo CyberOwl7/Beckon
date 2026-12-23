@@ -33,6 +33,10 @@ const MAX_COUNT: usize = 24;
 const MIN_GAP: Duration = Duration::from_secs(3);
 /// A newly focused window is pictured this long after it gets the focus.
 const AFTER_FOCUS: Duration = Duration::from_millis(1000);
+/// Not again if its picture is newer than this: another one is taken when it
+/// loses the focus. (A picture has the window draw itself whole: 5 ms each,
+/// once Beckon's biggest single cost.)
+const FOCUS_GAP: Duration = Duration::from_secs(60);
 /// PW_RENDERFULLCONTENT: DirectX and other GPU content too.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
@@ -166,7 +170,13 @@ pub fn on_foreground(hwnd: HWND) {
     }
     // And the new one once it has drawn itself, so it has a picture even if
     // it is minimized soon (a minimized window can't be pictured).
-    request_at(hwnd, Instant::now() + AFTER_FOCUS);
+    let recent = store().lock().is_ok_and(|s| {
+        s.get(&(hwnd.0 as isize))
+            .is_some_and(|x| x.taken.elapsed() < FOCUS_GAP)
+    });
+    if !recent {
+        request_at(hwnd, Instant::now() + AFTER_FOCUS);
+    }
 }
 
 /// A full-screen Direct3D app or a presentation has the screen.

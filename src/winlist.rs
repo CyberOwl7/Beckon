@@ -37,7 +37,55 @@ thread_local! {
 }
 
 /// Posted to the main window when the list may have changed.
+/// Its wParam is `TITLES_ONLY` when only window titles (or icons) changed.
 pub const WM_BECKON_WINDOWS_DIRTY: u32 = WM_APP + 7;
+pub const TITLES_ONLY: usize = 1;
+
+/// What a look at the changed titles found (`refresh_titles`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Titles {
+    /// Nothing the bar shows.
+    Same,
+    /// Titles only: same windows, same apps.
+    Changed,
+    /// More than that: a window left the list, or belongs to another app now.
+    More,
+}
+
+thread_local! {
+    /// Listed windows that said their title or icon changed, not looked at yet.
+    static RETITLED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads the titles of the windows that said theirs changed, without looking
+/// at any other window. A terminal's or browser's spinner changes its title
+/// many times a second; a full `refresh` for each was most of the work then.
+pub fn refresh_titles() -> Titles {
+    let mut out = Titles::Same;
+    for h in RETITLED.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+        let hwnd = util::isize_to_hwnd(h);
+        // Without a title (or hidden) it leaves the bar.
+        if !is_task_window(hwnd) {
+            return Titles::More;
+        }
+        let title = crate::util::window_text(hwnd);
+        let changed = TRACKER.with(|t| {
+            let mut t = t.borrow_mut();
+            let w = t.windows.iter_mut().find(|w| w.hwnd == hwnd)?;
+            (w.title != title).then(|| w.title = title)
+        });
+        if changed.is_none() {
+            continue;
+        }
+        // Apps often switch identity with the title (browser profiles, web
+        // apps): read it again.
+        if crate::appgroup::reread_window(hwnd) {
+            return Titles::More;
+        }
+        out = Titles::Changed;
+    }
+    out
+}
 
 /// Snapshot of the current list, in first-seen order.
 pub fn windows() -> Vec<WindowInfo> {
@@ -224,6 +272,8 @@ pub fn refresh() -> bool {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut _ as isize));
     }
+    // Every title is read below.
+    RETITLED.with(|r| r.borrow_mut().clear());
     let fg = unsafe { GetForegroundWindow() };
     let active = listed_for(fg, &found)
         .or_else(|| (!fg.is_invalid()).then(|| unsafe { GetAncestor(fg, GA_ROOTOWNER) }))
@@ -566,13 +616,33 @@ unsafe extern "system" fn shell_proc(
         // HSHELL_ codes: 1 created (or shown), 2 destroyed (or hidden),
         // 4 activated, 6 redraw (title or icon), 13/14 replaced/replacing,
         // 16 monitor changed, 0x8004 rude activation.
-        if wparam.0 as u32 == 6 && crate::icons::window_redrawn(HWND(lparam.0 as *mut _)) {
-            // Drawn with the list refresh asked for below, not twice.
-            ICON_DROPPED.with(|c| c.set(true));
+        let mut what = 0;
+        if wparam.0 as u32 == 6 {
+            let h = HWND(lparam.0 as *mut _);
+            if crate::icons::window_redrawn(h) {
+                // Drawn with the refresh asked for below, not twice.
+                ICON_DROPPED.with(|c| c.set(true));
+            }
+            if TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == h)) {
+                what = TITLES_ONLY;
+                RETITLED.with(|r| {
+                    let mut r = r.borrow_mut();
+                    if !r.contains(&lparam.0) {
+                        r.push(lparam.0);
+                    }
+                });
+            } else if !is_task_window(h) {
+                return LRESULT(0); // not on the bar, and it stays off it
+            }
         }
         if matches!(wparam.0 as u32, 1 | 2 | 4 | 6 | 13 | 14 | 16 | 0x8004) {
             let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
-            let _ = PostMessageW(Some(target), WM_BECKON_WINDOWS_DIRTY, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(target),
+                WM_BECKON_WINDOWS_DIRTY,
+                WPARAM(what),
+                LPARAM(0),
+            );
         }
         return LRESULT(0);
     }

@@ -380,6 +380,16 @@ pub fn forget_window(hwnd: HWND) {
     });
 }
 
+/// Reads a window's identity again now. True if it changed.
+pub fn reread_window(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    let Some(before) = WINDOWS.with(|w| w.borrow().get(&key).map(|e| e.0.clone())) else {
+        return false; // not read yet, so shown nowhere
+    };
+    forget_window(hwnd);
+    of_window(hwnd) != before
+}
+
 /// Drops identities of windows that are gone.
 pub fn retain_windows(alive: &[HWND]) {
     WINDOWS.with(|w| {
