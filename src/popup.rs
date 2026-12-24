@@ -546,7 +546,7 @@ fn paint(hwnd: HWND) {
         let (w, h) = lv.size;
         // None yet, or made on a graphics device that has since been replaced.
         if !lv.surface.as_ref().is_some_and(|s| s.is_current()) {
-            lv.surface = Surface::new(hwnd, w as u32, h as u32).ok();
+            lv.surface = Surface::panel(hwnd, w as u32, h as u32).ok();
         }
         let s = lv.dpi as f32 / 96.0;
         let (wd, hd) = (w as f32 / s, h as f32 / s);

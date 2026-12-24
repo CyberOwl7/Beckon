@@ -291,7 +291,7 @@ impl Overlay {
         let w_px = (self.monitor.rect.right - self.monitor.rect.left) as u32;
         let h_px = (self.monitor.rect.bottom - self.monitor.rect.top) as u32;
         if self.surface.is_none() {
-            match Surface::new(self.hwnd, w_px, h_px) {
+            match Surface::panel(self.hwnd, w_px, h_px) {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => {
                     tracing::error!("zone surface failed: {e}");

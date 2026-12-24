@@ -18,6 +18,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 mod highlight;
 pub use highlight::Mark;
@@ -340,6 +341,16 @@ impl Motion {
         }
     }
 
+    /// Out of sight for as long as its window is hidden. This reaches the
+    /// screen a frame before or after the window does, so a window that is
+    /// shown again must not still have its last drawing on it in full.
+    pub fn rest(&self) {
+        let there = |r: crate::anim::Run| r.done() && r.end() == 0.0;
+        if crate::anim::enabled() && !self.fade.run.get().is_some_and(there) {
+            self.set(0.0, 0.0);
+        }
+    }
+
     /// Whether it is fading out, or has.
     pub fn leaving(&self) -> bool {
         self.fade.run.get().is_some_and(|r| r.end() == 0.0)
@@ -390,7 +401,18 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// A surface for a panel or pop-up, which `panel::show` brings up: on a
+    /// window that is still hidden it starts out of sight (see `Motion::rest`).
+    pub fn panel(hwnd: HWND, width: u32, height: u32) -> windows::core::Result<Surface> {
+        let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool();
+        Surface::make(hwnd, width, height, hidden && crate::anim::enabled())
+    }
+
     pub fn new(hwnd: HWND, width: u32, height: u32) -> windows::core::Result<Surface> {
+        Surface::make(hwnd, width, height, false)
+    }
+
+    fn make(hwnd: HWND, width: u32, height: u32, unseen: bool) -> windows::core::Result<Surface> {
         let gfx = gfx().ok_or_else(|| {
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
         })?;
@@ -425,14 +447,25 @@ impl Surface {
                 bottom: height as f32,
             })?;
             target.SetRoot(&root)?;
-            gfx.dcomp.Commit()?;
+            let fade = std::rc::Rc::new(Fade::default());
+            let motion = Motion {
+                gfx: gfx.clone(),
+                content: content.clone(),
+                fade: fade.clone(),
+            };
+            if unseen {
+                // Commits all of the above along with it.
+                motion.set(0.0, 0.0);
+            } else {
+                gfx.dcomp.Commit()?;
+            }
             Ok(Surface {
                 gfx,
                 swap,
                 _target: target,
                 root,
                 content,
-                fade: Default::default(),
+                fade,
                 highlights: Default::default(),
                 width,
                 height,

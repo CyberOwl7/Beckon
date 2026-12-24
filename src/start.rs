@@ -324,18 +324,16 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
 
 pub fn hide() {
     crate::app::schedule_trim();
-    let hwnd = with_start(|m| {
+    let shown = with_start(|m| {
         let was = m.visible;
         m.visible = false;
-        was.then_some(m.hwnd)
+        was.then(|| (m.hwnd, m.surface.as_ref().map(Surface::motion)))
     })
     .flatten();
-    if let Some(h) = hwnd {
+    if let Some((h, motion)) = shown {
         apps::invalidate();
-        unsafe {
-            let _ = KillTimer(Some(h), TIMER_CARET);
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+        let _ = unsafe { KillTimer(Some(h), TIMER_CARET) };
+        crate::panel::hide(h, motion);
     }
 }
 
@@ -776,7 +774,7 @@ impl Start {
     fn render(&mut self) -> bool {
         let (wp, hp) = self.size_px;
         if self.surface.is_none() {
-            match Surface::new(self.hwnd, wp as u32, hp as u32) {
+            match Surface::panel(self.hwnd, wp as u32, hp as u32) {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => {
                     tracing::error!("start surface failed: {e}");

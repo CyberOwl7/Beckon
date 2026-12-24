@@ -140,6 +140,17 @@ pub fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, motion: Option<Motion>, rise: f32,
     }
 }
 
+/// Hides a window at once.
+pub fn hide(hwnd: HWND, motion: Option<Motion>) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_GONE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if let Some(m) = motion {
+        m.rest();
+    }
+}
+
 /// Fades a window out, then hides it. Only for windows without the focus:
 /// one that has it should give it back at once.
 pub fn leave(hwnd: HWND, motion: Option<Motion>, ms: u32) {
@@ -152,10 +163,7 @@ pub fn leave(hwnd: HWND, motion: Option<Motion>, ms: u32) {
                 m.fade_out(ms);
                 SetTimer(Some(hwnd), TIMER_GONE, ms + 20, Some(gone));
             }
-            _ => {
-                let _ = KillTimer(Some(hwnd), TIMER_GONE);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            motion => hide(hwnd, motion),
         }
     }
 }

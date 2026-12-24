@@ -431,7 +431,7 @@ fn place() {
                 Some(surf) => {
                     let _ = surf.resize(w as u32, h as u32);
                 }
-                None => m.surface = Surface::new(hwnd, w as u32, h as u32).ok(),
+                None => m.surface = Surface::panel(hwnd, w as u32, h as u32).ok(),
             }
         }
         m.scroll_by(0.0);
@@ -458,7 +458,7 @@ fn paint() {
         let Some(m) = m.as_mut() else { return };
         if m.surface.as_ref().is_some_and(|s| !s.is_current()) {
             // Made on a graphics device that has since been replaced.
-            m.surface = Surface::new(m.hwnd, m.size.0 as u32, m.size.1 as u32).ok();
+            m.surface = Surface::panel(m.hwnd, m.size.0 as u32, m.size.1 as u32).ok();
         }
         let Some(surf) = m.surface.as_ref() else {
             return;
