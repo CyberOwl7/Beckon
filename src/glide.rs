@@ -45,6 +45,8 @@ pub struct Glide {
     spots: Vec<Spot>,
     /// Nothing was placed yet: the first frame shows everything in place.
     settled: bool,
+    /// The time the last frame showed things at.
+    shown: Option<Instant>,
 }
 
 impl Glide {
@@ -53,6 +55,13 @@ impl Glide {
     pub fn clear(&mut self) {
         self.spots.clear();
         self.settled = false;
+        self.shown = None;
+    }
+
+    /// How far from its place the last frame had the thing `key`.
+    pub fn drift(&self, key: u64) -> f32 {
+        let spot = self.spots.iter().find(|s| s.key == key);
+        self.shown.zip(spot).map_or(0.0, |(t, s)| s.shift(t).dx)
     }
 
     /// How to draw the thing `key`, which belongs at `x`.
@@ -93,6 +102,7 @@ impl Glide {
     /// something is still on its way.
     pub fn end_frame(&mut self, now: Instant) -> bool {
         self.settled = true;
+        self.shown = Some(now);
         self.spots.retain(|s| s.seen);
         let mut busy = false;
         for s in &mut self.spots {
@@ -154,8 +164,11 @@ mod tests {
         let mid = g.place(1, 100.0, t + Duration::from_millis(40)).dx;
         assert!(mid > -60.0 && mid < 0.0);
         assert!(g.end_frame(t + Duration::from_millis(40)));
+        assert_eq!(g.drift(1), mid, "where the frame had it");
+        assert_eq!(g.drift(2), 0.0, "never drawn");
         assert_eq!(g.place(1, 100.0, t + END), Shift::NONE);
         assert!(!g.end_frame(t + END));
+        assert_eq!(g.drift(1), 0.0);
     }
 
     #[test]
