@@ -572,22 +572,19 @@ pub fn same_device(policy_id: &str, id: &str) -> bool {
 
 /// Apps heard on the default output in the last 30 seconds, playing ones
 /// first, without system sounds: at most `max`. Those in `shown` stay, in
-/// that order and ahead of new ones, also when they fell silent. The flag
-/// tells whether any app was left out.
-pub fn quick_apps(max: usize, shown: &[String]) -> (Vec<App>, bool) {
+/// that order and ahead of new ones, also when they fell silent.
+pub fn quick_apps(max: usize, shown: &[String]) -> Vec<App> {
     let mut apps: Vec<App> = devices(false)
         .into_iter()
         .next()
         .map(|d| d.apps)
         .unwrap_or_default();
     apps.retain(|a| !a.system);
-    let all = apps.len();
     let place = |a: &App| shown.iter().position(|k| *k == a.key);
     apps.retain(|a| place(a).is_some() || !a.inactive());
     apps.sort_by_key(|a| place(a).unwrap_or(usize::MAX));
     apps.truncate(max);
-    let more = apps.len() < all;
-    (apps, more)
+    apps
 }
 
 /// The key the mixer uses for a window's app: its program path in lower case.
