@@ -82,6 +82,8 @@ enum Hit {
     Perf,
     /// The microphone/camera in-use indicator.
     Privacy,
+    /// Beckon's own settings window, next to the clock while it is open.
+    Settings,
 }
 
 /// The centered bar itself and the line on it, among the things that glide.
@@ -253,6 +255,8 @@ struct Layout {
     player: Option<PlayerRects>,
     perf: Option<RectF>,
     privacy: Option<RectF>,
+    /// The settings window's button, and its window.
+    settings: Option<(RectF, isize)>,
     /// Windows behind the TaskMore button.
     task_hidden: Vec<isize>,
     /// Each task button's windows (most recent first), by its window handle.
@@ -274,6 +278,8 @@ struct Model {
     tasks: Vec<crate::winlist::WindowInfo>,
     members: Vec<(isize, Vec<isize>)>,
     pin_windows: Vec<Vec<isize>>,
+    /// Beckon's settings window, if it is open: not one of the tasks.
+    settings: Option<crate::winlist::WindowInfo>,
     tray_shown: Vec<crate::tray::TrayIcon>,
     tray_hidden: Vec<crate::tray::TrayIcon>,
     pins: Vec<crate::pins::Pin>,
@@ -530,6 +536,32 @@ fn draw_running(
     if n > 4 {
         p.fill_round_rect(RectF::new(x, py, dash, dot), dot / 2.0, color);
     }
+}
+
+/// The button of Beckon's settings window: its gear, and the same line below
+/// as under a window button.
+fn draw_settings(
+    p: &crate::render::Painter,
+    r: RectF,
+    w: &crate::winlist::WindowInfo,
+    press: f32,
+    edge_bottom: bool,
+    active_w: f32,
+    theme: &Theme,
+) {
+    let active = crate::winlist::active() == Some(w.hwnd);
+    if active {
+        p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    let color = theme.accent.fade(if w.minimized { 0.6 } else { 1.0 });
+    let size = crate::render::bar_icon();
+    p.scaled(r, press, || p.glyph(crate::gear::GLYPH, r, size, color));
+    let py = if edge_bottom {
+        r.y + r.h - 2.5
+    } else {
+        r.y - 0.5
+    };
+    draw_running(p, r, py, 1, active, active_w, active_w * 0.35, theme);
 }
 
 /// Running state of a pinned app: the indicator line under it (accent when in
@@ -1727,7 +1759,8 @@ impl Bar {
     }
 
     /// This bar's task buttons (one per app, or per window with grouping off),
-    /// each button's windows, and the running windows of each pin.
+    /// each button's windows, the running windows of each pin, and Beckon's
+    /// settings window, which has a place of its own.
     #[allow(clippy::type_complexity)]
     fn grouped(
         &self,
@@ -1736,13 +1769,19 @@ impl Bar {
         Vec<crate::winlist::WindowInfo>,
         Vec<(isize, Vec<isize>)>,
         Vec<Vec<isize>>,
+        Option<crate::winlist::WindowInfo>,
     ) {
-        let all = crate::winlist::windows();
-        let mut tasks: Vec<crate::winlist::WindowInfo> = all
+        let mut all = crate::winlist::windows();
+        let on_bar = |t: &crate::winlist::WindowInfo| {
+            cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle
+        };
+        let settings = all
             .iter()
-            .filter(|t| cfg.task_scope == TaskScope::All || t.monitor == self.monitor.handle)
-            .cloned()
-            .collect();
+            .position(|t| crate::settings::icon_color(t.hwnd).is_some())
+            .map(|i| all.remove(i))
+            .filter(on_bar);
+        let mut tasks: Vec<crate::winlist::WindowInfo> =
+            all.iter().filter(|t| on_bar(t)).cloned().collect();
         apply_task_order(&mut tasks);
         let pins = if cfg.hide_pins {
             Vec::new()
@@ -1759,6 +1798,7 @@ impl Bar {
             g.tasks.into_iter().map(|t| t.rep).collect(),
             members,
             g.pinned,
+            settings,
         )
     }
 
@@ -2453,6 +2493,9 @@ impl Bar {
         if self.layout.privacy.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Privacy);
         }
+        if self.layout.settings.is_some_and(|(r, _)| r.contains(x, y)) {
+            return Some(Hit::Settings);
+        }
         if self.layout.beckon.contains(x, y) {
             Some(Hit::Beckon)
         } else if self.layout.clock.contains(x, y) {
@@ -2474,7 +2517,7 @@ impl Bar {
                 s.theme,
             )
         })?;
-        let (tasks, members, pin_windows) = self.grouped(&cfg);
+        let (tasks, members, pin_windows, settings) = self.grouped(&cfg);
         let (tray_shown, tray_hidden) = if !cfg.hide_tray {
             crate::tray::icons()
         } else {
@@ -2492,6 +2535,7 @@ impl Bar {
             tasks,
             members,
             pin_windows,
+            settings,
             tray_shown,
             tray_hidden,
             pins,
@@ -2555,6 +2599,7 @@ impl Bar {
         let mut bell = RectF::default();
         let mut volume_rect = None;
         let mut privacy_rect = None;
+        let mut settings_rect = None;
         let privacy = privacy_shown(cfg);
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
@@ -2623,9 +2668,21 @@ impl Bar {
             };
             clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
 
-            // Right group, right to left: bell, tray icons, overflow chevron.
+            // Right group, right to left: Beckon's settings while open, bell,
+            // tray icons, overflow chevron.
             let cell = (h - 2.0 * pad).clamp(24.0, (tray_icon() + 14.0).max(30.0));
-            bell = RectF::new(clock.x - 2.0 - cell, pad, cell, h - 2.0 * pad);
+            let mut x = clock.x - 2.0;
+            if let Some(win) = &m.settings {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                at(p, spot(Hit::Settings), r);
+                let bottom = self.edge == Edge::Bottom;
+                draw_settings(p, r, win, give(Hit::Settings), bottom, 16.0, &theme);
+                p.end_shift();
+                settings_rect = Some((r, win.hwnd.0 as isize));
+            }
+            bell = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+            at(p, spot(Hit::Bell), bell);
             p.scaled(bell, give(Hit::Bell), || {
                 p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
             });
@@ -2637,11 +2694,14 @@ impl Bar {
                     theme.accent,
                 );
             }
-            let mut x = bell.x - 4.0;
+            p.end_shift();
+            x = bell.x - 4.0;
             if cfg.volume_icon {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
+                at(p, spot(Hit::Volume), r);
                 p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
+                p.end_shift();
                 volume_rect = Some(r);
             }
             if let Some(u) = &privacy {
@@ -2795,6 +2855,7 @@ impl Bar {
             player: player_rects,
             perf: perf_rect,
             privacy: privacy_rect,
+            settings: settings_rect,
             task_hidden: Vec::new(),
             members: members.clone(),
             pin_windows: pin_windows.clone(),
@@ -2832,10 +2893,13 @@ impl Bar {
                 + 16.0
         };
 
-        // Width: Beckon button, tasks, divider, tray, chevron, bell, clock.
+        // Width: Beckon button, tasks, divider, tray, chevron, bell, settings, clock.
         let privacy = privacy_shown(cfg);
-        let right_cells =
-            has_overflow as usize + 1 + cfg.volume_icon as usize + privacy.is_some() as usize;
+        let right_cells = has_overflow as usize
+            + 1
+            + cfg.volume_icon as usize
+            + privacy.is_some() as usize
+            + m.settings.is_some() as usize;
         let divider = 9.0;
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
@@ -3109,7 +3173,7 @@ impl Bar {
                 layout.volume = Some(r);
             }
             let bell = RectF::new(x, pad, cell, cell);
-            x += cell + 2.0;
+            x += cell;
             at(p, spot(Hit::Bell), bell);
             p.scaled(bell, give(Hit::Bell), || {
                 p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
@@ -3124,6 +3188,15 @@ impl Bar {
             }
             p.end_shift();
             layout.bell = bell;
+            if let Some(win) = &m.settings {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                at(p, spot(Hit::Settings), r);
+                draw_settings(p, r, win, give(Hit::Settings), edge_bottom, 12.0, &theme);
+                p.end_shift();
+                layout.settings = Some((r, win.hwnd.0 as isize));
+            }
+            x += 2.0;
             let clock = RectF::new(x, pad, clock_w, cell);
             at(p, spot(Hit::Clock), clock);
             if !cfg.hide_clock {
@@ -3149,6 +3222,7 @@ impl Bar {
             Hit::Beckon => Some("Beckon".into()),
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
+            Hit::Settings => Some("Beckon settings".into()),
             Hit::Perf => Some(crate::perf::tip(&crate::perf::latest())),
             Hit::Privacy => {
                 let u = crate::privacy::current();
@@ -3195,6 +3269,7 @@ impl Bar {
                 .find(|(r, _)| *r == h)
                 .map_or_else(|| vec![h], |(_, m)| m.clone()),
             Hit::Pin(i) => self.layout.pin_windows.get(i).cloned().unwrap_or_default(),
+            Hit::Settings => self.layout.settings.iter().map(|(_, h)| *h).collect(),
             _ => Vec::new(),
         };
         list.into_iter().map(util::isize_to_hwnd).collect()
@@ -3392,6 +3467,7 @@ impl Bar {
             Hit::MediaMore => self.layout.player.and_then(|l| l.more),
             Hit::Perf => self.layout.perf,
             Hit::Privacy => self.layout.privacy,
+            Hit::Settings => self.layout.settings.map(|(r, _)| r),
             Hit::Desktops => self.layout.desktops,
             Hit::Pin(i) => self
                 .layout
@@ -3518,7 +3594,7 @@ fn run_click(plan: ClickPlan) {
         media,
     } = plan;
     match hit {
-        Hit::Task(_) => crate::appgroup::click(&windows),
+        Hit::Task(_) | Hit::Settings => crate::appgroup::click(&windows),
         Hit::Beckon => post_action_at(Action::Start, anchor),
         Hit::Pin(i) => {
             let Some((pin, theme)) =
@@ -3817,14 +3893,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 if let Some((changed, tip)) = changed {
                     let previews = shared(|s| s.cfg.previews).unwrap_or(false);
-                    let on_task = matches!(tip, Some((Hit::Task(_), ..)))
+                    let on_task = matches!(tip, Some((Hit::Task(_) | Hit::Settings, ..)))
                         || matches!(tip, Some((Hit::Pin(i), ..))
                             if with_bar(hwnd, |b| !b.windows_of(Hit::Pin(i)).is_empty()).unwrap_or(false));
                     match tip {
-                        Some((Hit::Task(h), anchor, above, _)) if previews => {
+                        Some((hit @ (Hit::Task(_) | Hit::Settings), anchor, above, _))
+                            if previews =>
+                        {
                             crate::trayui::hide_tip();
-                            let wins =
-                                with_bar(hwnd, |b| b.windows_of(Hit::Task(h))).unwrap_or_default();
+                            let wins = with_bar(hwnd, |b| b.windows_of(hit)).unwrap_or_default();
                             if let Some(theme) = shared(|s| s.theme) {
                                 crate::preview::hover(wins, anchor, above, theme);
                             }
@@ -3980,7 +4057,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some((plan, more, desks)) = clicked {
                     // Outside the bar borrow: see `Bar::click_plan`.
                     if let Some(plan) = plan {
-                        let task = matches!(plan.hit, Hit::Task(_));
+                        let task = matches!(plan.hit, Hit::Task(_) | Hit::Settings);
                         run_click(plan);
                         if task {
                             crate::preview::hide();
@@ -4076,6 +4153,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let group =
                             with_bar(hwnd, |b| b.windows_of(Hit::Task(h))).unwrap_or_default();
                         task_menu(hwnd, util::isize_to_hwnd(h), group)
+                    }
+                    Some((Some(Hit::Settings), _)) => {
+                        crate::trayui::hide_tip();
+                        crate::preview::hide();
+                        let open = with_bar(hwnd, |b| b.windows_of(Hit::Settings));
+                        if let Some(h) = open.and_then(|w| w.first().copied()) {
+                            task_menu(hwnd, h, vec![h]);
+                        }
                     }
                     Some((Some(Hit::Desktops), _)) => desktops_menu(hwnd),
                     Some((Some(Hit::Volume), _)) => {
@@ -4366,9 +4451,11 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     const CMD_TASK: usize = 300;
     const CMD_RECENT: usize = 400;
     const OPACITIES: [u8; 4] = [100, 90, 75, 50];
-    let exe = crate::icons::exe_path(target);
+    // Beckon's settings are not an app to start again, pin or keep quiet.
+    let own = crate::settings::icon_color(target).is_some();
+    let exe = crate::icons::exe_path(target).filter(|_| !own);
     let pins = crate::pins::Pins::load();
-    let pin = crate::appgroup::pin_of(target);
+    let pin = crate::appgroup::pin_of(target).filter(|_| !own);
     // A Store app may also be pinned by its program (older pins).
     let targets = [pin.as_ref().map(|p| p.target.as_str()), exe.as_deref()];
     let mut targets = targets.iter().flatten();
@@ -5018,7 +5105,7 @@ fn beckon_menu(bar: HWND) {
         items.push(Item::sep());
     }
     items.push(Item::sub("Profiles", sub).icon('\u{E77B}'));
-    items.push(Item::new(SETTINGS, "Beckon settings").icon(icons::SETTINGS));
+    items.push(Item::new(SETTINGS, "Beckon settings").icon(crate::gear::GLYPH));
     items.push(Item::new(MENU, "Open the cursor menu").icon(icons::MENU));
     items.push(Item::new(PINS, "Edit pins").icon(icons::EDIT));
     match run_popup(bar, items) {

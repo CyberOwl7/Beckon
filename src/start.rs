@@ -949,6 +949,7 @@ impl Start {
                         None => {
                             let g = match res {
                                 Res::Command(Cmd::TaskManager) => '\u{E9D9}',
+                                Res::Command(Cmd::BeckonSettings) => crate::gear::GLYPH,
                                 Res::Command(_) => '\u{E713}',
                                 Res::Found(j) => self.found.get(*j).map_or('\u{E8A5}', |f| f.glyph()),
                                 _ => '\u{E8A5}',
