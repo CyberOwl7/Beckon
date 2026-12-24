@@ -618,10 +618,8 @@ fn hide() {
             }
         }
         sw.mru.clear();
-        unsafe {
-            let _ = KillTimer(Some(sw.popup.hwnd), TIMER_SHOW);
-            let _ = ShowWindow(sw.popup.hwnd, SW_HIDE);
-        }
+        let _ = unsafe { KillTimer(Some(sw.popup.hwnd), TIMER_SHOW) };
+        crate::panel::hide(sw.popup.hwnd, sw.popup.motion());
     });
 }
 

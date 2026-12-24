@@ -320,7 +320,7 @@ impl Panel {
     fn render(&mut self) -> bool {
         let (wp, hp) = self.size;
         if self.surface.is_none() {
-            self.surface = Surface::new(self.hwnd, wp as u32, hp as u32).ok();
+            self.surface = Surface::panel(self.hwnd, wp as u32, hp as u32).ok();
         } else if let Some(s) = self.surface.as_mut() {
             let _ = s.resize(wp as u32, hp as u32);
         }
