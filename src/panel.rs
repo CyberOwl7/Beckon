@@ -128,7 +128,7 @@ pub fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, motion: Option<Motion>, rise: f32,
         }
         if !was_up {
             // Out of sight first: the window must not flash up in full.
-            m.set(0.0, rise);
+            m.away();
         }
         true
     });
