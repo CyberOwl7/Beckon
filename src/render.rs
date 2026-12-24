@@ -1010,8 +1010,15 @@ impl Painter<'_> {
         }
     }
 
-    /// One icon-font glyph centered in `r`.
+    /// One icon-font glyph (or `gear::GLYPH`) centered in `r`.
     pub fn glyph(&self, ch: char, r: RectF, size: f32, c: Rgba) {
+        if ch == crate::gear::GLYPH {
+            if let Some(b) = crate::icons::gear(c, self.px(size)) {
+                let (dx, dy) = ((r.w - size) / 2.0, (r.h - size) / 2.0);
+                self.bitmap(&b, r.inset(dx, dy), c.3);
+            }
+            return;
+        }
         let (Some(fmt), Some(b)) = (self.gfx.format_for(size, 400, true, true), self.brush(c))
         else {
             return;

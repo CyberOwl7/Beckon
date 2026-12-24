@@ -62,7 +62,7 @@ impl Item {
             Item::SignOut => '\u{F3B1}',
             Item::Restart => '\u{E777}',
             Item::ShutDown => '\u{E7E8}',
-            Item::Settings => '\u{E771}',
+            Item::Settings => crate::gear::GLYPH,
             Item::WindowsSettings => '\u{E713}',
             Item::Quit => '\u{E711}',
             Item::Notes => '\u{E70B}',

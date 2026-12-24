@@ -29,6 +29,7 @@ mod find;
 mod folders;
 mod footer;
 mod gamemode;
+mod gear;
 mod glide;
 mod guard;
 mod hooks;
