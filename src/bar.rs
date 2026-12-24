@@ -1251,6 +1251,11 @@ fn shared<R>(f: impl FnOnce(&Shared) -> R) -> Option<R> {
     SHARED.with(|s| s.borrow().as_ref().map(f))
 }
 
+/// The bar's light/dark setting.
+pub fn theme_mode() -> config::ThemeMode {
+    shared(|s| s.cfg.theme).unwrap_or(config::ThemeMode::System)
+}
+
 /// Number of live bars.
 pub fn count() -> usize {
     BARS.with(|b| b.try_borrow().map_or(0, |v| v.len()))
@@ -2707,7 +2712,9 @@ impl Bar {
             if let Some(u) = &privacy {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
+                at(p, spot(Hit::Privacy), r);
                 draw_privacy(p, r, u, &theme);
+                p.end_shift();
                 privacy_rect = Some(r);
             }
             let tw = tray_slot();
@@ -2735,21 +2742,27 @@ impl Bar {
             if has_tray && !tray_hidden.is_empty() {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
+                at(p, spot(Hit::Overflow), r);
                 let up = self.edge == Edge::Bottom;
                 let g = if up { '\u{E70E}' } else { '\u{E70D}' };
                 p.scaled(r, give(Hit::Overflow), || p.glyph(g, r, 11.0, theme.text));
+                p.end_shift();
                 overflow_rect = Some(r);
             }
             if let Some(np) = &player {
                 let r = RectF::new(x - PLAYER_W - 6.0, pad, PLAYER_W, h - 2.0 * pad);
                 x = r.x;
+                at(p, spot(Hit::MediaInfo), r);
                 player_rects = Some(draw_player(p, r, np, &theme));
+                p.end_shift();
             }
             if let Some(t) = &perf {
                 let pw = p.measure(t, PERF_SIZE, 400).ceil() + 16.0;
                 let r = RectF::new(x - pw - 6.0, pad, pw, h - 2.0 * pad);
                 x = r.x;
+                at(p, spot(Hit::Perf), r);
                 draw_perf(p, r, t, &theme);
+                p.end_shift();
                 perf_rect = Some(r);
             }
             let right_edge = x;

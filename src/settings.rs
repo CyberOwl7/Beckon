@@ -363,10 +363,31 @@ pub fn icon_color(hwnd: HWND) -> Option<crate::render::Rgba> {
     })
 }
 
-/// The accent color may have changed: the gear follows it.
-pub fn refresh_icon(theme: crate::config::ThemeMode) {
-    if let Some(hwnd) = with_settings(|s| s.hwnd) {
-        set_icon(hwnd, Theme::current(theme, false).accent);
+/// Light or dark, or the accent color, may have changed: the open window and
+/// its gear follow.
+pub fn on_theme_changed(mode: crate::config::ThemeMode) {
+    let theme = Theme::current(mode, false);
+    let Some((hwnd, old)) = with_settings(|s| (s.hwnd, std::mem::replace(&mut s.theme, theme)))
+    else {
+        return;
+    };
+    set_icon(hwnd, theme.accent);
+    if theme != old {
+        set_dark_title(hwnd, theme.dark);
+        paint();
+    }
+}
+
+/// Makes the window's title bar dark or light.
+fn set_dark_title(hwnd: HWND, dark: bool) {
+    let dark = windows::core::BOOL::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<windows::core::BOOL>() as u32,
+        );
     }
 }
 
@@ -520,13 +541,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             Some(instance.into()),
             None,
         )?;
-        let dark = windows::core::BOOL::from(theme.dark);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<windows::core::BOOL>() as u32,
-        );
+        set_dark_title(hwnd, theme.dark);
         set_icon(hwnd, theme.accent);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
