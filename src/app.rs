@@ -987,6 +987,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == crate::audiowatch::TIMER_LISTEN => {
+            crate::audiowatch::listen();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_TRIM => {
             let _ = KillTimer(Some(hwnd), TIMER_TRIM);
             trim_memory();

@@ -502,6 +502,8 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.cmd_hover = false;
         m.media = crate::media::Order::now();
         m.quick_apps = cfg.mixer.quick_apps;
+        // Silent apps stay only while the menu is open.
+        QUICK_APPS.with(|q| q.borrow_mut().clear());
         m.search = cfg.search.clone();
         m.found_extra.clear();
         m.found_query.clear();
@@ -2000,7 +2002,7 @@ fn draw_slider(
     };
     let gr = RectF::new(r.x + 10.0, r.y, 24.0, r.h);
     let app = match id {
-        SliderId::App(id) => quick_app(id, |a| (a.exe.clone(), a.muted(), a.playing)),
+        SliderId::App(id) => quick_app(id, |a| (a.exe.clone(), a.muted(), a.audible())),
         _ => None,
     };
     match app {
@@ -2896,13 +2898,14 @@ thread_local! {
     static QUICK_APPS: RefCell<Vec<crate::audio::App>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One slider per app that can play sound (playing first, at most 5), and
-/// "All apps…" for the mixer when there are more.
+/// One slider per app heard in the last 30 seconds (playing first, at most
+/// 5), and "All apps…" for the mixer when there are more. An app that falls
+/// silent while the menu is open keeps its slider.
 fn app_sliders() -> Vec<Row> {
     const MAX: usize = 5;
-    let mut apps = crate::audio::quick_apps(MAX + 1);
-    let more = apps.len() > MAX;
-    apps.truncate(MAX);
+    let shown: Vec<String> =
+        QUICK_APPS.with(|q| q.borrow().iter().map(|a| a.key.clone()).collect());
+    let (apps, more) = crate::audio::quick_apps(MAX, &shown);
     let rows: Vec<Row> = apps
         .iter()
         .map(|a| Row {

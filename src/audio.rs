@@ -40,6 +40,8 @@ pub struct App {
     pub system: bool,
     /// Playing sound right now (an idle app still has a session and can play).
     pub playing: bool,
+    /// The id of the device these sessions are on.
+    device: std::rc::Rc<str>,
     sessions: Vec<(ISimpleAudioVolume, Option<IAudioMeterInformation>)>,
     /// The process of each entry in `sessions`.
     session_pids: Vec<u32>,
@@ -105,6 +107,21 @@ impl App {
             .filter_map(|(_, m)| m.as_ref().and_then(|m| unsafe { m.GetPeakValue().ok() }))
             .fold(0.0, f32::max)
     }
+    /// Made no sound for 30 seconds or more, even if it keeps a silent
+    /// stream open.
+    pub fn inactive(&self) -> bool {
+        !crate::audiowatch::heard(&self.device, &self.pids).unwrap_or(true)
+    }
+    /// Playing, and not just holding a silent stream open.
+    pub fn audible(&self) -> bool {
+        self.playing && !self.inactive()
+    }
+    /// The live level, also noted as heard (see `inactive`).
+    pub fn listen(&self) -> f32 {
+        let peak = self.peak();
+        crate::audiowatch::note_level(&self.device, &self.pids, peak);
+        peak
+    }
     pub fn set_volume(&self, v: f32) {
         for (s, _) in &self.sessions {
             unsafe {
@@ -156,7 +173,7 @@ fn enumerator() -> Option<IMMDeviceEnumerator> {
         .or_else(|| unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() })
 }
 
-fn device_id(dev: &IMMDevice) -> Option<String> {
+pub fn device_id(dev: &IMMDevice) -> Option<String> {
     unsafe {
         let p = dev.GetId().ok()?;
         let s = p.to_string().ok();
@@ -180,7 +197,8 @@ fn device_name(dev: &IMMDevice) -> String {
     }
 }
 
-fn apps_on(dev: &IMMDevice) -> Vec<App> {
+fn apps_on(dev: &IMMDevice, id: &str) -> Vec<App> {
+    let device: std::rc::Rc<str> = id.into();
     let mut apps: Vec<App> = Vec::new();
     unsafe {
         let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
@@ -256,13 +274,14 @@ fn apps_on(dev: &IMMDevice) -> Vec<App> {
                 pids: vec![pid],
                 system,
                 playing: active,
+                device: device.clone(),
                 sessions: vec![(simple, meter)],
                 session_pids: vec![pid],
             });
         }
     }
     // Playing apps first, then A to Z, system sounds last.
-    apps.sort_by_key(|a| (a.system, !a.playing, a.name.to_lowercase()));
+    apps.sort_by_cached_key(|a| (a.system, !a.audible(), a.name.to_lowercase()));
     apps
 }
 
@@ -295,7 +314,7 @@ pub fn devices(all: bool) -> Vec<Device> {
                 .ok();
             out.push(Device {
                 name: device_name(&dev),
-                apps: apps_on(&dev),
+                apps: apps_on(&dev, &id),
                 id,
                 default: is_default,
                 volume,
@@ -551,17 +570,24 @@ pub fn same_device(policy_id: &str, id: &str) -> bool {
 
 // ---------- Quick per-app volume ----------
 
-/// Apps that can play sound on the default output, playing ones first,
-/// without system sounds: at most `max`.
-pub fn quick_apps(max: usize) -> Vec<App> {
+/// Apps heard on the default output in the last 30 seconds, playing ones
+/// first, without system sounds: at most `max`. Those in `shown` stay, in
+/// that order and ahead of new ones, also when they fell silent. The flag
+/// tells whether any app was left out.
+pub fn quick_apps(max: usize, shown: &[String]) -> (Vec<App>, bool) {
     let mut apps: Vec<App> = devices(false)
         .into_iter()
         .next()
         .map(|d| d.apps)
         .unwrap_or_default();
     apps.retain(|a| !a.system);
+    let all = apps.len();
+    let place = |a: &App| shown.iter().position(|k| *k == a.key);
+    apps.retain(|a| place(a).is_some() || !a.inactive());
+    apps.sort_by_key(|a| place(a).unwrap_or(usize::MAX));
     apps.truncate(max);
-    apps
+    let more = apps.len() < all;
+    (apps, more)
 }
 
 /// The key the mixer uses for a window's app: its program path in lower case.
