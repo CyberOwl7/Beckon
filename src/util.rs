@@ -142,6 +142,14 @@ pub fn exe_of_pid(pid: u32) -> Option<String> {
     }
 }
 
+/// Full path of the exe whose window is in front.
+pub fn front_exe() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    (pid != 0).then(|| exe_of_pid(pid)).flatten()
+}
+
 /// The point (in pixels) packed in a mouse message's LPARAM.
 pub fn lparam_point(lparam: LPARAM) -> POINT {
     POINT {

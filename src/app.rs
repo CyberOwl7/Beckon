@@ -263,6 +263,8 @@ struct App {
     stamps: FileStamps,
     /// The hooks were installed again and still see nothing.
     hook_retry: bool,
+    /// The last check found that the hooks missed something.
+    hook_blind: bool,
     /// When the hooks were last installed again.
     hook_fixed: Option<std::time::Instant>,
     show_hook: HWINEVENTHOOK,
@@ -498,17 +500,24 @@ impl App {
     /// (a stalled thread), without telling its owner: double right-click,
     /// zones, the Win shortcuts and edge reveal would then be dead until
     /// Beckon restarts. Every few seconds this compares what the hooks saw
-    /// with what happened: the pointer moved but the mouse hook did not run,
-    /// or there was input and neither hook ran. Then the hooks are installed
-    /// again. Input to an admin window is hidden from the hooks too, so with
-    /// one in front there is nothing to tell. The lock screen hides input as
-    /// well and looks the same, so one try is made per blind spell.
+    /// with what happened (see `HookSeen::blind_since`), and installs them
+    /// again when they missed something twice in a row: a program can move the
+    /// pointer, or count as input, without a hook running, but a hook that is
+    /// gone stays silent. Input to an admin window is hidden from the hooks
+    /// too, so with one in front there is nothing to tell. The lock screen
+    /// hides input as well and looks the same, so one try is made per blind
+    /// spell.
     fn watch_hooks(&mut self) {
+        use windows::Win32::System::SystemInformation::GetTickCount64;
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-        if util::admin_in_front() {
+        // The pointer can't be read while the screen saver or the lock screen
+        // is up. That is no move, and their input is hidden from the hooks.
+        let pos = (!util::admin_in_front()).then(try_cursor_pos).flatten();
+        let Some(pos) = pos else {
             self.hook_seen = None;
+            self.hook_blind = false;
             return;
-        }
+        };
         let mut li = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
@@ -516,7 +525,6 @@ impl App {
         unsafe {
             let _ = GetLastInputInfo(&mut li);
         }
-        let pos = cursor_pos();
         let now = HookSeen {
             mouse: crate::mouse::hook_calls(),
             keys: crate::winkey::hook_calls(),
@@ -526,39 +534,44 @@ impl App {
         let Some(before) = self.hook_seen.replace(now) else {
             return;
         };
-        if now.mouse != before.mouse || now.keys != before.keys {
+        let mouse_ran = now.mouse != before.mouse;
+        let keys_ran = now.keys != before.keys;
+        if mouse_ran || keys_ran {
             // A hook ran: they are alive.
-            self.hook_retry = false;
-            if now.mouse != before.mouse || now.pos == before.pos {
-                return;
+            if std::mem::take(&mut self.hook_retry) {
+                tracing::info!(mouse_ran, keys_ran, "the input hooks see input again");
             }
         }
-        let mouse_live = crate::mouse::hook_live();
-        let mouse_blind = mouse_live && now.pos != before.pos && now.mouse == before.mouse;
-        let all_blind = mouse_live
-            && crate::winkey::hook_live()
-            && now.input != before.input
-            && now.mouse == before.mouse
-            && now.keys == before.keys;
+        let (mouse_blind, all_blind) = now.blind_since(&before);
+        let blind =
+            crate::mouse::hook_live() && (mouse_blind || (all_blind && crate::winkey::hook_live()));
+        let twice = std::mem::replace(&mut self.hook_blind, blind) && blind;
         // Not more than once in two minutes either: moving between an admin
         // window and others must not churn the hooks.
         let recently = self
             .hook_fixed
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120));
-        if !(mouse_blind || all_blind) || self.hook_retry || recently {
+        if !twice || self.hook_retry || recently {
             return;
         }
         self.hook_retry = true;
         self.hook_fixed = Some(std::time::Instant::now());
         crate::stats::count("input hooks installed again");
+        // Both ticks are the low half of the same clock.
+        let idle_ms = (unsafe { GetTickCount64() } as u32).wrapping_sub(now.input);
         tracing::warn!(
             mouse_blind,
             all_blind,
+            keys_ran,
+            idle_ms,
+            moved = ?(now.pos.0 - before.pos.0, now.pos.1 - before.pos.1),
+            front = util::front_exe().unwrap_or_default(),
             "the input hooks saw nothing while there was input; installing them again"
         );
         crate::hooks::renew_mouse();
         self.register_hooks();
         self.hook_seen = None;
+        self.hook_blind = false;
     }
 
     fn register_hooks(&mut self) {
@@ -863,12 +876,31 @@ struct HookSeen {
     input: u32,
 }
 
-fn cursor_pos() -> POINT {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+impl HookSeen {
+    /// What the hooks missed since `before`: whether the pointer moved but the
+    /// mouse hook did not run, and whether there was input but neither did.
+    fn blind_since(&self, before: &HookSeen) -> (bool, bool) {
+        let mouse_silent = self.mouse == before.mouse;
+        let keys_silent = self.keys == before.keys;
+        (
+            mouse_silent && self.pos != before.pos,
+            mouse_silent && keys_silent && self.input != before.input,
+        )
     }
-    p
+}
+
+/// Where the pointer is; (0, 0) when it can't be read.
+fn cursor_pos() -> POINT {
+    try_cursor_pos().unwrap_or_default()
+}
+
+/// Where the pointer is. None while another desktop is up (screen saver, lock
+/// screen, an administrator prompt).
+fn try_cursor_pos() -> Option<POINT> {
+    let mut p = POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }
+        .ok()
+        .map(|()| p)
 }
 
 /// A screen point as WM_BECKON_ACTION carries it (see `unpack_point`).
@@ -1366,7 +1398,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // reached the keyboard hook.
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
             crate::hooks::forget_keys();
-            with_app(|a| a.hook_seen = None);
+            with_app(|a| {
+                a.hook_seen = None;
+                a.hook_blind = false;
+            });
             LRESULT(0)
         }
         WM_POWERBROADCAST
@@ -1376,7 +1411,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             ) =>
         {
             crate::hooks::forget_keys();
-            with_app(|a| a.hook_seen = None);
+            with_app(|a| {
+                a.hook_seen = None;
+                a.hook_blind = false;
+            });
             LRESULT(1)
         }
         WM_ENDSESSION if wparam.0 != 0 => {
@@ -1662,6 +1700,7 @@ pub fn run() -> Result<(), String> {
         hook_seen: None,
         stamps: FileStamps::read(),
         hook_retry: false,
+        hook_blind: false,
         hook_fixed: None,
         show_hook,
         paused: false,
@@ -1830,4 +1869,37 @@ fn trim_memory() {
         m.working_mb,
         m.private_mb
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_are_blind_only_to_what_they_missed() {
+        let before = HookSeen {
+            mouse: 5,
+            keys: 7,
+            pos: (10, 10),
+            input: 100,
+        };
+        let blind = |mouse, keys, pos, input| {
+            HookSeen {
+                mouse,
+                keys,
+                pos,
+                input,
+            }
+            .blind_since(&before)
+        };
+        // Nothing happened, and a hook that saw what happened.
+        assert_eq!(blind(5, 7, (10, 10), 100), (false, false));
+        assert_eq!(blind(6, 7, (20, 10), 200), (false, false));
+        assert_eq!(blind(5, 8, (10, 10), 200), (false, false));
+        // The pointer moved past the mouse hook, with and without keys.
+        assert_eq!(blind(5, 8, (20, 10), 200), (true, false));
+        assert_eq!(blind(5, 7, (20, 10), 200), (true, true));
+        // Input that neither saw.
+        assert_eq!(blind(5, 7, (10, 10), 200), (false, true));
+    }
 }
