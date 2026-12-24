@@ -104,7 +104,7 @@ impl Popup {
             self.surface = None;
         }
         if self.surface.is_none() {
-            self.surface = Surface::new(self.hwnd, w as u32, h as u32).ok();
+            self.surface = Surface::panel(self.hwnd, w as u32, h as u32).ok();
         } else if let Some(s) = self.surface.as_mut() {
             let _ = s.resize(w as u32, h as u32);
         }
@@ -192,7 +192,7 @@ fn is_menu_like(hwnd: HWND) -> bool {
 thread_local! {
     static FLY_HWND: Cell<isize> = const { Cell::new(0) };
     static WATCH: RefCell<Watch> = RefCell::new(Watch::default());
-    static TIP: RefCell<Option<(Popup, Option<String>)>> = const { RefCell::new(None) };
+    static TIP: RefCell<Option<Tip>> = const { RefCell::new(None) };
     static TIP_WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
     /// When the last tip went away.
     static TIP_GONE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -271,6 +271,41 @@ pub(crate) fn panel(theme: &Theme) -> Rgba {
 /// another name it shows at once.
 const TIP_DELAY: u32 = 300;
 
+/// The tooltip. One that goes to another button fades out where it is while
+/// the other window comes up over there: a window that moves and its new text
+/// can reach the screen a frame apart.
+struct Tip {
+    popup: Popup,
+    other: Option<Popup>,
+    /// The text that is up, and where.
+    shown: Option<(String, POINT)>,
+}
+
+impl Tip {
+    fn create(theme: Theme) -> Option<Popup> {
+        let ex = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        Popup::create(TIP_CLASS, Some(tip_proc), ex, theme)
+    }
+
+    /// Gets a window that isn't on the screen if this one is, somewhere else
+    /// than at `anchor`.
+    fn go_to(&mut self, anchor: POINT) {
+        let here = self.shown.as_ref().is_some_and(|(_, at)| *at == anchor);
+        let up = unsafe { IsWindowVisible(self.popup.hwnd) }.as_bool();
+        if here || !up {
+            return;
+        }
+        let Some(next) = self.other.take().or_else(|| Tip::create(self.popup.theme)) else {
+            return;
+        };
+        // The one before may still be fading out.
+        crate::panel::hide(next.hwnd, next.motion());
+        let last = std::mem::replace(&mut self.popup, next);
+        crate::panel::leave(last.hwnd, last.motion(), crate::anim::TIP_MS);
+        self.other = Some(last);
+    }
+}
+
 /// A name that waits for the pointer to rest: what `show_tip` takes.
 struct Waiting {
     text: String,
@@ -284,7 +319,7 @@ struct Waiting {
 pub fn name_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
     let up = TIP.with(|t| {
         t.try_borrow()
-            .is_ok_and(|t| matches!(&*t, Some((_, Some(_)))))
+            .is_ok_and(|t| t.as_ref().is_some_and(|t| t.shown.is_some()))
     });
     let just_now = TIP_GONE.with(|c| {
         c.get()
@@ -323,27 +358,27 @@ unsafe extern "system" fn tip_due(_: HWND, _: u32, id: usize, _: u32) {
 pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
     forget_waiting();
     let _probe = crate::stats::probe("tooltip");
-    // One tooltip window lives for the whole session: shown, moved, redrawn and
+    // Its windows live for the whole session: shown, moved, redrawn and
     // hidden, never re-created (a new window plus GPU surface per hover cost
     // more than everything else on hover together).
     let same = TIP.with(|t| {
-        t.borrow()
-            .as_ref()
-            .is_some_and(|(_, s)| s.as_deref() == Some(text))
+        let t = t.borrow();
+        let shown = t.as_ref().and_then(|t| t.shown.as_ref());
+        shown.is_some_and(|(s, _)| s == text)
     });
     if same {
         return;
     }
     if TIP.with(|t| t.borrow().is_none()) {
-        let Some(p) = Popup::create(
-            TIP_CLASS,
-            Some(tip_proc),
-            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            theme,
-        ) else {
+        let Some(popup) = Tip::create(theme) else {
             return;
         };
-        TIP.with(|t| *t.borrow_mut() = Some((p, None)));
+        let tip = Tip {
+            popup,
+            other: None,
+            shown: None,
+        };
+        TIP.with(|t| *t.borrow_mut() = Some(tip));
     }
     let (_, dpi) = monitor_at(anchor);
     let s = dpi as f32 / 96.0;
@@ -368,9 +403,11 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
         let Ok(mut t) = t.try_borrow_mut() else {
             return;
         };
-        let Some((p, shown)) = t.as_mut() else {
+        let Some(tip) = t.as_mut() else {
             return;
         };
+        tip.go_to(anchor);
+        let p = &mut tip.popup;
         p.dpi = dpi;
         p.size = (w, h);
         p.theme = theme;
@@ -401,7 +438,7 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
             0.0,
             crate::anim::TIP_MS,
         );
-        *shown = Some(text.to_string());
+        tip.shown = Some((text.to_string(), anchor));
     });
 }
 
@@ -409,7 +446,10 @@ pub fn hide_tip() {
     forget_waiting();
     TIP.with(|t| {
         if let Ok(mut t) = t.try_borrow_mut() {
-            if let Some((p, shown)) = t.as_mut() {
+            if let Some(Tip {
+                popup: p, shown, ..
+            }) = t.as_mut()
+            {
                 if shown.take().is_some() {
                     TIP_GONE.with(|c| c.set(Some(Instant::now())));
                     crate::panel::leave(p.hwnd, p.motion(), crate::anim::TIP_MS);
@@ -423,8 +463,11 @@ pub fn hide_tip() {
 pub fn trim_tip() {
     TIP.with(|t| {
         if let Ok(mut t) = t.try_borrow_mut() {
-            if let Some((p, _)) = t.as_mut() {
-                p.trim();
+            if let Some(t) = t.as_mut() {
+                t.popup.trim();
+                if let Some(p) = t.other.as_mut() {
+                    p.trim();
+                }
             }
         }
     });

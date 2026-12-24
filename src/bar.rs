@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -306,14 +308,23 @@ struct Bar {
     forced: bool,
     time: String,
     date: String,
-    /// Centered bar: the window's width in DIPs.
+    /// Centered bar: the bar's width in DIPs.
     cur_w: f32,
+    /// The window is as wide as this centered bar may get, and clipped to what
+    /// the bar fills (`clip`). A window that moves and what is drawn on it
+    /// reach the screen a frame apart now and then, so it stays put while the
+    /// bar grows and shrinks. Not with blur, which shows on the whole window.
+    roomy: bool,
+    /// The part of the window that is there: left and right edge, and height.
+    clip: Cell<Option<(i32, i32, i32)>>,
     /// Where things on the bar were last drawn, so they glide to new places.
     glide: Glide,
     /// Something is still gliding: the next frame draws it further on.
     gliding: bool,
     /// The window goes to `rect` together with the next frame.
     move_pending: bool,
+    /// The window is cut to `full_rect` then.
+    clip_pending: bool,
     /// Auto-hide: 1.0 fully shown, 0.0 slid away; where the bar is when it
     /// doesn't move.
     shown: f32,
@@ -328,7 +339,8 @@ struct Bar {
     shared_edge: bool,
     /// Shared edge: since when the pointer has rested near it.
     edge_since: Option<std::time::Instant>,
-    /// Where the bar sits when fully shown, in pixels.
+    /// Where the bar itself sits when fully shown, in pixels. The window
+    /// (`rect`) can be wider.
     full_rect: RECT,
     placed: bool,
     animating: bool,
@@ -773,6 +785,25 @@ fn in_edge_strip(m: RECT, bottom: bool, px: i32, pt: POINT) -> bool {
         } else {
             pt.y >= m.top && pt.y < m.top + px
         }
+}
+
+/// The most of its monitor's width a centered bar may take, in percent.
+fn max_width_pct(cfg: &config::Bar) -> i32 {
+    cfg.centered_max_width_pct.clamp(20, 100) as i32
+}
+
+/// The left and right edge of something `part` wide in the middle of `whole`.
+fn middle(whole: i32, part: i32) -> (i32, i32) {
+    let left = (whole - part).max(0) / 2;
+    (left, left + part)
+}
+
+/// How wide the window of a centered bar is that needs `need` pixels now and
+/// may grow to `most`, in a space of `space`. It leaves an even number of
+/// pixels over, so the bar is in the same place as on a window its own size.
+fn roomy_width(space: i32, most: i32, need: i32) -> i32 {
+    let w = most.min(space).max(need);
+    w + (space - w).rem_euclid(2)
 }
 
 /// Whether another monitor touches this monitor's bottom (or top) edge, so
@@ -1357,7 +1388,10 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
             None,
         )?
     };
-    let corner: DWM_WINDOW_CORNER_PREFERENCE = if mode != BarMode::Docked {
+    let blur = crate::theme::wants_blur(cfg.blur);
+    let roomy = mode == BarMode::Centered && !blur;
+    // The corners of a window with room to spare aren't the bar's.
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = if mode != BarMode::Docked && !roomy {
         DWMWCP_ROUND
     } else {
         DWMWCP_DONOTROUND
@@ -1381,7 +1415,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         );
     }
     apply_dark_mode(hwnd);
-    if crate::theme::wants_blur(cfg.blur) {
+    if blur {
         enable_blur(hwnd);
     }
     // Every bar registers as an app bar so it hears about full-screen apps;
@@ -1407,9 +1441,12 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         time: String::new(),
         date: String::new(),
         cur_w: 300.0,
+        roomy,
+        clip: Cell::new(None),
         glide: Glide::default(),
         gliding: false,
         move_pending: false,
+        clip_pending: false,
         shown: 1.0,
         show_target: 1.0,
         slide: None,
@@ -1735,8 +1772,15 @@ impl Bar {
             BarMode::Centered => {
                 let work = self.monitor.work;
                 let margin = (cfg.floating_margin as f32 * s).round() as i32;
-                let width = (self.cur_w * s).round().max(1.0) as i32;
-                let left = work.left + ((work.right - work.left) - width) / 2;
+                let space = work.right - work.left;
+                let need = self.bar_px();
+                let width = if self.roomy {
+                    let most = (m.right - m.left) * max_width_pct(cfg) / 100;
+                    roomy_width(space, most, need)
+                } else {
+                    need
+                };
+                let left = work.left + (space - width) / 2;
                 let top = if self.edge == Edge::Top {
                     work.top + margin
                 } else {
@@ -1777,9 +1821,44 @@ impl Bar {
     /// Computes the window rectangle and moves the window there.
     fn position(&mut self, cfg: &config::Bar) {
         self.rect = self.wanted_rect(cfg);
-        self.full_rect = self.rect;
+        self.full_rect = self.bar_rect();
         self.rest_offset();
         self.move_window();
+        self.clip_window();
+    }
+
+    /// The width of a centered bar in pixels.
+    fn bar_px(&self) -> i32 {
+        (self.cur_w * self.scale()).round().max(1.0) as i32
+    }
+
+    /// The part of the window's rectangle the bar fills.
+    fn bar_rect(&self) -> RECT {
+        let mut r = self.rect;
+        if self.roomy {
+            let (left, right) = middle(r.right - r.left, self.bar_px());
+            (r.left, r.right) = (self.rect.left + left, self.rect.left + right);
+        }
+        r
+    }
+
+    /// Cuts the window to the bar: beside it, the mouse belongs to what is
+    /// behind. Nothing is drawn there, so it doesn't matter when this shows.
+    fn clip_window(&self) {
+        let (r, b) = (self.rect, self.full_rect);
+        let want = (b.left - r.left, b.right - r.left, r.bottom - r.top);
+        if !self.roomy || self.clip.get() == Some(want) {
+            return;
+        }
+        unsafe {
+            let region = CreateRectRgn(want.0, 0, want.1, want.2);
+            // Windows owns the region from here on, if it takes it.
+            if SetWindowRgn(self.hwnd, Some(region), false) != 0 {
+                self.clip.set(Some(want));
+            } else {
+                let _ = DeleteObject(region.into());
+            }
+        }
     }
 
     fn move_window(&self) {
@@ -1906,13 +1985,15 @@ impl Bar {
         }
     }
 
-    /// Like `place`, while drawing a frame: the window itself moves right
+    /// Like `place`, while drawing a frame: the window itself changes right
     /// before that frame is shown, so the two change together.
     fn place_with_frame(&mut self, cfg: &config::Bar) {
-        self.rect = self.wanted_rect(cfg);
-        self.full_rect = self.rect;
+        let rect = self.wanted_rect(cfg);
+        self.move_pending |= rect != self.rect;
+        self.rect = rect;
+        self.full_rect = self.bar_rect();
         self.fit_surface();
-        self.move_pending = true;
+        self.clip_pending = true;
     }
 
     /// Slides the bar to `show_target`. The slide itself starts from a posted
@@ -2751,7 +2832,7 @@ impl Bar {
             + clock_w
             + pad;
         let mon_w = (self.monitor.rect.right - self.monitor.rect.left) as f32 / s;
-        let max_w = mon_w * cfg.centered_max_width_pct.clamp(20, 100) as f32 / 100.0;
+        let max_w = mon_w * max_width_pct(cfg) as f32 / 100.0;
         let n = tasks.len();
         // Buttons hug their icon so the bar doesn't spread out with empty space.
         let full_task = if cfg.button_width > 0 {
@@ -2775,14 +2856,14 @@ impl Bar {
         }
         let now = std::time::Instant::now();
         let mut glide = std::mem::take(&mut self.glide);
-        // The pill's edges glide along with what is on it. The window has its
-        // final size from the first frame, or keeps the old one until the pill
-        // is done shrinking. With blur it is the window that shows behind the
-        // icons, so there its edges move at once.
-        let drawn = if crate::theme::wants_blur(cfg.blur) {
-            want
-        } else {
+        // The pill's edges glide along with what is on it. The window is there
+        // for the final size from the first frame, or for the old one until
+        // the pill is done shrinking. With blur it is the window that shows
+        // behind the icons, so there its edges move at once.
+        let drawn = if self.roomy {
             want + 2.0 * glide.place(PILL, want / 2.0, now).dx
+        } else {
+            want
         };
         let need = if drawn > want + 0.5 {
             self.cur_w.max(want)
@@ -2799,7 +2880,14 @@ impl Bar {
         }
 
         let (w, _) = self.size_dips();
-        let x0 = ((w - want) / 2.0).round();
+        // Where the bar is on the window once nothing moves, on whole pixels.
+        let rest = if self.roomy {
+            let (left, right) = middle((w * s).round() as i32, (want * s).round() as i32);
+            RectF::new(left as f32 / s, 0.0, (right - left) as f32 / s, h)
+        } else {
+            RectF::new(0.0, 0.0, w, h)
+        };
+        let x0 = rest.x;
         let origin = (self.rect.left, self.rect.top);
         let Some(surface) = self.surface.as_ref() else {
             return true;
@@ -2815,12 +2903,12 @@ impl Bar {
             p.begin_shift(r, glide.place(key, r.x + r.w / 2.0 - w / 2.0, now))
         };
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
-            let pill = if (drawn - want).abs() < 0.5 {
-                w
+            let grown = if (drawn - want).abs() < 0.5 {
+                0.0
             } else {
-                drawn.min(w)
+                drawn - want
             };
-            let bg = RectF::new((w - pill) / 2.0, 0.0, pill, h);
+            let bg = rest.inset(-grown / 2.0, 0.0);
             p.fill_round_rect(bg, 8.0, theme.bar_bg);
             let mut x = x0 + pad;
 
@@ -3199,6 +3287,9 @@ impl Bar {
         if std::mem::take(&mut self.move_pending) {
             self.move_window();
         }
+        if std::mem::take(&mut self.clip_pending) {
+            self.clip_window();
+        }
         let dirty = match before {
             Some(old) if !all && old == self.layout && !now.1 && !was.1 && now.2 == was.2 => {
                 [was.0, now.0]
@@ -3270,7 +3361,7 @@ impl Bar {
             self.full_rect.bottom
         };
         POINT {
-            x: self.full_rect.left + ((r.x + r.w / 2.0) * s) as i32,
+            x: self.rect.left + ((r.x + r.w / 2.0) * s) as i32,
             y,
         }
     }
@@ -4533,13 +4624,13 @@ impl Bar {
         }
         let s = self.scale();
         let slack = (12.0 * s) as i32;
-        let r = self.rect;
+        let r = self.full_rect;
         let inside =
             pt.x >= r.left && pt.x < r.right && pt.y >= r.top - slack && pt.y < r.bottom + slack;
         if !inside {
             return None;
         }
-        let x = (pt.x - r.left) as f32 / s;
+        let x = (pt.x - self.rect.left) as f32 / s;
         Some(self.tray_slot_at(x))
     }
 
@@ -4910,7 +5001,8 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
         bar.force_reveal();
         let r = bar.full_rect;
         let s = bar.scale();
-        let x = r.left + ((bar.layout.beckon.x + bar.layout.beckon.w / 2.0) * s) as i32;
+        let beckon = bar.layout.beckon;
+        let x = bar.rect.left + ((beckon.x + beckon.w / 2.0) * s) as i32;
         let y = if bar.edge == Edge::Bottom {
             r.top
         } else {
@@ -5191,6 +5283,25 @@ mod tests {
         let mut order = vec![1, 3, 4];
         move_button(&mut order, &[vec![1], vec![2], vec![3], vec![4]], 3, 1);
         assert_eq!(order, [1, 4, 3]);
+    }
+
+    #[test]
+    fn a_window_with_room_has_the_bar_where_its_own_would_be() {
+        use super::{middle, roomy_width};
+        for space in [3440, 1919] {
+            for need in [901, 902, 1500, 2063, 2064, 3000] {
+                let w = roomy_width(space, 2064, need);
+                assert!(w >= need && w <= space.max(need) + 1);
+                let window = (space - w) / 2;
+                let (left, right) = middle(w, need);
+                if need <= space {
+                    assert_eq!(window + left, (space - need) / 2, "{space} {need}");
+                }
+                assert_eq!(right - left, need);
+            }
+        }
+        // Up to the limit the window is the same for every width.
+        assert_eq!(roomy_width(3440, 2064, 900), roomy_width(3440, 2064, 2000));
     }
 
     #[test]

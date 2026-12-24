@@ -559,15 +559,13 @@ pub fn hide() {
     apps::invalidate();
     crate::preview::hide();
     SHOWN.store(0, Relaxed);
-    let hwnd = with_menu(|m| {
+    let shown = with_menu(|m| {
         m.visible = false;
-        m.hwnd
+        (m.hwnd, m.surface.as_ref().map(Surface::motion))
     });
-    if let Some(h) = hwnd {
-        unsafe {
-            let _ = KillTimer(Some(h), TIMER_CARET);
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+    if let Some((h, motion)) = shown {
+        let _ = unsafe { KillTimer(Some(h), TIMER_CARET) };
+        crate::panel::hide(h, motion);
     }
 }
 
@@ -1365,7 +1363,7 @@ impl Menu {
         let (scroll, (rows_view, rows_max)) = (self.scroll, self.rows_view());
         let (wp, hp) = self.size_px;
         if self.surface.is_none() {
-            match Surface::new(self.hwnd, wp as u32, hp as u32) {
+            match Surface::panel(self.hwnd, wp as u32, hp as u32) {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => {
                     tracing::error!("menu surface failed: {e}");
