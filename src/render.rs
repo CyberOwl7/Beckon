@@ -875,6 +875,15 @@ pub fn bar_icon() -> f32 {
     UI.with(|u| u.get().2)
 }
 
+/// Room for one line of text of `size` where it was given `r`: the user's text
+/// scale can make a line taller than its place, and clipping it there cut off
+/// the bottom of letters like "g". The middle stays where it is.
+fn line_box(r: RectF, size: f32) -> RectF {
+    // A line of Segoe UI is 1.33 times its size.
+    let more = (size * 1.4 - r.h).max(0.0);
+    RectF::new(r.x, r.y - more / 2.0, r.w, r.h + more)
+}
+
 /// Drawing helpers over the device context, all in DIPs.
 pub struct Painter<'a> {
     gfx: &'a Gfx,
@@ -998,6 +1007,7 @@ impl Painter<'_> {
             return;
         };
         let w: Vec<u16> = s.encode_utf16().collect();
+        let r = line_box(r, size * text_scale());
         unsafe {
             self.gfx.dc.DrawText(
                 &w,
@@ -1116,5 +1126,22 @@ impl Painter<'_> {
         self.gfx
             .text_format(size, weight, false)
             .map_or(0.0, |f| self.gfx.measure(s, &f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enlarged_text_is_not_cut() {
+        // Room enough: nothing changes.
+        let row = RectF::new(4.0, 10.0, 90.0, 36.0);
+        assert_eq!(line_box(row, 13.0), row);
+        // The media title at 140%: taller, around the same middle.
+        let r = line_box(RectF::new(4.0, 7.0, 90.0, 20.0), 13.0 * 1.4);
+        assert!(r.h >= 13.0 * 1.4 * 1.33);
+        assert!((r.y + r.h / 2.0 - 17.0).abs() < 0.001);
+        assert_eq!((r.x, r.w), (4.0, 90.0));
     }
 }
