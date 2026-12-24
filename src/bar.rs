@@ -2104,8 +2104,6 @@ impl Bar {
         self.typed_away = false;
         if !self.visible {
             self.visible = true;
-            // What changed meanwhile is in place when the bar comes up.
-            self.glide.clear();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
@@ -3682,7 +3680,11 @@ fn has_windows(target: &str) -> bool {
 /// Repaints after only press or drag state changed: reuses the model.
 fn paint_light(hwnd: HWND) {
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        with_bar(hwnd, |b| b.stale = true);
+        with_bar(hwnd, |b| {
+            b.stale = true;
+            // What changes meanwhile is in place when the bar comes up.
+            b.glide.clear();
+        });
         return;
     }
     paint_now(hwnd);
