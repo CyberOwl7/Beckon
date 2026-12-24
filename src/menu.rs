@@ -62,6 +62,10 @@ const WHEEL_PAUSE: std::time::Duration = std::time::Duration::from_millis(600);
 const ROWS_TOP: f32 = PAD + SEARCH_H + PAD;
 const SLIDER_H: f32 = 44.0;
 const TILES_H: f32 = 66.0;
+/// The low row of sound buttons under the volume slider.
+const SOUND_H: f32 = 40.0;
+/// Width of its icon-only buttons.
+const SOUND_ICON_W: f32 = 36.0;
 const NOW_H: f32 = 52.0;
 const TILE_GAP: f32 = 6.0;
 /// One cell of the pinned-apps strip above the footer.
@@ -158,6 +162,11 @@ enum TileId {
 }
 
 impl TileId {
+    /// A button that presses a media key, shown while there is no media.
+    fn is_media_key(self) -> bool {
+        matches!(self, TileId::Previous | TileId::PlayPause | TileId::Next)
+    }
+
     fn glyph(self) -> char {
         match self {
             TileId::Mute => '\u{E74F}',
@@ -214,6 +223,8 @@ enum Kind {
     NowPlaying(crate::media::NowPlaying),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
+    /// Mute, the media keys and the mixer, in a lower row than [`Kind::Tiles`].
+    Sound(Vec<Tile>),
     /// A clipboard history entry, by index (newest first).
     Clip(usize),
     /// A pinned clipboard snippet, by index.
@@ -226,6 +237,7 @@ impl Kind {
         match self {
             Kind::Slider(..) => SLIDER_H,
             Kind::Tiles(_) => TILES_H,
+            Kind::Sound(_) => SOUND_H,
             Kind::NowPlaying(_) => NOW_H,
             _ => ROW_H,
         }
@@ -252,6 +264,30 @@ fn tile_rects(r: RectF, n: usize) -> Vec<RectF> {
     let w = (inner.w - TILE_GAP * (n as f32 - 1.0)) / n as f32;
     (0..n)
         .map(|i| RectF::new(inner.x + i as f32 * (w + TILE_GAP), inner.y, w, inner.h))
+        .collect()
+}
+
+/// The buttons of a sound row: small squares for the media keys, the rest of
+/// the width shared by the others.
+fn sound_rects(r: RectF, tiles: &[Tile]) -> Vec<RectF> {
+    let inner = r.inset(4.0, 4.0);
+    let small = tiles.iter().filter(|t| t.id.is_media_key()).count();
+    let wide = (tiles.len() - small).max(1) as f32;
+    let gaps = TILE_GAP * tiles.len().saturating_sub(1) as f32;
+    let wide_w = (inner.w - gaps - small as f32 * SOUND_ICON_W) / wide;
+    let mut x = inner.x;
+    tiles
+        .iter()
+        .map(|t| {
+            let w = if t.id.is_media_key() {
+                SOUND_ICON_W
+            } else {
+                wide_w
+            };
+            let tr = RectF::new(x, inner.y, w, inner.h);
+            x += w + TILE_GAP;
+            tr
+        })
         .collect()
 }
 
@@ -1122,7 +1158,7 @@ impl Menu {
         let picked_player = self.rows.get(sel).and_then(player);
         // Tile rows have no title: they are followed by the chosen tile.
         let picked_tile = self.rows.get(sel).and_then(|r| match &r.kind {
-            Kind::Tiles(t) => t.get(col).map(|t| t.id),
+            Kind::Tiles(t) | Kind::Sound(t) => t.get(col).map(|t| t.id),
             _ => None,
         });
         let dragged = self.dragging.and_then(|i| match self.rows.get(i)?.kind {
@@ -1151,7 +1187,9 @@ impl Menu {
                 .iter()
                 .enumerate()
                 .find_map(|(i, r)| match &r.kind {
-                    Kind::Tiles(t) => Some((i, t.iter().position(|t| t.id == id)?)),
+                    Kind::Tiles(t) | Kind::Sound(t) => {
+                        Some((i, t.iter().position(|t| t.id == id)?))
+                    }
                     _ => None,
                 });
             if let Some((i, c)) = at {
@@ -1175,14 +1213,17 @@ impl Menu {
 
     /// Whether the row is a line of buttons that Left and Right step through.
     fn has_buttons(&self, row: usize) -> bool {
-        self.rows
-            .get(row)
-            .is_some_and(|r| matches!(r.kind, Kind::Tiles(_) | Kind::NowPlaying(_)))
+        self.rows.get(row).is_some_and(|r| {
+            matches!(
+                r.kind,
+                Kind::Tiles(_) | Kind::Sound(_) | Kind::NowPlaying(_)
+            )
+        })
     }
 
     fn tile_count(&self, row: usize) -> usize {
         match self.rows.get(row).map(|r| &r.kind) {
-            Some(Kind::Tiles(t)) => t.len(),
+            Some(Kind::Tiles(t) | Kind::Sound(t)) => t.len(),
             Some(Kind::NowPlaying(_)) => 4,
             _ => 1,
         }
@@ -1490,17 +1531,29 @@ impl Menu {
                     }
                     Kind::NowPlaying(np) => {
                         let parts = now_parts(r);
-                        for (c, part) in parts.iter().enumerate() {
-                            if (i == selected && c == col) || hover == Some((i, c)) {
-                                p.fill_round_rect(*part, 6.0, theme.hover);
-                            }
-                            if i == selected && c == col {
-                                p.stroke_round_rect(*part, 6.0, theme.accent, 1.5);
-                            }
-                        }
                         let play = crate::media::play_glyph(np.playing);
-                        for (g, part) in ['\u{E892}', play, '\u{E893}'].iter().zip(&parts[1..]) {
-                            p.glyph(*g, *part, 14.0, theme.text);
+                        let glyphs = [None, Some('\u{E892}'), Some(play), Some('\u{E893}')];
+                        for (c, (part, glyph)) in parts.iter().zip(glyphs).enumerate() {
+                            // Buttons are drawn smaller than the area they answer to.
+                            let part = if c == 0 { *part } else { part.inset(3.0, 3.0) };
+                            let picked = i == selected && c == col;
+                            let hovered = picked || hover == Some((i, c));
+                            // The pause button stands out while its app plays.
+                            let lit = c == 2 && np.playing;
+                            if lit {
+                                let a = if hovered { 0.8 } else { 1.0 };
+                                p.fill_round_rect(part, 6.0, theme.accent.with_alpha(a));
+                            } else if hovered {
+                                p.fill_round_rect(part, 6.0, theme.hover);
+                            }
+                            if picked {
+                                let ring = if lit { theme.text } else { theme.accent };
+                                p.stroke_round_rect(part, 6.0, ring, 1.5);
+                            }
+                            if let Some(g) = glyph {
+                                let fg = if lit { on_accent(&theme) } else { theme.text };
+                                p.glyph(g, part, 12.0, fg);
+                            }
                         }
                         let art = RectF::new(r.x + 8.0, r.y + 6.0, r.h - 12.0, r.h - 12.0);
                         crate::media::draw_art(p, art, np.art_version, &theme);
@@ -1514,20 +1567,36 @@ impl Menu {
                             false,
                             theme.text,
                         );
-                        p.text(
-                            &np.artist,
-                            RectF::new(tx, r.y + 26.0, tw, 18.0),
-                            11.5,
-                            400,
-                            false,
-                            theme.text_dim,
-                        );
+                        let (state, state_c) = if np.playing {
+                            ("Playing", theme.accent)
+                        } else {
+                            ("Paused", theme.text_dim)
+                        };
+                        let line = RectF::new(tx, r.y + 26.0, tw, 18.0);
+                        p.text(state, line, 11.5, 400, false, state_c);
+                        if !np.artist.is_empty() {
+                            let sw = p.measure(state, 11.5, 400).min(tw);
+                            p.text(
+                                &format!(" · {}", np.artist),
+                                RectF::new(tx + sw, line.y, tw - sw, line.h),
+                                11.5,
+                                400,
+                                false,
+                                theme.text_dim,
+                            );
+                        }
                         continue;
                     }
                     Kind::Tiles(tiles) => {
                         let sel = (i == selected).then_some(col);
                         let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
                         draw_tiles(p, &theme, r, tiles, sel, hov);
+                        continue;
+                    }
+                    Kind::Sound(tiles) => {
+                        let sel = (i == selected).then_some(col);
+                        let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
+                        draw_sound(p, &theme, r, tiles, sel, hov);
                         continue;
                     }
                     _ => {}
@@ -1831,6 +1900,10 @@ impl Menu {
                 .iter()
                 .position(|r| r.contains(x, y))
                 .map(|c| (i, c)),
+            Kind::Sound(t) => sound_rects(self.row_rects[i], t)
+                .iter()
+                .position(|r| r.contains(x, y))
+                .map(|c| (i, c)),
             Kind::NowPlaying(_) => now_parts(self.row_rects[i])
                 .iter()
                 .position(|r| r.contains(x, y))
@@ -1931,7 +2004,10 @@ fn sound_rows(media: Vec<crate::media::NowPlaying>) -> Vec<Row> {
     }
     tiles.push(tile(TileId::Mixer, "Mixer", false));
     let mut rows: Vec<Row> = media.into_iter().map(Row::now_playing).collect();
-    rows.push(Row::tiles(tiles));
+    rows.push(Row {
+        kind: Kind::Sound(tiles),
+        ..Row::tiles(Vec::new())
+    });
     rows
 }
 
@@ -2073,6 +2149,77 @@ fn draw_slider(
     );
 }
 
+/// Text and icons on an accent-colored button.
+fn on_accent(theme: &Theme) -> Rgba {
+    if theme.dark {
+        Rgba::hex(0x000000, 0.9)
+    } else {
+        Rgba::hex(0xFFFFFF, 1.0)
+    }
+}
+
+/// Draws a tile's background; returns the color for what goes on it.
+fn tile_back(
+    p: &Painter,
+    theme: &Theme,
+    r: RectF,
+    active: bool,
+    selected: bool,
+    hovered: bool,
+) -> Rgba {
+    let bg = if active {
+        theme.accent
+    } else if selected || hovered {
+        theme.hover
+    } else {
+        theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 })
+    };
+    p.fill_round_rect(r, 6.0, bg);
+    if selected {
+        p.stroke_round_rect(r, 6.0, theme.accent, 1.5);
+    }
+    if active {
+        on_accent(theme)
+    } else {
+        theme.text
+    }
+}
+
+/// The sound row: icon and label side by side, the media keys as dimmed icons
+/// (no player says whether it plays).
+fn draw_sound(
+    p: &Painter,
+    theme: &Theme,
+    r: RectF,
+    tiles: &[Tile],
+    selected: Option<usize>,
+    hover: Option<usize>,
+) {
+    for (c, (t, tr)) in tiles.iter().zip(sound_rects(r, tiles)).enumerate() {
+        let (sel, hov) = (selected == Some(c), hover == Some(c));
+        let fg = tile_back(p, theme, tr, t.active, sel, hov);
+        if t.id.is_media_key() {
+            let fg = if sel || hov { fg } else { theme.text_dim };
+            p.glyph(t.id.glyph(), tr, 12.0, fg);
+            continue;
+        }
+        let (icon, gap) = (18.0, 8.0);
+        let label = p.measure(&t.label, 11.5, 400).ceil() + 1.0;
+        let x = tr.x + ((tr.w - icon - gap - label) / 2.0).max(4.0);
+        p.glyph(t.id.glyph(), RectF::new(x, tr.y, icon, tr.h), 14.0, fg);
+        let tx = x + icon + gap;
+        let room = (tr.x + tr.w - tx).min(label);
+        p.text(
+            &t.label,
+            RectF::new(tx, tr.y, room, tr.h),
+            11.5,
+            400,
+            false,
+            fg,
+        );
+    }
+}
+
 fn draw_tiles(
     p: &Painter,
     theme: &Theme,
@@ -2081,28 +2228,15 @@ fn draw_tiles(
     selected: Option<usize>,
     hover: Option<usize>,
 ) {
-    let base = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
     for (c, (t, tr)) in tiles.iter().zip(tile_rects(r, tiles.len())).enumerate() {
-        let bg = if t.active {
-            theme.accent
-        } else if selected == Some(c) || hover == Some(c) {
-            theme.hover
-        } else {
-            base
-        };
-        p.fill_round_rect(tr, 6.0, bg);
-        if selected == Some(c) {
-            p.stroke_round_rect(tr, 6.0, theme.accent, 1.5);
-        }
-        let fg = if t.active {
-            if theme.dark {
-                Rgba::hex(0x000000, 0.9)
-            } else {
-                Rgba::hex(0xFFFFFF, 1.0)
-            }
-        } else {
-            theme.text
-        };
+        let fg = tile_back(
+            p,
+            theme,
+            tr,
+            t.active,
+            selected == Some(c),
+            hover == Some(c),
+        );
         let icon_r = RectF::new(tr.x, tr.y + 6.0, tr.w, 26.0);
         if let Some(f) = t.preview {
             draw_preview(p, icon_r, f, fg);
@@ -2184,7 +2318,7 @@ fn execute(index: usize) {
                 }
             }
         }
-        Kind::Tiles(tiles) => {
+        Kind::Tiles(tiles) | Kind::Sound(tiles) => {
             let col = with_menu(|m| m.col).unwrap_or(0);
             if let Some(t) = tiles.get(col) {
                 run_tile(t.id);
@@ -2899,14 +3033,14 @@ thread_local! {
 }
 
 /// One slider per app heard in the last 30 seconds (playing first, at most
-/// 5), and "All apps…" for the mixer when there are more. An app that falls
-/// silent while the menu is open keeps its slider.
+/// 5); the Mixer button has the rest. An app that falls silent while the menu
+/// is open keeps its slider.
 fn app_sliders() -> Vec<Row> {
     const MAX: usize = 5;
     let shown: Vec<String> =
         QUICK_APPS.with(|q| q.borrow().iter().map(|a| a.key.clone()).collect());
-    let (apps, more) = crate::audio::quick_apps(MAX, &shown);
-    let rows: Vec<Row> = apps
+    let apps = crate::audio::quick_apps(MAX, &shown);
+    let rows = apps
         .iter()
         .map(|a| Row {
             kind: Kind::Slider(
@@ -2919,15 +3053,6 @@ fn app_sliders() -> Vec<Row> {
         })
         .collect();
     QUICK_APPS.with(|q| *q.borrow_mut() = apps);
-    let mut rows = rows;
-    if more {
-        rows.push(Row {
-            kind: Kind::Command(Command::Mixer),
-            title: "All apps…".into(),
-            subtitle: "Open the volume mixer".into(),
-            header: None,
-        });
-    }
     rows
 }
 
@@ -3239,4 +3364,33 @@ pub fn trim() {
             let _ = s.resize(1, 1);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_buttons_fill_the_row_and_media_keys_stay_small() {
+        let r = RectF::new(10.0, 0.0, 440.0, SOUND_H);
+        let ids = [
+            TileId::Mute,
+            TileId::Previous,
+            TileId::PlayPause,
+            TileId::Next,
+            TileId::Mixer,
+        ];
+        let all: Vec<Tile> = ids.iter().map(|id| tile(*id, "", false)).collect();
+        let without_keys = vec![all[0].clone(), all[4].clone()];
+        for tiles in [all, without_keys] {
+            let rects = sound_rects(r, &tiles);
+            let last = rects.last().unwrap();
+            assert!((last.x + last.w - (r.x + r.w - 4.0)).abs() < 0.01);
+            assert_eq!(rects[0].w, last.w);
+            assert!(rects.windows(2).all(|w| w[1].x >= w[0].x + w[0].w));
+            for (t, tr) in tiles.iter().zip(&rects) {
+                assert_eq!(t.id.is_media_key(), tr.w == SOUND_ICON_W);
+            }
+        }
+    }
 }
