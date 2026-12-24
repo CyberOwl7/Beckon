@@ -72,7 +72,7 @@ struct Mixer {
     scroll: f32,
     coast: crate::anim::Coast,
     /// The levels the last meter tick saw (see `levels`).
-    levels: Vec<(u16, u16, bool)>,
+    levels: Vec<(u16, u16, bool, bool)>,
 }
 
 thread_local! {
@@ -323,19 +323,21 @@ impl Mixer {
         }
     }
 
-    /// Every row's volume, live level and mute, in steps about a pixel wide.
-    fn levels(&self) -> Vec<(u16, u16, bool)> {
+    /// Every row's volume, live level, mute and whether it is inactive, in
+    /// steps about a pixel wide.
+    fn levels(&self) -> Vec<(u16, u16, bool, bool)> {
         let step = |v: f32| (v.clamp(0.0, 1.0) * 400.0).round() as u16;
-        let row = |vol: f32, muted: bool, peak: f32| {
+        let row = |vol: f32, muted: bool, peak: f32, inactive: bool| {
             // A muted row shows no live level.
             let live = if muted { 0.0 } else { vol * peak };
-            (step(vol), step(live), muted)
+            (step(vol), step(live), muted, inactive)
         };
         let mut out = Vec::new();
         for d in &self.devices {
-            out.push(row(d.volume(), d.muted(), d.peak()));
+            out.push(row(d.volume(), d.muted(), d.peak(), false));
             for a in &d.apps {
-                out.push(row(a.volume(), a.muted(), a.peak()));
+                let peak = a.listen();
+                out.push(row(a.volume(), a.muted(), peak, a.inactive()));
             }
         }
         out
@@ -578,7 +580,11 @@ fn paint() {
                         };
                         (
                             app.name.clone(),
-                            String::new(),
+                            if !app.system && app.inactive() {
+                                "Inactive".to_string()
+                            } else {
+                                String::new()
+                            },
                             app.volume(),
                             app.muted(),
                             app.peak(),
@@ -602,7 +608,7 @@ fn paint() {
                 }
                 // A dot on apps that are playing right now.
                 if let Row::App(d, a) = row {
-                    if m.devices[d].apps[a].playing {
+                    if m.devices[d].apps[a].audible() {
                         p.fill_circle(ir.x + ir.w, ir.y + ir.h, 3.5, theme.accent);
                     }
                 }

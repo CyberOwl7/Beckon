@@ -1283,7 +1283,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "App volumes in quick settings",
-                    "A slider for each app that can play sound, playing ones first. Alt+wheel over a window button changes its app's volume",
+                    "A slider for each app that made sound in the last 30 seconds. Alt+wheel over a window button changes its app's volume",
                     c.mixer.quick_apps,
                     &["mixer", "quick_apps"],
                 ));

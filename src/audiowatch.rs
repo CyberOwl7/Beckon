@@ -9,24 +9,35 @@
 //! Readers compare generations: `volume_gen` for the default output's level,
 //! `sessions_gen` for playback sessions (apps' mute marks, app rules) and
 //! `capture_gen` for recording sessions (the mic dot).
+//!
+//! Windows doesn't say whether an open sound stream is silent, so while any
+//! app has one open its level is read once a second, to know which apps made
+//! a sound lately (`heard`). With no stream open that timer is off.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
-    eAll, eCapture, eConsole, eRender, AudioSessionDisconnectReason, AudioSessionState, EDataFlow,
-    ERole, IAudioSessionControl, IAudioSessionEvents, IAudioSessionEvents_Impl,
-    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    eAll, eCapture, eConsole, eRender, AudioSessionDisconnectReason, AudioSessionState,
+    AudioSessionStateActive, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostMessageW, SetCoalescableTimer, WM_APP,
+};
 use windows_core::{implement, Ref, BOOL, GUID};
 
 /// Posted to the main window when anything audio changed.
@@ -165,6 +176,9 @@ impl IAudioSessionNotification_Impl for NewSessions_Impl {
 #[implement(IAudioSessionEvents)]
 struct SessionEvents {
     capture: bool,
+    /// Set when the session starts a stream, for sounds that are over before
+    /// their level can be read.
+    started: Arc<AtomicBool>,
 }
 
 impl IAudioSessionEvents_Impl for SessionEvents_Impl {
@@ -204,7 +218,10 @@ impl IAudioSessionEvents_Impl for SessionEvents_Impl {
     ) -> windows::core::Result<()> {
         Ok(())
     }
-    fn OnStateChanged(&self, _s: AudioSessionState) -> windows::core::Result<()> {
+    fn OnStateChanged(&self, s: AudioSessionState) -> windows::core::Result<()> {
+        if s == AudioSessionStateActive {
+            self.started.store(true, Ordering::Relaxed);
+        }
         session_changed(self.capture);
         Ok(())
     }
@@ -226,14 +243,35 @@ fn session_changed(capture: bool) {
 
 // ---------- Registrations (main thread) ----------
 
+/// One audio session, watched for changes.
+struct Session {
+    ctl: IAudioSessionControl,
+    events: IAudioSessionEvents,
+    /// It records.
+    capture: bool,
+    pid: u32,
+    /// The id of the device it is on.
+    device: Rc<str>,
+    meter: Option<IAudioMeterInformation>,
+    /// Shared with `events`.
+    started: Arc<AtomicBool>,
+}
+
+/// A device's sessions: their callback, whether it records, and its id.
+type Manager = (
+    IAudioSessionManager2,
+    IAudioSessionNotification,
+    bool,
+    Rc<str>,
+);
+
 struct Watch {
     enumerator: IMMDeviceEnumerator,
     client: IMMNotificationClient,
     /// The default output and its volume callback.
     endpoint: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
-    managers: Vec<(IAudioSessionManager2, IAudioSessionNotification, bool)>,
-    /// Each session, its callback and whether it records.
-    sessions: Vec<(IAudioSessionControl, IAudioSessionEvents, bool)>,
+    managers: Vec<Manager>,
+    sessions: Vec<Session>,
     /// Generations the registrations were made for.
     devices_seen: u64,
     sessions_seen: (u64, u64),
@@ -269,12 +307,13 @@ pub fn any_muted() -> Option<bool> {
     refresh();
     WATCH.with(|w| {
         let w = w.try_borrow().ok()?;
-        Some(w.as_ref()?.sessions.iter().any(|(s, _, capture)| unsafe {
-            !capture
-                && s.cast::<ISimpleAudioVolume>()
+        Some(w.as_ref()?.sessions.iter().any(|s| unsafe {
+            !s.capture
+                && s.ctl
+                    .cast::<ISimpleAudioVolume>()
                     .and_then(|v| v.GetMute())
                     .is_ok_and(|m| m.as_bool())
-                && s.GetState().ok() != Some(AudioSessionStateExpired)
+                && s.ctl.GetState().ok() != Some(AudioSessionStateExpired)
         }))
     })
 }
@@ -306,6 +345,7 @@ pub fn start(notify: HWND) {
         Ok(()) => {
             refresh();
             LIVE.store(true, Ordering::Relaxed);
+            listen();
             tracing::info!("audio change notifications on");
         }
         Err(e) => tracing::warn!("audio change notifications unavailable, polling instead: {e}"),
@@ -314,6 +354,7 @@ pub fn start(notify: HWND) {
 
 pub fn stop() {
     LIVE.store(false, Ordering::Relaxed);
+    listen_timer(false);
     if let Some(mut w) = WATCH.with(|w| w.borrow_mut().take()) {
         unregister_devices(&mut w);
         unsafe {
@@ -330,7 +371,109 @@ pub fn on_message() -> bool {
     POSTED.store(false, Ordering::Release);
     let _probe = crate::stats::probe("audio change");
     refresh();
+    listen();
     true
+}
+
+// ---------- Which apps made a sound lately ----------
+
+/// The main window's timer that reads the levels of open streams.
+pub const TIMER_LISTEN: usize = 23;
+const LISTEN_MS: u32 = 1000;
+/// An app that made no sound for this long is inactive.
+const QUIET: Duration = Duration::from_secs(30);
+/// Levels up to this are silence (-80 dB: noise added by some players).
+const SILENCE: f32 = 0.0001;
+
+/// When each process was last heard on each device, the last `QUIET` only.
+#[derive(Default)]
+struct Heard(Vec<(Rc<str>, u32, Instant)>);
+
+impl Heard {
+    fn note(&mut self, device: &Rc<str>, pid: u32, now: Instant) {
+        self.0.retain(|(d, p, at)| {
+            now.saturating_duration_since(*at) < QUIET && !(*p == pid && d == device)
+        });
+        self.0.push((device.clone(), pid, now));
+    }
+
+    fn lately(&self, device: &str, pids: &[u32], now: Instant) -> bool {
+        self.0.iter().any(|(d, p, at)| {
+            &**d == device && pids.contains(p) && now.saturating_duration_since(*at) < QUIET
+        })
+    }
+}
+
+thread_local! {
+    static HEARD: RefCell<Heard> = RefCell::default();
+    static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether one of these processes made a sound on `device` in the last 30
+/// seconds. None when that isn't known (no change notifications).
+pub fn heard(device: &str, pids: &[u32]) -> Option<bool> {
+    live().then(|| HEARD.with(|h| h.borrow().lately(device, pids, Instant::now())))
+}
+
+/// These processes play at level `peak` on `device` right now.
+pub fn note_level(device: &Rc<str>, pids: &[u32], peak: f32) {
+    if peak > SILENCE {
+        let now = Instant::now();
+        HEARD.with(|h| {
+            let mut h = h.borrow_mut();
+            for pid in pids {
+                h.note(device, *pid, now);
+            }
+        });
+    }
+}
+
+/// Reads the level of every open stream, and keeps the timer going only
+/// while there is one.
+pub fn listen() {
+    let _probe = crate::stats::probe("audio levels");
+    let open = WATCH.with(|w| {
+        let Ok(w) = w.try_borrow() else {
+            return None; // under way further up the stack
+        };
+        let mut open = false;
+        for s in w.iter().flat_map(|w| &w.sessions).filter(|s| !s.capture) {
+            // A stream that just started counts as heard: a short sound may
+            // be over already.
+            let mut peak = if s.started.swap(false, Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            };
+            unsafe {
+                if s.ctl.GetState().ok() == Some(AudioSessionStateActive) {
+                    open = true;
+                    if let Some(p) = s.meter.as_ref().and_then(|m| m.GetPeakValue().ok()) {
+                        peak = p.max(peak);
+                    }
+                }
+            }
+            note_level(&s.device, &[s.pid], peak);
+        }
+        Some(open)
+    });
+    if let Some(open) = open {
+        listen_timer(open);
+    }
+}
+
+fn listen_timer(on: bool) {
+    if LISTENING.with(|l| l.replace(on)) == on {
+        return;
+    }
+    let hwnd = Some(HWND(TARGET.load(Ordering::Relaxed) as *mut _));
+    unsafe {
+        if on {
+            SetCoalescableTimer(hwnd, TIMER_LISTEN, LISTEN_MS, None, 200);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_LISTEN);
+        }
+    }
 }
 
 fn refresh() {
@@ -349,18 +492,20 @@ fn refresh() {
         }
         let ses = (sessions_gen(), capture_gen());
         if w.sessions_seen != ses {
-            w.sessions_seen = ses;
-            register_sessions(w);
+            // Only a session that came since the last look can have started
+            // just now: the first look finds streams that were open before.
+            let first = std::mem::replace(&mut w.sessions_seen, ses) == (0, 0);
+            register_sessions(w, first);
         }
     });
 }
 
 fn unregister_devices(w: &mut Watch) {
     unsafe {
-        for (s, e, _) in w.sessions.drain(..) {
-            let _ = s.UnregisterAudioSessionNotification(&e);
+        for s in w.sessions.drain(..) {
+            let _ = s.ctl.UnregisterAudioSessionNotification(&s.events);
         }
-        for (m, n, _) in w.managers.drain(..) {
+        for (m, n, ..) in w.managers.drain(..) {
             let _ = m.UnregisterSessionNotification(&n);
         }
         if let Some((ep, cb)) = w.endpoint.take() {
@@ -391,9 +536,10 @@ fn register_devices(w: &mut Watch) {
             let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
                 continue;
             };
+            let id = crate::audio::device_id(&dev).unwrap_or_default().into();
             let n: IAudioSessionNotification = NewSessions { capture }.into();
             if mgr.RegisterSessionNotification(&n).is_ok() {
-                w.managers.push((mgr, n, capture));
+                w.managers.push((mgr, n, capture, id));
             }
         }
     }
@@ -401,11 +547,14 @@ fn register_devices(w: &mut Watch) {
 
 /// (Re-)registers for changes of every session. Sessions already watched
 /// keep their registration; gone ones are dropped.
-fn register_sessions(w: &mut Watch) {
-    let mut keep: Vec<(IAudioSessionControl, IAudioSessionEvents, bool)> = Vec::new();
+fn register_sessions(w: &mut Watch, first: bool) {
+    let mut keep: Vec<Session> = Vec::new();
     let mut old = std::mem::take(&mut w.sessions);
+    // By process, not by object: Windows may hand out another object for a
+    // session that was here before.
+    let known: Vec<(Rc<str>, u32)> = old.iter().map(|s| (s.device.clone(), s.pid)).collect();
     unsafe {
-        for (mgr, _, capture) in &w.managers {
+        for (mgr, _, capture, device) in &w.managers {
             let capture = *capture;
             // Also what makes Windows start sending OnSessionCreated.
             let Ok(list) = mgr.GetSessionEnumerator() else {
@@ -416,19 +565,69 @@ fn register_sessions(w: &mut Watch) {
                     continue;
                 };
                 let raw = ctl.as_raw();
-                if let Some(pos) = old.iter().position(|(c, ..)| c.as_raw() == raw) {
+                if let Some(pos) = old.iter().position(|s| s.ctl.as_raw() == raw) {
                     keep.push(old.swap_remove(pos));
                     continue;
                 }
-                let e: IAudioSessionEvents = SessionEvents { capture }.into();
-                if ctl.RegisterAudioSessionNotification(&e).is_ok() {
-                    keep.push((ctl, e, capture));
+                let started = Arc::new(AtomicBool::new(false));
+                let events: IAudioSessionEvents = SessionEvents {
+                    capture,
+                    started: started.clone(),
+                }
+                .into();
+                if ctl.RegisterAudioSessionNotification(&events).is_ok() {
+                    let pid = ctl
+                        .cast::<IAudioSessionControl2>()
+                        .and_then(|c| c.GetProcessId())
+                        .unwrap_or(0);
+                    let new = !first && !known.iter().any(|(d, p)| d == device && *p == pid);
+                    if new && ctl.GetState().ok() == Some(AudioSessionStateActive) {
+                        started.store(true, Ordering::Relaxed);
+                    }
+                    keep.push(Session {
+                        pid,
+                        meter: ctl.cast().ok(),
+                        ctl,
+                        events,
+                        capture,
+                        device: device.clone(),
+                        started,
+                    });
                 }
             }
         }
-        for (s, e, _) in old {
-            let _ = s.UnregisterAudioSessionNotification(&e);
+        for s in old {
+            if !s.capture && s.started.load(Ordering::Relaxed) {
+                note_level(&s.device, &[s.pid], 1.0);
+            }
+            let _ = s.ctl.UnregisterAudioSessionNotification(&s.events);
         }
     }
     w.sessions = keep;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heard_for_thirty_seconds_per_device() {
+        let (a, b): (Rc<str>, Rc<str>) = ("speakers".into(), "headphones".into());
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut h = Heard::default();
+        assert!(!h.lately(&a, &[1], t));
+        h.note(&a, 1, t);
+        assert!(h.lately(&a, &[7, 1], at(29)));
+        assert!(!h.lately(&a, &[1], at(30)));
+        assert!(!h.lately(&b, &[1], t));
+        assert!(!h.lately(&a, &[2], t));
+        // Heard again: the 30 seconds start over, in one entry.
+        h.note(&a, 1, at(20));
+        assert_eq!(h.0.len(), 1);
+        assert!(h.lately(&a, &[1], at(49)));
+        // Old entries go when something else is heard.
+        h.note(&b, 2, at(60));
+        assert_eq!(h.0.len(), 1);
+    }
 }
