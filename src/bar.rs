@@ -333,8 +333,10 @@ struct Bar {
     slide: Option<Run>,
     /// Typing slid the bar away: it waits for the pointer to move.
     typed_away: bool,
-    /// Last time the pointer was on the bar (or something held it open).
+    /// Last time the pointer was on the bar (or it was asked to come up).
     last_inside: std::time::Instant,
+    /// Not hidden before this, because something held it open (`holding`).
+    held_until: std::time::Instant,
     /// Another monitor touches this bar's edge (see `SHARED_EDGE_PX`).
     shared_edge: bool,
     /// Shared edge: since when the pointer has rested near it.
@@ -680,6 +682,9 @@ const SHARED_EDGE_REST_MS: u128 = 300;
 const POLL_SLOW_MS: u32 = 1000;
 /// The check while something holds a shown bar open.
 const POLL_HELD_MS: u32 = 250;
+/// How much longer a bar stays after a menu or panel held it open, if its hide
+/// delay is over by then: another may open right after the one that closed.
+const HELD_MORE_MS: u32 = 100;
 
 /// Puts the sleeping bars that `which` picks back on the fast check.
 fn wake(which: impl Fn(isize, &Wake) -> bool) {
@@ -755,6 +760,23 @@ impl Wake {
             Wake::Focus => None,
         }
     }
+}
+
+fn ms(n: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(n as u64)
+}
+
+/// How long a bar still stays: the hide delay runs from when the pointer left,
+/// also while a menu or a preview holds the bar open.
+fn stays_for(
+    last_inside: std::time::Instant,
+    delay_ms: u32,
+    held_until: std::time::Instant,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    (last_inside + ms(delay_ms))
+        .max(held_until)
+        .saturating_duration_since(now)
 }
 
 /// Whether a pointer at `pt` keeps a shown auto-hide bar up: on the bar, in
@@ -1153,8 +1175,8 @@ fn volume_changed() -> bool {
     seen.is_some() && crate::audio::master() != seen
 }
 
-/// Lets auto-hiding bars slide away at their next check instead of after the
-/// hide delay (everything that held them up was just closed with the Win key).
+/// Lets auto-hiding bars slide away right now instead of after the hide delay
+/// (everything that held them up was just closed with the Win key).
 pub fn retract_all() {
     let long_ago = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(3600))
@@ -1163,6 +1185,12 @@ pub fn retract_all() {
         if let Ok(mut v) = b.try_borrow_mut() {
             for bar in v.iter_mut() {
                 bar.last_inside = long_ago;
+                bar.held_until = long_ago;
+                if bar.show_target > 0.0 {
+                    unsafe {
+                        SetTimer(Some(bar.hwnd), TIMER_POLL, USER_TIMER_MINIMUM, None);
+                    }
+                }
             }
         }
     });
@@ -1452,6 +1480,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         slide: None,
         typed_away: false,
         last_inside: std::time::Instant::now(),
+        held_until: std::time::Instant::now(),
         shared_edge,
         edge_since: None,
         full_rect: RECT::default(),
@@ -2225,8 +2254,13 @@ impl Bar {
         // it up too, even away from the (narrower) bar; otherwise the bar hid
         // after the delay and the edge brought it straight back.
         // (`held` asks Windows for open menus, so not for a hidden bar.)
-        if self.show_target > 0.0 && (keeps_up(self.full_rect, m, bottom, pt) || held()) {
-            self.last_inside = now;
+        if self.show_target > 0.0 {
+            // Not under something being dragged off it, either.
+            if keeps_up(self.full_rect, m, bottom, pt) || self.drag.is_some() {
+                self.last_inside = now;
+            } else if let Some((next, more)) = holding() {
+                self.held_until = now + ms(next + more);
+            }
         }
         if self.show_target <= 0.0 {
             let reveal = at_edge || (cfg.smart_hide && !typing && !self.overlapped());
@@ -2237,14 +2271,18 @@ impl Bar {
             }
             return false;
         }
-        let idle = now.duration_since(self.last_inside).as_millis() >= cfg.hide_delay_ms as u128;
-        if idle && (!cfg.smart_hide || self.overlapped()) {
+        if self.stays_for(cfg, now).is_zero() && (!cfg.smart_hide || self.overlapped()) {
             self.show_target = 0.0;
             crate::trayui::hide_tip();
             self.start_slide();
             return true;
         }
         false
+    }
+
+    /// How long a shown auto-hide bar still stays if the pointer keeps away.
+    fn stays_for(&self, cfg: &config::Bar, now: std::time::Instant) -> std::time::Duration {
+        stays_for(self.last_inside, cfg.hide_delay_ms, self.held_until, now)
     }
 
     /// Back to the fast check, if the bar sleeps.
@@ -2291,9 +2329,16 @@ impl Bar {
                 // The hide delay is running: keep checking. While something
                 // holds the bar open (Settings, a menu) there is only the
                 // end of the hold to notice, which needs no 10 checks a second.
-                let ms = if held() { POLL_HELD_MS } else { POLL_FAST_MS };
+                let next = holding().map_or_else(
+                    || {
+                        // The last one comes when the delay is over.
+                        let left = self.stays_for(cfg, std::time::Instant::now());
+                        (left.as_millis() as u32 + 1).min(POLL_FAST_MS)
+                    },
+                    |(next, _)| next,
+                );
                 unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_POLL, ms, None);
+                    SetTimer(Some(self.hwnd), TIMER_POLL, next, None);
                 }
                 return;
             }
@@ -3414,7 +3459,17 @@ impl Bar {
 
 /// Something opened from a bar is up, so auto-hiding bars stay shown.
 fn held() -> bool {
-    held_by_panel() || crate::preview::is_visible()
+    holding().is_some()
+}
+
+/// While something holds the bars open: when to look at it again, and how much
+/// longer than that they stay, in milliseconds.
+fn holding() -> Option<(u32, u32)> {
+    if held_by_panel() {
+        return Some((POLL_HELD_MS, HELD_MORE_MS));
+    }
+    // It goes by itself soon after the pointer left.
+    crate::preview::is_visible().then_some((POLL_FAST_MS, 0))
 }
 
 /// `held`, not counting a preview, which only follows the pointer.
@@ -5259,6 +5314,21 @@ mod tests {
         assert!(!s.over());
         assert_eq!(s.windows_on(HWND(5 as *mut _)), 2);
         assert_eq!(s.windows_on(HWND(6 as *mut _)), 0);
+    }
+
+    #[test]
+    fn a_menu_does_not_start_the_hide_delay_again() {
+        let left = std::time::Instant::now();
+        let at = |t: u32| left + ms(t);
+        let stays = |held_until: u32, now: u32| stays_for(left, 400, at(held_until), at(now));
+        // Nothing holds it: the delay, from when the pointer left.
+        assert_eq!(stays(0, 0), ms(400));
+        assert_eq!(stays(0, 400), ms(0));
+        // A preview that went in the meantime changes nothing.
+        assert_eq!(stays(300, 300), ms(100));
+        // After a menu that was open for long, only a moment.
+        assert_eq!(stays(5100, 5000), ms(100));
+        assert_eq!(stays(5100, 5100), ms(0));
     }
 
     #[test]

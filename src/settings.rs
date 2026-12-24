@@ -1135,9 +1135,9 @@ impl Settings {
                     c.bar.hide_delay_ms as i64,
                     "ms",
                     &["bar", "hide_delay_ms"],
-                    250,
+                    100,
                     5000,
-                    250,
+                    50,
                 ));
                 r.push(toggle(
                     "Hide while typing",
