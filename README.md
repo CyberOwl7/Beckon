@@ -304,8 +304,8 @@ The menu opens at the pointer, below it or above it depending on where there is 
 
 ### Quick settings (`Alt`+`Shift`+`Q`)
 
-- **Sound:** volume slider, mute and the mixer. With no media to control, previous / play-pause / next buttons press the media keys. The full menu has all of this too.
-- **Now playing:** a row for every app that reports its media to Windows (Spotify, browsers, media players), playing or paused, with its cover art and its own previous, play/pause and next. Click the song to bring the app forward. AIMP, which doesn't report to Windows, gets a row too. Browsers report one item each, so two tabs in the same browser share a row.
+- **Sound:** volume slider, mute and the mixer. With no media to control, small dimmed previous / play-pause / next buttons press the media keys. The full menu has all of this too.
+- **Now playing:** a row for every app that reports its media to Windows (Spotify, browsers, media players), playing or paused, with its cover art and its own previous, play/pause and next. It says Playing or Paused next to the artist, and the pause button is highlighted while the app plays. Click the song to bring the app forward. AIMP, which doesn't report to Windows, gets a row too. Browsers report one item each, so two tabs in the same browser share a row.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
 - **System:** dark mode, night light, Wi-Fi, Bluetooth, Do not disturb and HDR (one tile per HDR display) switch directly; mute too. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
 
@@ -396,8 +396,7 @@ stream open.
 Quick per-app volume:
 - Quick settings (the cursor menu and Win+A) has an "Apps" section with a
   slider for up to 5 apps that made sound in the last 30 seconds, playing ones
-  first, and "All apps…" for the mixer when others are left out. A slider
-  stays while the menu is open. Click an app's icon to mute it.
+  first; the Mixer button has all of them. A slider stays while the menu is open. Click an app's icon to mute it.
 - Alt+wheel over a window button on the bar changes that app's volume, and
   Alt+middle-click mutes it. A muted app's buttons show a small crossed
   speaker.
