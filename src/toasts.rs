@@ -245,6 +245,8 @@ fn show(note: Note, more: usize) {
     let x = work.right - w - margin;
     let y = work.bottom - bar_room - h;
     with(|t| {
+        // The window is kept, and the colors may have changed since the last one.
+        t.popup.theme = Theme::current(crate::bar::theme_mode(), false);
         t.popup.dpi = dpi;
         t.popup.size = (w, h);
         t.note = Some(note);

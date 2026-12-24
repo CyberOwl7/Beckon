@@ -7,7 +7,7 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use crate::config::ThemeMode;
 use crate::render::Rgba;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
     pub bar_bg: Rgba,
