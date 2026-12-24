@@ -166,12 +166,25 @@ impl Gfx {
         ms: u32,
         curve: crate::anim::Curve,
     ) -> windows::core::Result<IDCompositionAnimation> {
+        self.animation_from(from, from, to, ms, curve)
+    }
+
+    /// Like `animation`, but what it moves is at `before` until it starts.
+    fn animation_from(
+        &self,
+        before: f32,
+        from: f32,
+        to: f32,
+        ms: u32,
+        curve: crate::anim::Curve,
+    ) -> windows::core::Result<IDCompositionAnimation> {
         let secs = ms.max(1) as f32 / 1000.0;
         let (t1, t2, t3) = curve.factors(to - from, secs);
         unsafe {
             let a = self.dcomp.CreateAnimation()?;
-            a.AddCubic(0.0, from, t1, t2, t3)?;
-            a.End(secs as f64, to)?;
+            a.AddCubic(0.0, before, 0.0, 0.0, 0.0)?;
+            a.AddCubic(LEAD, from, t1, t2, t3)?;
+            a.End(LEAD + secs as f64, to)?;
             Ok(a)
         }
     }
@@ -265,9 +278,17 @@ impl Gfx {
     }
 }
 
+/// How long an animation holds its first value, in seconds, so that a frame
+/// drawn right as it starts, or a little before, doesn't show another one.
+const LEAD: f64 = 0.001;
+/// So far below its place that a drawing is outside every window.
+const AWAY: f32 = 30_000.0;
+
 #[derive(Default)]
 struct Fade {
     group: std::cell::OnceCell<IDCompositionEffectGroup>,
+    /// The drawing is out of sight (`Motion::away`).
+    away: std::cell::Cell<bool>,
     /// The last fade, to go on from where it is.
     run: std::cell::Cell<Option<crate::anim::Run>>,
 }
@@ -296,6 +317,7 @@ impl Motion {
 
     /// Puts the drawing `dy` pixels below its place, at this opacity.
     pub fn set(&self, opacity: f32, dy: f32) {
+        self.fade.away.set(dy == AWAY);
         self.fade.run.set(Some(crate::anim::Run::new(
             opacity,
             opacity,
@@ -315,12 +337,21 @@ impl Motion {
         }
     }
 
-    /// Fades in while moving up from `dy` pixels below its place.
+    /// Out of sight until it enters. Opacity alone doesn't do: on a screen that
+    /// had been still for a while, a panel was seen in full for a frame, right
+    /// before it started to fade in, but where it had been put.
+    pub fn away(&self) {
+        self.set(0.0, AWAY);
+    }
+
+    /// Fades in, from wherever its fade is. A drawing that is away also moves
+    /// up into place, from `dy` pixels below it.
     pub fn enter(&self, dy: f32, ms: u32) {
         let curve = crate::anim::Curve::Out;
+        let away = self.fade.away.take();
         let started = self.fade_to(1.0, ms).and_then(|()| unsafe {
-            if dy != 0.0 {
-                let a = self.gfx.animation(dy, 0.0, ms, curve)?;
+            if away {
+                let a = self.gfx.animation_from(AWAY, dy, 0.0, ms, curve)?;
                 self.content.SetOffsetY(&a)?;
             }
             self.gfx.dcomp.Commit()
@@ -345,9 +376,8 @@ impl Motion {
     /// screen a frame before or after the window does, so a window that is
     /// shown again must not still have its last drawing on it in full.
     pub fn rest(&self) {
-        let there = |r: crate::anim::Run| r.done() && r.end() == 0.0;
-        if crate::anim::enabled() && !self.fade.run.get().is_some_and(there) {
-            self.set(0.0, 0.0);
+        if crate::anim::enabled() && !self.fade.away.get() {
+            self.away();
         }
     }
 
@@ -455,7 +485,7 @@ impl Surface {
             };
             if unseen {
                 // Commits all of the above along with it.
-                motion.set(0.0, 0.0);
+                motion.away();
             } else {
                 gfx.dcomp.Commit()?;
             }

@@ -3211,7 +3211,7 @@ impl Bar {
             }
             Some(Mark {
                 key: spot(h),
-                rect: self.hit_rect(h)?,
+                rect: self.drawn_rect(h)?,
                 radius: 6.0,
                 color: if self.pressed == Some(h) {
                     theme.pressed
@@ -3242,7 +3242,7 @@ impl Bar {
                     START_ENDED.with(|c| c.set(true));
                     return false;
                 }
-                if let Some(rect) = self.hit_rect(Hit::Pin(i)) {
+                if let Some(rect) = self.drawn_rect(Hit::Pin(i)) {
                     marks.push(Mark {
                         key: spot(Hit::Pin(i)),
                         rect,
@@ -3315,7 +3315,21 @@ impl Bar {
         s.present(px)
     }
 
-    /// Where a button is drawn, in DIPs inside the bar.
+    /// Where the last frame had a button: on its way to `hit_rect` while it
+    /// glides there.
+    fn drawn_rect(&self, hit: Hit) -> Option<RectF> {
+        let mut r = self.hit_rect(hit)?;
+        let key = match hit {
+            Hit::Pin(i) => shared(|s| s.pins.get(i).map(pin_spot)).flatten(),
+            // The player's buttons move with it.
+            Hit::MediaPlay | Hit::MediaMore => Some(spot(Hit::MediaInfo)),
+            _ => Some(spot(hit)),
+        };
+        r.x += key.map_or(0.0, |k| self.glide.drift(k));
+        Some(r)
+    }
+
+    /// Where a button belongs, in DIPs inside the bar.
     fn hit_rect(&self, hit: Hit) -> Option<RectF> {
         match hit {
             Hit::Tray(id) => self
