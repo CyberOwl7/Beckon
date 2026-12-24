@@ -374,6 +374,7 @@ impl App {
     /// Builds the bars, or removes them while paused. If bars should exist but none
     /// could be created, the stock taskbar comes back.
     fn apply_bars(&mut self) {
+        crate::settings::refresh_icon(self.config.bar.theme);
         if self.paused {
             crate::bar::destroy_all();
             return;

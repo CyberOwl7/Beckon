@@ -537,7 +537,7 @@ a setting on any page by its name, description or a common word for it
 change them right there; **Open page** jumps to the page with the matches
 outlined. `Esc` clears the search.
 
-Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away.
+Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away. While it is open, its gear (Beckon's ring and dot with teeth, in your accent color) sits at the right end of the bar next to the clock, apart from your open apps.
 
 **Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
 

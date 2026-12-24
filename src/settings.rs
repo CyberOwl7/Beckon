@@ -328,6 +328,71 @@ thread_local! {
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
     /// Keep the bars up while Settings is open (the sidebar switch).
     static SHOW_BAR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The open window's icon, or the last one's.
+    static ICON: RefCell<Option<WindowIcon>> = const { RefCell::new(None) };
+}
+
+/// The gear on the settings window, for Windows' own window lists.
+struct WindowIcon {
+    hwnd: HWND,
+    color: crate::render::Rgba,
+    icons: Vec<HICON>,
+}
+
+impl WindowIcon {
+    fn destroy_icons(&mut self) {
+        for i in self.icons.drain(..) {
+            unsafe {
+                let _ = DestroyIcon(i);
+            }
+        }
+    }
+}
+
+impl Drop for WindowIcon {
+    fn drop(&mut self) {
+        self.destroy_icons();
+    }
+}
+
+/// The color of the gear that stands for `hwnd` if that is the settings window.
+pub fn icon_color(hwnd: HWND) -> Option<crate::render::Rgba> {
+    ICON.with(|i| {
+        let i = i.borrow();
+        i.as_ref().filter(|i| i.hwnd == hwnd).map(|i| i.color)
+    })
+}
+
+/// The accent color may have changed: the gear follows it.
+pub fn refresh_icon(theme: crate::config::ThemeMode) {
+    if let Some(hwnd) = with_settings(|s| s.hwnd) {
+        set_icon(hwnd, Theme::current(theme, false).accent);
+    }
+}
+
+/// Gives the window its gear in `color`, unless it has that one already.
+fn set_icon(hwnd: HWND, color: crate::render::Rgba) {
+    if icon_color(hwnd) == Some(color) {
+        return;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let mut icons = Vec::new();
+    for (kind, dips) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
+        if let Some(i) = crate::gear::icon(dips * dpi / 96, color) {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(i.0 as isize)),
+                );
+            }
+            icons.push(i);
+        }
+    }
+    let new = WindowIcon { hwnd, color, icons };
+    // The old icons go only now that the window has the new ones.
+    drop(ICON.with(|i| i.replace(Some(new))));
 }
 
 /// True while Settings is open with its "Show bar" switch on: the bars stay
@@ -462,6 +527,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             &dark as *const _ as *const _,
             std::mem::size_of::<windows::core::BOOL>() as u32,
         );
+        set_icon(hwnd, theme.accent);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         Ok(Settings {
@@ -2408,7 +2474,8 @@ impl Settings {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
 
             // Navigation.
-            p.text("Beckon Settings", RectF::new(PAD, 18.0, NAV_W - PAD, 32.0), 14.0, 600, false, theme.text);
+            p.glyph(crate::gear::GLYPH, RectF::new(PAD, 18.0, 18.0, 32.0), 18.0, theme.accent);
+            p.text("Beckon Settings", RectF::new(PAD + 26.0, 18.0, NAV_W - PAD - 26.0, 32.0), 14.0, 600, false, theme.text);
             // Search box.
             let sb = RectF::new(12.0, 56.0, NAV_W - 24.0, 34.0);
             p.fill_round_rect(sb, 6.0, field);
@@ -3770,6 +3837,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             SETTINGS.with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {
                     *s = None;
+                }
+            });
+            // Its icons go. That this was the settings window is still to be
+            // known until the window list has noticed that it is gone.
+            ICON.with(|i| {
+                if let Some(i) = i.borrow_mut().as_mut() {
+                    i.destroy_icons();
                 }
             });
             LRESULT(0)

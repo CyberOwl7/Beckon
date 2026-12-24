@@ -57,6 +57,8 @@ struct Cache {
     by_app: HashMap<String, Slot>,
     /// Tray icons, by (a key that changes whenever the icon does, pixel size).
     by_key: HashMap<(u64, u32), ID2D1Bitmap>,
+    /// The symbol of Beckon's settings, by (color as RGB, pixel size).
+    gears: HashMap<([u8; 3], u32), ID2D1Bitmap>,
 }
 
 /// A shell icon, in the cache and as asked for. A failure is never final: the
@@ -91,7 +93,7 @@ struct WindowIcon {
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new(), by_app: HashMap::new(), by_key: HashMap::new() });
+    static CACHE: RefCell<Cache> = RefCell::new(Cache { gfx_id: 0, wic: None, by_hwnd: HashMap::new(), by_app: HashMap::new(), by_key: HashMap::new(), gears: HashMap::new() });
 }
 
 /// Runs `f` with the cache (cleared if the graphics device changed), the WIC
@@ -108,6 +110,7 @@ fn with_cache<T>(
             c.by_hwnd.clear();
             c.by_app.clear();
             c.by_key.clear();
+            c.gears.clear();
         }
         if c.wic.is_none() {
             c.wic = unsafe {
@@ -122,6 +125,10 @@ fn with_cache<T>(
 /// Icon for `hwnd`, `px` device pixels square, loaded once and cached.
 /// None if the window has no usable icon.
 pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
+    // Its program is Beckon, which has no icon the shell could give.
+    if let Some(accent) = crate::settings::icon_color(hwnd) {
+        return gear(accent, px);
+    }
     let px = px.clamp(8, 256);
     with_cache(|c, wic, gfx| {
         let key = (hwnd.0 as isize, px);
@@ -135,6 +142,25 @@ pub fn for_window(hwnd: HWND, px: u32) -> Option<ID2D1Bitmap> {
         let bmp = icon.bmp.clone();
         c.by_hwnd.insert(key, icon);
         bmp
+    })
+}
+
+/// The symbol of Beckon's settings in the color of `c`, without its alpha.
+pub fn gear(c: crate::render::Rgba, px: u32) -> Option<ID2D1Bitmap> {
+    /// Sizes and colors kept: there are only a few at a time.
+    const MOST: usize = 32;
+    let px = px.clamp(8, 256);
+    let rgb = [c.0, c.1, c.2].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    with_cache(|cache, _, gfx| {
+        if let Some(b) = cache.gears.get(&(rgb, px)) {
+            return Some(b.clone());
+        }
+        let b = gfx.bitmap_from_bgra(px, px, &crate::gear::pixels(px, c, true))?;
+        if cache.gears.len() >= MOST {
+            cache.gears.clear();
+        }
+        cache.gears.insert((rgb, px), b.clone());
+        Some(b)
     })
 }
 
