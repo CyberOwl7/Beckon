@@ -658,7 +658,7 @@ impl Default for Bar {
             tray_on_all_monitors: false,
             auto_hide: true,
             smart_hide: false,
-            hide_delay_ms: 1000,
+            hide_delay_ms: 400,
             hide_while_typing: true,
             centered_max_width_pct: 60,
             folder_open_on_hover: false,
