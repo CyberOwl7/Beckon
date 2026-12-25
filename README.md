@@ -111,7 +111,7 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 - **Startup app windows:** Settings > Startup apps shows which apps opened a window in the 5 minutes after your last sign-in, and lets you pick what happens to each app's first window: **Normal**, **Minimized** or **Close to tray** (for apps that keep running when you close their window). Discord and Wave Link are closed to the tray unless you choose otherwise. It works for apps started by scheduled tasks too, leaves apps you open yourself alone, and is saved in `config.toml` under `[startup.apps]`, e.g. `"steam.exe" = "minimized"`.
 - **Keys Explorer used to answer** work as before: Win+R (Run), Win+E (your file manager, at your user folder), Win+I (Settings), Win+D (show desktop, again to bring windows back), Win+M / Win+Shift+M (Beckon's in both modes, since Explorer's undo needs its taskbar), Win+P, Win+K, Win+X (Beckon's menu), Win+Shift+S (snip), Win+PrtScn (screenshot to Pictures\\Screenshots), and the volume and media keys.
 - **Win+arrows:** Win+Left/Right move the window one zone over (your zone layout, or screen halves), onto the next monitor past the edge; Win+Up maximizes, Win+Down restores or minimizes. Win+Shift+Left/Right move the window to the previous or next monitor, and Win+Shift+Up stretches it to the full height of its screen.
-- **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps); click it for the notification panel.
+- **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps). It stays while the pointer is on it; click it for the app it is from, or its X to close it. The next one waits until the pointer is off the card.
 - **USB drives:** search for *Safely remove hardware*.
 - **If Beckon crashes** it restarts as the shell, up to twice in 5 minutes; a third crash brings Explorer back on its own, with Beckon as your taskbar again.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
@@ -122,7 +122,7 @@ Click the Beckon button on the bar to open the start menu above it.
 
 - **Pinned** shortcuts sit at the top: apps, files, folders, shortcuts and websites. Click one to open it. Drag a pin to reorder, or right-click it for Rename, Move left/right, Unpin and Open file location.
 - **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
-- **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls.
+- **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls, and so does dragging the bar at the right.
 - **Search:** just type. It finds pins, open windows, apps, files, open browser tabs, Settings pages and a few commands. Arrow keys pick a result and Enter opens it. See [Search](#search).
 - **Footer:** your account picture and name (opens account settings), then small icons for Lock, Sleep, Sign out, Restart, Shut down, Beckon settings and Quit Beckon. Hover one for its name. See [Confirming risky actions](#confirming-risky-actions).
 
@@ -164,7 +164,8 @@ switches straight to the previous window. While Alt is held: `Tab` /
 `Shift`+`Tab` step in recently-used order, the arrow keys move around the grid,
 `Delete` closes the selected window, `D` flips between this desktop and all
 desktops, `Esc` cancels, and releasing Alt (or `Enter`) switches. Click a
-preview to switch, middle-click it or its X to close it. Full-screen games keep
+preview to switch, middle-click it or its X to close it, and turn the wheel to
+step like `Tab`. It has the bar's light or dark look. Full-screen games keep
 Windows' Alt+Tab while game mode is on. Turn it off on the Hotkeys page
 (`[windows_shortcuts] alt_tab = false`); `alt_tab_all_desktops = true` lists
 every desktop's windows from the start.
@@ -351,7 +352,7 @@ snippet, delete it or clear the history. Turn history off on the Hotkeys page;
 
 Tray icons live in the bar on your main monitor (set `tray_on_all_monitors = true` under `[bar]` for every monitor). Icons you promoted in Windows Settings (Personalization > Taskbar > Other system tray icons) and programs listed in `pinned` show on the bar; the rest are behind the `^` button. Click, double-click, right-click and hover work as they do on the Windows taskbar.
 
-The bell and the clock open Beckon's own notification panel: notifications grouped by app, newest first, with dismiss, clear app and clear all. A dot on the bell means there are notifications.
+The bell and the clock open Beckon's own notification panel: notifications grouped by app, newest first, with dismiss, clear app and clear all. Longer ones show up to three lines. A dot on the bell means there are notifications.
 
 Windows only lets apps with package identity read notifications, so the panel needs a one-time setup that registers a tiny "sparse" package for `beckon.exe` (the exe stays where it is):
 
@@ -375,7 +376,7 @@ How it works: Beckon registers its own tray window, which apps find first, and p
 ### Calendar and weather
 
 Clicking the clock (or the bell) opens the notifications with a month calendar
-below them: arrows switch months, the dot marks days with events, and clicking
+below them: arrows or the wheel switch months, the dot marks days with events, and clicking
 a day lists its events from Windows' calendar (Windows asks once for access;
 needs the package registration to include the new `appointments` capability,
 so re-run `packaging\register.ps1` once after updating). Type a city under
@@ -540,8 +541,8 @@ is written to the log.
 
 ## Settings
 
-Type in the search box at the top of the sidebar (or press `Ctrl`+`F`) to find
-a setting on any page by its name, description or a common word for it
+Just start typing (or press `Ctrl`+`F`, or click the search box at the top of the
+sidebar) to find a setting on any page by its name, description or a common word for it
 ("autohide", "thumbnail", "dark"). Results keep their controls, so you can
 change them right there; **Open page** jumps to the page with the matches
 outlined. `Esc` clears the search.

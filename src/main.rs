@@ -61,6 +61,7 @@ mod profiles;
 mod qnotes;
 mod quiet;
 mod render;
+mod scrollbar;
 mod search;
 mod settings;
 mod shell;
