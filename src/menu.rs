@@ -536,6 +536,15 @@ pub fn on_media() {
     }
 }
 
+/// The Bluetooth devices or their batteries changed: only the full menu has
+/// them, while nothing is typed.
+pub fn on_batteries() {
+    let listed = |m: &mut Menu| m.section == MenuSection::Full && m.query.trim().is_empty();
+    if with_menu(listed) == Some(true) {
+        on_media();
+    }
+}
+
 /// Called when the app list finished loading.
 pub fn on_apps_ready() {
     apps::take_ready();

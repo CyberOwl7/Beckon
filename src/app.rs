@@ -407,7 +407,10 @@ impl App {
         crate::anim::set(g.animations);
         crate::footer::set_presses(g.confirm_presses);
         crate::bar::set_mixer_all_devices(self.config.mixer.all_devices);
-        crate::bt::set_enabled(self.config.mixer.bluetooth_battery);
+        crate::bt::set_enabled(
+            self.config.mixer.bluetooth_battery,
+            util::hwnd_to_isize(self.hwnd),
+        );
         crate::clipboard::set_enabled(self.config.clipboard.history);
         crate::snapshot::set_enabled(self.config.bar.snapshots);
         crate::preview::set_audio(self.config.bar.preview_audio);
@@ -1161,7 +1164,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::preview::repaint();
                     crate::menu::repaint_if_visible();
                     crate::start::repaint_if_visible();
-                    crate::mixer::icons_ready();
+                    crate::mixer::repaint();
                     crate::folders::icons_ready();
                     crate::popup::repaint_all();
                     crate::alttab::repaint();
@@ -1183,6 +1186,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         crate::update::WM_BECKON_UPDATE => {
             crate::bar::repaint_all();
             crate::settings::on_config_changed();
+            LRESULT(0)
+        }
+        crate::bt::WM_BECKON_BATTERIES => {
+            crate::menu::on_batteries();
+            crate::mixer::repaint();
             LRESULT(0)
         }
         crate::media::WM_BECKON_MEDIA => {

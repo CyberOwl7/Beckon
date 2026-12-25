@@ -198,7 +198,7 @@ The start menu and the cursor menu search the same things:
 
 Files and tabs arrive a moment after the rest, so typing never waits on them; those that still fit what you type stay until then. Accents don't matter: "cafe" finds "Café".
 
-**What comes first:** an open window comes before the pin or app entry that would start it, the ones you used last first. The window you were just in comes after its app's other windows. In the cursor menu, the best few results of any kind are together under *Best matches*, with the usual groups below.
+**What comes first:** an open window comes before the pin or app entry that would start it, the ones you used last first. The window you were just in comes after its app's other windows. An app is found by any word of its name as well as by the first: "wave link" lists Elgato Wave Link before a folder called Wave Link Icons. In the cursor menu, the best few results of any kind are together under *Best matches*, with the usual groups below.
 
 **Search learns:** apps, files and Settings pages you use often come higher in the results, and what you used in the last day or so higher still, but a clearly better match still comes first. A window counts as used after a few seconds in front, however you got there, and an app's pin, entry and windows count as one. Beckon keeps which apps, files and pages those were, how often and when last, never what you typed or what a window's title says, in `%LOCALAPPDATA%\Beckon\opened.toml` on your PC. Files you opened in other apps move up too: Beckon reads Windows' own list of recent files for that and keeps no copy. Things you stop using fade over the months. Turn it off with "Learn from what you open" on the Start menu page (`learn = false`), or press **Forget** there to start again.
 
@@ -270,8 +270,11 @@ unread messages and a red number for pings. While Beckon replaces the taskbar it
 receives these badges itself (Windows normally sends them to the hidden taskbar)
 and draws them in the top-right corner of the app's icon, on the bar and in the
 cursor menu. When Beckon quits or the Windows taskbar is shown again, Windows'
-taskbar gets its badges back. A badge an app set before Beckon started shows once
-the app sends it again; Beckon asks every app to resend on start, and most do.
+taskbar gets its badges back. After a short break (an update, a crash, a pause)
+Beckon shows the badges it had again: it keeps the small pictures in
+`%LOCALAPPDATA%\Beckon\badges.toml`, because many apps, Discord too, only send a
+badge when it changes. One set before Beckon first started shows once the app
+sends it again.
 Windows that flash for attention get an orange tint until you switch to them. Progress that apps report (downloads, file copies, installers) shows on their button: a green bar and tint, yellow when paused, red on error, and a moving stripe when the length is unknown (**Show progress on buttons**, `[bar] app_progress`).
 Turn these off with **Show unread badges from apps** and **Highlight windows
 asking for attention** on the Bar page (`[bar] app_badges`, `[bar] attention`).
