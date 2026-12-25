@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
-    GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS,
+    GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -327,7 +327,7 @@ struct Bar {
     glide: Glide,
     /// Something is still gliding: the next frame draws it further on.
     gliding: bool,
-    /// The window goes to `rect` together with the next frame.
+    /// The window goes to its new place together with the next frame.
     move_pending: bool,
     /// The window is cut to `full_rect` then.
     clip_pending: bool,
@@ -347,9 +347,12 @@ struct Bar {
     shared_edge: bool,
     /// Shared edge: since when the pointer has rested near it.
     edge_since: Option<std::time::Instant>,
-    /// Where the bar itself sits when fully shown, in pixels. The window
-    /// (`rect`) can be wider.
+    /// Where the bar itself sits when fully shown, in pixels. What is drawn
+    /// (`rect`) can be wider, and the window taller too (`reach`).
     full_rect: RECT,
+    /// How far the window goes on past the bar, to its screen edge, in pixels:
+    /// a click at the very edge is a click on the bar (see `edge_reach`).
+    reach: i32,
     placed: bool,
     animating: bool,
     /// Whether the window is currently shown (auto-hide hides it when slid away).
@@ -850,6 +853,30 @@ fn max_width_pct(cfg: &config::Bar) -> i32 {
 fn middle(whole: i32, part: i32) -> (i32, i32) {
     let left = (whole - part).max(0) / 2;
     (left, left + part)
+}
+
+/// The space around the buttons on a bar, in DIPs.
+const PAD: f32 = 4.0;
+
+/// How much of the `gap` pixels between a bar and its screen edge the bar's
+/// window covers. All of it when it is the usual small gap, which the pointer
+/// lands in when it touches the edge to bring the bar up. A bar set far from
+/// the edge leaves the space to the window behind.
+fn edge_reach(gap: i32, scale: f32) -> i32 {
+    if (0..=(24.0 * scale) as i32).contains(&gap) {
+        gap
+    } else {
+        0
+    }
+}
+
+/// `x`, moved off the bar's ends (`left` to `right`) onto the first or last
+/// button when it is in the space beside them.
+fn off_the_ends(x: f32, left: f32, right: f32) -> f32 {
+    if x < left || x >= right || right - left <= 2.0 * PAD {
+        return x;
+    }
+    x.clamp(left + PAD, right - PAD - 0.1)
 }
 
 /// How wide the window of a centered bar is that needs `need` pixels now and
@@ -1406,6 +1433,35 @@ unsafe extern "system" fn repaint_timer(_: HWND, _: u32, _: usize, _: u32) {
     repaint_all();
 }
 
+/// Today's date in full, the way Windows writes it, always with the weekday.
+fn full_date() -> String {
+    let st = unsafe { GetLocalTime() };
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetDateFormatEx(None, DATE_LONGDATE, Some(&st), None, Some(&mut buf), None) };
+    let long = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+    let n = unsafe {
+        GetDateFormatEx(
+            None,
+            ENUM_DATE_FORMATS_FLAGS(0),
+            Some(&st),
+            w!("dddd"),
+            Some(&mut buf),
+            None,
+        )
+    };
+    let weekday = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+    with_weekday(&long, &weekday)
+}
+
+/// Not every country's long date names the day.
+fn with_weekday(date: &str, weekday: &str) -> String {
+    if date.to_lowercase().contains(&weekday.to_lowercase()) {
+        date.to_string()
+    } else {
+        format!("{weekday}, {date}")
+    }
+}
+
 fn register_class() -> windows::core::Result<()> {
     if CLASS_REGISTERED.with(|c| c.get()) {
         return Ok(());
@@ -1521,6 +1577,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         shared_edge,
         edge_since: None,
         full_rect: RECT::default(),
+        reach: 0,
         placed: false,
         animating: false,
         drag: None,
@@ -1541,6 +1598,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         bar.rect.bottom - bar.rect.top,
     );
     bar.surface = Some(Surface::new(hwnd, w as u32, h as u32)?);
+    bar.rest_offset();
     bar.update_clock();
     // Bars are rebuilt when the setting changes, so the timer only runs
     // while the widget is on.
@@ -1896,6 +1954,7 @@ impl Bar {
     fn position(&mut self, cfg: &config::Bar) {
         self.rect = self.wanted_rect(cfg);
         self.full_rect = self.bar_rect();
+        self.reach = self.wanted_reach(self.rect);
         self.rest_offset();
         self.move_window();
         self.clip_window();
@@ -1916,10 +1975,46 @@ impl Bar {
         r
     }
 
+    /// How far the window should go past `rect` toward the screen edge. Only
+    /// where nothing shows there: blur would, and a window without room to
+    /// spare has its corners rounded by Windows.
+    fn wanted_reach(&self, rect: RECT) -> i32 {
+        if !self.roomy {
+            return 0;
+        }
+        let work = self.monitor.work;
+        let gap = if self.edge == Edge::Bottom {
+            work.bottom - rect.bottom
+        } else {
+            rect.top - work.top
+        };
+        edge_reach(gap, self.scale())
+    }
+
+    /// The window's own rectangle: the bar's, and on to the screen edge.
+    fn window_rect(&self) -> RECT {
+        let mut r = self.rect;
+        if self.edge == Edge::Bottom {
+            r.bottom += self.reach;
+        } else {
+            r.top -= self.reach;
+        }
+        r
+    }
+
+    /// Where the drawing starts in the window, in pixels from its top.
+    fn drawing_top(&self) -> i32 {
+        if self.edge == Edge::Bottom {
+            0
+        } else {
+            self.reach
+        }
+    }
+
     /// Cuts the window to the bar: beside it, the mouse belongs to what is
     /// behind. Nothing is drawn there, so it doesn't matter when this shows.
     fn clip_window(&self) {
-        let (r, b) = (self.rect, self.full_rect);
+        let (r, b) = (self.window_rect(), self.full_rect);
         let want = (b.left - r.left, b.right - r.left, r.bottom - r.top);
         if !self.roomy || self.clip.get() == Some(want) {
             return;
@@ -1936,7 +2031,7 @@ impl Bar {
     }
 
     fn move_window(&self) {
-        let rect = self.rect;
+        let rect = self.window_rect();
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1955,14 +2050,15 @@ impl Bar {
         self.slide.map_or(self.shown, |r| r.now())
     }
 
-    /// How far the drawing is moved toward the screen edge when the bar is
-    /// `shown` (0 to 1), in pixels.
+    /// How far down the window the drawing is when the bar is `shown` (0 to
+    /// 1), in pixels.
     /// Sliding moves the drawing inside the window, never the window: a
     /// window pushed past the screen edge shows on the monitor next to it,
     /// and window regions don't clip composition content.
     fn slide_offset(&self, shown: f32) -> f32 {
+        let rest = self.drawing_top() as f32;
         if self.mode == BarMode::Docked || shown >= 1.0 {
-            return 0.0;
+            return rest;
         }
         let (rect, m) = (self.full_rect, self.monitor.rect);
         // Slide toward (and past) the screen edge.
@@ -1974,9 +2070,9 @@ impl Bar {
             };
         let off = (1.0 - shown) * travel as f32;
         if self.edge == Edge::Bottom {
-            off
+            rest + off
         } else {
-            -off
+            rest - off
         }
     }
 
@@ -2063,9 +2159,11 @@ impl Bar {
     /// before that frame is shown, so the two change together.
     fn place_with_frame(&mut self, cfg: &config::Bar) {
         let rect = self.wanted_rect(cfg);
-        self.move_pending |= rect != self.rect;
+        let reach = self.wanted_reach(rect);
+        self.move_pending |= rect != self.rect || reach != self.reach;
         self.rect = rect;
         self.full_rect = self.bar_rect();
+        self.reach = reach;
         self.fit_surface();
         self.clip_pending = true;
     }
@@ -2456,7 +2554,31 @@ impl Bar {
         }
     }
 
+    /// A point in the window (client pixels) in DIPs on the bar.
+    fn on_bar(&self, x: f32, y: f32) -> (f32, f32) {
+        let s = self.scale();
+        (x / s, (y - self.drawing_top() as f32) / s)
+    }
+
+    /// The button at (x, y). The bar is one row of buttons as tall as the
+    /// window: the strips above and below them, down to the very edge of the
+    /// screen, belong to them too, and so do the bar's two ends.
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let s = self.scale();
+        let h = self.size_dips().1;
+        let reach = self.reach as f32 / s;
+        let (above, below) = if self.edge == Edge::Bottom {
+            (0.0, reach)
+        } else {
+            (reach, 0.0)
+        };
+        if y < -above || y >= h + below {
+            return None;
+        }
+        let y = h / 2.0;
+        let left = (self.full_rect.left - self.rect.left) as f32 / s;
+        let right = (self.full_rect.right - self.rect.left) as f32 / s;
+        let x = off_the_ends(x, left, right);
         if let Some((_, h)) = self.layout.tasks.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(Hit::Task(*h));
         }
@@ -2560,7 +2682,7 @@ impl Bar {
         let (cfg, theme) = (&m.cfg, m.theme);
         let (w, h) = self.size_dips();
         let floating = self.mode == BarMode::Floating;
-        let pad = 4.0;
+        let pad = PAD;
 
         // Left: the Beckon button. Right: the clock.
         let beckon = RectF::new(pad, pad, h - 2.0 * pad, h - 2.0 * pad);
@@ -2885,7 +3007,7 @@ impl Bar {
         let (cfg, theme) = (&m.cfg, m.theme);
         let s = self.scale();
         let h = cfg.clamped_height() as f32;
-        let pad = 4.0;
+        let pad = PAD;
         let cell = (h - 2.0 * pad).clamp(20.0, 56.0);
         let clock_size = 12.5 * ui_k().min(1.4);
 
@@ -3231,7 +3353,7 @@ impl Bar {
     fn tip_text(&self, hit: Hit) -> Option<String> {
         match hit {
             Hit::Task(h) => crate::winlist::title_of(util::isize_to_hwnd(h)),
-            Hit::Clock if self.mode == BarMode::Centered => Some(self.date.clone()),
+            Hit::Clock => Some(full_date()),
             Hit::Beckon => Some("Beckon".into()),
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
@@ -3800,6 +3922,11 @@ fn paint_now(hwnd: HWND) {
     }
 }
 
+/// Whether the window is one of the bars.
+pub fn is_bar(hwnd: HWND) -> bool {
+    util::class_name(hwnd) == CLASS
+}
+
 /// Runs `f` on the bar for `hwnd`. Returns None if the bar is unknown or the
 /// bar list is busy (a re-entrant message during SetWindowPos, for example).
 fn with_bar<R>(hwnd: HWND, f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
@@ -3810,7 +3937,8 @@ fn with_bar<R>(hwnd: HWND, f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
 }
 
 fn dip_point(hwnd: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
-    with_bar(hwnd, |b| crate::util::lparam_dip(lparam, b.scale()))
+    let (x, y) = crate::util::lparam_xy(lparam);
+    with_bar(hwnd, |b| b.on_bar(x, y))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -4095,8 +4223,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut pt = crate::util::lparam_point(lparam);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let on = with_bar(hwnd, |b| {
-                let s = b.scale();
-                b.hit(pt.x as f32 / s, pt.y as f32 / s)
+                let (x, y) = b.on_bar(pt.x as f32, pt.y as f32);
+                b.hit(x, y)
             })
             .flatten();
             match on {
@@ -4131,7 +4259,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            // Middle click closes a task, or opens the menu on empty bar space.
+            // Middle click opens another window of an app, or the menu on empty
+            // bar space.
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 match with_bar(hwnd, |b| b.hit(x, y)) {
                     Some(Some(Hit::Task(h))) if alt_down() => app_volume(hwnd, h, None),
@@ -4192,7 +4321,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         crate::trayui::hide_tip();
                         crate::tray::click(id, crate::tray::Click::Right, anchor);
                     }
-                    _ => {}
+                    // The rest of the bar has no menu of its own.
+                    Some(_) => {
+                        crate::trayui::hide_tip();
+                        crate::preview::hide();
+                        beckon_menu(hwnd);
+                    }
+                    None => {}
                 }
             }
             LRESULT(0)
@@ -4213,7 +4348,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt);
             DragFinish(hdrop);
             let s = with_bar(hwnd, |b| b.scale()).unwrap_or(1.0);
-            let on = with_bar(hwnd, |b| b.hit(pt.x as f32 / s, pt.y as f32 / s)).flatten();
+            let on = with_bar(hwnd, |b| {
+                let (x, y) = b.on_bar(pt.x as f32, pt.y as f32);
+                b.hit(x, y)
+            })
+            .flatten();
             let group = match on {
                 Some(Hit::Pin(i)) => shared(|s| s.pins.get(i).is_some_and(|p| p.group))
                     .unwrap_or(false)
@@ -4486,6 +4625,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
     };
     let (minimized, maximized) =
         unsafe { (IsIconic(target).as_bool(), IsZoomed(target).as_bool()) };
+    let probe = crate::stats::probe("read window menu");
     let mut items = Vec::new();
     if let Some(e) = &exe {
         let name = crate::pins::app_name(e);
@@ -4595,6 +4735,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
             .icon(icons::CLOSE)
             .danger(),
     );
+    drop(probe);
     match run_popup(bar, items) {
         Some(CMD_NEW) => crate::appgroup::new_window(target),
         Some(CMD_MIN) if minimized => crate::winlist::activate(target),
@@ -5469,6 +5610,42 @@ mod tests {
         let mut order = vec![1, 3, 4];
         move_button(&mut order, &[vec![1], vec![2], vec![3], vec![4]], 3, 1);
         assert_eq!(order, [1, 4, 3]);
+    }
+
+    #[test]
+    fn the_window_reaches_the_screen_edge_from_nearby() {
+        use super::edge_reach;
+        assert_eq!(edge_reach(8, 1.0), 8);
+        assert_eq!(edge_reach(0, 1.0), 0);
+        assert_eq!(edge_reach(36, 1.5), 36);
+        // Set far from the edge: the space belongs to the window behind.
+        assert_eq!(edge_reach(100, 1.0), 0);
+        assert_eq!(edge_reach(-4, 1.0), 0);
+    }
+
+    #[test]
+    fn the_ends_of_the_bar_count_as_its_first_and_last_button() {
+        use super::off_the_ends;
+        assert_eq!(off_the_ends(100.0, 100.0, 500.0), 104.0);
+        assert!(off_the_ends(499.0, 100.0, 500.0) < 496.0);
+        assert_eq!(off_the_ends(250.0, 100.0, 500.0), 250.0);
+        // Beside the bar is beside the bar.
+        assert_eq!(off_the_ends(99.0, 100.0, 500.0), 99.0);
+        assert_eq!(off_the_ends(500.0, 100.0, 500.0), 500.0);
+    }
+
+    #[test]
+    fn the_full_date_names_the_day_once() {
+        use super::with_weekday;
+        let day = "Friday";
+        assert_eq!(
+            with_weekday("Friday, December 25, 2026", day),
+            "Friday, December 25, 2026"
+        );
+        assert_eq!(
+            with_weekday("25 December 2026", day),
+            "Friday, 25 December 2026"
+        );
     }
 
     #[test]
