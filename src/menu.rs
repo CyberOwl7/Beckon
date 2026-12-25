@@ -33,21 +33,28 @@ const WM_MENU_CLICKAWAY: u32 = WM_APP + 32;
 /// A press closed the menu this recently (ms): the button or gesture that opens
 /// the menu, released after that press, must not open it again.
 const CLICKAWAY_GRACE_MS: u64 = 500;
+/// Unless it asks for the menu at least this far away (DIPs).
+const ELSEWHERE: f32 = 40.0;
+/// The names of apps have been read.
+const WM_MENU_NAMES: u32 = WM_APP + 33;
 
 /// The menu window, for the radio worker thread to post to.
 static MENU_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Runs on the radio worker thread: asks the menu to show the new states.
 fn post_radios_changed() {
+    post_to_menu(WM_MENU_RADIOS);
+}
+
+fn post_names_read() {
+    post_to_menu(WM_MENU_NAMES);
+}
+
+fn post_to_menu(msg: u32) {
     let h = MENU_HWND.load(std::sync::atomic::Ordering::Relaxed);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(
-                Some(util::isize_to_hwnd(h)),
-                WM_MENU_RADIOS,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(Some(util::isize_to_hwnd(h)), msg, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -255,6 +262,41 @@ fn slider_track(r: RectF) -> RectF {
     )
 }
 
+/// Whether a press at `x` is on the track of a slider row (or its knob), not
+/// on its name or number.
+fn on_track(r: RectF, x: f32) -> bool {
+    let t = slider_track(r);
+    x >= t.x - 10.0 && x <= t.x + t.w + 10.0
+}
+
+/// The X of a window's row, shown while the pointer is on the row.
+fn close_rect(r: RectF) -> RectF {
+    RectF::new(r.x + r.w - 34.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0)
+}
+
+/// Where a menu of `size` goes that opens at `at`: above or below it, or
+/// `beside` it. All in screen pixels.
+fn place_at(
+    at: POINT,
+    size: (i32, i32),
+    above: bool,
+    beside: bool,
+    work: &RECT,
+    gap: i32,
+) -> (i32, i32) {
+    let (w, h) = size;
+    let y = if above { at.y - gap - h } else { at.y + gap };
+    let x = match beside {
+        false => at.x - w / 2,
+        true if at.x + gap + w + gap <= work.right => at.x + gap,
+        true => at.x - gap - w,
+    };
+    (
+        util::keep_inside(x, w, work.left, work.right, gap),
+        util::keep_inside(y, h, work.top, work.bottom, gap),
+    )
+}
+
 /// Equal-width tiles across a tiles row.
 fn tile_rects(r: RectF, n: usize) -> Vec<RectF> {
     if n == 0 {
@@ -378,8 +420,16 @@ struct Menu {
     /// Anchor point and whether the menu grows upward from it.
     anchor: POINT,
     above: bool,
+    /// Beside the anchor instead: too high to fit above or below it. Settled
+    /// when the menu opens.
+    beside: Option<bool>,
     work: RECT,
     size_px: (i32, i32),
+    /// The window's corner on the screen.
+    pos: (i32, i32),
+    /// The menu changes size at its lower end only, as while typing: the row
+    /// under the pointer was just closed.
+    keep_top: bool,
     /// The window that was active before the menu opened (for layout actions).
     previous: HWND,
     /// GetTickCount64 when the menu was last shown.
@@ -465,16 +515,50 @@ pub fn on_media() {
 pub fn on_apps_ready() {
     apps::take_ready();
     let hwnd = with_menu(|m| {
-        if m.visible {
-            m.rebuild_rows();
-            Some(m.hwnd)
-        } else {
-            None
+        if !m.visible {
+            return None;
         }
+        // With something typed, the best match may be one of them.
+        if m.query.trim().is_empty() {
+            m.rebuild_keep_selection();
+        } else {
+            m.rebuild_rows();
+        }
+        Some(m.hwnd)
     })
     .flatten();
     if hwnd.is_some() {
         layout_and_paint();
+    }
+}
+
+/// Windows opened or closed: the rows of those that are gone go too. New ones
+/// wait until the menu opens again, so the rows don't move under the pointer.
+pub fn windows_changed() {
+    let gone = with_menu(|m| {
+        if !m.visible {
+            return false;
+        }
+        let there: Vec<isize> = winlist::windows()
+            .iter()
+            .map(|w| w.hwnd.0 as isize)
+            .collect();
+        let gone: Vec<isize> = m
+            .rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                Kind::Window(h) if !there.contains(&h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        for h in &gone {
+            m.remove_window(*h);
+        }
+        !gone.is_empty()
+    });
+    if gone == Some(true) {
+        layout_and_paint();
+        rehover();
     }
 }
 
@@ -487,8 +571,16 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     }
     // The press on the bar button (or the menu's double-click) that asked for
     // this already closed the open menu: that was the toggle, so stay closed.
+    // Asked for somewhere else, or something else, it comes up there.
     let away = CLICKED_AWAY_AT.with(|c| c.replace(0));
-    if away != 0 && crate::util::now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {
+    let same = with_menu(|m| {
+        let far = (ELSEWHERE * m.scale()) as i32;
+        m.section == section && (m.anchor.x - at.x).abs() < far && (m.anchor.y - at.y).abs() < far
+    });
+    if same == Some(true)
+        && away != 0
+        && crate::util::now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS
+    {
         return;
     }
     let _probe = crate::stats::probe("open cursor menu");
@@ -544,6 +636,8 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.scroll = 0.0;
         m.caret_on = true;
         m.anchor = at;
+        m.beside = None;
+        m.keep_top = false;
         m.place_for(at);
         m.rebuild_rows();
         m.hwnd
@@ -668,8 +762,11 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             visible: false,
             anchor: POINT::default(),
             above: false,
+            beside: None,
             work: RECT::default(),
             size_px: (0, 0),
+            pos: (0, 0),
+            keep_top: false,
             previous: HWND::default(),
             opened_at: 0,
         })
@@ -735,13 +832,16 @@ impl Menu {
             let mut scored: Vec<(u32, Row)> = winlist::windows_mru()
                 .into_iter()
                 .filter_map(|w| {
-                    let s = search::score(&q, &w.title).max(search::score(&q, &w.exe))?;
+                    let app = crate::appgroup::name_of(w.hwnd, &w.exe, post_names_read);
+                    let s = search::score(&q, &w.title)
+                        .max(search::score(&q, &app))
+                        .max(search::score(&q, &w.exe))?;
                     Some((
                         s,
                         Row {
                             kind: Kind::Window(w.hwnd.0 as isize),
                             title: w.title,
-                            subtitle: w.exe,
+                            subtitle: app,
                             header: None,
                         },
                     ))
@@ -1116,6 +1216,13 @@ impl Menu {
         }
         self.rows = rows;
         self.selected = self.first_selectable_from(0, 1);
+        if q.is_empty() && self.is_current(self.selected) {
+            // Enter goes to the window used before this one, like Alt+Tab.
+            let next = self.selected + 1;
+            if matches!(self.rows.get(next).map(|r| &r.kind), Some(Kind::Window(_))) {
+                self.selected = next;
+            }
+        }
         if !q.is_empty() {
             // Highlight the best match, not just the first group's first row:
             // "lock" means the Lock command, not the Clock app above it.
@@ -1136,6 +1243,39 @@ impl Menu {
             }
         }
         self.col = 0;
+    }
+
+    /// Whether row `i` is the window the menu was opened over.
+    fn is_current(&self, i: usize) -> bool {
+        match self.rows.get(i).map(|r| &r.kind) {
+            Some(Kind::Window(h)) => {
+                winlist::listed_for(self.previous, &[util::isize_to_hwnd(*h)]).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes a closed window's row out.
+    fn remove_window(&mut self, hwnd: isize) {
+        let at = self
+            .rows
+            .iter()
+            .position(|r| matches!(r.kind, Kind::Window(h) if h == hwnd));
+        let Some(i) = at else { return };
+        let row = self.rows.remove(i);
+        match self.rows.get_mut(i) {
+            // The group's heading goes over to its next row.
+            Some(next) if next.header.is_none() => next.header = row.header,
+            _ => {}
+        }
+        if self.rows.is_empty() {
+            self.rows.push(Row::note("No open windows"));
+        }
+        if self.selected > i {
+            self.selected -= 1;
+        }
+        self.selected = self.first_selectable_from(self.selected.min(self.rows.len() - 1), 1);
+        self.hover = None;
     }
 
     /// Rebuilds the rows but keeps the cursor where it was (for value updates).
@@ -1266,6 +1406,24 @@ impl Menu {
             .min(self.tile_count(self.selected).saturating_sub(1));
     }
 
+    /// Moves the selection by about as many rows as fit, stopping at the ends.
+    fn move_page(&mut self, down: bool) {
+        let page = (self.rows_view().0 - ROW_H).max(ROW_H);
+        let (top, _) = self.row_span(self.selected);
+        let near = |i: &usize| (self.row_span(*i).0 - top).abs() <= page;
+        let ahead: Vec<usize> = if down {
+            (self.selected + 1..self.rows.len()).collect()
+        } else {
+            (0..self.selected).rev().collect()
+        };
+        let mut ahead = ahead.into_iter().filter(|i| self.selectable(*i));
+        let Some(first) = ahead.next() else { return };
+        self.selected = ahead.take_while(near).last().unwrap_or(first);
+        self.col = self
+            .col
+            .min(self.tile_count(self.selected).saturating_sub(1));
+    }
+
     fn content_height(&self) -> f32 {
         let headers = self.rows.iter().filter(|r| r.header.is_some()).count() as f32;
         let rows: f32 = self.rows.iter().map(|r| r.kind.height()).sum();
@@ -1345,7 +1503,25 @@ impl Menu {
         if to != want {
             self.coast.stop(); // at the end
         }
-        std::mem::replace(&mut self.scroll, to) != to
+        let by = to - std::mem::replace(&mut self.scroll, to);
+        if by == 0.0 {
+            return false;
+        }
+        // Another row is under the pointer now.
+        for r in &mut self.row_rects {
+            r.y -= by;
+        }
+        self.hover = self.pointer().and_then(|(x, y)| self.hit(x, y));
+        true
+    }
+
+    /// Where the pointer is in the menu (DIPs), if it is on it.
+    fn pointer(&self) -> Option<(f32, f32)> {
+        let pt = util::pointer();
+        let (x, y) = (pt.x - self.pos.0, pt.y - self.pos.1);
+        let inside = x >= 0 && x < self.size_px.0 && y >= 0 && y < self.size_px.1;
+        let s = self.scale();
+        inside.then_some((x as f32 / s, y as f32 / s))
     }
 
     /// Scrolls the pin strip by `rows`. True if it moved.
@@ -1381,14 +1557,19 @@ impl Menu {
         let max_h = ((self.work.bottom - self.work.top) as f32 * 0.85) as i32;
         let h = ((self.content_height() * s).round() as i32).min(max_h);
         let gap = (12.0 * s) as i32;
-        let x = self.anchor.x - w / 2;
-        let y = if self.above {
-            self.anchor.y - gap - h
+        let (x, y) = if !self.keep_top && self.query.is_empty() {
+            let (at, above, work) = (self.anchor, self.above, self.work);
+            let beside = *self.beside.get_or_insert_with(|| {
+                let (_, y) = place_at(at, (w, h), above, false, &work, gap);
+                at.y >= y && at.y < y + h
+            });
+            place_at(at, (w, h), above, beside, &work, gap)
         } else {
-            self.anchor.y + gap
+            // The search box stays where it is, whatever it finds.
+            let (x, y) = self.pos;
+            (x, y.min(self.work.bottom - gap - h))
         };
-        let x = util::keep_inside(x, w, self.work.left, self.work.right, gap);
-        let y = util::keep_inside(y, h, self.work.top, self.work.bottom, gap);
+        self.pos = (x, y);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
@@ -1605,7 +1786,7 @@ impl Menu {
                         1.5,
                         theme.accent,
                     );
-                } else if !is_note && hover == Some((i, 0)) {
+                } else if !is_note && hover.is_some_and(|(row, _)| row == i) {
                     p.fill_round_rect(r, 6.0, theme.pressed);
                 }
                 let icon = 20.0;
@@ -1675,7 +1856,22 @@ impl Menu {
                     })
                 };
                 let gap = if sub_w > 0.0 { 12.0 } else { 0.0 };
-                let title_r = RectF::new(tx, r.y, r.x + r.w - 12.0 - sub_w - gap - tx, r.h);
+                // A window's row ends with room for its X.
+                let end = if matches!(row.kind, Kind::Window(_)) {
+                    let x = close_rect(r);
+                    match hover {
+                        Some((row, 1)) if row == i => {
+                            p.fill_round_rect(x, 4.0, Rgba::hex(0xC42B1C, 1.0));
+                            p.glyph('\u{E8BB}', x, 10.0, Rgba::hex(0xFFFFFF, 1.0));
+                        }
+                        Some((row, _)) if row == i => p.glyph('\u{E8BB}', x, 10.0, theme.text),
+                        _ => {}
+                    }
+                    x.x - 6.0
+                } else {
+                    r.x + r.w - 12.0
+                };
+                let title_r = RectF::new(tx, r.y, end - sub_w - gap - tx, r.h);
                 p.text(
                     &row.title,
                     title_r,
@@ -1685,7 +1881,7 @@ impl Menu {
                     if is_note { theme.text_dim } else { theme.text },
                 );
                 if sub_w > 0.0 {
-                    let sr = RectF::new(r.x + r.w - 12.0 - sub_w, r.y, sub_w, r.h);
+                    let sr = RectF::new(end - sub_w, r.y, sub_w, r.h);
                     p.text(
                         subtitle,
                         sr,
@@ -1888,7 +2084,8 @@ impl Menu {
             .map(|(_, it)| *it)
     }
 
-    /// Row and tile under a point. Non-tile rows report tile 0.
+    /// Row and tile under a point. The X of a window's row is its tile 1, other
+    /// rows report tile 0.
     fn hit(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let i = self.hit_row(x, y)?;
         match &self.rows[i].kind {
@@ -1904,6 +2101,10 @@ impl Menu {
                 .iter()
                 .position(|r| r.contains(x, y))
                 .map(|c| (i, c)),
+            Kind::Window(_) => {
+                let on_x = close_rect(self.row_rects[i]).contains(x, y);
+                Some((i, on_x as usize))
+            }
             _ => Some((i, 0)),
         }
     }
@@ -2279,6 +2480,37 @@ fn layout_and_paint() {
     }
 }
 
+/// The menu changed under a pointer that didn't move: what it is on now.
+fn rehover() {
+    let moved = with_menu(|m| {
+        let at = m.pointer();
+        let hover = at.and_then(|(x, y)| m.hit(x, y));
+        let pin = at.and_then(|(x, y)| m.pin_at(x, y));
+        let pin_moved = std::mem::replace(&mut m.pin_hover, pin) != pin;
+        let moved = std::mem::replace(&mut m.hover, hover) != hover;
+        (moved || pin_moved, pin_moved.then_some(pin))
+    });
+    let Some((moved, pin)) = moved else { return };
+    if moved {
+        paint();
+    }
+    if let Some(pin) = pin {
+        pin_preview(pin);
+    }
+}
+
+/// Closes a window from its row, without leaving the menu. The next row takes
+/// its place.
+fn close_window(hwnd: isize) {
+    winlist::close(util::isize_to_hwnd(hwnd));
+    with_menu(|m| {
+        m.keep_top = true;
+        m.remove_window(hwnd);
+    });
+    layout_and_paint();
+    rehover();
+}
+
 /// Repaints the menu if it is open (badges or windows changed).
 pub fn repaint_if_visible() {
     if with_menu(|m| m.visible) == Some(true) {
@@ -2584,6 +2816,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_MENU_NAMES => {
+            let shown = with_menu(|m| {
+                if m.visible {
+                    m.rebuild_keep_selection();
+                }
+                m.visible
+            });
+            if shown == Some(true) {
+                layout_and_paint();
+            }
+            LRESULT(0)
+        }
         WM_MENU_REACTIVATE => {
             if is_visible() {
                 winlist::activate(hwnd);
@@ -2670,17 +2914,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     })
                     .flatten();
                     if let Some(h) = target {
-                        winlist::close(util::isize_to_hwnd(h));
-                        with_menu(|m| {
-                            m.rows
-                                .retain(|r| !matches!(r.kind, Kind::Window(x) if x == h));
-                            m.selected = m.first_selectable_from(
-                                m.selected.min(m.rows.len().saturating_sub(1)),
-                                1,
-                            );
-                        });
-                        layout_and_paint();
+                        close_window(h);
                     }
+                }
+                VK_PRIOR | VK_NEXT => {
+                    with_menu(|m| m.move_page(vk == VK_NEXT));
+                    paint();
+                }
+                // While something is typed they move the caret.
+                VK_HOME | VK_END => {
+                    with_menu(|m| {
+                        m.selected = if vk == VK_HOME {
+                            m.first_selectable_from(0, 1)
+                        } else {
+                            m.first_selectable_from(m.rows.len().saturating_sub(1), -1)
+                        };
+                        m.col = 0;
+                    });
+                    paint();
                 }
                 _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
@@ -2763,15 +3014,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if !matches!(m.rows[i].kind, Kind::Slider(..)) {
                         return None;
                     }
-                    let v = m.slider_value_at(i, x)?;
                     m.selected = i;
-                    m.dragging = Some(i);
-                    m.set_slider(i, v);
-                    Some(())
+                    // Its name and its number are not part of the slider.
+                    let grabbed = on_track(*m.row_rects.get(i)?, x);
+                    if grabbed {
+                        let v = m.slider_value_at(i, x)?;
+                        m.dragging = Some(i);
+                        m.set_slider(i, v);
+                    }
+                    Some(grabbed)
                 })
                 .flatten();
-                if drag.is_some() {
-                    SetCapture(hwnd);
+                if let Some(grabbed) = drag {
+                    if grabbed {
+                        SetCapture(hwnd);
+                    }
                     paint();
                 }
             }
@@ -2780,11 +3037,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         crate::anim::WM_FRAME => {
             let moved = with_menu(|m| {
                 let by = m.coast.step(hwnd)?;
-                let moved = m.scroll_rows(by) && m.visible;
-                if moved {
-                    m.hover = None;
-                }
-                moved.then_some(())
+                (m.scroll_rows(by) && m.visible).then_some(())
             });
             if moved.flatten().is_some() {
                 paint();
@@ -2803,17 +3056,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let strip_top = h - footer_h(m.footer.len()) - m.pins_h();
                 if m.pins_shown() && y >= strip_top && y < h - footer_h(m.footer.len()) {
                     let moved = m.scroll_pins(-crate::util::wheel_steps(wparam, 1.0));
-                    if moved {
-                        m.pin_hover = None;
-                    }
-                    return moved.then_some(());
+                    return moved.then_some(true);
                 }
                 // A slider that scrolls in under the pointer is left alone.
                 let scrolling = m.wheel_scrolled.is_some_and(|t| t.elapsed() < WHEEL_PAUSE);
                 if let Some(i) = m.hit_row(x, y).filter(|_| !scrolling) {
                     if matches!(m.rows[i].kind, Kind::Slider(..)) {
                         let by = crate::util::wheel_steps(wparam, 2.0);
-                        return (by != 0 && m.nudge_slider(i, by)).then_some(());
+                        return (by != 0 && m.nudge_slider(i, by)).then_some(false);
                     }
                 }
                 if m.rows_view().1 > 0.0 {
@@ -2821,15 +3071,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let by = -delta as f32 / 120.0 * 3.0 * ROW_H;
                 let by = m.coast.turn(hwnd, delta, by);
-                let moved = m.scroll_rows(by);
-                if moved {
-                    m.hover = None;
-                }
-                moved.then_some(())
+                m.scroll_rows(by).then_some(false)
             })
             .flatten();
-            if changed.is_some() {
+            if let Some(pins) = changed {
                 paint();
+                if pins {
+                    rehover();
+                }
             }
             LRESULT(0)
         }
@@ -2936,6 +3185,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     return LRESULT(0);
                 }
+                let on_x = with_menu(|m| {
+                    let (i, c) = m.hit(x, y)?;
+                    match m.rows[i].kind {
+                        Kind::Window(h) if c == 1 => Some(h),
+                        _ => None,
+                    }
+                });
+                if let Some(h) = on_x.flatten() {
+                    close_window(h);
+                    return LRESULT(0);
+                }
                 let hit = with_menu(|m| {
                     let (i, c) = m.hit(x, y)?;
                     m.selected = i;
@@ -2953,13 +3213,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip_point(lparam) {
                 if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
                     pin_menu(hwnd, i);
-                } else if let Some(i) = with_menu(|m| {
-                    m.hit_row(x, y)
-                        .filter(|&i| matches!(m.rows[i].kind, Kind::Clip(_) | Kind::Snippet(_)))
-                })
-                .flatten()
-                {
-                    clip_menu(hwnd, i);
+                    return LRESULT(0);
+                }
+                let row = with_menu(|m| {
+                    let i = m.hit_row(x, y)?;
+                    Some((i, m.rows[i].kind.clone(), m.theme))
+                });
+                match row.flatten() {
+                    Some((i, Kind::Clip(_) | Kind::Snippet(_), _)) => clip_menu(hwnd, i),
+                    Some((_, Kind::Window(h), theme)) => {
+                        crate::bar::window_menu(util::isize_to_hwnd(h), theme)
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -2985,12 +3250,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 })
                 .flatten();
                 if let Some(h) = target {
-                    winlist::close(util::isize_to_hwnd(h));
-                    with_menu(|m| {
-                        m.rows
-                            .retain(|r| !matches!(r.kind, Kind::Window(x) if x == h))
-                    });
-                    layout_and_paint();
+                    close_window(h);
                 }
             }
             LRESULT(0)
@@ -3376,6 +3636,38 @@ pub fn trim() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WORK: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+
+    #[test]
+    fn a_menu_too_high_for_either_side_opens_beside_the_pointer() {
+        let at = POINT { x: 900, y: 500 };
+        let size = (440, 860);
+        // Below it would have to cover the pointer.
+        let (x, y) = place_at(at, size, false, false, &WORK, 12);
+        assert!(x < at.x && y < at.y && y + size.1 > at.y);
+        let (x, y) = place_at(at, size, false, true, &WORK, 12);
+        assert_eq!((x, y), (912, 1040 - 12 - 860));
+        // On the other side near the right edge.
+        let at = POINT { x: 1700, y: 500 };
+        let (x, _) = place_at(at, size, false, true, &WORK, 12);
+        assert_eq!(x + size.0, 1700 - 12);
+    }
+
+    #[test]
+    fn only_the_track_of_a_slider_takes_a_press() {
+        let r = RectF::new(10.0, 0.0, 420.0, SLIDER_H);
+        let t = slider_track(r);
+        assert!(on_track(r, t.x) && on_track(r, t.x + t.w));
+        assert!(on_track(r, t.x - 8.0), "the knob at 0");
+        assert!(!on_track(r, r.x + 60.0), "the name");
+        assert!(!on_track(r, r.x + r.w - 20.0), "the number");
+    }
 
     #[test]
     fn sound_buttons_fill_the_row_and_media_keys_stay_small() {

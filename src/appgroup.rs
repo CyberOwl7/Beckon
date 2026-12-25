@@ -13,7 +13,8 @@
 //! pin of the launcher and groups with the launcher's own windows.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PWSTR};
@@ -723,6 +724,83 @@ pub fn open_app(aumid: &str) {
     }
 }
 
+/// What apps are called, by `AppId::key`. Read from disk once, on a thread of
+/// its own.
+struct Names {
+    known: BTreeMap<String, String>,
+    /// Windows of the apps still to be looked up.
+    waiting: Vec<(String, isize)>,
+    reading: bool,
+}
+
+static NAMES: Mutex<Names> = Mutex::new(Names {
+    known: BTreeMap::new(),
+    waiting: Vec::new(),
+    reading: false,
+});
+
+/// What the app behind `hwnd` is called, as in the Start menu or its program's
+/// version info. The first time that is the file name of its program `exe`
+/// ("Firefox" for firefox.exe); `ready` is called on another thread when the
+/// real name is there.
+pub fn name_of(hwnd: HWND, exe: &str, ready: fn()) -> String {
+    let key = of_window(hwnd).key();
+    let plain = plain_name(exe);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = names.known.get(&key) {
+        return name.clone();
+    }
+    names.known.insert(key.clone(), plain.clone());
+    names.waiting.push((key, hwnd.0 as isize));
+    if !names.reading {
+        names.reading = std::thread::Builder::new()
+            .name("app-names".into())
+            .spawn(move || {
+                read_names();
+                ready();
+            })
+            .is_ok();
+    }
+    plain
+}
+
+fn read_names() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    loop {
+        let next = {
+            let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            let next = names.waiting.pop();
+            names.reading = next.is_some();
+            next
+        };
+        let Some((key, hwnd)) = next else { break };
+        let hwnd = crate::util::isize_to_hwnd(hwnd);
+        let name = listed_app(hwnd).map(|p| p.name).or_else(|| {
+            let exe = crate::icons::exe_path(hwnd)?;
+            Some(crate::pins::app_name(&exe))
+        });
+        if let Some(name) = name {
+            let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            names.known.insert(key, name);
+        }
+    }
+    if com {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// "firefox.exe" as a name: "Firefox".
+fn plain_name(exe: &str) -> String {
+    let stem = match exe.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => exe,
+    };
+    let mut c = stem.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
 /// Whether two windows are the same app's.
 pub fn same_app(a: HWND, b: HWND) -> bool {
     let (a, b) = (of_window(a), of_window(b));
@@ -805,6 +883,13 @@ mod tests {
     use super::*;
 
     const WIN: &str = "c:\\windows\\";
+
+    #[test]
+    fn a_program_has_a_name_before_its_own_is_read() {
+        assert_eq!(plain_name("firefox.exe"), "Firefox");
+        assert_eq!(plain_name("My.App.EXE"), "My.App");
+        assert_eq!(plain_name(""), "");
+    }
 
     #[test]
     fn steam_helper_goes_to_steam() {
