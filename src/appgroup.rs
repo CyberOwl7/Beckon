@@ -60,7 +60,7 @@ impl AppId {
     /// have one, else by program. A window's program counts as its own, its
     /// launcher's, or the one its relaunch command names (Steam's window,
     /// "Valve.Steam.Client" in steamwebhelper.exe, relaunches steam.exe).
-    fn matches(&self, other: &AppId) -> bool {
+    pub fn matches(&self, other: &AppId) -> bool {
         if !self.aumid.is_empty() && !other.aumid.is_empty() && self.aumid == other.aumid {
             return true;
         }
@@ -78,6 +78,18 @@ impl AppId {
             .any(|e| same_program(&self.exe, e))
     }
 
+    /// The app's name in the list of what is used (see `learn`), where search
+    /// doesn't list it: what `apps::App::target` would be, or its program.
+    pub fn target(&self) -> String {
+        if !self.aumid.is_empty() {
+            crate::pins::app_target(&self.aumid).to_lowercase()
+        } else if !self.launcher.is_empty() {
+            self.launcher.clone()
+        } else {
+            squirrel_stub(&self.exe).into_owned()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.aumid.is_empty() && self.exe.is_empty()
     }
@@ -87,7 +99,10 @@ impl AppId {
 /// (Discord, Firebot) run `<root>\\app-<version>\\app.exe` from a stub
 /// `<root>\\app.exe`: both count as one.
 fn same_program(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && (a == b || squirrel_stub(a) == squirrel_stub(b))
+    let file = |p: &str| p.rfind('\\').map_or(0, |i| i + 1);
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a[file(a)..] == b[file(b)..] && squirrel_stub(a) == squirrel_stub(b))
 }
 
 /// `<root>\\app-1.2.3\\x.exe` -> `<root>\\x.exe`; other paths unchanged.
@@ -468,29 +483,34 @@ fn resolve_target(target: &str) -> Option<AppId> {
             ..Default::default()
         });
     }
-    let mut id = AppId::default();
-    unsafe {
+    let link = unsafe {
         let item =
             SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None).ok()?;
-        if let Ok(p) = item.GetString(&PKEY_AppUserModel_ID) {
-            id.aumid = take_pwstr(p).to_lowercase();
+        let text = |key| item.GetString(key).map(take_pwstr).unwrap_or_default();
+        crate::startmenu::Link {
+            target: text(&PKEY_Link_TargetParsingPath),
+            args: text(&PKEY_Link_Arguments),
+            aumid: text(&PKEY_AppUserModel_ID),
         }
-        // A shortcut with arguments (explorer.exe C:\Projects, cmd /k ...) opens
-        // something specific: it doesn't stand for every window of that program.
-        // Plain --flags (browsers' --profile-directory=...) don't count.
-        let has_args = item.GetString(&PKEY_Link_Arguments).is_ok_and(|p| {
-            split_args(&take_pwstr(p))
-                .iter()
-                .any(|a| !a.starts_with("--"))
-        });
-        if !has_args {
-            if let Ok(p) = item.GetString(&PKEY_Link_TargetParsingPath) {
-                let path = take_pwstr(p).to_lowercase();
-                if path.ends_with(".exe") {
-                    id.exe = path;
-                }
-            }
-        }
+    };
+    Some(of_link(target, &link))
+}
+
+/// The app that `target`, an entry of the apps folder or a shortcut that says
+/// `link`, starts.
+pub fn of_link(target: &str, link: &crate::startmenu::Link) -> AppId {
+    let lower = target.to_lowercase();
+    let mut id = AppId {
+        aumid: link.aumid.to_lowercase(),
+        ..Default::default()
+    };
+    // A shortcut with arguments (explorer.exe C:\Projects, cmd /k ...) opens
+    // something specific: it doesn't stand for every window of that program.
+    // Plain --flags (browsers' --profile-directory=...) don't count.
+    let args = split_args(&link.args);
+    let program = link.target.to_lowercase();
+    if args.iter().all(|a| a.starts_with("--")) && program.ends_with(".exe") {
+        id.exe = program;
     }
     // Unpackaged programs listed in the apps folder without a shortcut carry
     // an implied ID, "{known folder}\path\app.exe". Their windows report
@@ -500,7 +520,7 @@ fn resolve_target(target: &str) -> Option<AppId> {
         if id.exe.is_empty() {
             id.exe = exe;
         }
-        return Some(id);
+        return id;
     }
     // A shell:AppsFolder entry is named by its ID, or by its program's path.
     if id.aumid.is_empty() {
@@ -512,7 +532,7 @@ fn resolve_target(target: &str) -> Option<AppId> {
             }
         }
     }
-    Some(id)
+    id
 }
 
 /// The program path of an implied app ID "{known folder GUID}\rel\app.exe", lowercase.

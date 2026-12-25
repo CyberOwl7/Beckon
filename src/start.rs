@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::pins::{self, Pin, Pins};
 use crate::render::{RectF, Rgba, Surface};
 use crate::theme::Theme;
-use crate::{apps, search, util, winlist};
+use crate::{apps, rank, search, util, winlist};
 
 const CLASS: &str = "Beckon.Start";
 const TIMER_CARET: usize = 1;
@@ -152,6 +152,8 @@ struct FolderPress {
 
 struct Start {
     hwnd: HWND,
+    /// The window in front before this opened.
+    previous: HWND,
     main: HWND,
     surface: Option<Surface>,
     dpi: u32,
@@ -301,6 +303,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     apps::take_ready();
     let theme = Theme::current(cfg.bar.theme, true);
     let hwnd = with_start(|m| {
+        m.previous = unsafe { GetForegroundWindow() };
         m.theme = theme;
         m.pins = Pins::load();
         m.apps = apps::all();
@@ -392,6 +395,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
         let (user_name, user_pic) = crate::user::current();
         Ok(Start {
             hwnd,
+            previous: HWND::default(),
             main,
             surface: None,
             dpi: 96,
@@ -613,35 +617,26 @@ impl Start {
             if p.group {
                 continue; // a folder opens on click; its apps are found as apps
             }
-            if let Some(sc) = search::score(&q, &p.name) {
-                let sc = sc + 60 + crate::learn::boost(&p.target);
+            if let Some(sc) = rank::pin(&q, p, &self.apps) {
                 add(sc, Res::Pin(i), &p.name, none(), "Pinned");
             }
         }
-        for w in winlist::windows_mru() {
-            let app = crate::appgroup::name_of(w.hwnd, &w.exe, || {});
-            let best = search::score(&q, &w.title)
-                .max(search::score(&q, &app))
-                .max(search::score(&q, &w.exe));
-            if let Some(sc) = best {
-                let res = Res::Window(w.hwnd.0 as isize);
-                add(sc + 20, res, &w.title, app, "Window");
-            }
+        for w in rank::windows(&q, &self.apps, self.previous, || {}) {
+            let res = Res::Window(w.info.hwnd.0 as isize);
+            add(w.score, res, &w.info.title, w.app, "Window");
         }
         for (i, a) in self.apps.iter().enumerate() {
             let listed = |p: &crate::pins::Pin| !p.group && search::score(&q, &p.name).is_some();
             if self.pins.start_pins_of(a).any(listed) {
                 continue; // already listed as a pin (a renamed one may not be)
             }
-            if let Some(sc) = search::score(&q, &a.name) {
-                let sc = sc + 40 + crate::learn::boost(&a.target);
+            if let Some(sc) = rank::app(&q, a) {
                 add(sc, Res::App(i), &a.name, none(), "App");
             }
         }
         for (c, name) in COMMANDS {
-            if let Some(sc) = search::score(&q, name) {
-                // Typed commands ("quit", "lock") beat files that share the word.
-                let sc = sc + 30 + crate::learn::boost(name);
+            // Typed commands ("quit", "lock") beat files that share the word.
+            if let Some(sc) = rank::command(&q, name) {
                 add(sc, Res::Command(c), name, none(), "Command");
             }
         }

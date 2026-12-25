@@ -94,9 +94,11 @@ pub fn apps(found: Vec<PathBuf>, known: &mut Known) -> Vec<App> {
             continue;
         }
         known.add(&name, &link);
+        let target = path.to_string_lossy().into_owned();
         out.push(App {
+            id: crate::appgroup::of_link(&target, &link),
             name,
-            target: path.to_string_lossy().into_owned(),
+            target,
         });
     }
     out
