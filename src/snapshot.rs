@@ -37,6 +37,9 @@ const AFTER_FOCUS: Duration = Duration::from_millis(1000);
 /// loses the focus. (A picture has the window draw itself whole: 5 ms each,
 /// once Beckon's biggest single cost.)
 const FOCUS_GAP: Duration = Duration::from_secs(60);
+/// A window whose live preview comes up isn't pictured again this soon: with
+/// the pointer going along the bar, that was most of what Beckon used.
+const PREVIEW_GAP: Duration = Duration::from_secs(30);
 /// PW_RENDERFULLCONTENT: DirectX and other GPU content too.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
@@ -67,6 +70,18 @@ fn store() -> &'static Mutex<HashMap<isize, Snap>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// When each window was last pictured, also if nothing useful came out.
+fn tried() -> &'static Mutex<HashMap<isize, Instant>> {
+    static T: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tried_within(h: isize, gap: Duration) -> bool {
+    tried()
+        .lock()
+        .is_ok_and(|t| t.get(&h).is_some_and(|at| at.elapsed() < gap))
+}
+
 /// A capture request: window and when to take it.
 type Job = (isize, Instant);
 
@@ -75,20 +90,28 @@ fn worker() -> &'static Mutex<Option<Sender<Job>>> {
     W.get_or_init(|| Mutex::new(None))
 }
 
-/// Snapshots on or off (off forgets every picture).
 /// Drops the pictures of windows that were closed.
 pub fn prune() {
+    if let Ok(mut t) = tried().lock() {
+        t.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    }
     if let Ok(mut s) = store().lock() {
         s.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
     }
 }
 
+/// Snapshots on or off (off forgets every picture).
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if on {
         start();
-    } else if let Ok(mut s) = store().lock() {
-        s.clear();
+    } else {
+        if let Ok(mut s) = store().lock() {
+            s.clear();
+        }
+        if let Ok(mut t) = tried().lock() {
+            t.clear();
+        }
     }
 }
 
@@ -145,6 +168,15 @@ fn start() {
 /// Asks for a fresh picture of `hwnd` (taken on the snapshot thread).
 pub fn request(hwnd: HWND) {
     request_at(hwnd, Instant::now());
+}
+
+/// The live preview of `hwnd` came up: asks for a picture unless there was one
+/// lately. A window that is about to be minimized gets a fresh one anyway,
+/// when it loses the focus or its menu opens.
+pub fn on_preview(hwnd: HWND) {
+    if !tried_within(hwnd.0 as isize, PREVIEW_GAP) {
+        request(hwnd);
+    }
 }
 
 fn request_at(hwnd: HWND, at: Instant) {
@@ -233,6 +265,9 @@ fn capture(h: isize, own_pid: u32) {
         .unwrap_or(false);
     if recent {
         return;
+    }
+    if let Ok(mut t) = tried().lock() {
+        t.insert(h, Instant::now());
     }
     let Some((bgra, w, h_px)) = (unsafe { grab(hwnd) }) else {
         return;
@@ -472,4 +507,19 @@ pub fn draw_tag(pt: &crate::render::Painter, text: &str, r: crate::render::RectF
     let pill = RectF::new(r.x + 4.0, r.y + 4.0, tw.min(r.w - 8.0).max(0.0), 18.0);
     pt.fill_round_rect(pill, 9.0, Rgba::hex(0x000000, 0.65));
     pt.text(text, pill, 11.0, 600, true, Rgba::hex(0xFFFFFF, 1.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_counts_as_pictured_for_a_while() {
+        let h = 0x7FFF_0001;
+        assert!(!tried_within(h, PREVIEW_GAP));
+        tried().lock().unwrap().insert(h, Instant::now());
+        assert!(tried_within(h, PREVIEW_GAP));
+        assert!(!tried_within(h, Duration::ZERO));
+        tried().lock().unwrap().remove(&h);
+    }
 }

@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -83,46 +84,41 @@ fn needed() -> bool {
 }
 
 /// True while ShellExperienceHost shows a window (its notification banner):
-/// a visible, uncloaked CoreWindow of that process.
+/// a visible, uncloaked CoreWindow of that process. EnumWindows leaves these
+/// windows out, FindWindowExW finds them.
 fn windows_banner_visible() -> bool {
-    let pids = crate::shell::pids_named("ShellExperienceHost.exe");
-    if pids.is_empty() {
+    let mut after: Option<HWND> = None;
+    unsafe {
+        // Bounded: windows change places while they are gone through.
+        for _ in 0..500 {
+            match FindWindowExW(None, after, w!("Windows.UI.Core.CoreWindow"), None) {
+                Ok(h) if !h.is_invalid() => after = Some(h),
+                _ => return false,
+            }
+            if after.is_some_and(|h| is_banner(h)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether this CoreWindow is on screen and ShellExperienceHost's.
+unsafe fn is_banner(h: HWND) -> bool {
+    if !IsWindowVisible(h).as_bool() || crate::winlist::is_cloaked(h) {
         return false;
     }
-    struct Ctx {
-        pids: Vec<u32>,
-        found: bool,
+    let mut r = windows::Win32::Foundation::RECT::default();
+    if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+        return false;
     }
-    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
-        let ctx = &mut *(l.0 as *mut Ctx);
-        if !IsWindowVisible(h).as_bool() {
-            return true.into();
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if !ctx.pids.contains(&pid) || crate::util::class_name(h) != "Windows.UI.Core.CoreWindow" {
-            return true.into();
-        }
-        let mut cloaked = 0u32;
-        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-            h,
-            windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            4,
-        );
-        let mut r = windows::Win32::Foundation::RECT::default();
-        let _ = GetWindowRect(h, &mut r);
-        if cloaked == 0 && r.right > r.left && r.bottom > r.top {
-            ctx.found = true;
-            return false.into();
-        }
-        true.into()
-    }
-    let mut ctx = Ctx { pids, found: false };
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut _ as isize));
-    }
-    ctx.found
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    crate::util::exe_of_pid(pid).is_some_and(|p| {
+        std::path::Path::new(&p)
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("ShellExperienceHost.exe"))
+    })
 }
 
 /// Called on a timer in shell mode: asks for the current notifications.
@@ -182,6 +178,9 @@ pub fn on_list(notes: &[Note]) {
         );
         if fullscreen || dnd == Some(true) {
             tracing::info!("toast: not shown (full screen or do not disturb)");
+        } else if windows_banner_visible() {
+            // Looked for now as well: it can be closed before the check below.
+            tracing::info!("toast: Windows shows its own banner");
         } else {
             // Give Windows a moment to draw its own banner first.
             let more = fresh.len() - 1;
