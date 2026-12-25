@@ -87,8 +87,8 @@ fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
     MIXER.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// Icons read in the background have arrived.
-pub fn icons_ready() {
+/// Icons read in the background have arrived, or the batteries changed.
+pub fn repaint() {
     paint();
 }
 
