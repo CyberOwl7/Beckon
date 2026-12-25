@@ -34,7 +34,7 @@ Task buttons: click to switch to a window, click the active one to minimize it, 
 
 Right-click menus throughout Beckon (window buttons, pins, the Beckon button, the start menu) are drawn by Beckon in its own style, following your theme, density and text size. Use the mouse or the keyboard: Up/Down to move, Right or Enter to open a submenu or pick, Left or Esc to go back, and a letter to jump to the next item that starts with it. Tray icon menus belong to their apps and keep their own look.
 
-**Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows. Click the preview to switch to the window, or middle-click it (or its ✕) to close it. Turn previews off with `previews = false` under `[bar]`.
+**Previews:** rest the pointer on a task button and a live preview of the window appears above it. Move along the bar and the preview follows; head for the preview and it stays, even across other buttons. Click the preview to switch to the window, middle-click it (or its ✕) to close it, or right-click it for the window's menu. When you close one of several windows, the next one moves under the pointer. Turn previews off with `previews = false` under `[bar]`.
 
 **App buttons:** apps that put buttons under their taskbar preview (play/pause and skip in music players, mute in call apps) get them under Beckon's preview too. Hover one to see its name in the title; click to use it.
 

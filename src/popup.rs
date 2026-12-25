@@ -4,7 +4,8 @@
 //!
 //! `show` works like `TrackPopupMenu` with `TPM_RETURNCMD`: it runs its own
 //! message loop until an item is picked or the menu is dismissed, and returns
-//! the picked item's id. Submenus open to the side on hover, Right or Enter.
+//! the picked item's id. Submenus open to the side on hover, Right or Enter,
+//! and stay while the pointer is on its way there across other items.
 //! Keys: Up/Down move, Right/Enter open or pick, Left/Esc go back or close,
 //! a letter jumps to the next item starting with it.
 
@@ -34,6 +35,11 @@ const MAX_W: f32 = 380.0;
 const TEXT: f32 = 13.0;
 /// Rows shown before a menu scrolls (long window lists).
 const MAX_ROWS: usize = 18;
+/// A pointer that stops on its way to a submenu for this long (ms) means the
+/// item it is on.
+const AIM_REST: u32 = 250;
+const TIMER_AIM: usize = 1;
+const WM_REPAINT: u32 = WM_APP + 1;
 
 fn row_h() -> f32 {
     32.0 * crate::render::density()
@@ -188,6 +194,9 @@ struct Level {
     tops: Vec<f32>,
     hover: Option<usize>,
     open_child: Option<usize>,
+    /// The submenu stays for now, although `hover` is on another item: the
+    /// pointer is on its way there.
+    held: bool,
     scroll: f32,
     coast: crate::anim::Coast,
     tracking: bool,
@@ -205,6 +214,7 @@ thread_local! {
     static RESULT: Cell<Option<usize>> = const { Cell::new(None) };
     /// The last menu closed because another window took focus.
     static LOST: Cell<bool> = const { Cell::new(false) };
+    static AIM: RefCell<crate::aim::Aim> = RefCell::default();
 }
 
 /// True when the last menu closed because another window was activated
@@ -280,6 +290,7 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
     THEME.with(|t| t.set(Some(theme)));
     DONE.with(|d| d.set(false));
     LOST.with(|l| l.set(false));
+    AIM.with(|a| a.take());
     RESULT.with(|r| r.set(None));
     crate::trayui::hide_tip();
     crate::preview::hide();
@@ -470,6 +481,7 @@ fn open_level(items: Vec<Item>, place: Place) {
             tops,
             hover: None,
             open_child: None,
+            held: false,
             scroll: 0.0,
             coast: Default::default(),
             tracking: false,
@@ -628,6 +640,16 @@ fn paint(hwnd: HWND) {
                 }
             }
             p.pop_clip();
+            // More items than fit: where in the list this is.
+            if lv.full_height() > hd + 1.0 {
+                p.scroll_thumb(
+                    RectF::new(wd - PAD + 0.5, PAD + 2.0, 2.0, hd - 2.0 * PAD - 4.0),
+                    lv.scroll,
+                    hd - 2.0 * PAD,
+                    lv.full_height() - 2.0 * PAD,
+                    theme.text_dim.fade(0.5),
+                );
+            }
         });
     });
 }
@@ -706,6 +728,53 @@ fn open_sub(depth: usize, i: usize, select_first: bool) -> bool {
     true
 }
 
+/// Whether the pointer is on its way from the level at `depth` to its submenu.
+fn aimed_at_child(depth: usize) -> bool {
+    let child = LEVELS.with(|l| {
+        let l = l.borrow();
+        let parent = l.get(depth)?;
+        let child = l.get(depth + 1)?;
+        (parent.hover != parent.open_child).then_some(RECT {
+            left: child.origin.x,
+            top: child.origin.y,
+            right: child.origin.x + child.size.0,
+            bottom: child.origin.y + child.size.1,
+        })
+    });
+    child.is_some_and(|r| AIM.with(|a| a.borrow().heads_for(&r, util::pointer(), util::now_ms())))
+}
+
+/// Leaves the submenu of the level at `depth` up until the pointer turns away
+/// from it or rests.
+fn hold_child(depth: usize) {
+    LEVELS.with(|l| {
+        if let Some(lv) = l.borrow_mut().get_mut(depth) {
+            lv.held = true;
+            unsafe { SetTimer(Some(lv.hwnd), TIMER_AIM, AIM_REST, None) };
+        }
+    });
+}
+
+/// Hovering a submenu's item opens it; hovering another one closes it.
+fn follow_hover(depth: usize) {
+    let hover = LEVELS.with(|l| {
+        let mut l = l.borrow_mut();
+        let lv = l.get_mut(depth)?;
+        if std::mem::take(&mut lv.held) {
+            let _ = unsafe { KillTimer(Some(lv.hwnd), TIMER_AIM) };
+        }
+        let i = lv.hover?;
+        Some((i, matches!(lv.items[i].kind, Kind::Sub(_))))
+    });
+    match hover {
+        Some((i, true)) => {
+            open_sub(depth, i, false);
+        }
+        Some((_, false)) => close_from(depth + 1),
+        None => {}
+    }
+}
+
 /// Repaints every open list (also when icons read in the background arrive).
 pub fn repaint_all() {
     let open: Vec<HWND> = LEVELS.with(|l| {
@@ -735,11 +804,31 @@ fn pick(depth: usize, i: usize) {
 }
 
 impl Level {
-    fn scroll_by(&mut self, by: f32) {
-        let full = self.tops.last().copied().unwrap_or(0.0)
+    /// How high it would be with all its items showing.
+    fn full_height(&self) -> f32 {
+        self.tops.last().copied().unwrap_or(0.0)
             + self.items.last().map_or(0.0, |i| i.height())
-            + PAD;
-        let max = (full - self.size.1 as f32 * 96.0 / self.dpi as f32).max(0.0);
+            + PAD
+    }
+
+    /// The items moved under a pointer that didn't: highlight the one there.
+    fn hover_again(&mut self) {
+        let pt = util::pointer();
+        let (x, y) = (pt.x - self.origin.x, pt.y - self.origin.y);
+        if x < 0 || x >= self.size.0 || y < 0 || y >= self.size.1 {
+            return;
+        }
+        let y = y as f32 * 96.0 / self.dpi as f32 + self.scroll;
+        self.hover = self
+            .items
+            .iter()
+            .zip(&self.tops)
+            .position(|(it, top)| y >= *top && y < top + it.height())
+            .filter(|&i| self.items[i].selectable());
+    }
+
+    fn scroll_by(&mut self, by: f32) {
+        let max = (self.full_height() - self.size.1 as f32 * 96.0 / self.dpi as f32).max(0.0);
         let to = self.scroll + by;
         self.scroll = to.clamp(0.0, max);
         if self.scroll != to {
@@ -906,6 +995,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let lv = l.iter_mut().find(|v| v.hwnd == hwnd)?;
                 let by = lv.coast.step(hwnd)?;
                 lv.scroll_by(by);
+                lv.hover_again();
                 Some(())
             });
             if moved.is_some() {
@@ -926,6 +1016,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let by = -delta as f32 / 120.0 * row_h() * 3.0;
                     let by = lv.coast.turn(lv.hwnd, delta, by);
                     lv.scroll_by(by);
+                    lv.hover_again();
                 }
             });
             close_from(depth + 1);
@@ -937,17 +1028,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             };
             let i = item_at(depth, crate::util::lparam_point(lparam).y);
+            AIM.with(|a| a.borrow_mut().moved(util::pointer(), util::now_ms()));
+            // In a submenu: the items it crossed to get here don't count.
+            LEVELS.with(|l| {
+                for parent in l.borrow_mut().iter_mut().take(depth) {
+                    if std::mem::take(&mut parent.held) {
+                        parent.hover = parent.open_child;
+                        let _ = KillTimer(Some(parent.hwnd), TIMER_AIM);
+                        let _ = PostMessageW(Some(parent.hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
             let changed = LEVELS.with(|l| {
                 let mut l = l.borrow_mut();
                 let lv = l.get_mut(depth)?;
                 if !lv.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    lv.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    lv.tracking = util::track_leave(hwnd);
                 }
                 if std::mem::replace(&mut lv.last_mouse, lparam.0) == lparam.0 {
                     return Some(false);
@@ -955,36 +1051,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let i = i.filter(|&i| lv.items[i].selectable());
                 let changed = lv.hover != i;
                 lv.hover = i;
-                Some(changed)
+                Some(changed || lv.held)
             });
             if changed == Some(true) {
-                // Hovering a submenu opens it; hovering another item closes it.
-                let is_sub = i.is_some_and(|i| {
-                    LEVELS.with(|l| {
-                        l.borrow()
-                            .get(depth)
-                            .is_some_and(|v| matches!(v.items[i].kind, Kind::Sub(_)))
-                    })
-                });
-                match i {
-                    Some(i) if is_sub => {
-                        open_sub(depth, i, false);
-                    }
-                    Some(_) => close_from(depth + 1),
-                    None => {}
+                if aimed_at_child(depth) {
+                    hold_child(depth);
+                } else {
+                    follow_hover(depth);
                 }
                 repaint_all();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_AIM => {
+            if let Some(depth) = depth_of(hwnd) {
+                follow_hover(depth);
+                repaint_all();
+            }
+            LRESULT(0)
+        }
+        WM_REPAINT => {
+            paint(hwnd);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             LEVELS.with(|l| {
                 if let Some(lv) = l.borrow_mut().iter_mut().find(|v| v.hwnd == hwnd) {
                     lv.tracking = false;
-                    // Keep the highlight on an open submenu's item.
-                    if lv.open_child.is_none() {
-                        lv.hover = None;
-                    }
+                    // The highlight goes back to an open submenu's item.
+                    lv.hover = lv.open_child;
                 }
             });
             paint(hwnd);

@@ -407,10 +407,6 @@ thread_local! {
     static CLICKED_AWAY_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn now_ms() -> u64 {
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
-}
-
 /// Called by the low-level mouse hook for every button press. A press outside
 /// the menu closes it, wherever it lands: on another app, on a Beckon bar
 /// (which never takes focus), or anywhere while the menu never got focus. The
@@ -492,7 +488,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     // The press on the bar button (or the menu's double-click) that asked for
     // this already closed the open menu: that was the toggle, so stay closed.
     let away = CLICKED_AWAY_AT.with(|c| c.replace(0));
-    if away != 0 && now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {
+    if away != 0 && crate::util::now_ms().saturating_sub(away) < CLICKAWAY_GRACE_MS {
         return;
     }
     let _probe = crate::stats::probe("open cursor menu");
@@ -2569,7 +2565,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // The window previews the menu's pins open belong to the menu.
             let on_preview = crate::preview::contains(crate::app::unpack_point(lparam));
             if is_visible() && !crate::popup::is_open() && !on_preview {
-                CLICKED_AWAY_AT.with(|c| c.set(now_ms()));
+                CLICKED_AWAY_AT.with(|c| c.set(crate::util::now_ms()));
                 hide();
             }
             LRESULT(0)
@@ -2895,6 +2891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(ph) = PIN_PREVIEW.with(|c| c.take()) {
                     pin_preview(ph);
                 }
+                crate::preview::pointer_moved();
             }
             LRESULT(0)
         }
@@ -3087,6 +3084,16 @@ fn after_popup(hwnd: HWND) -> bool {
     }
     paint();
     true
+}
+
+/// Shows a pop-up menu at the pointer; the cursor menu gets its focus back
+/// after it, if it is up.
+pub fn ask(items: Vec<crate::popup::Item>, theme: Theme) -> Option<usize> {
+    let picked = crate::popup::show(items, theme);
+    if let Some(hwnd) = with_menu(|m| m.visible.then_some(m.hwnd)).flatten() {
+        after_popup(hwnd);
+    }
+    picked
 }
 
 /// The ☰ button: the configured pop-up items.
