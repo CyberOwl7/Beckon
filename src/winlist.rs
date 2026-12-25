@@ -668,6 +668,7 @@ pub fn stop() {
 /// Brings a window to the front, restoring it if minimized.
 pub fn activate(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    let _probe = crate::stats::probe("switch to window");
     unsafe {
         if IsIconic(hwnd).as_bool() {
             show_cmd(hwnd, SW_RESTORE);
@@ -685,10 +686,16 @@ pub fn activate(hwnd: HWND) {
             && fg_thread != me
             && !IsHungAppWindow(fg).as_bool()
             && AttachThreadInput(me, fg_thread, true).as_bool();
-        // Raising waits for the window's own thread: not for a hung app.
-        if responsive(hwnd) {
-            let _ = BringWindowToTop(hwnd);
-        }
+        // Raised by its own thread, whenever that has time.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+        );
         let raised = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
@@ -721,11 +728,11 @@ pub fn toggle_maximize(hwnd: HWND) {
     }
 }
 
-/// Whether the window's app answers messages right now. ShowWindow and
-/// SetWindowPos wait for the window's own thread, so calling them on an app
-/// that stopped answering would freeze Beckon with it (and, with the input
-/// hooks on this thread, make the pointer lag everywhere) until the guard
-/// restarts Beckon. Costs one short round trip; waits at most 150 ms.
+/// Whether the window's app answers messages right now, for calls that need
+/// the window to be where it belongs before the next step. Those wait for the
+/// window's own thread, so on an app that stopped answering they would freeze
+/// Beckon with it until the guard restarts Beckon. Costs one round trip, which
+/// a busy app makes a long one; waits at most 150 ms.
 pub fn responsive(hwnd: HWND) -> bool {
     use windows::Win32::Foundation::{
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
@@ -749,22 +756,17 @@ pub fn responsive(hwnd: HWND) -> bool {
     }
 }
 
-/// Queues the request for a window that is not answering, instead of waiting
-/// for it. True if it did.
-unsafe fn queued_if_hung(hwnd: HWND, cmd: SHOW_WINDOW_CMD) -> bool {
-    if responsive(hwnd) {
-        return false;
-    }
-    tracing::info!(
-        hwnd = hwnd.0 as isize,
-        cmd = cmd.0,
-        "window not answering; show queued"
-    );
-    let _ = ShowWindowAsync(hwnd, cmd);
-    true
+/// Whether the window is Beckon's own.
+fn is_own(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid == std::process::id()
 }
 
-/// ShowWindow for another app's window. Never waits on a hung app. When
+/// ShowWindow for another app's window, without waiting for it: an app may
+/// take a good part of a second to restore or minimize a window, and the bar
+/// would stand still meanwhile. The request is in the window's queue when this
+/// returns, so whatever is asked of the window next comes after it. When
 /// Windows refuses, posts the matching WM_SYSCOMMAND instead: windows of apps
 /// running as admin reject ShowWindow from Beckon (UIPI, "access denied"), but
 /// take the same system command Explorer's taskbar posts to them.
@@ -773,11 +775,12 @@ pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
     unsafe {
-        if queued_if_hung(hwnd, cmd) {
+        if is_own(hwnd) {
+            let _ = ShowWindow(hwnd, cmd);
             return;
         }
         SetLastError(WIN32_ERROR(0));
-        let _ = ShowWindow(hwnd, cmd);
+        let _ = ShowWindowAsync(hwnd, cmd);
         let err = GetLastError();
         if err != ERROR_ACCESS_DENIED {
             return;

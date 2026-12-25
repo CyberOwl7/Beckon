@@ -296,8 +296,10 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
             if r.0 == -1 {
                 break;
             }
-            // A click on one of Beckon's other windows (the bar, say) closes the
-            // menu and is used up, like a Windows menu.
+            // A click on one of Beckon's other windows closes the menu and is
+            // used up, like a Windows menu. Not on a bar: a click on another
+            // button there means that button. (A right-click acts when the
+            // button is let go, and that still reaches the bar.)
             if matches!(
                 msg.message,
                 WM_LBUTTONDOWN
@@ -308,6 +310,9 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
             ) && !ours(msg.hwnd)
             {
                 finish(None);
+                if msg.message == WM_LBUTTONDOWN && crate::bar::is_bar(msg.hwnd) {
+                    let _ = PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam);
+                }
                 continue;
             }
             // Keys go to the root menu, whichever window has focus.
