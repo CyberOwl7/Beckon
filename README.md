@@ -179,7 +179,7 @@ Every Beckon text box (the start menu and cursor menu search, renaming a pin, an
 - Backspace and Delete remove a character, or a word with Ctrl.
 - Click to place the caret, drag to select, double-click to select a word.
 
-In the cursor menu, while the search box is empty, Left and Right still move between tiles and adjust sliders, and Delete still closes the selected window.
+In the cursor menu, while the search box is empty, Left and Right still move between tiles and adjust sliders, Home and End go to the first and last row, and Delete still closes the selected window.
 
 The start menu always opens centered on its monitor, just above (or below) the bar.
 
@@ -290,17 +290,21 @@ hotkey on the Hotkeys page (`[hotkeys] notes`, none by default).
 
 ## The cursor menu
 
-The menu opens at the pointer, below it or above it depending on where there is room, and closes when you click elsewhere or press `Esc`. Start typing to search open windows, installed apps (desktop and Store apps) and commands together.
+The menu opens at the pointer: below it, above it, or beside it when it is too tall for either. It closes when you click elsewhere or press `Esc`; double right-click elsewhere and it opens there instead. The window you used before the current one is selected, so `Enter` switches back to it, like a tap of Alt+Tab. Start typing to search open windows, installed apps (desktop and Store apps) and commands together; the search box stays where it is while the results change.
 
 | Key | Action |
 | --- | --- |
 | Type | Search |
 | `↑` `↓` or `Tab` / `Shift`+`Tab` | Move the selection |
+| `PageUp` `PageDown` | Move by a page |
+| `Home` `End` | First and last row, while the search box is empty |
 | `Enter` | Switch to the window, launch the app, or run the command |
-| `Delete` | Close the selected window (middle-click works too) |
+| `Delete` | Close the selected window (its ✕ and middle-click work too) |
 | `←` `→` | Adjust a slider (`Ctrl` for bigger steps), or move between tiles |
 | `Space` | Press the selected tile |
 | `Esc` | Close the menu |
+
+Right-click a window for the same menu as on the bar.
 
 ### Quick settings (`Alt`+`Shift`+`Q`)
 
@@ -309,7 +313,7 @@ The menu opens at the pointer, below it or above it depending on where there is 
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
 - **System:** dark mode, night light, Wi-Fi, Bluetooth, Do not disturb and HDR (one tile per HDR display) switch directly; mute too. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
 
-Sliders follow the mouse wheel when the pointer is over them.
+Sliders follow the mouse wheel when the pointer is over them. Drag or click the track to set one; a click on its name or number changes nothing.
 
 The menu has the same row of small icons at the bottom as the start menu (lock, restart, quit and so on).
 
