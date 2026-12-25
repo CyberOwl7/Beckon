@@ -28,6 +28,11 @@ pub fn state_file() -> PathBuf {
     data_dir().join("state.toml")
 }
 
+/// `%LOCALAPPDATA%\Beckon\opened.toml`, what search learned (see `learn`).
+pub fn opened_file() -> PathBuf {
+    data_dir().join("opened.toml")
+}
+
 /// `%LOCALAPPDATA%\Beckon\logs`.
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")

@@ -195,7 +195,11 @@ The start menu and the cursor menu search the same things:
 - **Browser tabs** open in Edge, Chrome, Brave, Vivaldi, Opera and Firefox. Picking one brings its window forward and switches to that tab.
 - **Files and folders** in your profile. Beckon asks the Windows Search index and also keeps a small index of its own (Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive, refreshed every 15 minutes), so files show up even when Windows Search is off. Right-click a file in the start menu to pin it or open its location.
 
-Files and tabs arrive a moment after the rest, so typing never waits on them.
+Files and tabs arrive a moment after the rest, so typing never waits on them; those that still fit what you type stay until then. Accents don't matter: "cafe" finds "Café".
+
+**Search learns:** apps, files and Settings pages you open often come higher in the results, but a clearly better match still comes first. Beckon keeps what you opened, how often and when last, never what you typed, in `%LOCALAPPDATA%\Beckon\opened.toml` on your PC. Things you stop opening fade over the months. Turn it off with "Learn from what you open" on the Start menu page (`learn = false`), or press **Forget** there to start again.
+
+**Keys in the start menu:** the arrow keys and `Tab` go through your pins and all apps, `Enter` opens, `PageUp`, `PageDown`, `Home` and `End` jump. In the results, `↑` `↓` go around the ends and `PageUp` `PageDown` move by a page.
 
 **Type on the desktop:** with the desktop in front (no window focused), just start typing. The start menu opens with what you typed in its search box. Ctrl, Alt and Win shortcuts and renaming a desktop icon work as before. Turn it off on the Start menu page in Settings.
 
@@ -205,6 +209,7 @@ files = true
 tabs = true
 settings = true
 type_on_desktop = true
+learn = true                # things you open often come first
 ```
 
 ## Performance widget

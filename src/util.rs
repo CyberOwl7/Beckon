@@ -358,6 +358,32 @@ pub fn track_leave_after_drag(hwnd: HWND) -> bool {
     inside && track_leave(hwnd)
 }
 
+/// On WM_SETCURSOR: shows the text cursor when `on_text` says that this window
+/// point (DIPs) is on a text box. False leaves the cursor to Windows.
+pub fn text_cursor(
+    hwnd: HWND,
+    lparam: LPARAM,
+    scale: f32,
+    on_text: impl FnOnce(f32, f32) -> bool,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, HTCLIENT, IDC_IBEAM};
+    if (lparam.0 & 0xFFFF) as u32 != HTCLIENT {
+        return false;
+    }
+    let mut pt = pointer();
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+        if !on_text(pt.x as f32 / scale, pt.y as f32 / scale) {
+            return false;
+        }
+        let Ok(c) = LoadCursorW(None, IDC_IBEAM) else {
+            return false;
+        };
+        SetCursor(Some(c));
+    }
+    true
+}
+
 /// Milliseconds since Windows started.
 pub fn now_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
