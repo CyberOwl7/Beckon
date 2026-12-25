@@ -4097,6 +4097,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if changed && !on_task {
                         crate::preview::leave();
                     }
+                    crate::preview::pointer_moved();
                     if changed {
                         touched(hwnd);
                     }
@@ -4562,7 +4563,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// Right-click menu for a task button.
 /// Menu items listing an app's windows (when it has several), ids from `base`.
 fn window_items(group: &[HWND], base: usize) -> Vec<crate::popup::Item> {
     use crate::popup::{Image, Item};
@@ -4584,7 +4584,27 @@ fn window_items(group: &[HWND], base: usize) -> Vec<crate::popup::Item> {
     items
 }
 
+/// Right-click menu for a task button.
 fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
+    app_menu(target, group, |items| run_popup(bar, items));
+}
+
+/// The same menu for one window, at the pointer (on its preview, or its row in
+/// the cursor menu). The bar stays up meanwhile.
+pub fn window_menu(target: HWND, theme: Theme) {
+    app_menu(target, vec![target], |items| {
+        hold(true);
+        let picked = crate::menu::ask(items, theme);
+        hold(false);
+        picked
+    });
+}
+
+fn app_menu(
+    target: HWND,
+    group: Vec<HWND>,
+    ask: impl FnOnce(Vec<crate::popup::Item>) -> Option<usize>,
+) {
     use crate::popup::{icons, Image, Item};
     const CMD_MIN: usize = 1;
     const CMD_MAX: usize = 2;
@@ -4736,7 +4756,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
             .danger(),
     );
     drop(probe);
-    match run_popup(bar, items) {
+    match ask(items) {
         Some(CMD_NEW) => crate::appgroup::new_window(target),
         Some(CMD_MIN) if minimized => crate::winlist::activate(target),
         Some(CMD_MIN) => crate::winlist::minimize(target),

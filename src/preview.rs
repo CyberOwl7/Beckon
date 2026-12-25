@@ -2,8 +2,10 @@
 //!
 //! Hovering a task button for a moment shows a small window above it with the
 //! window's title, a close button and a live thumbnail. Moving between task
-//! buttons swaps the preview at once. The preview stays while the pointer is
-//! on it; click it to switch to the window, middle-click or the X to close it.
+//! buttons swaps the preview at once, unless the pointer is on its way to the
+//! preview and only crosses the other button. The preview stays while the
+//! pointer is on it; click it to switch to the window, middle-click or the X
+//! to close it, right-click for the window's menu.
 
 use std::cell::RefCell;
 
@@ -23,6 +25,9 @@ const SHOW_DELAY: u32 = 300;
 /// The next one shows at once this soon after the pointer left the last (ms).
 const WARM: u64 = 300;
 const HIDE_DELAY: u32 = 250;
+/// A pointer that stops on its way to the preview for this long (ms) means the
+/// button it is on.
+const AIM_REST: u32 = 150;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_METER: usize = 3;
 /// Height of the audio row under a playing window's picture.
@@ -369,6 +374,8 @@ struct Preview {
     shown: Option<Vec<HWND>>,
     /// The windows to show when the delay ends, with where and how.
     pending: Option<(Vec<HWND>, POINT, bool, Theme)>,
+    /// `pending` waits because the pointer is on its way to the shown ones.
+    held: bool,
     cells: Vec<Cell>,
     /// Hovered cell, and whether on its close button.
     hover: Option<(usize, bool)>,
@@ -389,10 +396,26 @@ struct Preview {
     /// Where the shown strip is anchored, and whether it opens above.
     anchor: POINT,
     above: bool,
+    /// How much the pictures are shrunk to fit, and the strip's height (DIPs).
+    shrink: f32,
+    height: f32,
+}
+
+/// A window of the strip was closed: the next one goes under the pointer, so
+/// several can be closed without moving it.
+#[derive(Clone, Copy)]
+struct Closed {
+    /// Which one it was, counted from the left.
+    cell: usize,
+    /// By its X, rather than with a middle-click.
+    by_x: bool,
+    /// Where the pointer is (screen pixels).
+    x: i32,
 }
 
 thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
+    static AIM: RefCell<crate::aim::Aim> = RefCell::default();
     static LEFT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
@@ -416,6 +439,7 @@ fn ensure() -> Option<HWND> {
             popup,
             shown: None,
             pending: None,
+            held: false,
             cells: Vec::new(),
             hover: None,
             audio_hover: None,
@@ -428,6 +452,8 @@ fn ensure() -> Option<HWND> {
             pictures: Default::default(),
             anchor: POINT::default(),
             above: true,
+            shrink: 1.0,
+            height: 0.0,
         })
     });
     Some(hwnd)
@@ -450,7 +476,16 @@ pub fn hover(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme) {
         let _ = KillTimer(Some(hwnd), TIMER_HIDE);
         match showing {
             Some(h) if h == targets => {
-                with(|p| p.pending = None);
+                with(|p| {
+                    p.pending = None;
+                    p.held = false;
+                });
+                let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+            }
+            // Only crossing this button on the way to the preview?
+            Some(_) if aimed_at(hwnd) => {
+                with(|p| p.held = true);
+                SetTimer(Some(hwnd), TIMER_SHOW, AIM_REST, None);
             }
             // One preview is up already: swap without waiting.
             Some(_) => show_pending(),
@@ -458,6 +493,35 @@ pub fn hover(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme) {
             None => {
                 SetTimer(Some(hwnd), TIMER_SHOW, SHOW_DELAY, None);
             }
+        }
+    }
+}
+
+/// Whether the pointer is on its way to the preview.
+fn aimed_at(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    AIM.with(|a| {
+        a.borrow()
+            .heads_for(&r, crate::util::pointer(), crate::util::now_ms())
+    })
+}
+
+/// The pointer moved over the bar, or whatever else has buttons with previews.
+/// A swap that waits goes through once it isn't on its way to the preview.
+pub fn pointer_moved() {
+    let moved = AIM.with(|a| {
+        a.borrow_mut()
+            .moved(crate::util::pointer(), crate::util::now_ms())
+    });
+    let Some(Some(hwnd)) = with(|p| p.held.then_some(p.popup.hwnd)) else {
+        return;
+    };
+    if !aimed_at(hwnd) {
+        show_pending();
+    } else if moved {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_SHOW, AIM_REST, None);
         }
     }
 }
@@ -474,6 +538,7 @@ fn just_left() -> bool {
 pub fn leave() {
     let Some(hwnd) = with(|p| {
         p.pending = None;
+        p.held = false;
         p.popup.hwnd
     }) else {
         return;
@@ -536,6 +601,7 @@ pub fn hide() {
     let popup = with(|p| {
         end_peek(p);
         p.pending = None;
+        p.held = false;
         let was_shown = p.shown.take().is_some();
         p.hover = None;
         p.audio_hover = None;
@@ -558,9 +624,17 @@ pub fn hide() {
 }
 
 fn show_pending() {
-    let Some((targets, anchor, above, theme)) = with(|p| p.pending.take()).flatten() else {
-        return;
-    };
+    let pending = with(|p| {
+        p.held = false;
+        p.pending.take()
+    });
+    if let Some((targets, anchor, above, theme)) = pending.flatten() {
+        show(targets, anchor, above, theme, None);
+    }
+}
+
+/// Shows these windows. `closed`: the one that just went from the strip.
+fn show(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme, closed: Option<Closed>) {
     let targets: Vec<HWND> = targets
         .into_iter()
         .filter(|t| unsafe { IsWindow(Some(*t)).as_bool() })
@@ -576,7 +650,9 @@ fn show_pending() {
     let room = (work.right - work.left) as f32 / s - 16.0;
     let n = targets.len() as f32;
     let k_fit = ((room - PAD) / n - 2.0 * PAD) / MAX_W;
-    let scale = k_fit.clamp(0.45, 1.0);
+    // The rest of a strip keeps its size, so the next X is where the last was.
+    let kept = closed.and_then(|_| with(|p| (p.shrink, p.height)));
+    let scale = kept.map_or(k_fit.clamp(0.45, 1.0), |(shrink, _)| shrink);
     let (box_w, box_h) = (MAX_W * scale, MAX_H * scale);
     let audio_v = audio_rows(&targets);
     let any_audio = audio_v.iter().any(Option::is_some);
@@ -638,6 +714,7 @@ fn show_pending() {
             x += tw + 2.0 * PAD;
         }
         let hd = cells.iter().map(|c| c.rect.h).fold(0.0, f32::max);
+        let hd = kept.map_or(hd, |(_, height)| hd.max(height));
         let wd = x;
         let (w, h) = ((wd * s).round() as i32, (hd * s).round() as i32);
         p.popup.dpi = dpi;
@@ -647,7 +724,16 @@ fn show_pending() {
         p.hover = None;
         p.anchor = anchor;
         p.above = above;
-        trayui::place(p.popup.hwnd, anchor, above, w, h, (8.0 * s) as i32);
+        p.shrink = scale;
+        p.height = hd;
+        let mut at = anchor;
+        if let Some(closed) = closed {
+            let (rect, close) = next_after(&cells, closed.cell);
+            let spot = if closed.by_x { close } else { rect };
+            let center = closed.x - ((spot.x + spot.w / 2.0) * s).round() as i32 + w / 2;
+            at.x = center.clamp(work.left, work.right - 1);
+        }
+        trayui::place(p.popup.hwnd, at, above, w, h, (8.0 * s) as i32);
         for (c, (tw, th)) in cells.iter_mut().zip(sizes) {
             c.rect.h = hd;
             if any_buttons && !crate::thumbbar::buttons(c.hwnd).is_empty() {
@@ -705,6 +791,13 @@ fn show_pending() {
             crate::anim::POPUP_IN_MS,
         );
     }
+}
+
+/// The cell that takes the place of the closed one, the last if that was the
+/// last: its whole rect and its X.
+fn next_after(cells: &[Cell], closed: usize) -> (RectF, RectF) {
+    let next = &cells[closed.min(cells.len() - 1)];
+    (next.rect, next.close)
 }
 
 fn paint() {
@@ -901,7 +994,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // On its way out it is only a picture.
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP
+        | WM_MOUSEWHEEL
             if !is_visible() =>
         {
             LRESULT(0)
@@ -1003,6 +1097,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEMOVE => {
             let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+            // It got here: the button it crossed is forgotten.
+            if with(|p| std::mem::take(&mut p.held)) == Some(true) {
+                let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+                with(|p| p.pending = None);
+            }
             let dragged = dip(lparam)
                 .and_then(|(x, _)| {
                     with(|p| {
@@ -1132,14 +1231,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let hit = dip(lparam)
                 .and_then(|(x, y)| {
                     with(|p| {
-                        p.cells
-                            .iter()
-                            .find(|c| c.rect.contains(x, y))
-                            .map(|c| (c.hwnd, c.close.contains(x, y), p.cells.len()))
+                        let i = p.cells.iter().position(|c| c.rect.contains(x, y))?;
+                        let c = &p.cells[i];
+                        Some((i, c.hwnd, c.close.contains(x, y)))
                     })
                 })
                 .flatten();
-            let Some((target, on_close, n)) = hit else {
+            let Some((cell, target, on_close)) = hit else {
                 return LRESULT(0);
             };
             if on_close || msg == WM_MBUTTONUP {
@@ -1151,19 +1249,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     .into_iter()
                     .filter(|h| *h != target)
                     .collect();
-                if n > 1 && !rest.is_empty() {
-                    let place = with(|p| (p.anchor, p.above, p.popup.theme));
-                    hide();
-                    if let Some((anchor, above, theme)) = place {
-                        with(|p| p.pending = Some((rest, anchor, above, theme)));
-                        show_pending();
+                let place = with(|p| {
+                    end_peek(p);
+                    p.btn_hover = None;
+                    p.btn_tip = None;
+                    (p.anchor, p.above, p.popup.theme)
+                });
+                match place {
+                    Some((anchor, above, theme)) if !rest.is_empty() => {
+                        let mut pt = crate::util::pointer();
+                        let closed = Closed {
+                            cell,
+                            by_x: on_close,
+                            x: pt.x,
+                        };
+                        show(rest, anchor, above, theme, Some(closed));
+                        // The pointer is on another window now, without a move.
+                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                        let at = LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF));
+                        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), at);
                     }
-                } else {
-                    hide();
+                    _ => hide(),
                 }
             } else {
                 hide();
                 crate::winlist::activate(target);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let hit = dip(lparam)
+                .and_then(|(x, y)| {
+                    with(|p| {
+                        let c = p.cells.iter().find(|c| c.rect.contains(x, y))?;
+                        Some((c.hwnd, p.popup.theme))
+                    })
+                })
+                .flatten();
+            if let Some((target, theme)) = hit {
+                crate::bar::window_menu(target, theme);
             }
             LRESULT(0)
         }
