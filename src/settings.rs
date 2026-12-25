@@ -302,6 +302,7 @@ struct Settings {
     rows: Vec<Row>,
     scroll: f32,
     coast: crate::anim::Coast,
+    bar: crate::scrollbar::ScrollBar,
     content_h: f32,
     hover: Option<Hit>,
     hits: Vec<(RectF, Hit)>,
@@ -322,6 +323,9 @@ struct Settings {
     /// The settings search box, and whether it has the keyboard.
     search: crate::textbox::TextField,
     search_focus: bool,
+    /// The last key went into the shortcut being recorded, so what it types
+    /// is not for the search.
+    recorded_key: bool,
     /// Rows to highlight after jumping from a search result (by title).
     flash: Vec<String>,
 }
@@ -558,6 +562,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             rows: Vec::new(),
             scroll: 0.0,
             coast: Default::default(),
+            bar: Default::default(),
             content_h: 0.0,
             hover: None,
             hits: Vec::new(),
@@ -569,6 +574,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             bar_monitor: 1,
             search: crate::textbox::TextField::new(""),
             search_focus: false,
+            recorded_key: false,
             flash: Vec::new(),
             selecting: false,
             size_px: (rc.right - rc.left, rc.bottom - rc.top),
@@ -2503,6 +2509,7 @@ impl Settings {
         let search_focus = self.search_focus;
         let searching = !search.as_str().trim().is_empty();
         let flash = &self.flash;
+        let mut bar = self.bar;
         let mut content_h = 0.0;
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
@@ -2521,7 +2528,7 @@ impl Settings {
             p.glyph('\u{E721}', RectF::new(sb.x + 6.0, sb.y, 22.0, sb.h), 12.0, theme.text_dim);
             let st = RectF::new(sb.x + 32.0, sb.y, sb.w - 40.0, sb.h);
             if search.as_str().is_empty() && !search_focus {
-                p.text("Find a setting  (Ctrl+F)", st, 13.0, 400, false, theme.text_dim);
+                p.text("Type to find a setting", st, 13.0, 400, false, theme.text_dim);
             } else {
                 let style = crate::textbox::Style {
                     size: 13.0,
@@ -2729,7 +2736,10 @@ impl Settings {
             }
             content_h = y + scroll + 20.0;
             p.pop_clip();
+            bar.set(RectF::new(w - 14.0, 4.0, 14.0, h - 8.0), scroll, h, content_h);
+            bar.draw(p, &theme);
         });
+        self.bar = bar;
         self.content_h = content_h;
         self.hits = hits;
         ok
@@ -3588,6 +3598,12 @@ impl Settings {
     }
 }
 
+/// Whether this WM_CHAR, typed with no text box in use, is the start of a
+/// search: a space, Enter, Esc or Ctrl with a letter is not.
+fn starts_search(ch: u32) -> bool {
+    ch > 0x20 && ch != 0x7F
+}
+
 fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
     with_settings(|m| crate::util::lparam_dip(lparam, m.scale()))
 }
@@ -3662,6 +3678,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(lparam) {
+                let held = with_settings(|s| {
+                    if !s.bar.press(x, y) {
+                        return false;
+                    }
+                    s.coast.stop();
+                    s.scroll = s.bar.drag(y).unwrap_or(s.scroll);
+                    s.hover = None;
+                    true
+                });
+                if held == Some(true) {
+                    SetCapture(hwnd);
+                    paint();
+                    return LRESULT(0);
+                }
                 let in_search = with_settings(|s| {
                     if s.hit(x, y) != Some(Hit::Search) {
                         return false;
@@ -3712,12 +3742,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
-            with_settings(|s| s.selecting = false);
+            if with_settings(|s| {
+                s.selecting = false;
+                s.bar.release()
+            }) == Some(true)
+            {
+                paint();
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(lparam) {
                 let selected = with_settings(|s| {
+                    if let Some(to) = s.bar.drag(y) {
+                        s.scroll = to;
+                        return true;
+                    }
                     if !s.selecting {
                         return false;
                     }
@@ -3741,7 +3781,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         s.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
                     let h = s.hit(x, y);
-                    std::mem::replace(&mut s.hover, h) != h
+                    let bar = s.bar.hover(Some((x, y)));
+                    std::mem::replace(&mut s.hover, h) != h || bar
                 });
                 if changed == Some(true) {
                     paint();
@@ -3753,11 +3794,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_settings(|s| {
                 s.tracking = false;
                 s.hover = None;
+                s.bar.hover(None);
             });
             paint();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with_settings(|s| s.bar.release()) == Some(true) {
+                let _ = ReleaseCapture();
+                with_settings(|s| {
+                    s.tracking = crate::util::track_leave_after_drag(hwnd);
+                    if !s.tracking {
+                        s.bar.hover(None);
+                    }
+                });
+                paint();
+                return LRESULT(0);
+            }
             if with_settings(|s| std::mem::take(&mut s.selecting)) == Some(true) {
                 let _ = ReleaseCapture();
                 return LRESULT(0);
@@ -3878,11 +3931,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
-            if record_key(vk) {
+            let recorded = record_key(vk);
+            with_settings(|s| s.recorded_key = recorded);
+            if recorded {
                 paint();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // Typing anywhere else starts a search.
+        WM_CHAR => {
+            let ch = wparam.0 as u32;
+            let typed = with_settings(|s| {
+                if s.recording.is_some() || s.recorded_key || !starts_search(ch) {
+                    return false;
+                }
+                s.search_focus = true;
+                s.search.select_all();
+                if crate::textbox::char_in(&mut s.search, ch) {
+                    s.coast.stop();
+                    s.scroll = 0.0;
+                    s.rebuild();
+                }
+                true
+            });
+            if typed == Some(true) {
+                paint();
+            }
+            LRESULT(0)
         }
         WM_SYSCHAR | WM_SYSKEYUP if with_settings(|s| s.recording.is_some()) == Some(true) => {
             LRESULT(0)

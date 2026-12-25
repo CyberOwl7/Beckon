@@ -4,8 +4,9 @@
 //! banners. Beckon checks for new notifications every few seconds; for a new
 //! one it waits a moment, looks for a visible banner window of
 //! ShellExperienceHost, and only if there is none shows the newest in a small
-//! card above the bar. Clicking it opens Beckon's notification panel; the
-//! notifications stay there either way.
+//! card above the bar. It stays while the pointer is on it. Clicking it
+//! brings up the app it is from, its X closes it; the notifications stay in
+//! Beckon's notification panel either way.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -14,7 +15,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::notify::{Access, Note};
-use crate::render::RectF;
+use crate::render::{Lines, RectF};
 use crate::theme::Theme;
 use crate::trayui::{self, Popup};
 
@@ -24,8 +25,13 @@ const TIMER_CHECK: usize = 2;
 /// How long Windows gets to draw its own banner before Beckon shows its card.
 const CHECK_MS: u32 = 1200;
 const STAY_MS: u32 = 6000;
+/// How long it still stays once the pointer has left it.
+const LEFT_MS: u32 = 2000;
 const W: f32 = 360.0;
+/// With one line of text; each further one adds `line_h`.
 const H: f32 = 84.0;
+const MOST_LINES: usize = 3;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// How often to look for new notifications while the fallback is needed.
 pub const POLL_MS: u32 = 3000;
 
@@ -37,6 +43,26 @@ struct Toast {
     more: usize,
     /// A new notification waiting for the banner check.
     pending: Option<(Note, usize)>,
+    /// One that came while the pointer was on the card. It is shown next, so
+    /// that a click never lands on another one than was read.
+    waiting: Option<(Note, usize)>,
+    lines: Lines,
+    /// Where the pointer was when the card came up: only a pointer that moved
+    /// since is on the card on purpose.
+    came_at: POINT,
+    hover: bool,
+    on_x: bool,
+    /// The button went down on the card, and if that was on the X.
+    down: Option<bool>,
+}
+
+fn line_h() -> f32 {
+    16.0 * crate::render::text_scale().max(1.0)
+}
+
+/// Its X, shown while the pointer is on the card.
+fn x_rect() -> RectF {
+    RectF::new(W - 34.0, 5.0, 28.0, 24.0)
 }
 
 #[derive(Default)]
@@ -190,7 +216,7 @@ pub fn balloon(app: &str, title: &str, body: &str) {
     } else {
         (title, body)
     };
-    show(
+    offer(
         Note {
             id: BALLOON_ID,
             app: if app.is_empty() {
@@ -219,7 +245,7 @@ fn ensure() -> Option<HWND> {
         CLASS,
         Some(wndproc),
         WS_EX_NOACTIVATE,
-        Theme::current(crate::config::ThemeMode::System, false),
+        Theme::current(crate::bar::theme_mode(), false),
     )?;
     let hwnd = popup.hwnd;
     TOAST.with(|t| {
@@ -229,9 +255,37 @@ fn ensure() -> Option<HWND> {
             note: None,
             more: 0,
             pending: None,
+            waiting: None,
+            lines: [].into(),
+            came_at: POINT::default(),
+            hover: false,
+            on_x: false,
+            down: None,
         })
     });
     Some(hwnd)
+}
+
+/// Shows a notification, now or once the pointer is off the one before it.
+fn offer(note: Note, more: usize) {
+    if with(|t| t.up && t.hover) != Some(true) {
+        show(note, more);
+        return;
+    }
+    with(|t| {
+        let before = t.waiting.take().map_or(0, |(_, more)| more + 1);
+        t.waiting = Some((note, more + before));
+    });
+}
+
+/// The notification that was waiting for the pointer, if there is one.
+fn show_waiting() -> bool {
+    let next = with(|t| t.waiting.take()).flatten();
+    let Some((note, more)) = next else {
+        return false;
+    };
+    show(note, more);
+    true
 }
 
 fn show(note: Note, more: usize) {
@@ -239,7 +293,9 @@ fn show(note: Note, more: usize) {
     // The primary monitor, where the main bar and the clock are.
     let (work, dpi) = trayui::monitor_at(POINT { x: 0, y: 0 });
     let s = dpi as f32 / 96.0;
-    let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
+    let lines = crate::render::wrap(&note.body, 12.0, 400, W - 28.0, MOST_LINES);
+    let tall = H + lines.len().saturating_sub(1) as f32 * line_h();
+    let (w, h) = ((W * s).round() as i32, (tall * s).round() as i32);
     let margin = (16.0 * s).round() as i32;
     let bar_room = (80.0 * s).round() as i32;
     let x = work.right - w - margin;
@@ -250,8 +306,13 @@ fn show(note: Note, more: usize) {
         t.popup.dpi = dpi;
         t.popup.size = (w, h);
         t.note = Some(note);
+        t.lines = lines;
         t.more = more;
         t.up = true;
+        t.came_at = crate::util::pointer();
+        t.hover = false;
+        t.on_x = false;
+        t.down = None;
     });
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -276,6 +337,8 @@ fn hide() {
             let _ = KillTimer(Some(t.popup.hwnd), TIMER_HIDE);
         }
         t.up = false;
+        t.hover = false;
+        t.down = None;
         (t.popup.hwnd, t.popup.motion())
     });
     if let Some((hwnd, motion)) = popup {
@@ -289,10 +352,16 @@ fn paint() {
         let theme = t.popup.theme;
         let dpi = t.popup.dpi;
         let more = t.more;
+        let lines = t.lines.clone();
+        let (hover, on_x) = (t.hover, t.on_x);
+        let tall = t.popup.size.1 as f32 / t.popup.scale();
         if let Some(surf) = t.popup.surface() {
             surf.draw(dpi as f32, |p| {
-                let r = RectF::new(0.0, 0.0, W, H);
+                let r = RectF::new(0.0, 0.0, W, tall);
                 p.fill_round_rect(r, 10.0, trayui::panel(&theme));
+                if hover {
+                    p.fill_round_rect(r, 10.0, theme.hover.fade(0.5));
+                }
                 p.stroke_round_rect(r, 10.0, theme.bar_border, 1.0);
                 let app = if more > 0 {
                     format!("{} · +{more} more", note.app)
@@ -301,7 +370,7 @@ fn paint() {
                 };
                 p.text(
                     &app,
-                    RectF::new(14.0, 8.0, W - 28.0, 16.0),
+                    RectF::new(14.0, 8.0, W - 28.0 - 24.0, 16.0),
                     11.0,
                     400,
                     false,
@@ -315,14 +384,23 @@ fn paint() {
                     false,
                     theme.text,
                 );
-                p.text(
-                    &note.body,
-                    RectF::new(14.0, 48.0, W - 28.0, 30.0),
-                    12.0,
-                    400,
-                    false,
-                    theme.text,
-                );
+                for (i, line) in lines.iter().enumerate() {
+                    p.text(
+                        line,
+                        RectF::new(14.0, 52.0 + i as f32 * line_h(), W - 28.0, 22.0),
+                        12.0,
+                        400,
+                        false,
+                        theme.text,
+                    );
+                }
+                if hover {
+                    let x = x_rect();
+                    if on_x {
+                        p.fill_round_rect(x, 6.0, theme.pressed);
+                    }
+                    p.glyph('\u{E711}', x, 10.0, theme.text);
+                }
             });
         }
     });
@@ -338,7 +416,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     tracing::info!("toast: Windows showed its own banner");
                 } else {
                     tracing::info!("toast: shown");
-                    show(note, more);
+                    offer(note, more);
                 }
             }
             LRESULT(0)
@@ -347,15 +425,75 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let changed = with(|t| {
+                let at = crate::util::pointer();
+                if !t.up || (!t.hover && at == t.came_at) {
+                    return false;
+                }
+                let (x, y) = t.popup.dip(lparam);
+                let on_x = x_rect().contains(x, y);
+                if !t.hover {
+                    // It stays until the pointer leaves. If Windows won't tell
+                    // when that is, it goes as usual.
+                    if !crate::util::track_leave(hwnd) {
+                        return false;
+                    }
+                    let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+                }
+                let changed = !t.hover || t.on_x != on_x;
+                (t.hover, t.on_x) = (true, on_x);
+                changed
+            });
+            if changed == Some(true) {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let was = with(|t| {
+                (t.on_x, t.down) = (false, None);
+                std::mem::take(&mut t.hover) && t.up
+            });
+            if was == Some(true) && !show_waiting() {
+                SetTimer(Some(hwnd), TIMER_HIDE, LEFT_MS, None);
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            with(|t| {
+                let (x, y) = t.popup.dip(lparam);
+                t.down = t.up.then(|| x_rect().contains(x, y));
+            });
+            LRESULT(0)
+        }
         // On its way out it is only a picture: a double click must not open
         // the notifications and close them again.
         WM_LBUTTONUP | WM_RBUTTONUP if with(|t| t.up) != Some(true) => LRESULT(0),
         WM_LBUTTONUP => {
-            hide();
-            if with(|t| t.note.as_ref().is_some_and(|n| n.id == BALLOON_ID)) == Some(true) {
+            let clicked = with(|t| {
+                let (x, y) = t.popup.dip(lparam);
+                let on_x = x_rect().contains(x, y);
+                // A click that began elsewhere isn't meant for the card.
+                (t.down.take()? == on_x).then_some(on_x)
+            });
+            let Some(on_x) = clicked.flatten() else {
+                return LRESULT(0);
+            };
+            let note = with(|t| t.note.clone()).flatten();
+            if !show_waiting() {
+                hide();
+            }
+            let Some(note) = note.filter(|n| !on_x && n.id != BALLOON_ID) else {
                 // A balloon tip is not in the notification panel.
                 return LRESULT(0);
+            };
+            if !note.app_id.is_empty() {
+                crate::appgroup::open_app(&note.app_id);
+                return LRESULT(0);
             }
+            // Who sent it isn't known: the panel shows it at least.
             let mut r = windows::Win32::Foundation::RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let anchor = POINT {
@@ -363,12 +501,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 y: r.bottom,
             };
             let theme = with(|t| t.popup.theme)
-                .unwrap_or_else(|| Theme::current(crate::config::ThemeMode::System, false));
+                .unwrap_or_else(|| Theme::current(crate::bar::theme_mode(), false));
             crate::notes::toggle(anchor, true, theme, crate::app::main_hwnd());
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            hide();
+            if !show_waiting() {
+                hide();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

@@ -6,7 +6,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::notify::{self, Access, Note};
 use crate::render::{RectF, Rgba, Surface};
+use crate::scrollbar::ScrollBar;
 use crate::theme::Theme;
 use crate::util;
 
@@ -23,7 +24,11 @@ const WIDTH: f32 = 380.0;
 const PAD: f32 = 10.0;
 const HEADER_H: f32 = 44.0;
 const GROUP_H: f32 = 30.0;
+/// A card with one line of text; each further one adds `line_h`.
 const CARD_H: f32 = 62.0;
+const CARD_GAP: f32 = 6.0;
+/// Longer texts are cut after so many lines.
+const MOST_LINES: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,11 +69,14 @@ struct Panel {
     loading: bool,
     scroll: f32,
     coast: crate::anim::Coast,
+    bar: ScrollBar,
     content_h: f32,
     hover: Option<Target>,
     hover_card: Option<u32>,
     targets: Vec<(RectF, Target)>,
     tracking: bool,
+    /// Where the month is, for the wheel.
+    cal_rect: Option<RectF>,
     /// The month shown in the calendar, and the selected day.
     cal_month: (i32, u32),
     cal_sel: i64,
@@ -175,11 +183,13 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
             loading: access == Access::Allowed,
             scroll: 0.0,
             coast: Default::default(),
+            bar: Default::default(),
             content_h: 0.0,
             hover: None,
             hover_card: None,
             targets: Vec::new(),
             tracking: false,
+            cal_rect: None,
             cal_month: {
                 let (y, m, _) = crate::calendar::today();
                 (y, m)
@@ -256,6 +266,33 @@ fn groups(notes: &[Note]) -> Vec<(String, Vec<Note>)> {
     out
 }
 
+fn line_h() -> f32 {
+    16.0 * crate::render::text_scale().max(1.0)
+}
+
+/// The text of a card, broken into lines.
+fn lines_of(n: &Note) -> crate::render::Lines {
+    let width = WIDTH - 2.0 * PAD - 24.0;
+    crate::render::wrap(&n.body, 12.0, 400, width, MOST_LINES)
+}
+
+fn card_height(n: &Note) -> f32 {
+    CARD_H + lines_of(n).len().saturating_sub(1) as f32 * line_h()
+}
+
+/// The part of `r` between `top` and `end`, if any of it is.
+fn between(r: RectF, top: f32, end: f32) -> Option<RectF> {
+    let y = r.y.max(top);
+    let h = (r.y + r.h).min(end) - y;
+    (h > 0.0).then(|| RectF::new(r.x, y, r.w, h))
+}
+
+/// The month `by` months after this one.
+fn month_after((y, m): (i32, u32), by: i32) -> (i32, u32) {
+    let n = y * 12 + m as i32 - 1 + by;
+    (n.div_euclid(12), n.rem_euclid(12) as u32 + 1)
+}
+
 impl Panel {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
@@ -265,7 +302,10 @@ impl Panel {
         match self.access {
             Access::Allowed if !self.notes.is_empty() => groups(&self.notes)
                 .iter()
-                .map(|(_, v)| GROUP_H + v.len() as f32 * (CARD_H + 6.0))
+                .map(|(_, v)| {
+                    let cards: f32 = v.iter().map(|n| card_height(n) + CARD_GAP).sum();
+                    GROUP_H + cards
+                })
                 .sum(),
             _ => 90.0,
         }
@@ -311,10 +351,34 @@ impl Panel {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         self.size = (w, h);
-        let view = hd - PAD - HEADER_H - cal_h;
-        self.scroll = self
-            .scroll
-            .clamp(0.0, (self.content_h - PAD - HEADER_H - view).max(0.0));
+        let top = PAD + HEADER_H;
+        let (view, total) = (hd - top - cal_h, self.content_h - top);
+        self.scroll = self.scroll.clamp(0.0, (total - view).max(0.0));
+        let zone = RectF::new(WIDTH - PAD, top, PAD, view - PAD);
+        self.bar.set(zone, self.scroll, view, total);
+    }
+
+    /// Shows the month `by` months after the shown one.
+    fn turn_month(&mut self, by: i32) {
+        self.cal_month = month_after(self.cal_month, by);
+        // Events are read for the shown month: pick a day in it.
+        let (y, m) = self.cal_month;
+        let (ty, tm, td) = crate::calendar::today();
+        let d = if (ty, tm) == (y, m) { td } else { 1 };
+        self.cal_sel = crate::calendar::days_from_civil(y, m, d);
+    }
+
+    /// What the pointer is on changed. False if it is the same.
+    fn hover_at(&mut self, x: f32, y: f32) -> bool {
+        let (t, c) = self.hit(x, y);
+        let (t, c) = if self.bar.held() {
+            (None, None)
+        } else {
+            (t, c)
+        };
+        let changed = t != self.hover || c != self.hover_card;
+        (self.hover, self.hover_card) = (t, c);
+        self.bar.hover(Some((x, y))) || changed
     }
 
     fn render(&mut self) -> bool {
@@ -343,6 +407,8 @@ impl Panel {
         let cal_month = self.cal_month;
         let cal_sel = self.cal_sel;
         let hwnd = self.hwnd;
+        let bar = self.bar;
+        let mut cal_rect = None;
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
@@ -351,7 +417,7 @@ impl Panel {
             p.fill_round_rect(full, 8.0, panel);
             p.stroke_round_rect(full, 8.0, theme.bar_border, 1.0);
             if cal_h > 0.0 {
-                draw_calendar(
+                cal_rect = draw_calendar(
                     p,
                     RectF::new(PAD, h - cal_h, w - 2.0 * PAD, cal_h - PAD),
                     cal_month,
@@ -431,10 +497,16 @@ impl Panel {
                     },
                 ),
                 Access::Allowed => {
+                    p.push_clip(RectF::new(0.0, top, w, notes_end - top));
+                    let mut hit = |r: RectF, t: Target| {
+                        if let Some(r) = between(r, top, notes_end) {
+                            targets.push((r, t));
+                        }
+                    };
+                    let shown = |y: f32, h: f32| y + h > top && y < notes_end;
                     let mut y = top - scroll;
                     for (app, notes) in &grouped {
-                        // Rows scrolled partly under the header are skipped.
-                        if y >= top - 0.5 && y + GROUP_H <= notes_end {
+                        if shown(y, GROUP_H) {
                             p.text(
                                 app,
                                 RectF::new(body.x + 8.0, y, body.w - 60.0, GROUP_H),
@@ -449,13 +521,13 @@ impl Panel {
                                 p.fill_round_rect(xr, 6.0, theme.hover);
                             }
                             p.glyph('\u{E711}', xr, 10.0, theme.text_dim);
-                            targets.push((xr, t));
+                            hit(xr, t);
                         }
                         y += GROUP_H;
                         for n in notes {
-                            let r = RectF::new(body.x, y, body.w, CARD_H);
-                            y += CARD_H + 6.0;
-                            if r.y < top - 0.5 || r.y + r.h > notes_end - 2.0 {
+                            let r = RectF::new(body.x, y, body.w, card_height(n));
+                            y += r.h + CARD_GAP;
+                            if !shown(r.y, r.h) {
                                 continue;
                             }
                             let hot = hover_card == Some(n.id);
@@ -470,14 +542,17 @@ impl Panel {
                                 false,
                                 theme.text,
                             );
-                            p.text(
-                                &n.body,
-                                RectF::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, 22.0),
-                                12.0,
-                                400,
-                                false,
-                                theme.text_dim,
-                            );
+                            for (i, line) in lines_of(n).iter().enumerate() {
+                                let ly = r.y + 30.0 + i as f32 * line_h();
+                                p.text(
+                                    line,
+                                    RectF::new(r.x + 12.0, ly, r.w - 24.0, 22.0),
+                                    12.0,
+                                    400,
+                                    false,
+                                    theme.text_dim,
+                                );
+                            }
                             if hot {
                                 let xr = RectF::new(r.x + r.w - 32.0, r.y + 5.0, 26.0, 24.0);
                                 let t = Target::Dismiss(n.id);
@@ -485,7 +560,7 @@ impl Panel {
                                     p.fill_round_rect(xr, 6.0, theme.pressed);
                                 }
                                 p.glyph('\u{E711}', xr, 10.0, theme.text);
-                                targets.push((xr, t));
+                                hit(xr, t);
                             } else {
                                 p.text(
                                     &age,
@@ -496,13 +571,16 @@ impl Panel {
                                     theme.text_dim,
                                 );
                             }
-                            targets.push((r, Target::Card(n.id)));
+                            hit(r, Target::Card(n.id));
                         }
                     }
+                    p.pop_clip();
+                    bar.draw(p, &theme);
                 }
             }
         });
         self.targets = targets;
+        self.cal_rect = cal_rect;
         ok
     }
 
@@ -521,7 +599,8 @@ impl Panel {
     }
 }
 
-/// The weather strip, month grid and the selected day's events.
+/// The weather strip, month grid and the selected day's events. Returns where
+/// the month is.
 #[allow(clippy::too_many_arguments)]
 fn draw_calendar(
     p: &crate::render::Painter,
@@ -532,7 +611,7 @@ fn draw_calendar(
     theme: &Theme,
     hover: Option<&Target>,
     targets: &mut Vec<(RectF, Target)>,
-) {
+) -> Option<RectF> {
     use crate::calendar as cal;
     let o = cal::options();
     let card = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
@@ -620,8 +699,9 @@ fn draw_calendar(
         y += WEATHER_H;
     }
     if !o.calendar {
-        return;
+        return None;
     }
+    let month_top = y;
 
     // Header: month name, today, previous / next.
     let (my, mm) = month;
@@ -732,7 +812,9 @@ fn draw_calendar(
             targets.push((r, t));
         }
     }
-    y += 6.0 * CAL_CELL_H + 8.0;
+    y += 6.0 * CAL_CELL_H;
+    let month_rect = RectF::new(area.x, month_top, area.w, y - month_top);
+    y += 8.0;
 
     if let Some(ev) = events {
         let r = RectF::new(area.x, y, area.w, CAL_EVENTS_H - 8.0);
@@ -804,12 +886,23 @@ fn draw_calendar(
             }
         }
     }
+    Some(month_rect)
 }
 
 fn layout_and_paint() {
     let ok = with(|p| {
         p.layout();
-        p.render()
+        let ok = p.render();
+        // Something else can be under the pointer now.
+        if ok && p.tracking {
+            let mut pt = crate::util::pointer();
+            let _ = unsafe { ScreenToClient(p.hwnd, &mut pt) };
+            let s = p.scale();
+            if p.hover_at(pt.x as f32 / s, pt.y as f32 / s) {
+                return p.render();
+            }
+        }
+        ok
     });
     if ok == Some(false) {
         crate::render::reset_gfx();
@@ -851,20 +944,7 @@ fn act(t: Target) {
             return;
         }
         Target::CalPrev | Target::CalNext => {
-            with(|p| {
-                let (y, m) = p.cal_month;
-                p.cal_month = match (t == Target::CalNext, m) {
-                    (true, 12) => (y + 1, 1),
-                    (true, m) => (y, m + 1),
-                    (false, 1) => (y - 1, 12),
-                    (false, m) => (y, m - 1),
-                };
-                // Events are read for the shown month: pick a day in it.
-                let (y, m) = p.cal_month;
-                let (ty, tm, td) = crate::calendar::today();
-                let d = if (ty, tm) == (y, m) { td } else { 1 };
-                p.cal_sel = crate::calendar::days_from_civil(y, m, d);
-            });
+            with(|p| p.turn_month(if t == Target::CalNext { 1 } else { -1 }));
         }
         Target::CalToday => {
             let (y, m, d) = crate::calendar::today();
@@ -933,21 +1013,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip(lparam) {
+                let dragged = with(|p| {
+                    p.scroll = p.bar.drag(y)?;
+                    Some(())
+                });
+                if dragged.flatten().is_some() {
+                    layout_and_paint();
+                    return LRESULT(0);
+                }
                 let changed = with(|p| {
                     if !p.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        p.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        p.tracking = crate::util::track_leave(hwnd);
                     }
-                    let (t, c) = p.hit(x, y);
-                    let changed = t != p.hover || c != p.hover_card;
-                    p.hover = t;
-                    p.hover_card = c;
-                    changed
+                    p.hover_at(x, y)
                 });
                 if changed == Some(true) {
                     with(|p| p.render());
@@ -960,6 +1038,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 p.tracking = false;
                 p.hover = None;
                 p.hover_card = None;
+                p.bar.hover(None);
                 p.render()
             });
             LRESULT(0)
@@ -980,7 +1059,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            if let Some((x, y)) = dip(lparam) {
+                let held = with(|p| {
+                    if !p.bar.press(x, y) {
+                        return false;
+                    }
+                    p.coast.stop();
+                    p.scroll = p.bar.drag(y).unwrap_or(p.scroll);
+                    true
+                });
+                if held == Some(true) {
+                    SetCapture(hwnd);
+                    layout_and_paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with(|p| {
+                if p.bar.release() {
+                    p.render();
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
+            let mut pt = crate::util::lparam_point(lparam);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let on_month = with(|p| {
+                let s = p.scale();
+                p.cal_rect
+                    .is_some_and(|r| r.contains(pt.x as f32 / s, pt.y as f32 / s))
+            });
+            if on_month == Some(true) {
+                // Turning down goes on in time, as in a list of months.
+                let by = -crate::util::wheel_steps(wparam, 1.0);
+                if by != 0 {
+                    with(|p| p.turn_month(by));
+                    layout_and_paint();
+                }
+                return LRESULT(0);
+            }
             let delta = crate::util::wheel_delta(wparam);
             let by = with(|p| {
                 let by = p.coast.turn(hwnd, delta, -delta as f32 / 120.0 * 48.0);
@@ -993,6 +1113,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if with(|p| p.bar.release()) == Some(true) {
+                let _ = ReleaseCapture();
+                with(|p| {
+                    p.tracking = crate::util::track_leave_after_drag(hwnd);
+                    if !p.tracking {
+                        p.bar.hover(None);
+                    }
+                });
+                layout_and_paint();
+                return LRESULT(0);
+            }
             if let Some((x, y)) = dip(lparam) {
                 let t = with(|p| {
                     let (t, c) = p.hit(x, y);
@@ -1006,5 +1137,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wheel_turns_months_over_the_year() {
+        assert_eq!(month_after((2026, 12), 1), (2027, 1));
+        assert_eq!(month_after((2026, 1), -1), (2025, 12));
+        assert_eq!(month_after((2026, 5), 14), (2027, 7));
+        assert_eq!(month_after((2026, 5), -17), (2024, 12));
+        assert_eq!(month_after((2026, 5), 0), (2026, 5));
+    }
+
+    #[test]
+    fn only_the_part_in_view_can_be_clicked() {
+        let r = RectF::new(10.0, 40.0, 50.0, 30.0);
+        assert_eq!(between(r, 0.0, 100.0), Some(r));
+        assert_eq!(
+            between(r, 54.0, 60.0),
+            Some(RectF::new(10.0, 54.0, 50.0, 6.0))
+        );
+        assert_eq!(between(r, 70.0, 100.0), None);
+        assert_eq!(between(r, 0.0, 40.0), None);
     }
 }

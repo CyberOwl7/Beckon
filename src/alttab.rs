@@ -6,7 +6,8 @@
 //! Shift+Tab step in most-recently-used order, the arrow keys move around the
 //! grid, Delete closes the selected window, D flips between this desktop and
 //! all desktops, Esc cancels, and releasing Alt (or Enter) switches. The mouse
-//! works too: click a preview to switch, middle-click or its X to close it.
+//! works too: click a preview to switch, middle-click or its X to close it, and
+//! turn the wheel to step like Tab.
 
 use std::cell::RefCell;
 
@@ -35,6 +36,7 @@ const GAP: f32 = 8.0;
 const TITLE_H: f32 = 28.0;
 const HEAD_H: f32 = 28.0;
 const TOP_H: f32 = 36.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
@@ -80,6 +82,11 @@ struct Switcher {
     sel: usize,
     hover: Option<usize>,
     hover_close: bool,
+    /// Asked for WM_MOUSELEAVE.
+    tracking: bool,
+    /// Where the pointer was when the switcher came up: until it moves, what
+    /// happens to be under it is not meant.
+    came_at: POINT,
     active: bool,
     shown: bool,
     all_desktops: bool,
@@ -118,7 +125,7 @@ fn ensure() -> Option<HWND> {
         CLASS,
         Some(wndproc),
         WS_EX_NOACTIVATE,
-        Theme::current(crate::config::ThemeMode::System, false),
+        Theme::current(crate::bar::theme_mode(), false),
     )?;
     let hwnd = popup.hwnd;
     SW.with(|p| {
@@ -129,6 +136,8 @@ fn ensure() -> Option<HWND> {
             sel: 0,
             hover: None,
             hover_close: false,
+            tracking: false,
+            came_at: POINT::default(),
             active: false,
             shown: false,
             all_desktops: false,
@@ -357,7 +366,7 @@ fn build(all: bool, keep: Option<HWND>) {
         sw.work = work;
         sw.popup.dpi = dpi;
         sw.popup.size = ((wd * s).round() as i32, (hd * s).round() as i32);
-        sw.popup.theme = Theme::current(crate::config::ThemeMode::System, false);
+        sw.popup.theme = Theme::current(crate::bar::theme_mode(), false);
     });
 }
 
@@ -381,6 +390,7 @@ fn show() {
         let s = sw.popup.scale();
         let host = sw.popup.hwnd;
         if !sw.shown {
+            sw.came_at = crate::util::pointer();
             sw.pictures.enter(host, crate::anim::TIP_MS);
         }
         for it in sw.items.iter_mut() {
@@ -700,6 +710,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEMOVE => {
             let changed = dip(lparam).and_then(|(x, y)| {
                 with(|sw| {
+                    if sw.hover.is_none() && crate::util::pointer() == sw.came_at {
+                        return false;
+                    }
+                    if !sw.tracking {
+                        sw.tracking = crate::util::track_leave(hwnd);
+                    }
                     let h = sw.items.iter().position(|i| i.rect.contains(x, y));
                     let c = h.is_some_and(|i| close_rect(sw.items[i].rect).contains(x, y));
                     let changed = sw.hover != h || sw.hover_close != c;
@@ -710,6 +726,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             if changed == Some(true) {
                 paint();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let was = with(|sw| {
+                (sw.tracking, sw.hover_close) = (false, false);
+                sw.hover.take().is_some()
+            });
+            if was == Some(true) {
+                repaint();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let steps = crate::util::wheel_steps(wparam, 1.0);
+            for _ in 0..steps.unsigned_abs() {
+                step(steps > 0);
             }
             LRESULT(0)
         }
