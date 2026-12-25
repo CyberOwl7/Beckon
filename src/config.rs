@@ -211,7 +211,7 @@ pub struct Search {
     pub settings: bool,
     /// Typing on an empty desktop opens the start menu with what you type.
     pub type_on_desktop: bool,
-    /// What you open often comes first in the results.
+    /// What you use often or used lately comes first in the results.
     pub learn: bool,
 }
 

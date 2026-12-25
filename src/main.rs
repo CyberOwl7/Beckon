@@ -60,6 +60,7 @@ mod privacy;
 mod profiles;
 mod qnotes;
 mod quiet;
+mod rank;
 mod render;
 mod scrollbar;
 mod search;

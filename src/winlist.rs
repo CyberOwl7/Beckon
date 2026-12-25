@@ -30,6 +30,8 @@ struct Tracker {
     mru: Vec<isize>,
     hooks: Vec<HWINEVENTHOOK>,
     notify: isize,
+    /// The listed window in front, since when, and its app.
+    in_front: Option<(HWND, std::time::Instant, crate::appgroup::AppId)>,
 }
 
 thread_local! {
@@ -278,7 +280,7 @@ pub fn refresh() -> bool {
     let active = listed_for(fg, &found)
         .or_else(|| (!fg.is_invalid()).then(|| unsafe { GetAncestor(fg, GA_ROOTOWNER) }))
         .filter(|h| !h.is_invalid());
-    TRACKER.with(|t| {
+    let changed = TRACKER.with(|t| {
         let mut t = t.borrow_mut();
         let before: Vec<(isize, String, isize, bool)> = t
             .windows
@@ -341,7 +343,39 @@ pub fn refresh() -> bool {
         let alive: Vec<isize> = t.windows.iter().map(|w| w.hwnd.0 as isize).collect();
         t.mru.retain(|h| alive.contains(h));
         before != after || active_changed
-    })
+    });
+    count_use(active);
+    changed
+}
+
+/// Search puts apps whose windows are used often or were used lately first:
+/// when another window comes to the front, the one before has been used.
+fn count_use(active: Option<HWND>) {
+    let now = std::time::Instant::now();
+    let before = TRACKER.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.in_front.as_ref().map(|f| f.0) == active {
+            return None;
+        }
+        t.in_front.take()
+    });
+    if let Some((hwnd, since, id)) = before {
+        // Its app may have said who it is only after it came to the front.
+        let id = Some(crate::appgroup::of_window(hwnd))
+            .filter(|i| !i.is_empty())
+            .unwrap_or(id);
+        let app = crate::apps::with(|apps| crate::rank::habit_of_window(&id, apps));
+        crate::learn::used(&app, now.duration_since(since).as_secs());
+    }
+    let listed = |h: &HWND| TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == *h));
+    let next = active.filter(|h| {
+        let known = TRACKER.with(|t| t.borrow().in_front.as_ref().map(|f| f.0) == Some(*h));
+        !known && listed(h) && crate::util::class_name(*h) != crate::settings::CLASS
+    });
+    if let Some(h) = next {
+        let id = crate::appgroup::of_window(h);
+        TRACKER.with(|t| t.borrow_mut().in_front = Some((h, now, id)));
+    }
 }
 
 unsafe extern "system" fn event_proc(
