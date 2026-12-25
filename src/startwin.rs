@@ -68,19 +68,32 @@ impl Rule {
     }
 }
 
-/// Apps that open their window at sign-in although they live in the tray.
+/// Apps that open their window at sign-in although they work in the background,
+/// and what happens to it unless Settings says otherwise.
+///
+/// Close to tray is only for apps that always keep running then. Discord quits
+/// when its own "Minimize to tray" setting is off, so it is minimized. So is
+/// Borderless Gaming: closing it may quit it too, and it often runs as admin
+/// from a scheduled task, where Beckon can't start it hidden.
+///
 /// Wave Link only stays hidden when Windows tells it that it was started as a
 /// startup task. Only Explorer can do that (there is no documented call), so
 /// started by Beckon it always opens its window.
-const TRAY_BY_DEFAULT: &[&str] = &["discord.exe", "elgato.wavelink.exe"];
+const DEFAULTS: &[(&str, Rule)] = &[
+    ("borderlessgaming.exe", Rule::Minimized),
+    ("discord.exe", Rule::Minimized),
+    ("elgato.wavelink.exe", Rule::Tray),
+];
 
 /// What to do with the first window of `exe` (a path or file name).
 pub fn rule_for(rules: &BTreeMap<String, String>, exe: &str) -> Rule {
     let k = key(exe);
     match rules.iter().find(|(a, _)| key(a) == k) {
         Some((_, v)) => Rule::from_name(v),
-        None if TRAY_BY_DEFAULT.contains(&k.as_str()) => Rule::Tray,
-        None => Rule::Normal,
+        None => DEFAULTS
+            .iter()
+            .find(|(a, _)| *a == k)
+            .map_or(Rule::Normal, |(_, r)| *r),
     }
 }
 
@@ -535,7 +548,9 @@ mod tests {
     #[test]
     fn rules_match_by_file_name_and_override_defaults() {
         let mut rules = BTreeMap::new();
-        assert_eq!(rule_for(&rules, r"C:\x\Discord.exe"), Rule::Tray);
+        assert_eq!(rule_for(&rules, r"C:\x\Discord.exe"), Rule::Minimized);
+        assert_eq!(rule_for(&rules, "BorderlessGaming.exe"), Rule::Minimized);
+        assert_eq!(rule_for(&rules, "Elgato.WaveLink.exe"), Rule::Tray);
         assert_eq!(rule_for(&rules, "steam.exe"), Rule::Normal);
         rules.insert("Discord.exe".to_string(), "normal".to_string());
         rules.insert("steam.exe".to_string(), "Minimized".to_string());
