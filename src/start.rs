@@ -184,6 +184,8 @@ struct Start {
     down: Option<(Hit, Option<Line>)>,
     scroll: f32,
     coast: crate::anim::Coast,
+    /// The bar beside All apps.
+    bar: crate::scrollbar::ScrollBar,
     /// Turning of the wheel that didn't make a whole row yet.
     wheel_part: f32,
     content_h: f32,
@@ -415,6 +417,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             down: None,
             scroll: 0.0,
             coast: Default::default(),
+            bar: Default::default(),
             wheel_part: 0.0,
             content_h: 0.0,
             first_result: 0,
@@ -1043,6 +1046,8 @@ impl Start {
         };
         let mut rects = Rects::default();
         let mut content_h = 0.0;
+        let mut bar = self.bar;
+        bar.clear();
         let hover = self.hover;
         let focus = self.focus;
         let press = self.press.as_ref().map(|p| (p.pin, p.dragging, p.to));
@@ -1326,6 +1331,8 @@ impl Start {
                     }
                     content_h = y + self.scroll - list.y;
                     p.pop_clip();
+                    bar.set(RectF::new(w - 14.0, list.y, 14.0, list.h), self.scroll, list.h, content_h);
+                    bar.draw(p, &theme);
                     if self.apps.is_empty() && show_apps {
                         p.text("Loading apps…", RectF::new(list.x + 10.0, list.y, list.w, row_h()), 13.0, 400, false, theme.text_dim);
                     }
@@ -1462,6 +1469,7 @@ impl Start {
             self.content_h = content_h;
         }
         self.rects = rects;
+        self.bar = bar;
         ok
     }
 }
@@ -2188,6 +2196,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     paint();
                     return LRESULT(0);
                 }
+                let held = with_start(|m| {
+                    if m.folder.is_some() || !m.bar.press(x, y) {
+                        return false;
+                    }
+                    m.coast.stop();
+                    m.scroll = m.bar.drag(y).unwrap_or(m.scroll);
+                    m.down = None;
+                    m.hover = None;
+                    true
+                });
+                if held == Some(true) {
+                    SetCapture(hwnd);
+                    paint();
+                    return LRESULT(0);
+                }
                 with_start(|m| m.down = m.target(x, y));
                 with_start(|m| match m.hit(x, y) {
                     Some(Hit::Pin(i)) => {
@@ -2229,6 +2252,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     if m.selecting {
                         crate::textbox::mouse_drag(m.field_mut(), x);
+                        return true;
+                    }
+                    if let Some(to) = m.bar.drag(y) {
+                        m.scroll = to;
                         return true;
                     }
                     if let Some(f) = m.folder_press.as_mut() {
@@ -2290,7 +2317,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                     let h = m.hit(x, y);
-                    std::mem::replace(&mut m.hover, h) != h
+                    let bar = m.folder.is_none() && m.bar.hover(Some((x, y)));
+                    std::mem::replace(&mut m.hover, h) != h || bar
                 });
                 if changed == Some(true) {
                     paint();
@@ -2302,6 +2330,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_start(|m| {
                 m.tracking = false;
                 m.hover = None;
+                m.bar.hover(None);
             });
             paint();
             LRESULT(0)
@@ -2310,7 +2339,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Take the press before releasing capture: WM_CAPTURECHANGED (sent
             // during ReleaseCapture) would otherwise cancel the drag first.
             let press = with_start(|m| m.press.take()).flatten();
+            let scrolled = with_start(|m| m.bar.release()) == Some(true);
             let _ = ReleaseCapture();
+            if scrolled {
+                with_start(|m| {
+                    m.tracking = crate::util::track_leave_after_drag(hwnd);
+                    if !m.tracking {
+                        m.bar.hover(None);
+                    }
+                });
+                paint();
+                return LRESULT(0);
+            }
             if with_start(|m| std::mem::take(&mut m.selecting)) == Some(true) {
                 return LRESULT(0);
             }
@@ -2386,6 +2426,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 && HWND(lparam.0 as *mut _) != hwnd
             {
                 with_start(|m| m.press = None);
+                paint();
+            }
+            if with_start(|m| m.bar.release()) == Some(true) {
                 paint();
             }
             LRESULT(0)

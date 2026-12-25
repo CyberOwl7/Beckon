@@ -36,7 +36,12 @@ pub struct Gfx {
     /// Text widths already measured, by format and text (a text layout per
     /// measure is the most expensive part of a bar paint otherwise).
     measured: RefCell<HashMap<(usize, String), f32>>,
+    /// Texts already broken into lines, by format, width, most lines and text.
+    wrapped: RefCell<HashMap<(usize, u32, usize, String), Lines>>,
 }
+
+/// The lines of a longer text (see `wrap`).
+pub type Lines = std::rc::Rc<[String]>;
 
 thread_local! {
     static GFX: RefCell<Option<std::rc::Rc<Gfx>>> = const { RefCell::new(None) };
@@ -154,6 +159,7 @@ impl Gfx {
                 formats: RefCell::new(HashMap::new()),
                 brush: RefCell::new(None),
                 measured: RefCell::new(HashMap::new()),
+                wrapped: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -276,6 +282,67 @@ impl Gfx {
         cache.insert(key, width);
         width
     }
+
+    /// `text` in at most `most` lines of `width` DIPs (see `wrap`).
+    fn wrap(&self, text: &str, format: &IDWriteTextFormat, width: f32, most: usize) -> Lines {
+        let key = (format.as_raw() as usize, width as u32, most, text.into());
+        if let Some(l) = self.wrapped.borrow().get(&key) {
+            return l.clone();
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let lengths = unsafe {
+            self.dwrite
+                .CreateTextLayout(&units, format, width - 1.0, 10_000.0)
+                .and_then(|layout| {
+                    layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                    let mut n = 0u32;
+                    // Too little room is an error, but says how much it needs.
+                    let _ = layout.GetLineMetrics(None, &mut n);
+                    let mut lines = vec![DWRITE_LINE_METRICS::default(); n as usize];
+                    layout.GetLineMetrics(Some(&mut lines), &mut n)?;
+                    Ok(lines.iter().map(|l| l.length as usize).collect())
+                })
+                .unwrap_or_else(|_| vec![units.len()])
+        };
+        let lines: Lines = cut_lines(&units, &lengths, most).into();
+        let mut cache = self.wrapped.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, lines.clone());
+        lines
+    }
+}
+
+/// Breaks `text` into at most `most` lines of `width` DIPs, for `Painter::text`
+/// to draw one by one. The last holds all that is left, to be trimmed there.
+pub fn wrap(text: &str, size: f32, weight: u32, width: f32, most: usize) -> Lines {
+    gfx()
+        .and_then(|g| {
+            let format = g.text_format(size, weight, false)?;
+            Some(g.wrap(text, &format, width, most))
+        })
+        .unwrap_or_else(|| [text.to_string()].into())
+}
+
+/// The lines of these UTF-16 `units`, `lengths` long each.
+fn cut_lines(units: &[u16], lengths: &[usize], most: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = units;
+    for (i, len) in lengths.iter().enumerate() {
+        let last = i + 1 >= most;
+        let end = if last { rest.len() } else { *len };
+        let (line, after) = rest.split_at(end.min(rest.len()));
+        let line = String::from_utf16_lossy(line);
+        // What is left can have line breaks of its own.
+        lines.push(line.split_whitespace().collect::<Vec<_>>().join(" "));
+        rest = after;
+        if last {
+            break;
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
 }
 
 /// How long an animation holds its first value, in seconds, so that a frame
@@ -1098,7 +1165,6 @@ impl Painter<'_> {
         }
     }
 
-    /// Clips drawing to `r` until the matching `pop_clip`.
     /// The thumb of a thin scroll bar in `track`, for a list `total` long of
     /// which `view` shows from `at` (any unit). Nothing when all of it shows.
     pub fn scroll_thumb(&self, track: RectF, at: f32, view: f32, total: f32, c: Rgba) {
@@ -1110,6 +1176,7 @@ impl Painter<'_> {
         self.fill_round_rect(RectF::new(track.x, y, track.w, th), track.w / 2.0, c);
     }
 
+    /// Clips drawing to `r` until the matching `pop_clip`.
     pub fn push_clip(&self, r: RectF) {
         unsafe {
             self.gfx
@@ -1132,6 +1199,24 @@ impl Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_line_holds_the_rest() {
+        let units: Vec<u16> = "one two three\nfour five".encode_utf16().collect();
+        let lengths = [8, 6, 5, 4];
+        assert_eq!(
+            cut_lines(&units, &lengths, 9),
+            ["one two", "three", "four", "five"]
+        );
+        assert_eq!(
+            cut_lines(&units, &lengths, 2),
+            ["one two", "three four five"]
+        );
+        assert_eq!(cut_lines(&units, &lengths, 1), ["one two three four five"]);
+        assert!(cut_lines(&[], &[0], 3).is_empty());
+        // Wrong lengths must not panic.
+        assert_eq!(cut_lines(&units[..3], &[50, 9], 3), ["one"]);
+    }
 
     #[test]
     fn enlarged_text_is_not_cut() {
