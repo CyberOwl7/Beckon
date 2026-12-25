@@ -358,6 +358,18 @@ pub fn track_leave_after_drag(hwnd: HWND) -> bool {
     inside && track_leave(hwnd)
 }
 
+/// Milliseconds since Windows started.
+pub fn now_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Where the pointer is on the screen.
+pub fn pointer() -> windows::Win32::Foundation::POINT {
+    let mut pt = Default::default();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+    pt
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
