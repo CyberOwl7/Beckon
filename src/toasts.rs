@@ -103,13 +103,23 @@ fn windows_banner_visible() -> bool {
     false
 }
 
-/// Whether this CoreWindow is on screen and ShellExperienceHost's.
+/// Whether a banner window this many pixels high shows a notification. Windows
+/// opens the window also for an app whose banners are off, but leaves it empty
+/// and 31 DIPs high; with something in it, it is about 150.
+fn shows_text(height: i32, dpi: u32) -> bool {
+    height as f32 > 60.0 * dpi.max(96) as f32 / 96.0
+}
+
+/// Whether this CoreWindow is on screen, shows something and is
+/// ShellExperienceHost's.
 unsafe fn is_banner(h: HWND) -> bool {
     if !IsWindowVisible(h).as_bool() || crate::winlist::is_cloaked(h) {
         return false;
     }
     let mut r = windows::Win32::Foundation::RECT::default();
-    if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
+    if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || !shows_text(r.bottom - r.top, dpi)
+    {
         return false;
     }
     let mut pid = 0u32;
@@ -517,4 +527,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// Frees the hidden popup's drawing buffers (see `app::schedule_trim`).
 pub fn trim() {
     with(|t| t.popup.trim());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows_text;
+
+    #[test]
+    fn an_empty_banner_window_is_no_banner() {
+        // As measured at 100%, and the same at 200%.
+        assert!(!shows_text(31, 96) && shows_text(152, 96));
+        assert!(!shows_text(62, 192) && shows_text(304, 192));
+    }
 }
