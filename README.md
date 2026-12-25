@@ -30,7 +30,7 @@ Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 1
 
 After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double right-click anywhere, right-click the empty desktop, or press a menu hotkey to open the menu right where your pointer is.
 
-Task buttons: click to switch to a window, click the active one to minimize it, middle-click to close it, and right-click for a menu with the app's name and icon at the top (click it for a new window), the app's jump list (its tasks, like "New private window", and a Recent submenu with up to 10 recent files; read-only), minimize, maximize, move to the next monitor, move to another desktop, a Window submenu (Always on top, Show on all desktops, and see-through at 90, 75 or 50%; see-through is left out for Store apps and windows that draw their own transparency), pin to the bar or Start, close, and close all of the app's windows.
+Task buttons: click to switch to a window, click the active one to minimize it, middle-click for a new window, and right-click for a menu with the app's name and icon at the top (click it for a new window), the app's jump list (its tasks, like "New private window", and a Recent submenu with up to 10 recent files; read-only), minimize, maximize, move to the next monitor, move to another desktop, a Window submenu (Always on top, Show on all desktops, and see-through at 90, 75 or 50%; see-through is left out for Store apps and windows that draw their own transparency), pin to the bar or Start, close, and close all of the app's windows.
 
 Right-click menus throughout Beckon (window buttons, pins, the Beckon button, the start menu) are drawn by Beckon in its own style, following your theme, density and text size. Use the mouse or the keyboard: Up/Down to move, Right or Enter to open a submenu or pick, Left or Esc to go back, and a letter to jump to the next item that starts with it. Tray icon menus belong to their apps and keep their own look.
 
@@ -128,7 +128,7 @@ Click the Beckon button on the bar to open the start menu above it.
 
 - **Now playing** shows above the footer while something plays or is paused: a row for each app (up to three, playing ones first) with cover, title and artist (click to bring the app forward), plus its own previous, play/pause and next. Turn it off with `show_media = false` under `[start]`.
 
-Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button, then Edit pins.toml).
+Pins are saved in `%APPDATA%\Beckon\pins.toml`, which you can also edit by hand (right-click the Beckon button or an empty part of the bar, then Edit pins).
 
 The Windows key opens Beckon's start menu. See [Windows shortcuts](#windows-shortcuts) to give it back to Windows.
 
@@ -657,7 +657,7 @@ clock = true
 
 **Per-monitor layouts.** On the Bar settings page, the **Per monitor** section has a **Monitor** picker. Pick a monitor to give its bar its own style, edge, and whether it shows pins, tray icons and the clock. "Same as above" and "Default" follow the main bar settings.
 
-A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the date.
+A centered bar (the default) is one compact pill in the middle of the bottom edge: the Beckon button, your windows as icons, a divider, then tray icons, the bell and the time. It grows and shrinks as windows open and close, up to `centered_max_width_pct` of the monitor; past that the icons shrink, then the rest go behind a "…" button. Hover a window icon for its title, and the time for the full date. The buttons reach down to the edge of the screen, so a click at the very edge counts (not with the blur on, which would show in the gap).
 
 A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. All of them hide while a full-screen app covers their monitor.
 
