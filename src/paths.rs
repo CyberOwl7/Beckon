@@ -33,6 +33,11 @@ pub fn opened_file() -> PathBuf {
     data_dir().join("opened.toml")
 }
 
+/// `%LOCALAPPDATA%\Beckon\badges.toml`, the app badges shown (see `badgestore`).
+pub fn badges_file() -> PathBuf {
+    data_dir().join("badges.toml")
+}
+
 /// `%LOCALAPPDATA%\Beckon\logs`.
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")

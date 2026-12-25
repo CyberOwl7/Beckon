@@ -33,6 +33,9 @@ const TBPF_PAUSED: u32 = 8;
 /// Explorer scales progress values to this.
 const PROGRESS_MAX: f32 = 65534.0;
 const TIMER_SPIN: usize = 2;
+/// Runs while the badges on disk are older than the ones shown.
+const TIMER_SAVE: usize = 3;
+const SAVE_AFTER_MS: u32 = 2000;
 const TBL_FIRST: u32 = WM_USER + 50;
 const TBL_LAST: u32 = WM_USER + 90;
 /// Thumbnail toolbar messages: add buttons, update buttons, set image list,
@@ -44,6 +47,9 @@ const HSHELL_FLASH: u32 = 0x8006;
 const HSHELL_WINDOWACTIVATED_: u32 = 4;
 const HSHELL_RUDEAPPACTIVATED_: u32 = 0x8004;
 const HSHELL_WINDOWDESTROYED_: u32 = 2;
+
+/// What the icon cache keys of badges start with.
+const BADGE_KEY: u64 = 0xBAD6_0000_0000_0000;
 
 struct Badge {
     icon: HICON,
@@ -68,6 +74,8 @@ struct State {
     badges: HashMap<isize, Badge>,
     flashing: Vec<isize>,
     seq: u64,
+    /// Changed since they were last written down (see `badgestore`).
+    unsaved: bool,
     repaint_posted: bool,
     /// The posted repaint has to work out what the bars show, not just draw.
     repaint_full: bool,
@@ -104,10 +112,12 @@ pub fn apply(badges: bool, progress: bool, attention: bool, replacing: bool) {
     sync_spin();
     if take && !was_taken {
         take_band();
+        restore_badges();
         // Ask every app to send its taskbar state again (Explorer had it).
         ask_apps_to_resend();
     } else if !take && was_taken {
         give_back_band();
+        save_badges(true);
         clear_badges();
     }
     if !want_window {
@@ -120,6 +130,7 @@ pub fn apply(badges: bool, progress: bool, attention: bool, replacing: bool) {
 pub fn stop() {
     if with(|s| s.taken) {
         give_back_band();
+        save_badges(true);
     }
     clear_badges();
     destroy_window();
@@ -332,6 +343,7 @@ fn destroy_window() {
             let _ = DeregisterShellHookWindow(h);
             let _ = KillTimer(Some(h), TIMER_CHECK);
             let _ = KillTimer(Some(h), TIMER_SPIN);
+            let _ = KillTimer(Some(h), TIMER_SAVE);
             let _ = DestroyWindow(h);
         }
     }
@@ -344,6 +356,45 @@ fn clear_badges() {
             let _ = DestroyIcon(b.icon);
             crate::icons::forget_key(b.key);
         }
+    }
+}
+
+/// The badges changed: they are written down shortly, once for a burst.
+fn badges_changed() {
+    let start = with(|s| {
+        let first = !std::mem::replace(&mut s.unsaved, true);
+        s.hwnd.filter(|_| first)
+    });
+    if let Some(h) = start {
+        unsafe {
+            SetTimer(Some(h), TIMER_SAVE, SAVE_AFTER_MS, None);
+        }
+    }
+}
+
+/// Writes the badges down for the next Beckon. `leaving`: this one stops
+/// taking them now.
+fn save_badges(leaving: bool) {
+    let shown: Vec<(isize, HICON)> = with(|s| {
+        s.unsaved = false;
+        s.badges.iter().map(|(h, b)| (*h, b.icon)).collect()
+    });
+    crate::badgestore::save(&shown, leaving);
+}
+
+/// Shows the badges again that were there when Beckon last stopped, if that
+/// was just now. Many apps (Discord and others made with Electron) only send
+/// theirs when it changes, not when a taskbar asks.
+fn restore_badges() {
+    if !with(|s| s.badges_on) {
+        return;
+    }
+    for (window, icon) in crate::badgestore::load() {
+        with(|s| {
+            s.seq += 1;
+            let key = BADGE_KEY | s.seq;
+            s.badges.insert(window, Badge { icon, key });
+        });
     }
 }
 
@@ -497,12 +548,15 @@ fn set_overlay(target: isize, icon: HICON) {
         match copy {
             Some(c) => {
                 s.seq += 1;
-                let key = 0xBAD6_0000_0000_0000 | s.seq;
+                let key = BADGE_KEY | s.seq;
                 s.badges.insert(target, Badge { icon: c, key })
             }
             None => s.badges.remove(&target),
         }
     });
+    if !icon.is_invalid() || old.is_some() {
+        badges_changed();
+    }
     if let Some(b) = old {
         unsafe {
             let _ = DestroyIcon(b.icon);
@@ -559,6 +613,7 @@ fn check() {
         }
     }
     if changed {
+        badges_changed();
         request_repaint();
     }
 }
@@ -604,6 +659,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             check();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_SAVE => {
+            let _ = KillTimer(Some(hwnd), TIMER_SAVE);
+            save_badges(false);
+            LRESULT(0)
+        }
         m if m != 0 && m == shell_msg => {
             let code = (wparam.0 & 0xFFFF_FFFF) as u32;
             let target = lparam.0;
@@ -639,6 +699,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(b) = with(|s| s.badges.remove(&target)) {
                     let _ = DestroyIcon(b.icon);
                     crate::icons::forget_key(b.key);
+                    badges_changed();
                     request_repaint();
                 }
             }

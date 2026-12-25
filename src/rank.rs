@@ -7,7 +7,7 @@ use windows::Win32::Foundation::HWND;
 use crate::appgroup::AppId;
 use crate::apps::App;
 use crate::pins::Pin;
-use crate::search::score;
+use crate::search::{score, score_app};
 use crate::winlist::WindowInfo;
 
 /// Added to what fits equally well, so that the order is: windows, pins,
@@ -90,9 +90,9 @@ pub fn windows(q: &str, apps: &[App], front: HWND, ready: fn()) -> Vec<Window> {
             let id = crate::appgroup::of_window(info.hwnd);
             let listed = app_of(&id, apps);
             // What the Start menu calls the app counts too.
-            let by_app = score(q, &app)
-                .max(score(q, &info.exe))
-                .max(listed.and_then(|a| score(q, &a.name)));
+            let by_app = score_app(q, &app)
+                .max(score_app(q, &info.exe))
+                .max(listed.and_then(|a| score_app(q, &a.name)));
             let habit =
                 || crate::learn::boost(&listed.map_or_else(|| id.target(), |a| a.target.clone()));
             let by_app = by_app.map(|s| s + habit());
@@ -120,11 +120,11 @@ fn window_score(by_app: Option<u32>, by_title: Option<u32>, place: Option<u32>) 
 }
 
 pub fn app(q: &str, app: &App) -> Option<u32> {
-    Some(score(q, &app.name)? + APP + crate::learn::boost(&app.target))
+    Some(score_app(q, &app.name)? + APP + crate::learn::boost(&app.target))
 }
 
 pub fn pin(q: &str, pin: &Pin, apps: &[App]) -> Option<u32> {
-    Some(score(q, &pin.name)? + PIN + crate::learn::boost(&habit_of(&pin.target, apps)))
+    Some(score_app(q, &pin.name)? + PIN + crate::learn::boost(&habit_of(&pin.target, apps)))
 }
 
 pub fn command(q: &str, title: &str) -> Option<u32> {
@@ -178,6 +178,20 @@ mod tests {
         let app = score("code", "Code Writer").unwrap() + APP;
         assert!(window_score(None, title, Some(0)).unwrap() < app);
         assert!(window_score(None, None, Some(0)).is_none());
+    }
+
+    #[test]
+    fn an_app_comes_before_files_that_start_with_what_is_typed() {
+        // Equally much used, with or without its maker in front.
+        for name in ["Elgato Wave Link", "Wave Link"] {
+            let app = score_app("wave link", name).unwrap() + APP;
+            assert!(app > score("wave link", "Wave Link Icons").unwrap());
+        }
+        // But a Settings page of that name before an app with it further on.
+        let app = score_app("sound", "Realtek Sound Console").unwrap() + APP;
+        for page in ["Sound", "Sound output and input devices"] {
+            assert!(crate::find::setting_score("sound", page, "").unwrap() > app);
+        }
     }
 
     #[test]

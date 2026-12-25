@@ -58,6 +58,17 @@ fn plain(c: char) -> Option<&'static str> {
 /// Higher is better; None means no match. Prefix > word start > substring >
 /// in-order letters.
 pub fn score(query: &str, text: &str) -> Option<u32> {
+    score_as(query, text, false)
+}
+
+/// The same for the name of an app, where the start of any word counts nearly
+/// as much as the start of the name: many begin with who makes them, which
+/// nobody types ("wave link" for "Elgato Wave Link").
+pub fn score_app(query: &str, name: &str) -> Option<u32> {
+    score_as(query, name, true)
+}
+
+fn score_as(query: &str, text: &str, app: bool) -> Option<u32> {
     let q = fold(query.trim());
     if q.is_empty() {
         return Some(1);
@@ -68,6 +79,9 @@ pub fn score(query: &str, text: &str) -> Option<u32> {
     }
     if let Some(pos) = t.find(&*q) {
         let at_word = pos == 0 || !t[..pos].chars().last().is_some_and(char::is_alphanumeric);
+        if app && at_word {
+            return Some(960 - pos.min(8) as u32);
+        }
         let base = if at_word { 800 } else { 600 };
         return Some(base - pos.min(300) as u32);
     }
@@ -116,7 +130,18 @@ pub fn score(query: &str, text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold, score};
+    use super::{fold, score, score_app};
+
+    #[test]
+    fn an_app_is_found_by_any_word_of_its_name() {
+        let app = score_app("wave link", "Elgato Wave Link").unwrap();
+        assert!(app > score("wave link", "Elgato Wave Link").unwrap());
+        // Its own start is still better, and the rest is as for other text.
+        assert!(app < score_app("wave link", "Wave Link").unwrap());
+        for (q, name) in [("ave", "Wave Link"), ("wl", "Wave Link"), ("wave", "Wave")] {
+            assert_eq!(score_app(q, name), score(q, name));
+        }
+    }
 
     #[test]
     fn ranks_sensibly() {

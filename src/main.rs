@@ -17,6 +17,7 @@ mod audio;
 mod audiowatch;
 mod backup;
 mod badges;
+mod badgestore;
 mod bar;
 mod bt;
 mod calc;

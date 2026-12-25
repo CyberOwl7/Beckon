@@ -15,12 +15,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessInformation, GetProcessTimes, OpenProcess, ProcessMemoryPriority,
+    GetPriorityClass, GetProcessInformation, OpenProcess, ProcessMemoryPriority,
     ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS, MEMORY_PRIORITY, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -387,18 +387,7 @@ fn open(pid: u32) -> Option<Handle> {
 }
 
 fn created(h: &Handle) -> u64 {
-    let (mut c, mut e, mut k, mut u) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    unsafe {
-        if GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).is_err() {
-            return 0;
-        }
-    }
-    ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64
+    crate::util::process_started(h.0).unwrap_or(0)
 }
 
 unsafe fn get_info<T: Default>(h: &Handle, class: PROCESS_INFORMATION_CLASS) -> Option<T> {

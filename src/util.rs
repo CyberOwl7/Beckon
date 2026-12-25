@@ -132,6 +132,23 @@ pub fn process_image(h: HANDLE) -> Option<String> {
     ))
 }
 
+/// When a process started (as a FILETIME): with its id, that names it for good.
+pub fn process_started(h: HANDLE) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        windows::Win32::System::Threading::GetProcessTimes(
+            h,
+            &mut created,
+            &mut ended,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+}
+
 /// Full path of process `pid`'s exe.
 pub fn exe_of_pid(pid: u32) -> Option<String> {
     unsafe {
