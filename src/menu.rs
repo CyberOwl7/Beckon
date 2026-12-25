@@ -33,6 +33,9 @@ const WM_MENU_CLICKAWAY: u32 = WM_APP + 32;
 /// A press closed the menu this recently (ms): the button or gesture that opens
 /// the menu, released after that press, must not open it again.
 const CLICKAWAY_GRACE_MS: u64 = 500;
+/// While typing, the menu moves up only when it would be left lower than this
+/// (DIPs).
+const LEAST_H: f32 = 320.0;
 /// Unless it asks for the menu at least this far away (DIPs).
 const ELSEWHERE: f32 = 40.0;
 /// The names of apps have been read.
@@ -295,6 +298,14 @@ fn place_at(
         util::keep_inside(x, w, work.left, work.right, gap),
         util::keep_inside(y, h, work.top, work.bottom, gap),
     )
+}
+
+/// Where a menu starts, and how high it is, that keeps its top at `y` and wants
+/// to be `h` high: it ends at `bottom` at the latest. Only one that would be
+/// left with less than `least` moves up. All in screen pixels.
+fn grow_down(y: i32, h: i32, bottom: i32, least: i32) -> (i32, i32) {
+    let h = h.min((bottom - y).max(least));
+    (y.min(bottom - h), h)
 }
 
 /// Equal-width tiles across a tiles row.
@@ -1577,7 +1588,7 @@ impl Menu {
         let s = self.scale();
         let w = (self.width_dips * s).round() as i32;
         let max_h = ((self.work.bottom - self.work.top) as f32 * 0.85) as i32;
-        let h = ((self.content_height() * s).round() as i32).min(max_h);
+        let mut h = ((self.content_height() * s).round() as i32).min(max_h);
         let gap = (12.0 * s) as i32;
         let (x, y) = if !self.keep_top && self.query.is_empty() {
             let (at, above, work) = (self.anchor, self.above, self.work);
@@ -1587,9 +1598,12 @@ impl Menu {
             });
             place_at(at, (w, h), above, beside, &work, gap)
         } else {
-            // The search box stays where it is, whatever it finds.
-            let (x, y) = self.pos;
-            (x, y.min(self.work.bottom - gap - h))
+            // The search box stays where it is, whatever it finds: what
+            // doesn't fit below it scrolls.
+            let least = (LEAST_H * s) as i32;
+            let (y, fits) = grow_down(self.pos.1, h, self.work.bottom - gap, least);
+            h = fits;
+            (self.pos.0, y)
         };
         self.pos = (x, y);
         unsafe {
@@ -3725,6 +3739,17 @@ mod tests {
         let at = POINT { x: 1700, y: 500 };
         let (x, _) = place_at(at, size, false, true, &WORK, 12);
         assert_eq!(x + size.0, 1700 - 12);
+    }
+
+    #[test]
+    fn what_is_found_never_moves_the_search_box() {
+        let bottom = 1040 - 12;
+        // Room for all of it, then for some of it.
+        assert_eq!(grow_down(300, 400, bottom, 320), (300, 400));
+        assert_eq!(grow_down(500, 900, bottom, 320), (500, 528));
+        // A small menu near the bottom of the screen: too little room.
+        assert_eq!(grow_down(900, 700, bottom, 320), (708, 320));
+        assert_eq!(grow_down(900, 100, bottom, 320), (900, 100));
     }
 
     #[test]

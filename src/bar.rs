@@ -4645,6 +4645,8 @@ fn app_menu(
     };
     let (minimized, maximized) =
         unsafe { (IsIconic(target).as_bool(), IsZoomed(target).as_bool()) };
+    // It may be minimized from here.
+    crate::snapshot::request(target);
     let probe = crate::stats::probe("read window menu");
     let mut items = Vec::new();
     if let Some(e) = &exe {

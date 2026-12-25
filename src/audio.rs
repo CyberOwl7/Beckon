@@ -638,12 +638,30 @@ fn sessions_of(key: &str) -> (String, Vec<App>) {
 }
 
 /// The app with `key`'s audio sessions on every output (not system sounds).
+///
+/// Listing every device and every session takes milliseconds, and most apps
+/// have none: which ones do is remembered until a session comes, goes, starts
+/// or stops.
 pub fn app_sessions(key: &str) -> Vec<App> {
-    sessions_of(key)
-        .1
-        .into_iter()
-        .filter(|a| !a.system)
-        .collect()
+    type Known = (u64, std::time::Instant, Vec<String>);
+    thread_local! {
+        static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
+    }
+    let gen = crate::audiowatch::sessions_gen();
+    let silent = crate::audiowatch::live()
+        && KNOWN.with_borrow(|k| {
+            k.as_ref().is_some_and(|(at_gen, at, keys)| {
+                *at_gen == gen && at.elapsed().as_secs() < 60 && !keys.iter().any(|k| k == key)
+            })
+        });
+    if silent {
+        return Vec::new();
+    }
+    let mut apps: Vec<App> = devices(true).into_iter().flat_map(|d| d.apps).collect();
+    let keys = apps.iter().map(|a| a.key.clone()).collect();
+    KNOWN.set(Some((gen, std::time::Instant::now(), keys)));
+    apps.retain(|a| a.key == key && !a.system);
+    apps
 }
 
 /// Call after changing an app's volume or mute directly, so the bar's mute

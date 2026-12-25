@@ -167,7 +167,7 @@ pub fn handle(op: Op, arg: isize) {
         Op::ToggleDesktops => {
             let all = with(|s| !s.all_desktops).unwrap_or(false);
             let keep = selected();
-            build(all, keep);
+            build(all, keep, None);
             if with(|s| s.shown).unwrap_or(false) {
                 show();
             }
@@ -187,7 +187,7 @@ fn start(back: bool) {
         s.shown = false;
         s.hover = None;
     });
-    build(all, None);
+    build(all, None, None);
     let n = with(|s| s.items.len()).unwrap_or(0);
     if n == 0 {
         with(|s| s.active = false);
@@ -231,9 +231,11 @@ fn step(back: bool) {
     repaint();
 }
 
-/// The windows to list, most recently used first.
-fn build(all: bool, keep: Option<HWND>) {
-    let list = crate::winlist::switchable(all);
+/// The windows to list, most recently used first, without the one being
+/// closed. `keep` is selected.
+fn build(all: bool, keep: Option<HWND>, closing: Option<HWND>) {
+    let mut list = crate::winlist::switchable(all);
+    list.retain(|w| Some(w.hwnd) != closing);
     let monitors = crate::monitors::all();
     let fg = unsafe { GetForegroundWindow() };
     // The switcher opens on the monitor of the window in front (else the pointer's).
@@ -652,8 +654,6 @@ fn cancel() {
 
 fn close_selected() {
     let Some(h) = selected() else { return };
-    crate::winlist::close(h);
-    // Rebuild without it; the window may take a moment to go away.
     let all = with(|s| s.all_desktops).unwrap_or(false);
     let next = with(|sw| {
         let pos = sw.mru.iter().position(|&i| i == sw.sel)?;
@@ -661,32 +661,18 @@ fn close_selected() {
         (n > 1).then(|| sw.items[sw.mru[(pos + 1) % n]].hwnd)
     })
     .flatten();
-    build(all, next);
-    with(|sw| {
-        if let Some(i) = sw.items.iter().position(|i| i.hwnd == h) {
-            if sw.items[i].thumb != 0 {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(sw.items[i].thumb);
-                }
-            }
-            sw.items.remove(i);
-            sw.mru.retain(|&m| m != i);
-            for m in sw.mru.iter_mut() {
-                if *m > i {
-                    *m -= 1;
-                }
-            }
-            if sw.sel > i {
-                sw.sel -= 1;
-            }
-            sw.sel = sw.sel.min(sw.items.len().saturating_sub(1));
-        }
-    });
-    if with(|s| s.items.is_empty()).unwrap_or(true) {
+    if next.is_none() {
         cancel();
-    } else if with(|s| s.shown).unwrap_or(false) {
-        show();
+    } else {
+        // Without it: it may take a moment to go away.
+        build(all, next, Some(h));
+        if with(|s| s.shown).unwrap_or(false) {
+            show();
+        }
     }
+    // Only now that its picture is gone: Windows shows a window that is going
+    // away as a white one.
+    crate::winlist::close(h);
 }
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
