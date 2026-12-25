@@ -426,6 +426,7 @@ impl App {
         if self.config.search.files {
             crate::find::warm_up();
         }
+        crate::learn::set_enabled(self.config.search.learn);
         self.bars_broken = false;
         self.apply_taskbar();
         self.apply_bars();

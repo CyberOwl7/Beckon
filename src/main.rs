@@ -39,6 +39,7 @@ mod icons;
 mod install;
 mod jumplist;
 mod layout;
+mod learn;
 mod logging;
 mod media;
 mod menu;

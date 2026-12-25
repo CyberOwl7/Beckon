@@ -396,6 +396,7 @@ pub fn launch(pin: &Pin) {
     if pin.group || pin.target.is_empty() {
         return; // a group opens as a list, not as a program
     }
+    crate::learn::opened(&pin.target);
     crate::bar::starting(&pin.target);
     crate::apps::open(&pin.target);
 }

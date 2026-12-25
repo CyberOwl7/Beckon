@@ -25,7 +25,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::search::score;
+use crate::search::{fold, score};
 
 /// Posted to the window that asked, with the request's generation in wParam.
 pub const WM_BECKON_FOUND: u32 = WM_APP + 40;
@@ -83,6 +83,15 @@ impl Found {
         }
     }
 
+    /// What to add to its score for how often it was opened.
+    pub fn boost(&self) -> u32 {
+        match self {
+            Found::File { path, .. } => crate::learn::boost(path),
+            Found::Setting { uri, .. } => crate::learn::boost(uri),
+            Found::Tab { .. } | Found::Answer { .. } => 0,
+        }
+    }
+
     /// Segoe Fluent Icons glyph for results without a real icon.
     pub fn glyph(&self) -> char {
         match self {
@@ -103,8 +112,14 @@ impl Found {
     pub fn open(&self) {
         match self {
             Found::Answer { value, .. } => crate::textbox::set_clipboard(value),
-            Found::File { path, .. } => crate::apps::open(path),
-            Found::Setting { uri, .. } => open_setting(uri),
+            Found::File { path, .. } => {
+                crate::learn::opened(path);
+                crate::apps::open(path);
+            }
+            Found::Setting { uri, .. } => {
+                crate::learn::opened(uri);
+                open_setting(uri);
+            }
             Found::Tab { hwnd, title, .. } => {
                 crate::winlist::activate(crate::util::isize_to_hwnd(*hwnd));
                 // Not on the search worker: it may still be looking for files.
@@ -1034,8 +1049,9 @@ fn setting_score(q: &str, name: &str, words: &str) -> Option<u32> {
     let by_name = score(q, name);
     let by_word = (q.trim().len() > 1)
         .then(|| {
-            let hay = format!("{name} {words}").to_lowercase();
-            let all = q.to_lowercase().split_whitespace().all(|w| hay.contains(w));
+            let hay = format!("{name} {words}");
+            let hay = fold(&hay);
+            let all = fold(q).split_whitespace().all(|w| hay.contains(w));
             if all {
                 Some(score(q, words).unwrap_or(700).max(700) - 150)
             } else {
@@ -1125,7 +1141,20 @@ struct Request {
 }
 
 static GEN: AtomicU64 = AtomicU64::new(0);
-static RESULTS: Mutex<(u64, Vec<(u32, Found)>)> = Mutex::new((0, Vec::new()));
+/// What the worker has found.
+struct Results {
+    /// The search it is for.
+    gen: u64,
+    found: Vec<(u32, Found)>,
+    /// Nothing more is coming.
+    complete: bool,
+}
+
+static RESULTS: Mutex<Results> = Mutex::new(Results {
+    gen: 0,
+    found: Vec::new(),
+    complete: true,
+});
 static WORKER: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
 
 fn worker() -> Option<Sender<Request>> {
@@ -1165,7 +1194,11 @@ pub fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
     let q = query.trim();
     if q.is_empty() || (!files && !tabs) {
         if let Ok(mut r) = RESULTS.lock() {
-            *r = (gen, Vec::new());
+            *r = Results {
+                gen,
+                found: Vec::new(),
+                complete: true,
+            };
         }
         return gen;
     }
@@ -1190,11 +1223,44 @@ pub fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
     gen
 }
 
-/// Results for generation `gen`, if they are in.
-pub fn results(gen: u64) -> Option<Vec<(u32, Found)>> {
-    let r = RESULTS.lock().ok()?;
-    (r.0 == gen).then(|| r.1.clone())
+/// Puts what search `gen` found so far into `found`. Until that is all, what
+/// was kept from the search before stays (see `keep_matching`). False if there
+/// is nothing from it.
+pub fn take_results(gen: u64, found: &mut Vec<(u32, Found)>) -> bool {
+    let Ok(r) = RESULTS.lock() else { return false };
+    if r.gen != gen {
+        return false;
+    }
+    *found = if r.complete {
+        r.found.clone()
+    } else {
+        merged(&[&r.found, found])
+    };
+    true
 }
+
+/// Something else is typed: of what the last search `found`, what fits that
+/// too stays until the new search answers, so the list doesn't blink.
+pub fn keep_matching(found: &mut Vec<(u32, Found)>, q: &str) {
+    if q.is_empty() {
+        found.clear();
+        return;
+    }
+    found.retain_mut(|(s, f)| match score(q, f.title()) {
+        Some(new) => {
+            *s = match f {
+                Found::File { .. } => new.saturating_sub(FILE_BEHIND),
+                _ => new,
+            };
+            true
+        }
+        None => false,
+    });
+    found.sort_by_key(|x| std::cmp::Reverse(x.0));
+}
+
+/// Files come a little after apps and tabs that fit as well.
+const FILE_BEHIND: u32 = 100;
 
 /// Gets search ready in the background. The file index is not built here:
 /// a search rebuilds it anyway once it is over a minute old, so building
@@ -1333,8 +1399,8 @@ fn merged(lists: &[&[(u32, Found)]]) -> Vec<(u32, Found)> {
 }
 
 /// Hands what was found so far to the menu that asked, unless it has just
-/// that already (`sent`) or asked for something else meanwhile. An empty
-/// answer only goes out when it is `complete`.
+/// that already (`sent`) or asked for something else meanwhile. The last,
+/// `complete` one always goes out.
 fn publish(
     req: &Request,
     sent: &mut Option<Vec<(u32, Found)>>,
@@ -1342,14 +1408,19 @@ fn publish(
     complete: bool,
 ) {
     let out = merged(lists);
-    if sent.as_ref() == Some(&out) || (sent.is_none() && out.is_empty() && !complete) {
+    // The last one always goes: with it, what was kept from before goes.
+    if !complete && (sent.as_ref() == Some(&out) || (sent.is_none() && out.is_empty())) {
         return;
     }
     if let Ok(mut r) = RESULTS.lock() {
         if stale(req.gen) {
             return;
         }
-        *r = (req.gen, out.clone());
+        *r = Results {
+            gen: req.gen,
+            found: out.clone(),
+            complete,
+        };
     }
     *sent = Some(out);
     unsafe {
@@ -1431,7 +1502,7 @@ fn windows_search(q: &str, gen: u64, limit: usize) -> windows::core::Result<Vec<
             let Some(f) = file_found(&path) else { continue };
             // The index matches anywhere in the name; rank like everything else.
             let s = score(q, f.title()).unwrap_or(300);
-            out.push((s.saturating_sub(100), f));
+            out.push((s.saturating_sub(FILE_BEHIND), f));
         }
     }
     Ok(out)
@@ -1460,7 +1531,7 @@ mod index {
         dirs: Vec<PathBuf>,
         /// Every name as it is on disk, one after the other.
         names: String,
-        /// The same names in lower case, for matching.
+        /// The same names as search compares them (see `fold`).
         lower: String,
         entries: Vec<Entry>,
     }
@@ -1578,7 +1649,7 @@ mod index {
                 } else if name.eq_ignore_ascii_case("desktop.ini") {
                     continue;
                 }
-                let lower = name.to_lowercase();
+                let lower = fold(&name).into_owned();
                 let (Ok(name_len), Ok(lower_len), Ok(name_at), Ok(lower_at)) = (
                     u16::try_from(name.len()),
                     u16::try_from(lower.len()),
@@ -1618,7 +1689,7 @@ mod index {
     }
 
     pub fn search(ix: &Index, q: &str, limit: usize) -> Vec<(u32, Found)> {
-        let lq = q.trim().to_lowercase();
+        let lq = fold(q.trim());
         if lq.len() < 2 {
             return Vec::new();
         }
@@ -1631,7 +1702,9 @@ mod index {
             .collect();
         hits.sort_by_key(|(s, e)| (std::cmp::Reverse(*s), e.lower_len));
         hits.into_iter()
-            .filter_map(|(s, e)| file_found(&ix.path(e)).map(|f| (s.saturating_sub(100), f)))
+            .filter_map(|(s, e)| {
+                file_found(&ix.path(e)).map(|f| (s.saturating_sub(FILE_BEHIND), f))
+            })
             .take(limit)
             .collect()
     }
@@ -1848,6 +1921,36 @@ mod tests {
         };
         let (own, windows) = ([f(5, "a"), f(9, "b")], [f(1, "a"), f(7, "c")]);
         assert_eq!(merged(&[&own, &windows]), [f(9, "b"), f(7, "c"), f(5, "a")]);
+    }
+
+    #[test]
+    fn what_still_matches_stays_until_the_answer_is_in() {
+        let f = |name: &str| {
+            let (path, name) = (format!("C:\\{name}"), name.to_string());
+            let folder = false;
+            (0, Found::File { path, name, folder })
+        };
+        let names = |v: &[(u32, Found)]| -> Vec<String> {
+            v.iter().map(|(_, f)| f.title().to_string()).collect()
+        };
+        let mut found = vec![f("my report"), f("remote"), f("report")];
+        keep_matching(&mut found, "rep");
+        assert_eq!(names(&found), ["report", "my report"]);
+        // A first part of the answer goes on top of them, the rest replaces them.
+        let gen = u64::MAX;
+        *RESULTS.lock().unwrap() = Results {
+            gen,
+            found: vec![(2000, f("new").1)],
+            complete: false,
+        };
+        assert!(take_results(gen, &mut found));
+        assert_eq!(names(&found), ["new", "report", "my report"]);
+        RESULTS.lock().unwrap().complete = true;
+        assert!(take_results(gen, &mut found));
+        assert_eq!(names(&found), ["new"]);
+        assert!(!take_results(1, &mut found));
+        keep_matching(&mut found, "");
+        assert!(found.is_empty());
     }
 
     #[test]

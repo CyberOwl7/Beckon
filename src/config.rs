@@ -211,6 +211,8 @@ pub struct Search {
     pub settings: bool,
     /// Typing on an empty desktop opens the start menu with what you type.
     pub type_on_desktop: bool,
+    /// What you open often comes first in the results.
+    pub learn: bool,
 }
 
 impl Default for Search {
@@ -220,6 +222,7 @@ impl Default for Search {
             tabs: true,
             settings: true,
             type_on_desktop: true,
+            learn: true,
         }
     }
 }

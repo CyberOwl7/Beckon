@@ -62,6 +62,24 @@ enum Res {
     Found(usize),
 }
 
+/// A row of the results.
+#[derive(Debug, Clone)]
+struct Line {
+    res: Res,
+    title: String,
+    /// Dimmed, after the title: a file's folder, a window's app.
+    detail: String,
+    /// At the right end: what it is.
+    kind: &'static str,
+}
+
+impl Line {
+    /// Whether this is still the same thing after a rebuild.
+    fn same(&self, other: &Line) -> bool {
+        self.title == other.title && self.detail == other.detail && self.kind == other.kind
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cmd {
     Settings,
@@ -147,7 +165,7 @@ struct Start {
     pins: Pins,
     apps: Vec<apps::App>,
     query: crate::textbox::TextField,
-    results: Vec<(Res, String, &'static str)>,
+    results: Vec<Line>,
     /// Files, tabs and Settings pages for the current results.
     found: Vec<crate::find::Found>,
     /// The worker's latest files and tabs, the request they answer, and its query.
@@ -158,6 +176,12 @@ struct Start {
     media: crate::media::Order,
     search: crate::config::Search,
     selected: usize,
+    /// What the arrow keys are on while nothing is typed: a pin, an app, or a
+    /// shortcut in the open folder.
+    focus: Option<Hit>,
+    /// What the left button went down on. A result with its line: others may
+    /// come in meanwhile.
+    down: Option<(Hit, Option<Line>)>,
     scroll: f32,
     coast: crate::anim::Coast,
     /// Turning of the wheel that didn't make a whole row yet.
@@ -212,6 +236,9 @@ pub fn on_apps_ready() {
     let shown = with_start(|m| {
         if m.visible {
             m.apps = apps::all();
+            // They are counted by their place in the list.
+            m.focus = m.focus.filter(|f| !matches!(f, Hit::App(_)));
+            m.down = None;
             m.rebuild_results();
         }
         m.visible
@@ -231,6 +258,7 @@ pub fn type_char(c: char) {
         m.query.type_char(c);
         m.caret_on = true;
         m.jump = false;
+        m.focus = None;
         m.rebuild_results();
         true
     });
@@ -277,6 +305,8 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.query.clear();
         m.results.clear();
         m.selected = 0;
+        m.focus = None;
+        m.down = None;
         m.first_result = 0;
         m.pin_row = 0;
         m.coast.stop();
@@ -381,6 +411,8 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             media: Default::default(),
             search: crate::config::Search::default(),
             selected: 0,
+            focus: None,
+            down: None,
             scroll: 0.0,
             coast: Default::default(),
             wheel_part: 0.0,
@@ -417,6 +449,53 @@ fn apply_window_theme(hwnd: HWND, dark: bool) {
             &v as *const _ as *const _,
             std::mem::size_of::<windows::core::BOOL>() as u32,
         );
+    }
+}
+
+/// Where the arrow keys (and Tab, Page, Home, End) go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Go {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// Tab, and Shift+Tab.
+    Next,
+    Back,
+}
+
+/// `at` moved by `by` in a list of `n`: around its end, or up to it.
+fn step(at: usize, by: isize, n: usize, wrap: bool) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let to = at as isize + by;
+    if wrap {
+        to.rem_euclid(n as isize) as usize
+    } else {
+        to.clamp(0, n as isize - 1) as usize
+    }
+}
+
+/// From cell `at` of a grid of `n` cells, `cols` wide. None: out of the grid,
+/// over its upper or lower end.
+fn grid_step(at: usize, n: usize, cols: usize, go: Go) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    match go {
+        Go::Left => Some(at.saturating_sub(1)),
+        Go::Right => Some((at + 1).min(last)),
+        Go::Back => at.checked_sub(1),
+        Go::Next => (at < last).then_some(at + 1),
+        Go::Up => at.checked_sub(cols),
+        // The last row may be shorter.
+        Go::Down if at / cols < last / cols => Some((at + cols).min(last)),
+        Go::Down | Go::PageDown => None,
+        Go::Home | Go::PageUp => Some(0),
+        Go::End => Some(last),
     }
 }
 
@@ -495,6 +574,7 @@ impl Start {
         self.caret_on = true;
         if !renaming {
             self.jump = false;
+            self.focus = None;
             self.rebuild_results();
         }
     }
@@ -507,26 +587,42 @@ impl Start {
         self.first_result = 0;
         if q != self.found_query {
             self.found_query.clone_from(&q);
-            self.found_extra.clear();
+            crate::find::keep_matching(&mut self.found_extra, &q);
             self.found_gen =
                 crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
         }
         if q.is_empty() {
             return;
         }
-        let mut scored: Vec<(u32, Res, String, &'static str)> = Vec::new();
+        let mut scored: Vec<(u32, Line)> = Vec::new();
+        let mut add = |score: u32, res: Res, title: &str, detail: String, kind: &'static str| {
+            let title = title.to_string();
+            let line = Line {
+                res,
+                title,
+                detail,
+                kind,
+            };
+            scored.push((score, line));
+        };
+        let none = String::new;
         for (i, p) in self.pins.start.iter().enumerate() {
             if p.group {
                 continue; // a folder opens on click; its apps are found as apps
             }
             if let Some(sc) = search::score(&q, &p.name) {
-                scored.push((sc + 60, Res::Pin(i), p.name.clone(), "Pinned"));
+                let sc = sc + 60 + crate::learn::boost(&p.target);
+                add(sc, Res::Pin(i), &p.name, none(), "Pinned");
             }
         }
         for w in winlist::windows_mru() {
-            let best = search::score(&q, &w.title).max(search::score(&q, &w.exe));
+            let app = crate::appgroup::name_of(w.hwnd, &w.exe, || {});
+            let best = search::score(&q, &w.title)
+                .max(search::score(&q, &app))
+                .max(search::score(&q, &w.exe));
             if let Some(sc) = best {
-                scored.push((sc + 20, Res::Window(w.hwnd.0 as isize), w.title, "Window"));
+                let res = Res::Window(w.hwnd.0 as isize);
+                add(sc + 20, res, &w.title, app, "Window");
             }
         }
         for (i, a) in self.apps.iter().enumerate() {
@@ -535,13 +631,15 @@ impl Start {
                 continue; // already listed as a pin (a renamed one may not be)
             }
             if let Some(sc) = search::score(&q, &a.name) {
-                scored.push((sc + 40, Res::App(i), a.name.clone(), "App"));
+                let sc = sc + 40 + crate::learn::boost(&a.target);
+                add(sc, Res::App(i), &a.name, none(), "App");
             }
         }
         for (c, name) in COMMANDS {
             if let Some(sc) = search::score(&q, name) {
                 // Typed commands ("quit", "lock") beat files that share the word.
-                scored.push((sc + 30, Res::Command(c), name.to_string(), "Command"));
+                let sc = sc + 30 + crate::learn::boost(name);
+                add(sc, Res::Command(c), name, none(), "Command");
             }
         }
         let mut found: Vec<(u32, crate::find::Found)> = if self.search.settings {
@@ -559,20 +657,131 @@ impl Start {
                 crate::find::Found::Setting { kind, .. } => kind,
                 crate::find::Found::Answer { .. } => "Enter copies",
             };
-            let title = match &f {
-                crate::find::Found::File { .. } => format!("{}   {}", f.title(), f.subtitle()),
-                crate::find::Found::Answer { expr, value } => format!("{expr} {value}"),
-                _ => f.title().to_string(),
+            let (title, detail) = match &f {
+                crate::find::Found::File { .. } => (f.title().to_string(), f.subtitle()),
+                crate::find::Found::Answer { expr, value } => (format!("{expr} {value}"), none()),
+                _ => (f.title().to_string(), none()),
             };
+            let res = Res::Found(self.found.len());
+            add(sc + f.boost(), res, &title, detail, kind);
             self.found.push(f);
-            scored.push((sc, Res::Found(self.found.len() - 1), title, kind));
         }
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        self.results = scored
-            .into_iter()
-            .take(30)
-            .map(|(_, r, t, k)| (r, t, k))
-            .collect();
+        self.results = scored.into_iter().take(30).map(|(_, l)| l).collect();
+    }
+
+    /// Whether the pins and apps show, rather than results.
+    fn browsing(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    /// Goes through the results: a row or a page, or around the end (`wrap`).
+    fn step_result(&mut self, by: isize, wrap: bool) {
+        self.selected = step(self.selected, by, self.results.len(), wrap);
+        self.show_selected();
+    }
+
+    /// Goes to another pin or app, or shortcut of the open folder.
+    fn move_focus(&mut self, go: Go) {
+        self.jump = false;
+        let folder = self.folder.and_then(|f| self.pins.start.get(f));
+        if let Some(n) = folder.map(|f| f.items.len()) {
+            let cols = self.folder_grid(n).0;
+            let at = match self.focus {
+                Some(Hit::FolderItem(j)) => grid_step(j, n, cols, go).unwrap_or(j),
+                _ => 0,
+            };
+            self.focus = (n > 0).then_some(Hit::FolderItem(at.min(n.saturating_sub(1))));
+            self.show_focus();
+            return;
+        }
+        let pins = if self.grid_rows() > 0 {
+            self.pins.start.len()
+        } else {
+            0
+        };
+        let has_apps = self.opts.sections.iter().any(|x| x == "all_apps");
+        let apps = if has_apps { self.apps.len() } else { 0 };
+        let page = ((self.rects.list.h / row_h()) as isize - 1).max(1);
+        let first = if pins > 0 { Hit::Pin(0) } else { Hit::App(0) };
+        self.focus = match self.focus {
+            Some(Hit::Pin(i)) if i < pins => match grid_step(i, pins, COLS, go) {
+                Some(to) => Some(Hit::Pin(to)),
+                None if matches!(go, Go::Up | Go::Back) => None, // up into the search box
+                None if apps > 0 => Some(Hit::App(0)),
+                None => Some(Hit::Pin(i)),
+            },
+            Some(Hit::App(i)) if i < apps => match go {
+                Go::Up | Go::Back if i == 0 && pins > 0 => Some(Hit::Pin(pins - 1)),
+                Go::Up | Go::Back if i == 0 => None,
+                Go::Up | Go::Back => Some(Hit::App(i - 1)),
+                Go::Down | Go::Next => Some(Hit::App((i + 1).min(apps - 1))),
+                Go::PageUp => Some(Hit::App(step(i, -page, apps, false))),
+                Go::PageDown => Some(Hit::App(step(i, page, apps, false))),
+                Go::Home => Some(Hit::App(0)),
+                Go::End => Some(Hit::App(apps - 1)),
+                Go::Left | Go::Right => Some(Hit::App(i)),
+            },
+            _ if pins + apps == 0 || matches!(go, Go::Up | Go::Back) => None,
+            _ if go == Go::PageDown && apps > 0 => Some(Hit::App(0)),
+            _ => Some(first),
+        };
+        self.show_focus();
+    }
+
+    /// Scrolls what the arrow keys are on into view.
+    fn show_focus(&mut self) {
+        let into = |first: usize, fit: usize, row: usize| {
+            first.max((row + 1).saturating_sub(fit)).min(row)
+        };
+        match self.focus {
+            Some(Hit::Pin(i)) => {
+                self.pin_row = into(self.pin_row, self.grid_rows(), i / COLS);
+            }
+            Some(Hit::FolderItem(j)) => {
+                let n = self.folder.and_then(|f| self.pins.start.get(f));
+                let (cols, _, fit) = self.folder_grid(n.map_or(0, |f| f.items.len()));
+                self.folder_row = into(self.folder_row, fit, j / cols);
+            }
+            Some(Hit::App(i)) => {
+                let (mut top, mut heading) = (0.0, false);
+                for (_, app) in self.list_rows() {
+                    if app == Some(i) {
+                        break;
+                    }
+                    heading = app.is_none();
+                    top += if heading { letter_h() } else { row_h() };
+                }
+                let end = top + row_h();
+                // Its letter comes along.
+                let top = if heading { top - letter_h() } else { top };
+                self.coast.stop();
+                self.scroll = self.scroll.max(end - self.rects.list.h).min(top);
+                self.clamp_scroll();
+            }
+            _ => {}
+        }
+    }
+
+    /// What is under (x, y), with its line if it is a result.
+    fn target(&self, x: f32, y: f32) -> Option<(Hit, Option<Line>)> {
+        let hit = self.hit(x, y)?;
+        let line = match hit {
+            Hit::Result(i) => self.results.get(i).cloned(),
+            _ => None,
+        };
+        Some((hit, line))
+    }
+
+    /// The button went up at (x, y): what to open. Only what it went down on.
+    fn clicked(&mut self, x: f32, y: f32) -> Option<Hit> {
+        let (down, line) = self.down.take()?;
+        let (up, now) = self.target(x, y)?;
+        let same = match (&line, &now) {
+            (Some(a), Some(b)) => a.same(b),
+            _ => down == up,
+        };
+        same.then_some(up)
     }
 
     /// Rows of the pinned grid.
@@ -835,6 +1044,7 @@ impl Start {
         let mut rects = Rects::default();
         let mut content_h = 0.0;
         let hover = self.hover;
+        let focus = self.focus;
         let press = self.press.as_ref().map(|p| (p.pin, p.dragging, p.to));
         let onto = self.press.as_ref().and_then(|p| p.onto);
         let folder = self
@@ -857,8 +1067,11 @@ impl Start {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
             let state = |hit: Hit, r: RectF| {
-                if hover == Some(hit) {
+                if hover == Some(hit) || focus == Some(hit) {
                     p.fill_round_rect(r, 6.0, theme.hover);
+                }
+                if focus == Some(hit) {
+                    p.stroke_round_rect(r.inset(1.0, 1.0), 5.0, theme.accent, 1.5);
                 }
             };
 
@@ -875,7 +1088,7 @@ impl Start {
             let hint = if self.rename.is_some() {
                 "Type a new name, then press Enter"
             } else {
-                "Search apps, windows and pins"
+                "Search apps, windows, files, tabs and settings"
             };
             let field = self.field();
             if self.rename.is_some() {
@@ -918,7 +1131,8 @@ impl Start {
                         theme.text_dim,
                     );
                 }
-                for (i, (res, title, kind)) in self.results.iter().enumerate().skip(first_result) {
+                for (i, line) in self.results.iter().enumerate().skip(first_result) {
+                    let Line { res, title, detail, kind } = line;
                     if y + result_h() > body_bottom {
                         break;
                     }
@@ -958,7 +1172,12 @@ impl Start {
                         }
                     }
                     let tx = ir.x + ir.w + 12.0;
-                    p.text(title, RectF::new(tx, r.y, r.x + r.w - 100.0 - tx, r.h), 13.0, 400, false, theme.text);
+                    let tw = r.x + r.w - 100.0 - tx;
+                    p.text(title, RectF::new(tx, r.y, tw, r.h), 13.0, 400, false, theme.text);
+                    let dx = p.measure(title, 13.0, 400).ceil() + 12.0;
+                    if !detail.is_empty() && tw - dx > 40.0 {
+                        p.text(detail, RectF::new(tx + dx, r.y, tw - dx, r.h), 11.5, 400, false, theme.text_dim);
+                    }
                     p.text(kind, RectF::new(r.x + r.w - 96.0, r.y, 84.0, r.h), 11.5, 400, false, theme.text_dim);
                     rects.items.push((r, Hit::Result(i)));
                 }
@@ -1305,6 +1524,9 @@ fn run_cmd(c: Cmd) {
         Cmd::BeckonSettings => open_beckon_settings(),
         Cmd::TaskManager => apps::open("taskmgr.exe"),
     }
+    if let Some((_, name)) = COMMANDS.iter().find(|(k, _)| *k == c) {
+        crate::learn::opened(name);
+    }
 }
 
 /// Opens what a click or Enter picked. The menu hides first so the target gets focus.
@@ -1314,7 +1536,11 @@ fn activate(hit: Hit) {
             let pin = with_start(|m| m.pins.start.get(i).cloned()).flatten();
             match pin {
                 Some(pin) if pin.group => {
-                    with_start(|m| m.folder = Some(i));
+                    with_start(|m| {
+                        m.folder = Some(i);
+                        // Opened with Enter, the keys go on inside.
+                        m.focus = m.focus.map(|_| Hit::FolderItem(0));
+                    });
                     paint();
                 }
                 Some(pin) => {
@@ -1346,7 +1572,7 @@ fn activate(hit: Hit) {
         }
         Hit::Result(i) => {
             let r = with_start(|m| {
-                m.results.get(i).map(|(r, _, _)| match r {
+                m.results.get(i).map(|l| match &l.res {
                     Res::Pin(j) => (Some(m.pins.start.get(*j).cloned()), None, None, None, None),
                     Res::App(j) => (None, m.apps.get(*j).cloned(), None, None, None),
                     Res::Window(h) => (None, None, Some(*h), None, None),
@@ -1478,7 +1704,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 let at = pin_index(&p.target);
                 (p, at)
             }),
-            Hit::Result(i) => match m.results.get(i).map(|r| &r.0) {
+            Hit::Result(i) => match m.results.get(i).map(|l| &l.res) {
                 Some(Res::Pin(j)) => m.pins.start.get(*j).map(|p| (p.clone(), Some(*j))),
                 Some(Res::App(j)) => m.apps.get(*j).map(|a| {
                     let p = pins::for_app(a);
@@ -1745,26 +1971,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         crate::find::WM_BECKON_FOUND => {
             let got = with_start(|m| {
-                if m.visible && wparam.0 as u64 == m.found_gen {
-                    if let Some(r) = crate::find::results(m.found_gen) {
-                        // Keep the highlighted result where it went: late file
-                        // matches may sort above it, and Enter must still open it.
-                        let picked = m.results.get(m.selected).map(|(_, t, k)| (t.clone(), *k));
-                        let sel = m.selected;
-                        m.found_extra = r;
-                        m.rebuild_results();
-                        m.selected = picked
-                            .and_then(|(t, k)| {
-                                m.results
-                                    .iter()
-                                    .position(|(_, t2, k2)| *t2 == t && *k2 == k)
-                            })
-                            .unwrap_or(sel.min(m.results.len().saturating_sub(1)));
-                        m.show_selected();
-                        return true;
-                    }
+                let ours = m.visible && wparam.0 as u64 == m.found_gen;
+                if !ours || !crate::find::take_results(m.found_gen, &mut m.found_extra) {
+                    return false;
                 }
-                false
+                // Keep the highlighted result where it went: late file
+                // matches may sort above it, and Enter must still open it.
+                let sel = m.selected;
+                let picked = m.results.get(sel).cloned();
+                m.rebuild_results();
+                m.selected = picked
+                    .and_then(|p| m.results.iter().position(|l| l.same(&p)))
+                    .unwrap_or(sel.min(m.results.len().saturating_sub(1)));
+                m.show_selected();
+                true
             });
             if got == Some(true) {
                 paint();
@@ -1787,7 +2007,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Editing keys for the search box (or the rename field) first.
             let edited = with_start(|m| {
                 let renaming = m.rename.is_some();
-                let changed = crate::textbox::key(m.field_mut(), vk, true)?;
+                // In an empty search box they go through the pins and apps.
+                let arrows = renaming || !m.browsing();
+                let changed = crate::textbox::key(m.field_mut(), vk, arrows)?;
                 m.caret_on = true;
                 if changed {
                     m.text_changed(renaming);
@@ -1802,7 +2024,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match vk {
                 VK_ESCAPE => {
                     let close = with_start(|m| {
-                        if m.folder.take().is_some() {
+                        if let Some(f) = m.folder.take() {
+                            m.focus = m.focus.map(|_| Hit::Pin(f));
                             false
                         } else if m.rename.take().is_some() || m.jump {
                             m.jump = false;
@@ -1822,18 +2045,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         paint();
                     }
                 }
-                VK_DOWN | VK_UP => {
-                    let down = vk == VK_DOWN;
+                VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT | VK_TAB | VK_PRIOR | VK_NEXT | VK_HOME
+                | VK_END => {
+                    let go = match vk {
+                        VK_DOWN => Go::Down,
+                        VK_UP => Go::Up,
+                        VK_LEFT => Go::Left,
+                        VK_RIGHT => Go::Right,
+                        VK_PRIOR => Go::PageUp,
+                        VK_NEXT => Go::PageDown,
+                        VK_HOME => Go::Home,
+                        VK_END => Go::End,
+                        _ if GetKeyState(VK_SHIFT.0 as i32) < 0 => Go::Back,
+                        _ => Go::Next,
+                    };
                     with_start(|m| {
-                        if m.results.is_empty() {
-                            m.scroll += if down { row_h() * 3.0 } else { -row_h() * 3.0 };
-                            m.clamp_scroll();
-                        } else if down {
-                            m.selected = (m.selected + 1).min(m.results.len() - 1);
-                        } else {
-                            m.selected = m.selected.saturating_sub(1);
+                        if m.rename.is_some() {
+                            return;
                         }
-                        m.show_selected();
+                        if m.browsing() {
+                            m.move_focus(go);
+                            return;
+                        }
+                        let page = m.results_fit.max(1) as isize;
+                        match go {
+                            Go::Down | Go::Next => m.step_result(1, true),
+                            Go::Up | Go::Back => m.step_result(-1, true),
+                            Go::PageDown => m.step_result(page, false),
+                            Go::PageUp => m.step_result(-page, false),
+                            _ => {}
+                        }
                     });
                     paint();
                 }
@@ -1853,6 +2094,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else if with_start(|m| !m.results.is_empty()) == Some(true) {
                         let i = with_start(|m| m.selected).unwrap_or(0);
                         activate(Hit::Result(i));
+                    } else if let Some(hit) = with_start(|m| m.focus).flatten() {
+                        activate(hit);
                     }
                 }
                 _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1945,6 +2188,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     paint();
                     return LRESULT(0);
                 }
+                with_start(|m| m.down = m.target(x, y));
                 with_start(|m| match m.hit(x, y) {
                     Some(Hit::Pin(i)) => {
                         m.press = Some(Press {
@@ -2073,6 +2317,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some((x, y)) = dip_point(lparam) else {
                 return LRESULT(0);
             };
+            let went_down = with_start(|m| m.down.as_ref().map(|(h, _)| *h)).flatten();
+            let clicked = with_start(|m| m.clicked(x, y)).flatten();
             // A shortcut dragged out of the open folder leaves it.
             let fpress = with_start(|m| m.folder_press.take()).flatten();
             if let Some(f) = fpress.as_ref().filter(|f| f.dragging) {
@@ -2087,13 +2333,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // With a folder open, a click outside it closes the folder.
             let folder_open = with_start(|m| m.folder.is_some()).unwrap_or(false);
             if folder_open {
-                match with_start(|m| m.hit(x, y)).flatten() {
-                    Some(h @ Hit::FolderItem(_)) => activate(h),
-                    Some(Hit::FolderPanel) => {}
-                    _ => {
-                        with_start(|m| m.folder = None);
-                        paint();
-                    }
+                if let Some(h @ Hit::FolderItem(_)) = clicked {
+                    activate(h);
+                } else if went_down.is_none() && with_start(|m| m.hit(x, y)).flatten().is_none() {
+                    with_start(|m| {
+                        m.folder = None;
+                        m.focus = None;
+                    });
+                    paint();
                 }
                 return LRESULT(0);
             }
@@ -2118,10 +2365,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 paint();
                 return LRESULT(0);
             }
-            if let Some(hit) = with_start(|m| m.hit(x, y)).flatten() {
+            if let Some(hit) = clicked {
                 activate(hit);
             }
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let scale = with_start(|m| m.scale()).unwrap_or(1.0);
+            let on_text = |x, y| {
+                with_start(|m| m.folder.is_none() && crate::textbox::contains(m.field(), x, y))
+                    .unwrap_or(false)
+            };
+            if util::text_cursor(hwnd, lparam, scale, on_text) {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
             if with_start(|m| m.press.as_ref().is_some_and(|p| p.dragging)) == Some(true)
@@ -2155,4 +2413,35 @@ pub fn trim() {
             let _ = s.resize(1, 1);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrows_go_through_a_grid_and_out_of_it() {
+        // 8 cells in rows of 6: 0-5 and 6-7.
+        let go = |at, to| grid_step(at, 8, 6, to);
+        assert_eq!(go(0, Go::Right), Some(1));
+        assert_eq!(go(5, Go::Right), Some(6));
+        assert_eq!(go(0, Go::Left), Some(0));
+        assert_eq!(go(1, Go::Down), Some(7));
+        assert_eq!(go(4, Go::Down), Some(7), "the last row is shorter");
+        assert_eq!(go(6, Go::Down), None);
+        assert_eq!(go(7, Go::Up), Some(1));
+        assert_eq!(go(3, Go::Up), None);
+        assert_eq!((go(7, Go::Next), go(0, Go::Back)), (None, None));
+        assert_eq!((go(3, Go::Home), go(3, Go::End)), (Some(0), Some(7)));
+        assert_eq!(grid_step(0, 0, 6, Go::Down), None);
+    }
+
+    #[test]
+    fn results_go_around_but_pages_stop() {
+        assert_eq!(step(9, 1, 10, true), 0);
+        assert_eq!(step(0, -1, 10, true), 9);
+        assert_eq!(step(7, 5, 10, false), 9);
+        assert_eq!(step(2, -5, 10, false), 0);
+        assert_eq!(step(0, 1, 0, true), 0);
+    }
 }

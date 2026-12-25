@@ -210,6 +210,7 @@ unsafe fn enumerate() -> windows::core::Result<Vec<(App, String, IShellItem)>> {
 
 /// Starts an app through the shell, so Store and desktop apps work the same way.
 pub fn launch(app: &App) {
+    crate::learn::opened(&app.target);
     let target = app.target.clone();
     let name = app.name.clone();
     crate::startwin::user_launched(&target, "");
