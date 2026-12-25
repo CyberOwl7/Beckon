@@ -346,6 +346,16 @@ fn now_parts(r: RectF) -> [RectF; 4] {
     ]
 }
 
+/// Something in the menu to click on. A row by what it says, since rows may
+/// move while the button is down.
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Commands,
+    Pin(usize),
+    Footer(crate::footer::Item),
+    Row(String, String, usize),
+}
+
 #[derive(Debug, Clone)]
 struct Row {
     kind: Kind,
@@ -404,6 +414,8 @@ struct Menu {
     found_gen: u64,
     found_query: String,
     search: crate::config::Search,
+    /// What the left button went down on: only that is clicked.
+    down: Option<Target>,
     /// The slider row being dragged with the mouse.
     dragging: Option<usize>,
     row_rects: Vec<RectF>,
@@ -631,6 +643,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         m.search = cfg.search.clone();
         m.found_extra.clear();
         m.found_query.clear();
+        m.down = None;
         m.dragging = None;
         m.coast.stop();
         m.scroll = 0.0;
@@ -751,6 +764,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             found_gen: 0,
             found_query: String::new(),
             search: crate::config::Search::default(),
+            down: None,
             dragging: None,
             row_rects: Vec::new(),
             scroll: 0.0,
@@ -873,7 +887,10 @@ impl Menu {
             } else {
                 let mut scored: Vec<(u32, &apps::App)> = all
                     .iter()
-                    .filter_map(|a| search::score(&q, &a.name).map(|s| (s, a)))
+                    .filter_map(|a| {
+                        let s = search::score(&q, &a.name)?;
+                        Some((s + crate::learn::boost(&a.target), a))
+                    })
                     .collect();
                 scored.sort_by_key(|x| std::cmp::Reverse(x.0));
                 scored
@@ -908,7 +925,7 @@ impl Menu {
             let mut scored: Vec<(u32, Row)> = COMMANDS
                 .iter()
                 .filter_map(|(c, title, sub)| {
-                    let s = search::score(&q, title)?;
+                    let s = search::score(&q, title)? + crate::learn::boost(title);
                     Some((
                         s,
                         Row {
@@ -936,7 +953,7 @@ impl Menu {
         {
             if q != self.found_query {
                 self.found_query.clone_from(&q);
-                self.found_extra.clear();
+                crate::find::keep_matching(&mut self.found_extra, &q);
                 self.found_gen =
                     crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
             }
@@ -950,7 +967,7 @@ impl Menu {
                 push_group(&mut rows, "Answer (Enter copies)", vec![row_of(f)]);
             }
             if self.search.settings {
-                let group: Vec<Row> = crate::find::settings(&q)
+                let group: Vec<Row> = by_habit(crate::find::settings(&q))
                     .into_iter()
                     .take(3)
                     .map(|(_, f)| row_of(f))
@@ -965,12 +982,16 @@ impl Menu {
                 .map(|(_, f)| row_of(f.clone()))
                 .collect();
             push_group(&mut rows, "Browser tabs", tabs);
-            let files: Vec<Row> = self
+            let files = self
                 .found_extra
                 .iter()
                 .filter(|(_, f)| matches!(f, crate::find::Found::File { .. }))
+                .cloned()
+                .collect();
+            let files: Vec<Row> = by_habit(files)
+                .into_iter()
                 .take(6)
-                .map(|(_, f)| row_of(f.clone()))
+                .map(|(_, f)| row_of(f))
                 .collect();
             push_group(&mut rows, "Files", files);
         }
@@ -1230,10 +1251,11 @@ impl Menu {
                 .filter(|i| self.selectable(*i))
                 .filter_map(|i| {
                     let r = &self.rows[i];
-                    let bonus = if matches!(r.kind, Kind::Command(_)) {
-                        30
-                    } else {
-                        0
+                    let bonus = match &r.kind {
+                        Kind::Command(_) => 30 + crate::learn::boost(&r.title),
+                        Kind::App(a) => crate::learn::boost(&a.target),
+                        Kind::Found(f) => f.boost(),
+                        _ => 0,
                     };
                     search::score(&q, &r.title).map(|sc| (sc + bonus, i))
                 })
@@ -2084,6 +2106,27 @@ impl Menu {
             .map(|(_, it)| *it)
     }
 
+    /// What a click at a point is on.
+    fn target(&self, x: f32, y: f32) -> Option<Target> {
+        if self.on_cmd(x, y) {
+            return Some(Target::Commands);
+        }
+        if let Some(i) = self.pin_at(x, y) {
+            return Some(Target::Pin(i));
+        }
+        if let Some(it) = self.footer_at(x, y) {
+            return Some(Target::Footer(it));
+        }
+        let (i, c) = self.hit(x, y)?;
+        let r = &self.rows[i];
+        let title = match &r.kind {
+            // These rows have no title of their own.
+            Kind::Tiles(t) | Kind::Sound(t) => &t.get(c)?.label,
+            _ => &r.title,
+        };
+        Some(Target::Row(title.clone(), r.subtitle.clone(), c))
+    }
+
     /// Row and tile under a point. The X of a window's row is its tile 1, other
     /// rows report tile 0.
     fn hit(&self, x: f32, y: f32) -> Option<(usize, usize)> {
@@ -2206,6 +2249,15 @@ fn sound_rows(media: Vec<crate::media::NowPlaying>) -> Vec<Row> {
         ..Row::tiles(Vec::new())
     });
     rows
+}
+
+/// Search results, best first, with what is opened often moved up.
+fn by_habit(mut found: Vec<(u32, crate::find::Found)>) -> Vec<(u32, crate::find::Found)> {
+    for (s, f) in &mut found {
+        *s += f.boost();
+    }
+    found.sort_by_key(|x| std::cmp::Reverse(x.0));
+    found
 }
 
 /// Reorders the full menu's groups (each starts at a row with a header) to
@@ -2578,6 +2630,7 @@ fn execute(index: usize) {
                 }
             }
             hide();
+            crate::learn::opened(&row.title);
             run_command(c, main);
         }
     }
@@ -2760,14 +2813,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         crate::find::WM_BECKON_FOUND => {
             let got = with_menu(|m| {
-                if m.visible && wparam.0 as u64 == m.found_gen {
-                    if let Some(r) = crate::find::results(m.found_gen) {
-                        m.found_extra = r;
-                        m.rebuild_keep_selection();
-                        return true;
-                    }
+                let ours = m.visible && wparam.0 as u64 == m.found_gen;
+                if !ours || !crate::find::take_results(m.found_gen, &mut m.found_extra) {
+                    return false;
                 }
-                false
+                m.rebuild_keep_selection();
+                true
             });
             if got == Some(true) {
                 layout_and_paint();
@@ -2989,6 +3040,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     paint();
                     return LRESULT(0);
                 }
+                with_menu(|m| m.down = m.target(x, y));
                 // The icon of a sound slider mutes it.
                 let muted = with_menu(|m| {
                     let i = m.hit_row(x, y)?;
@@ -3082,6 +3134,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let scale = with_menu(|m| m.scale()).unwrap_or(1.0);
+            let on_text =
+                |x, y| with_menu(|m| crate::textbox::contains(&m.query, x, y)).unwrap_or(false);
+            if util::text_cursor(hwnd, lparam, scale, on_text) {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CAPTURECHANGED => {
             with_menu(|m| {
                 m.dragging = None;
@@ -3167,6 +3228,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             if let Some((x, y)) = dip_point(lparam) {
+                let clicked = with_menu(|m| {
+                    let down = m.down.take();
+                    down.is_some() && down == m.target(x, y)
+                });
+                if clicked != Some(true) {
+                    return LRESULT(0);
+                }
                 if with_menu(|m| m.on_cmd(x, y)) == Some(true) {
                     commands_menu(hwnd);
                     return LRESULT(0);

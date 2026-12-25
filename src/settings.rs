@@ -122,6 +122,8 @@ enum Act {
     /// A profile's buttons (Switch, Update, Rename, Delete), by name.
     Profile(String),
     ProfileSave,
+    /// Empty the list of what was opened (see `learn`).
+    ForgetOpened,
     /// The weather city: Change / Clear.
     WeatherCity,
     /// The custom accent colour: Change / Reset.
@@ -1418,6 +1420,23 @@ impl Settings {
                     "",
                     c.search.settings,
                     &["search", "settings"],
+                ));
+                r.push(toggle(
+                    "Learn from what you open",
+                    "Things you open often come first. Keeps what and when on this PC, never what you type",
+                    c.search.learn,
+                    &["search", "learn"],
+                ));
+                let learned = match crate::learn::count() {
+                    0 => "Nothing yet".to_string(),
+                    1 => "1 app, file or page so far".to_string(),
+                    n => format!("{n} apps, files and pages so far"),
+                };
+                r.push(row(
+                    "What it learned",
+                    &learned,
+                    Ctl::Buttons(vec!["Forget".into()]),
+                    Act::ForgetOpened,
                 ));
                 footer_rows(&mut r, &c.footer);
             }
@@ -3385,6 +3404,9 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 _ => crate::update::check(main, true),
             }
         }
+        (Act::ForgetOpened, _) => {
+            crate::learn::forget();
+        }
         (Act::About(AboutAct::Backup), _) => {
             let result = if part == 0 {
                 save_zip(hwnd)
@@ -3671,6 +3693,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let scale = with_settings(|s| s.scale()).unwrap_or(1.0);
+            let on_text = |x, y| {
+                with_settings(|s| {
+                    let edited = s.editing.as_ref().map(|(_, f)| f);
+                    [Some(&s.search), edited]
+                        .into_iter()
+                        .flatten()
+                        .any(|f| crate::textbox::contains(f, x, y))
+                })
+                .unwrap_or(false)
+            };
+            if crate::util::text_cursor(hwnd, lparam, scale, on_text) {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
             with_settings(|s| s.selecting = false);

@@ -1,17 +1,72 @@
 //! Fuzzy matching for the menu's search box.
 
-/// Scores how well `query` matches `text` (case-insensitive). Higher is better;
-/// None means no match. Prefix > word start > substring > in-order letters.
+use std::borrow::Cow;
+
+/// Text as search compares it: lower case and without accents, so "cafe" finds
+/// "Café" and "uber" finds "Über".
+pub fn fold(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        };
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        match plain(c) {
+            Some(p) => out.push_str(p),
+            None => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// A lower-case Latin letter without its accent (which may be a character of
+/// its own, as in names from a Mac). None for all others.
+fn plain(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{300}'..='\u{36F}' => "",
+        'à'..='å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ạ'..='ặ' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ẹ'..='ệ' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ỉ' | 'ị' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ọ'..='ợ' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'þ' => "th",
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ụ'..='ự' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' | 'ỳ'..='ỹ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
+/// Scores how well `query` matches `text` (case and accents don't matter).
+/// Higher is better; None means no match. Prefix > word start > substring >
+/// in-order letters.
 pub fn score(query: &str, text: &str) -> Option<u32> {
-    let q = query.trim().to_lowercase();
+    let q = fold(query.trim());
     if q.is_empty() {
         return Some(1);
     }
-    let t = text.to_lowercase();
-    if t.starts_with(&q) {
+    let t = fold(text);
+    if t.starts_with(&*q) {
         return Some(1000 - t.len().min(500) as u32);
     }
-    if let Some(pos) = t.find(&q) {
+    if let Some(pos) = t.find(&*q) {
         let at_word = pos == 0 || !t[..pos].chars().last().is_some_and(char::is_alphanumeric);
         let base = if at_word { 800 } else { 600 };
         return Some(base - pos.min(300) as u32);
@@ -31,7 +86,7 @@ pub fn score(query: &str, text: &str) -> Option<u32> {
     }
     // Initials ("vsc" -> "Visual Studio Code").
     let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if initials.starts_with(&q) {
+    if initials.starts_with(&*q) {
         return Some(450);
     }
     // Letters in order, with a penalty for gaps.
@@ -61,7 +116,7 @@ pub fn score(query: &str, text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{fold, score};
 
     #[test]
     fn ranks_sensibly() {
@@ -74,5 +129,20 @@ mod tests {
         assert!(score("zzz", "Firefox").is_none());
         assert!(score("wifi", "Golf With Your Friends").is_none());
         assert!(score("vs code", "Visual Studio Code").is_some());
+    }
+
+    #[test]
+    fn accents_do_not_matter() {
+        assert_eq!(fold("Crème Brûlée"), "creme brulee");
+        assert_eq!(
+            fold("Łódź, Žižkov, Straße, İzmir"),
+            "lodz, zizkov, strasse, izmir"
+        );
+        assert_eq!(fold("Tiếng Việt"), "tieng viet");
+        // The accent as a character of its own.
+        assert_eq!(fold("re\u{301}sume\u{301}"), "resume");
+        assert_eq!(fold("日本語 Привет"), "日本語 привет");
+        assert_eq!(score("pokemon", "Pokémon"), score("pokémon", "Pokemon"));
+        assert!(score("uber", "Über uns").unwrap() > score("uber", "zuber").unwrap());
     }
 }
