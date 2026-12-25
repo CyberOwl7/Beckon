@@ -595,6 +595,21 @@ fn drop_thumbs(p: &mut Preview) {
     }
 }
 
+/// Takes the live picture of one window off. Its saved one, which is drawn
+/// below it, stays.
+fn drop_thumb_of(target: HWND) {
+    with(|p| {
+        for c in p.cells.iter_mut().filter(|c| c.hwnd == target) {
+            let thumb = std::mem::take(&mut c.thumb);
+            if thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(thumb);
+                }
+            }
+        }
+    });
+}
+
 /// Closes the preview now (it fades out, but takes no more input).
 pub fn hide() {
     crate::app::schedule_trim();
@@ -680,7 +695,7 @@ fn show(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme, closed: Op
                 0
             } else {
                 if tag.is_none() {
-                    crate::snapshot::request(*t);
+                    crate::snapshot::on_preview(*t);
                 }
                 unsafe { DwmRegisterThumbnail(p.popup.hwnd, *t) }.unwrap_or(0)
             };
@@ -1241,7 +1256,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             };
             if on_close || msg == WM_MBUTTONUP {
-                crate::winlist::close(target);
                 // With other windows left, keep the strip up without the closed one.
                 let rest: Vec<HWND> = with(|p| p.shown.clone())
                     .flatten()
@@ -1269,8 +1283,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let at = LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF));
                         let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), at);
                     }
-                    _ => hide(),
+                    _ => {
+                        drop_thumb_of(target);
+                        hide();
+                    }
                 }
+                // Only now that its picture is off the strip: Windows shows a
+                // window that is going away as a white one.
+                crate::winlist::close(target);
             } else {
                 hide();
                 crate::winlist::activate(target);

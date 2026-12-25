@@ -181,7 +181,7 @@ fn cloak_reason(hwnd: HWND) -> u32 {
     cloaked
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+pub fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     unsafe {
         DwmGetWindowAttribute(
