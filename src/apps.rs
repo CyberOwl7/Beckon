@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use windows::core::{Interface, HSTRING};
@@ -15,6 +16,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
+use crate::appgroup::AppId;
 use crate::startmenu::{self, Known, Link};
 
 pub const WM_BECKON_APPS_READY: u32 = WM_APP + 8;
@@ -24,13 +26,15 @@ pub struct App {
     pub name: String,
     /// What opens it: `shell:AppsFolder\<app id>`, or a shortcut's path.
     pub target: String,
+    /// What tells its windows from others'.
+    pub id: AppId,
 }
 
 static LOADED: Mutex<Option<Vec<App>>> = Mutex::new(None);
 
 #[derive(Default)]
 struct State {
-    apps: Vec<App>,
+    apps: Rc<Vec<App>>,
     loading: bool,
     loaded: bool,
 }
@@ -84,9 +88,15 @@ pub fn take_ready() {
     if let Some(apps) = LOADED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
-            s.apps = apps;
+            s.apps = Rc::new(apps);
             s.loaded = true;
             s.loading = false;
+        });
+        // Apps used or opened under another name before the list was there.
+        with(|apps| {
+            crate::learn::rename(|k| {
+                crate::rank::app_named(k, apps).map(|a| a.target.to_lowercase())
+            })
         });
     }
 }
@@ -96,8 +106,15 @@ pub fn invalidate() {
     STATE.with(|s| s.borrow_mut().loaded = false);
 }
 
+/// Looks at the list without copying it. `f` may call into the shell: a new
+/// list that comes in meanwhile doesn't disturb it.
+pub fn with<R>(f: impl FnOnce(&[App]) -> R) -> R {
+    let apps = STATE.with(|s| s.borrow().apps.clone());
+    f(&apps)
+}
+
 pub fn all() -> Vec<App> {
-    STATE.with(|s| s.borrow().apps.clone())
+    with(<[App]>::to_vec)
 }
 
 pub(crate) unsafe fn take_pwstr(p: windows::core::PWSTR) -> String {
@@ -130,7 +147,10 @@ unsafe fn installed() -> Vec<App> {
         .zip(&links)
         // Windows keeps listing an app whose uninstaller left its shortcut.
         .filter(|((app, _, _), link)| !is_noise(&app.name) && !startmenu::is_gone(&link.target))
-        .map(|((app, _, _), _)| app)
+        .map(|((app, _, _), link)| App {
+            id: crate::appgroup::of_link(&app.target, link),
+            ..app
+        })
         .chain(extra)
         .collect();
     out.sort_by_key(|a| a.name.to_lowercase());
@@ -203,7 +223,12 @@ unsafe fn enumerate() -> windows::core::Result<Vec<(App, String, IShellItem)>> {
             continue;
         }
         let target = crate::pins::app_target(&id);
-        out.push((App { name, target }, id, item));
+        let app = App {
+            name,
+            target,
+            id: AppId::default(), // from its link, later
+        };
+        out.push((app, id, item));
     }
     Ok(out)
 }

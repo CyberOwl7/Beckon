@@ -42,7 +42,7 @@ pub fn is_dir(target: &str) -> bool {
 
 pub use slow_dir::may_be_slow;
 
-mod slow_dir {
+pub mod slow_dir {
     use std::collections::HashMap;
     use std::sync::mpsc;
     use std::sync::Mutex;
@@ -237,14 +237,8 @@ impl Pins {
         app: &'a crate::apps::App,
     ) -> impl Iterator<Item = &'a Pin> + 'a {
         self.start.iter().filter(|p| {
-            let path = std::path::Path::new(&p.target);
             p.target.eq_ignore_ascii_case(&app.target)
-                || path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-                    && path
-                        .file_stem()
-                        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&app.name))
+                || shortcut_name(&p.target).is_some_and(|n| n.eq_ignore_ascii_case(&app.name))
         })
     }
 
@@ -391,12 +385,24 @@ pub fn app_name(exe: &str) -> String {
     })
 }
 
+/// The name of the shortcut `target`; None if it isn't one.
+pub fn shortcut_name(target: &str) -> Option<String> {
+    let path = std::path::Path::new(target);
+    let lnk = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    lnk.then(|| Some(path.file_stem()?.to_string_lossy().into_owned()))
+        .flatten()
+}
+
 /// Opens a pin's target.
 pub fn launch(pin: &Pin) {
     if pin.group || pin.target.is_empty() {
         return; // a group opens as a list, not as a program
     }
-    crate::learn::opened(&pin.target);
+    crate::learn::opened(&crate::apps::with(|a| {
+        crate::rank::habit_of(&pin.target, a)
+    }));
     crate::bar::starting(&pin.target);
     crate::apps::open(&pin.target);
 }
@@ -433,6 +439,7 @@ mod tests {
         let app = crate::apps::App {
             name: "Discord".into(),
             target: "shell:AppsFolder\\com.discord".into(),
+            id: Default::default(),
         };
         let mut p = Pins::default();
         assert_eq!(p.start_pins_of(&app).count(), 0);

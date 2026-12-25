@@ -83,12 +83,22 @@ impl Found {
         }
     }
 
-    /// What to add to its score for how often it was opened.
+    /// What to add to its score for how often it was opened and how lately.
     pub fn boost(&self) -> u32 {
         match self {
-            Found::File { path, .. } => crate::learn::boost(path),
+            Found::File { path, .. } => crate::learn::boost_since(path, recent::opened_at(path)),
             Found::Setting { uri, .. } => crate::learn::boost(uri),
-            Found::Tab { .. } | Found::Answer { .. } => 0,
+            Found::Tab { .. } => crate::rank::TAB,
+            Found::Answer { .. } => 0,
+        }
+    }
+
+    /// Whether it is the same thing: both indexes list a file, but may not
+    /// spell its path alike.
+    fn same(&self, other: &Found) -> bool {
+        match (self, other) {
+            (Found::File { path: a, .. }, Found::File { path: b, .. }) => a.eq_ignore_ascii_case(b),
+            _ => self == other,
         }
     }
 
@@ -1309,10 +1319,15 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
             .unwrap_or_default()
     };
     let mut sent = None;
+    let recent = if req.files {
+        recent::search(&req.query, 6)
+    } else {
+        Vec::new()
+    };
     let mut own = Vec::new();
-    if req.files && index.is_some() {
+    if req.files {
         own = ask_index(index);
-        publish(&req, &mut sent, &[&own], false);
+        publish(&req, &mut sent, &[&recent, &own], false);
     }
     let mut tabs_found = Vec::new();
     if req.tabs {
@@ -1326,7 +1341,7 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
         publish(&req, &mut sent, &[&tabs_found], true);
         return;
     }
-    publish(&req, &mut sent, &[&tabs_found, &own], false);
+    publish(&req, &mut sent, &[&tabs_found, &recent, &own], false);
     // Beckon's own index is built again when it is over a minute old (about
     // a second), so files made since then are found. Before Windows Search,
     // which can take three. Not while somebody types: the next search would
@@ -1343,7 +1358,7 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
         }
         index::refresh_if_older(index, INDEX_AGE);
         own = ask_index(index);
-        publish(&req, &mut sent, &[&tabs_found, &own], false);
+        publish(&req, &mut sent, &[&tabs_found, &recent, &own], false);
     }
     if stale(req.gen) {
         return;
@@ -1352,7 +1367,12 @@ fn handle(req: Request, tabs: &mut TabCache, index: &mut Option<index::Index>) {
         tracing::debug!("Windows Search query failed: {e}");
         Vec::new()
     });
-    publish(&req, &mut sent, &[&tabs_found, &own, &windows], true);
+    publish(
+        &req,
+        &mut sent,
+        &[&tabs_found, &recent, &own, &windows],
+        true,
+    );
 }
 
 /// How old Beckon's own file index may get before a search builds it again.
@@ -1389,7 +1409,10 @@ fn merged(lists: &[&[(u32, Found)]]) -> Vec<(u32, Found)> {
     let mut out: Vec<(u32, Found)> = Vec::new();
     for (i, list) in lists.iter().enumerate() {
         for f in list.iter() {
-            if !lists[..i].iter().any(|l| l.iter().any(|(_, x)| x == &f.1)) {
+            if !lists[..i]
+                .iter()
+                .any(|l| l.iter().any(|(_, x)| x.same(&f.1)))
+            {
                 out.push(f.clone());
             }
         }
@@ -1506,6 +1529,75 @@ fn windows_search(q: &str, gen: u64, limit: usize) -> windows::core::Result<Vec<
         }
     }
     Ok(out)
+}
+
+// ---------- Files: opened lately ----------
+
+/// Files opened lately in any app, from the shortcuts Windows keeps of them in
+/// its Recent folder (none if that is off in Settings). Only read, never kept.
+mod recent {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// When the files found so far were opened last (Unix time), by their
+    /// lower-case path.
+    static OPENED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+    /// When Windows says that `path` was opened last; 0 if it isn't known.
+    pub fn opened_at(path: &str) -> u64 {
+        let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        opened
+            .as_ref()
+            .and_then(|o| o.get(&path.to_lowercase()).copied())
+            .unwrap_or(0)
+    }
+
+    /// The lately opened files whose names fit `q`. Needs COM.
+    pub fn search(q: &str, limit: usize) -> Vec<(u32, Found)> {
+        if q.chars().count() < 2 {
+            return Vec::new(); // as the index
+        }
+        let folder = crate::startmenu::folder(&FOLDERID_Recent);
+        let Some(files) = folder.and_then(|f| std::fs::read_dir(f).ok()) else {
+            return Vec::new();
+        };
+        // The shortcut of "notes.txt" is "notes.txt.lnk".
+        let mut hits: Vec<(u32, u64, PathBuf)> = files
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let s = score(q, &crate::pins::shortcut_name(&name)?)?;
+                let at = e
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                Some((s, at, e.path()))
+            })
+            .collect();
+        hits.sort_by_key(|(s, at, _)| std::cmp::Reverse((*s, *at)));
+        hits.into_iter()
+            .filter_map(|(_, at, lnk)| {
+                let target = crate::jumplist::shortcut(&lnk)?.target;
+                // Asking an unplugged network drive can take seconds.
+                if crate::pins::slow_dir::may_be_slow(&target) {
+                    return None;
+                }
+                let found = file_found(Path::new(&target))?;
+                let s = score(q, found.title())?;
+                let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+                let opened = opened.get_or_insert_with(HashMap::new);
+                if opened.len() > 1000 {
+                    opened.clear();
+                }
+                opened.insert(target.to_lowercase(), at);
+                Some((s.saturating_sub(FILE_BEHIND), found))
+            })
+            .take(limit)
+            .collect()
+    }
 }
 
 // ---------- Files: Beckon's own index ----------
@@ -1921,6 +2013,8 @@ mod tests {
         };
         let (own, windows) = ([f(5, "a"), f(9, "b")], [f(1, "a"), f(7, "c")]);
         assert_eq!(merged(&[&own, &windows]), [f(9, "b"), f(7, "c"), f(5, "a")]);
+        // Nor when they spell its path differently.
+        assert_eq!(merged(&[&own, &[f(1, "A")]]), [f(9, "b"), f(5, "a")]);
     }
 
     #[test]

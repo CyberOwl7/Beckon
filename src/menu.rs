@@ -19,7 +19,7 @@ use crate::app::MenuSection;
 use crate::layout::Snap;
 use crate::render::{Painter, RectF, Rgba, Surface};
 use crate::theme::Theme;
-use crate::{apps, layout, search, system, util, winlist};
+use crate::{apps, layout, rank, search, system, util, winlist};
 
 const CLASS: &str = "Beckon.Menu";
 const TIMER_CARET: usize = 1;
@@ -374,6 +374,8 @@ struct Row {
     subtitle: String,
     /// Section heading drawn above this row when it starts a group.
     header: Option<&'static str>,
+    /// How well it fits what is typed, to pick the best matches of all groups.
+    score: u32,
 }
 
 struct Menu {
@@ -854,28 +856,18 @@ impl Menu {
             } else {
                 7
             };
-            let mut scored: Vec<(u32, Row)> = winlist::windows_mru()
+            let found = apps::with(|a| rank::windows(&q, a, self.previous, post_names_read));
+            let group: Vec<Row> = found
                 .into_iter()
-                .filter_map(|w| {
-                    let app = crate::appgroup::name_of(w.hwnd, &w.exe, post_names_read);
-                    let s = search::score(&q, &w.title)
-                        .max(search::score(&q, &app))
-                        .max(search::score(&q, &w.exe))?;
-                    Some((
-                        s,
-                        Row {
-                            kind: Kind::Window(w.hwnd.0 as isize),
-                            title: w.title,
-                            subtitle: app,
-                            header: None,
-                        },
-                    ))
+                .take(limit)
+                .map(|w| Row {
+                    kind: Kind::Window(w.info.hwnd.0 as isize),
+                    title: w.info.title,
+                    subtitle: w.app,
+                    header: None,
+                    score: w.score,
                 })
                 .collect();
-            if !q.is_empty() {
-                scored.sort_by_key(|x| std::cmp::Reverse(x.0));
-            }
-            let group: Vec<Row> = scored.into_iter().take(limit).map(|(_, r)| r).collect();
             push_group(&mut rows, "Windows", group);
             let (desks, cur) = crate::vdesk::list();
             if q.is_empty() && desks.len() > 1 {
@@ -898,20 +890,18 @@ impl Menu {
             } else {
                 let mut scored: Vec<(u32, &apps::App)> = all
                     .iter()
-                    .filter_map(|a| {
-                        let s = search::score(&q, &a.name)?;
-                        Some((s + crate::learn::boost(&a.target), a))
-                    })
+                    .filter_map(|a| Some((rank::app(&q, a)?, a)))
                     .collect();
                 scored.sort_by_key(|x| std::cmp::Reverse(x.0));
                 scored
                     .into_iter()
                     .take(8)
-                    .map(|(_, a)| Row {
+                    .map(|(score, a)| Row {
                         kind: Kind::App(a.clone()),
                         title: a.name.clone(),
                         subtitle: "App".into(),
                         header: None,
+                        score,
                     })
                     .collect()
             };
@@ -926,6 +916,7 @@ impl Menu {
                         title: "Loading apps…".into(),
                         subtitle: String::new(),
                         header: None,
+                        score: 0,
                     }],
                 );
             }
@@ -933,30 +924,21 @@ impl Menu {
 
         // Commands live behind the footer's commands button; typing finds them.
         if show_commands && !q.is_empty() {
-            let mut scored: Vec<(u32, Row)> = COMMANDS
+            let mut group: Vec<Row> = COMMANDS
                 .iter()
                 .filter_map(|(c, title, sub)| {
-                    let s = search::score(&q, title)? + crate::learn::boost(title);
-                    Some((
-                        s,
-                        Row {
-                            kind: Kind::Command(*c),
-                            title: (*title).into(),
-                            subtitle: (*sub).into(),
-                            header: None,
-                        },
-                    ))
+                    Some(Row {
+                        kind: Kind::Command(*c),
+                        title: (*title).into(),
+                        subtitle: (*sub).into(),
+                        header: None,
+                        score: rank::command(&q, title)?,
+                    })
                 })
                 .collect();
-            if !q.is_empty() {
-                scored.sort_by_key(|x| std::cmp::Reverse(x.0));
-            }
-            scored.sort_by_key(|x| std::cmp::Reverse(x.0));
-            push_group(
-                &mut rows,
-                "Commands",
-                scored.into_iter().take(4).map(|(_, r)| r).collect(),
-            );
+            group.sort_by_key(|r| std::cmp::Reverse(r.score));
+            group.truncate(4);
+            push_group(&mut rows, "Commands", group);
         }
 
         if show_apps && self.sections.iter().any(|s| s == "search")
@@ -968,30 +950,31 @@ impl Menu {
                 self.found_gen =
                     crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
             }
-            let row_of = |f: crate::find::Found| Row {
+            let row_of = |(score, f): (u32, crate::find::Found)| Row {
                 title: f.title().to_string(),
                 subtitle: f.subtitle(),
                 kind: Kind::Found(f),
                 header: None,
+                score,
             };
-            if let Some((_, f)) = crate::find::answer(&q) {
-                push_group(&mut rows, "Answer (Enter copies)", vec![row_of(f)]);
+            if let Some(answer) = crate::find::answer(&q) {
+                push_group(&mut rows, ANSWER, vec![row_of(answer)]);
             }
             if self.search.settings {
                 let group: Vec<Row> = by_habit(crate::find::settings(&q))
                     .into_iter()
                     .take(3)
-                    .map(|(_, f)| row_of(f))
+                    .map(row_of)
                     .collect();
                 push_group(&mut rows, "Settings", group);
             }
-            let tabs: Vec<Row> = self
+            let tabs = self
                 .found_extra
                 .iter()
                 .filter(|(_, f)| matches!(f, crate::find::Found::Tab { .. }))
-                .take(5)
-                .map(|(_, f)| row_of(f.clone()))
+                .cloned()
                 .collect();
+            let tabs: Vec<Row> = by_habit(tabs).into_iter().take(5).map(row_of).collect();
             push_group(&mut rows, "Browser tabs", tabs);
             let files = self
                 .found_extra
@@ -999,11 +982,7 @@ impl Menu {
                 .filter(|(_, f)| matches!(f, crate::find::Found::File { .. }))
                 .cloned()
                 .collect();
-            let files: Vec<Row> = by_habit(files)
-                .into_iter()
-                .take(6)
-                .map(|(_, f)| row_of(f))
-                .collect();
+            let files: Vec<Row> = by_habit(files).into_iter().take(6).map(row_of).collect();
             push_group(&mut rows, "Files", files);
         }
 
@@ -1199,6 +1178,7 @@ impl Menu {
                             title: clip.label(),
                             subtitle: String::new(),
                             header: None,
+                            score: 0,
                         })
                     })
                     .collect();
@@ -1217,6 +1197,7 @@ impl Menu {
                             title: label,
                             subtitle: String::new(),
                             header: None,
+                            score: 0,
                         })
                     })
                     .collect();
@@ -1237,6 +1218,9 @@ impl Menu {
         if self.section == MenuSection::Full {
             rows = order_groups(rows, &self.sections);
         }
+        if !q.is_empty() && matches!(self.section, MenuSection::Full | MenuSection::Apps) {
+            rows = best_first(rows);
+        }
 
         if rows.is_empty() {
             rows.push(Row {
@@ -1244,6 +1228,7 @@ impl Menu {
                 title: "No matches".into(),
                 subtitle: String::new(),
                 header: None,
+                score: 0,
             });
         }
         self.rows = rows;
@@ -1253,26 +1238,6 @@ impl Menu {
             let next = self.selected + 1;
             if matches!(self.rows.get(next).map(|r| &r.kind), Some(Kind::Window(_))) {
                 self.selected = next;
-            }
-        }
-        if !q.is_empty() {
-            // Highlight the best match, not just the first group's first row:
-            // "lock" means the Lock command, not the Clock app above it.
-            let best = (0..self.rows.len())
-                .filter(|i| self.selectable(*i))
-                .filter_map(|i| {
-                    let r = &self.rows[i];
-                    let bonus = match &r.kind {
-                        Kind::Command(_) => 30 + crate::learn::boost(&r.title),
-                        Kind::App(a) => crate::learn::boost(&a.target),
-                        Kind::Found(f) => f.boost(),
-                        _ => 0,
-                    };
-                    search::score(&q, &r.title).map(|sc| (sc + bonus, i))
-                })
-                .max_by_key(|(sc, i)| (*sc, std::cmp::Reverse(*i)));
-            if let Some((_, i)) = best {
-                self.selected = i;
             }
         }
         self.col = 0;
@@ -2210,6 +2175,7 @@ impl Row {
             title: text.into(),
             subtitle: String::new(),
             header: None,
+            score: 0,
         }
     }
 
@@ -2221,6 +2187,7 @@ impl Row {
                 title: label.into(),
                 subtitle: String::new(),
                 header: None,
+                score: 0,
             },
             None => Row::note(&format!("{label}: not available")),
         }
@@ -2232,6 +2199,7 @@ impl Row {
             subtitle: np.artist.clone(),
             kind: Kind::NowPlaying(np),
             header: None,
+            score: 0,
         }
     }
 
@@ -2241,6 +2209,7 @@ impl Row {
             title: String::new(),
             subtitle: String::new(),
             header: None,
+            score: 0,
         }
     }
 }
@@ -2274,6 +2243,43 @@ fn by_habit(mut found: Vec<(u32, crate::find::Found)>) -> Vec<(u32, crate::find:
     found
 }
 
+/// Most rows under "Best matches".
+const BEST: usize = 4;
+/// The heading of a sum's result.
+const ANSWER: &str = "Answer (Enter copies)";
+
+/// Moves the rows that fit best to the top, under a heading of their own, if
+/// there is more than one group. An answer stays above them.
+fn best_first(rows: Vec<Row>) -> Vec<Row> {
+    let answers = rows.iter().take_while(|r| r.header == Some(ANSWER)).count();
+    let mut out = rows;
+    let mut rest = out.split_off(answers);
+    if rest.iter().filter(|r| r.header.is_some()).count() < 2 {
+        out.append(&mut rest);
+        return out;
+    }
+    let scores: Vec<u32> = rest.iter().map(|r| r.score).collect();
+    let mut best = rank::best(&scores, BEST);
+    best.retain(|&i| rest[i].score > 0); // not "Loading apps…"
+    for (n, &i) in best.iter().enumerate() {
+        let mut row = rest[i].clone();
+        row.header = (n == 0).then_some("Best matches");
+        out.push(row);
+    }
+    // A group whose first row went up gives its heading to the next one.
+    let mut heading = None;
+    for (i, mut row) in rest.into_iter().enumerate() {
+        if row.header.is_some() {
+            heading = row.header;
+        }
+        if !best.contains(&i) {
+            row.header = heading.take();
+            out.push(row);
+        }
+    }
+    out
+}
+
 /// Reorders the full menu's groups (each starts at a row with a header) to
 /// match `order`; groups not listed are left out.
 fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
@@ -2284,7 +2290,7 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
         "Commands" => "commands",
         "Settings" | "Browser tabs" | "Files" => "search",
         "Desktops" => "desktops",
-        "Answer (Enter copies)" => "answer",
+        ANSWER => "answer",
         _ => "",
     };
     let mut groups: Vec<(&'static str, Vec<Row>)> = Vec::new();
@@ -3389,6 +3395,7 @@ fn app_sliders() -> Vec<Row> {
             title: a.name.clone(),
             subtitle: String::new(),
             header: None,
+            score: 0,
         })
         .collect();
     QUICK_APPS.with(|q| *q.borrow_mut() = apps);
@@ -3739,6 +3746,44 @@ mod tests {
         let at = POINT { x: 1700, y: 500 };
         let (x, _) = place_at(at, size, false, true, &WORK, 12);
         assert_eq!(x + size.0, 1700 - 12);
+    }
+
+    #[test]
+    fn the_best_of_all_groups_come_first() {
+        let row = |title: &str, header, score| Row {
+            title: title.into(),
+            header,
+            score,
+            ..Row::note("")
+        };
+        let shown = |rows: Vec<Row>| -> Vec<(String, Option<&str>)> {
+            rows.into_iter().map(|r| (r.title, r.header)).collect()
+        };
+        let line = |t: &str, h| (t.to_string(), h);
+        let rows = vec![
+            row("4", Some(ANSWER), 10_000),
+            row("w1", Some("Windows"), 900),
+            row("w2", None, 500),
+            row("a1", Some("Apps"), 1000),
+            row("c1", Some("Commands"), 800),
+            row("c2", None, 700),
+            row("c3", None, 600),
+        ];
+        assert_eq!(
+            shown(best_first(rows)),
+            [
+                line("4", Some(ANSWER)),
+                line("a1", Some("Best matches")),
+                line("w1", None),
+                line("c1", None),
+                line("c2", None),
+                line("w2", Some("Windows")),
+                line("c3", Some("Commands")),
+            ]
+        );
+        // One group needs no best ones.
+        let rows = vec![row("w1", Some("Windows"), 9), row("w2", None, 5)];
+        assert_eq!(shown(best_first(rows))[0], line("w1", Some("Windows")));
     }
 
     #[test]

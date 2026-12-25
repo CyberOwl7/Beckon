@@ -1429,7 +1429,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "Learn from what you open",
-                    "Things you open often come first. Keeps what and when on this PC, never what you type",
+                    "Apps and files you use often or used lately come first. Kept on this PC, without window titles or what you type",
                     c.search.learn,
                     &["search", "learn"],
                 ));
