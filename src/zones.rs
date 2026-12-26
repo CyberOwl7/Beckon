@@ -69,14 +69,104 @@ pub struct StoredLayout {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Store {
-    /// Monitor number ("1", "2", …) to layout name. Missing means "auto".
+    /// Monitor to layout name. A monitor is known by Windows' name for it, or
+    /// (written by hand, or by an older Beckon) by its number: `adopt` turns
+    /// numbers into names. Missing means "auto".
     pub monitors: BTreeMap<String, String>,
+    /// The custom layout each monitor has, also while it uses a preset.
+    pub own: BTreeMap<String, String>,
+    /// The number each monitor last had, to pass its layout on to a new
+    /// monitor in its place.
+    pub numbers: BTreeMap<String, usize>,
     /// Custom layouts made in the editor (or by hand).
     pub layouts: Vec<StoredLayout>,
 }
 
+/// A connected monitor: its number and what `Store` knows it by.
+type Known = (usize, String);
+
+impl Store {
+    fn has_layout(&self, name: &str) -> bool {
+        self.layouts.iter().any(|l| l.name == name)
+    }
+
+    /// Ties layouts kept under a monitor's number to the monitor itself, so
+    /// that they stay with it when the numbers change. True if anything did.
+    fn adopt(&mut self, connected: &[Known]) -> bool {
+        let before = self.clone();
+        for (n, key) in connected {
+            let number = n.to_string();
+            if *key == number {
+                continue; // Windows gave it no name.
+            }
+            if let Some(name) = self.monitors.remove(&number) {
+                self.monitors.insert(key.clone(), name);
+            }
+            // The editor used to name layouts after the monitor's number.
+            let old = format!("custom-{n}");
+            if !self.own.contains_key(key)
+                && self.has_layout(&old)
+                && !self.own.values().any(|o| *o == old)
+            {
+                self.own.insert(key.clone(), old);
+            }
+            if self.monitors.contains_key(key) || self.own.contains_key(key) {
+                self.numbers.insert(key.clone(), *n);
+            }
+        }
+        *self != before
+    }
+
+    /// The layout chosen for a monitor, if any.
+    fn chosen(&self, (n, key): &Known, connected: &[Known]) -> Option<&String> {
+        self.monitors
+            .get(key)
+            .or_else(|| self.monitors.get(&n.to_string()))
+            .or_else(|| {
+                // A new monitor where another one was: it takes over.
+                self.monitors
+                    .iter()
+                    .find(|(k, _)| {
+                        self.numbers.get(*k) == Some(n) && !connected.iter().any(|(_, c)| c == *k)
+                    })
+                    .map(|(_, name)| name)
+            })
+            .filter(|n| n.as_str() != "auto")
+    }
+
+    /// The name to save a monitor's custom layout under.
+    fn own_name(&self, (n, key): &Known) -> String {
+        self.own.get(key).cloned().unwrap_or_else(|| {
+            (*n..)
+                .map(|i| format!("custom-{i}"))
+                .find(|name| !self.has_layout(name))
+                .unwrap_or_default()
+        })
+    }
+
+    /// The layouts to choose from for a monitor: (name, label).
+    fn choices(&self, (_, key): &Known) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = PRESETS
+            .iter()
+            .map(|(n, l)| (n.to_string(), l.to_string()))
+            .collect();
+        if let Some(own) = self.own.get(key).filter(|o| self.has_layout(o)) {
+            out.push((own.clone(), "Custom".into()));
+        }
+        // Layouts someone wrote and named themselves are for every monitor.
+        for l in &self.layouts {
+            if !l.name.starts_with("custom-") && !out.iter().any(|(n, _)| *n == l.name) {
+                out.push((l.name.clone(), l.name.clone()));
+            }
+        }
+        out
+    }
+}
+
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
+    /// What the connected monitors are known by (`Known`); empty until asked.
+    static CONNECTED: RefCell<Vec<Known>> = const { RefCell::new(Vec::new()) };
     /// The gap between zones from the settings, in pixels.
     static GAP: std::cell::Cell<u32> = const { std::cell::Cell::new(8) };
 }
@@ -94,6 +184,48 @@ fn file() -> std::path::PathBuf {
     crate::paths::config_dir().join("zones.toml")
 }
 
+fn connected() -> Vec<Known> {
+    let known = CONNECTED.with(|c| c.borrow().clone());
+    if !known.is_empty() {
+        return known;
+    }
+    let now: Vec<Known> = crate::monitors::all()
+        .iter()
+        .map(|m| {
+            let name = crate::monitors::device_path(m.handle);
+            (m.number, name.unwrap_or_else(|| m.number.to_string()))
+        })
+        .collect();
+    CONNECTED.with(|c| *c.borrow_mut() = now.clone());
+    now
+}
+
+fn known(m: &Monitor) -> Known {
+    connected()
+        .into_iter()
+        .find(|(n, _)| *n == m.number)
+        .unwrap_or_else(|| (m.number, m.number.to_string()))
+}
+
+/// Call when monitors came, went or moved.
+pub fn monitors_changed() {
+    CONNECTED.with(|c| c.borrow_mut().clear());
+    adopt();
+}
+
+fn adopt() {
+    if STORE.with(|s| *s.borrow() == Store::default()) {
+        return;
+    }
+    let now = connected();
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.adopt(&now) {
+            save(&s);
+        }
+    });
+}
+
 /// Reads zones.toml. A broken file is logged and the previous settings stay.
 pub fn load() {
     let path = file();
@@ -101,16 +233,21 @@ pub fn load() {
         return;
     };
     match toml::from_str::<Store>(&text) {
-        Ok(s) => STORE.with(|st| *st.borrow_mut() = s),
+        Ok(s) => {
+            STORE.with(|st| *st.borrow_mut() = s);
+            adopt();
+        }
         Err(e) => tracing::error!("zones.toml not applied: {e}"),
     }
 }
 
 fn save(store: &Store) {
     let header = "# Beckon zone layouts. Written by the zone editor (Alt+Shift+Z); safe to edit.\n\
-                  # [monitors] maps a monitor number to a layout: a preset (columns-2, columns-3,\n\
+                  # [monitors] maps a monitor to a layout: a preset (columns-2, columns-3,\n\
                   # columns-4, wide-center, grid, priority-grid, rows-2), \"auto\", or a custom layout\n\
-                  # below. Zones are [x, y, width, height] in percent of the monitor.\n\n";
+                  # below. Monitors go by Windows' name for them; a number (1 is the leftmost)\n\
+                  # works too and is replaced by the name. Zones are [x, y, width, height] in\n\
+                  # percent of the monitor.\n\n";
     crate::util::save_toml(&file(), header, store);
 }
 
@@ -136,14 +273,16 @@ fn auto_layout(m: &Monitor) -> &'static str {
 
 /// Name of the layout assigned to a monitor.
 pub fn layout_name(m: &Monitor) -> String {
-    STORE.with(|s| {
-        s.borrow()
-            .monitors
-            .get(&m.number.to_string())
-            .filter(|n| n.as_str() != "auto")
-            .cloned()
-            .unwrap_or_else(|| auto_layout(m).to_string())
-    })
+    let all = connected();
+    STORE
+        .with(|s| s.borrow().chosen(&known(m), &all).cloned())
+        .unwrap_or_else(|| auto_layout(m).to_string())
+}
+
+/// The layouts to choose from for a monitor: (name, label).
+pub fn choices(m: &Monitor) -> Vec<(String, String)> {
+    let k = known(m);
+    STORE.with(|s| s.borrow().choices(&k))
 }
 
 /// The zones of a monitor as fractions of its work area.
@@ -175,9 +314,10 @@ pub fn rects_for(m: &Monitor) -> Vec<RECT> {
 
 /// Saves `zones` as the custom layout of monitor `m` and assigns it.
 pub fn save_custom(m: &Monitor, zones: &[Frac]) {
-    let name = format!("custom-{}", m.number);
-    STORE.with(|s| {
+    let k = known(m);
+    let name = STORE.with(|s| {
         let mut s = s.borrow_mut();
+        let name = s.own_name(&k);
         let stored = StoredLayout {
             name: name.clone(),
             zones: zones.iter().map(to_percent).collect(),
@@ -187,16 +327,19 @@ pub fn save_custom(m: &Monitor, zones: &[Frac]) {
         } else {
             s.layouts.push(stored);
         }
-        s.monitors.insert(m.number.to_string(), name);
-        save(&s);
+        s.own.insert(k.1.clone(), name.clone());
+        name
     });
+    assign(m, &name);
 }
 
-/// Assigns a preset to monitor `m`.
-pub fn assign_preset(m: &Monitor, name: &str) {
+/// Gives monitor `m` the layout `name`.
+pub fn assign(m: &Monitor, name: &str) {
+    let k = known(m);
     STORE.with(|s| {
         let mut s = s.borrow_mut();
-        s.monitors.insert(m.number.to_string(), name.to_string());
+        s.monitors.insert(k.1.clone(), name.to_string());
+        s.numbers.insert(k.1, k.0);
         save(&s);
     });
 }
@@ -346,6 +489,35 @@ fn grow(rects: &[RECT], mut bounds: RECT) -> (Vec<usize>, RECT) {
 
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < EPS
+}
+
+/// Where a line drawn at `at` goes: onto a half, third or quarter of the
+/// monitor, a line that is already there or the middle of the zone it splits,
+/// if one is within `tol`. `moving` is the line being dragged, `splits` the
+/// zone being split.
+pub fn snap_line(
+    zones: &[Frac],
+    at: f32,
+    vertical: bool,
+    tol: f32,
+    moving: Option<Divider>,
+    splits: Option<usize>,
+) -> f32 {
+    let mut to = vec![0.5, 1.0 / 3.0, 2.0 / 3.0, 0.25, 0.75];
+    for z in zones {
+        let (lo, hi, a, b) = edges(z, vertical);
+        let its_own =
+            |e: f32| moving.is_some_and(|d| near(e, d.pos) && a >= d.from - EPS && b <= d.to + EPS);
+        to.extend([lo, hi].into_iter().filter(|e| !its_own(*e)));
+    }
+    if let Some(z) = splits.and_then(|i| zones.get(i)) {
+        let (lo, hi, ..) = edges(z, vertical);
+        to.push((lo + hi) / 2.0);
+    }
+    to.into_iter()
+        .filter(|t| (t - at).abs() <= tol)
+        .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+        .unwrap_or(at)
 }
 
 /// Splits zone `i` at fraction `at` (absolute), vertically or horizontally.
@@ -657,9 +829,82 @@ mod tests {
     }
 
     #[test]
+    fn lines_snap_to_even_shares_and_other_lines() {
+        let z = preset("columns-2").unwrap();
+        let snap = |at| snap_line(&z, at, true, 0.004, None, Some(0));
+        assert_eq!(snap(0.331), 1.0 / 3.0);
+        assert_eq!(snap(0.4), 0.4);
+        assert_eq!(snap(0.252), 0.25);
+        // The middle of the zone being split.
+        let z = [Frac(0.0, 0.0, 0.4, 1.0), Frac(0.4, 0.0, 0.6, 1.0)];
+        assert!((snap_line(&z, 0.201, true, 0.004, None, Some(0)) - 0.2).abs() < 1e-6);
+        // A line being moved is not held by itself, only by the others.
+        let d = divider_at(&z, 0.4, 0.5, 0.01, 0.01).unwrap();
+        assert_eq!(snap_line(&z, 0.402, true, 0.004, Some(d), None), 0.402);
+        assert_eq!(snap_line(&z, 0.402, true, 0.004, None, None), 0.4);
+    }
+
+    fn mon(n: usize, name: &str) -> Known {
+        (n, name.to_string())
+    }
+
+    /// As Beckon wrote it when monitors only had numbers.
+    fn numbered() -> Store {
+        toml::from_str(
+            "[monitors]\n2 = \"custom-2\"\n[[layouts]]\nname = \"custom-2\"\n\
+             zones = [[0.0, 0.0, 51.08, 100.0], [51.08, 0.0, 48.92, 100.0]]\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn layouts_stay_with_their_monitor() {
+        let mut s = numbered();
+        let both = [mon(1, "A"), mon(2, "B")];
+        let custom = Some("custom-2".to_string());
+        assert_eq!(s.chosen(&both[1], &both).cloned(), custom);
+        assert!(s.adopt(&both));
+        assert!(!s.adopt(&both));
+        assert_eq!(s.chosen(&both[1], &both).cloned(), custom);
+        assert_eq!(s.chosen(&both[0], &both), None);
+        // They swap places.
+        let swapped = [mon(1, "B"), mon(2, "A")];
+        s.adopt(&swapped);
+        assert_eq!(s.chosen(&swapped[0], &swapped).cloned(), custom);
+        assert_eq!(s.chosen(&swapped[1], &swapped), None);
+        // A new monitor in the place of B gets its layout, B keeps it too.
+        let new = [mon(1, "C"), mon(2, "A")];
+        s.adopt(&new);
+        assert_eq!(s.chosen(&new[0], &new).cloned(), custom);
+        assert_eq!(s.chosen(&new[1], &new), None);
+        // A number written by hand counts, and goes to the monitor.
+        s.monitors.insert("2".into(), "grid".into());
+        s.adopt(&new);
+        assert_eq!(s.chosen(&new[1], &new).unwrap(), "grid");
+        assert!(!s.monitors.contains_key("2"));
+    }
+
+    #[test]
+    fn a_custom_layout_stays_a_choice() {
+        let mut s = numbered();
+        let (a, b) = (mon(1, "A"), mon(2, "B"));
+        s.adopt(&[a.clone(), b.clone()]);
+        s.monitors.insert("B".into(), "grid".into());
+        let last = |s: &Store, k: &Known| s.choices(k).pop().unwrap();
+        assert_eq!(last(&s, &b), ("custom-2".into(), "Custom".into()));
+        assert_eq!(s.choices(&a).len(), PRESETS.len());
+        // Editing again saves over it; another monitor's gets its own name.
+        assert_eq!(s.own_name(&b), "custom-2");
+        assert_eq!(s.own_name(&a), "custom-1");
+        assert_eq!(s.own_name(&mon(2, "A")), "custom-3");
+    }
+
+    #[test]
     fn store_round_trips() {
         let mut s = Store::default();
         s.monitors.insert("1".into(), "custom-1".into());
+        s.own.insert(r"\\?\DISPLAY#A".into(), "custom-1".into());
+        s.numbers.insert(r"\\?\DISPLAY#A".into(), 1);
         s.layouts.push(StoredLayout {
             name: "custom-1".into(),
             zones: vec![[0.0, 0.0, 30.0, 100.0], [30.0, 0.0, 70.0, 100.0]],
