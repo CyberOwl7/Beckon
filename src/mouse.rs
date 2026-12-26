@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -43,6 +43,9 @@ static MOVING: AtomicIsize = AtomicIsize::new(0);
 static RESIZING: AtomicBool = AtomicBool::new(false);
 /// The last drag ended with the button still down (Esc).
 static DRAG_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The next move that starts a drag gives the pressed window another size
+/// (`Press::shrink`). Kept apart from it: the hook looks at every move.
+static ARMED: AtomicBool = AtomicBool::new(false);
 static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
 static HOOK_LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +58,93 @@ thread_local! {
     /// Where the left button last went down, and was let go since.
     static LEFT_AT: Cell<(POINT, Option<POINT>)> =
         const { Cell::new((POINT { x: 0, y: 0 }, None)) };
+}
+
+/// The window the left button last went down on, as it was then.
+#[derive(Clone, Copy)]
+pub struct Press {
+    /// Its handle.
+    hwnd: isize,
+    at: POINT,
+    /// Its outer rectangle.
+    pub rect: RECT,
+    pub zoomed: bool,
+    /// The button was let go.
+    pub up: bool,
+    /// Where it goes when a drag begins.
+    shrink: RECT,
+    /// It was sent there.
+    pub shrunk: bool,
+}
+
+static PRESS: Mutex<Option<Press>> = Mutex::new(None);
+
+fn press() -> MutexGuard<'static, Option<Press>> {
+    PRESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The last press of the left button, if it was on `hwnd`.
+pub fn press_on(hwnd: HWND) -> Option<Press> {
+    press().filter(|p| p.hwnd == crate::util::hwnd_to_isize(hwnd))
+}
+
+/// The window pressed at `at`, while the button is still down.
+pub fn pressed_window(at: POINT) -> Option<HWND> {
+    press()
+        .filter(|p| !p.up && p.at == at)
+        .map(|p| crate::util::isize_to_hwnd(p.hwnd))
+}
+
+/// The window pressed at `at` goes to `to` just before it is dragged. Windows
+/// keeps the size a window has when its drag begins, so a new one has to come
+/// before that. False when it is too late.
+pub fn shrink_on_drag(at: POINT, to: RECT) -> bool {
+    let mut p = press();
+    let Some(p) = p.as_mut().filter(|p| !p.up && p.at == at) else {
+        return false;
+    };
+    if MOVING.load(Relaxed) != 0 {
+        return false;
+    }
+    p.shrink = to;
+    ARMED.store(true, Relaxed);
+    true
+}
+
+/// The left button went down at `at`, on `hwnd`.
+fn note_press(hwnd: HWND, at: POINT) {
+    ARMED.store(false, Relaxed);
+    let mut rect = RECT::default();
+    let zoomed = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        IsZoomed(hwnd).as_bool()
+    };
+    *press() = (!hwnd.is_invalid()).then(|| Press {
+        hwnd: crate::util::hwnd_to_isize(hwnd),
+        at,
+        rect,
+        zoomed,
+        up: false,
+        shrink: rect,
+        shrunk: false,
+    });
+    if !zoomed && crate::zoned::known(hwnd) {
+        post(Action::ZonedPress, at);
+    }
+}
+
+/// The pointer moves to `to` with a window waiting for its new size.
+fn shrink_now(to: POINT) {
+    let mut p = press();
+    let Some(p) = p.as_mut() else { return };
+    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+    if (to.x - p.at.x).abs() < cx && (to.y - p.at.y).abs() < cy {
+        return;
+    }
+    ARMED.store(false, Relaxed);
+    p.shrunk = true;
+    // Only queued with the window, so this is quick, and ahead of the move.
+    crate::layout::move_outer(crate::util::isize_to_hwnd(p.hwnd), p.shrink);
 }
 
 /// A right-press on Explorer's desktop, held back while Explorer is asked
@@ -372,11 +462,20 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         WM_LBUTTONDOWN => {
             LEFT_DOWN.with(|c| c.set(true));
             LEFT_AT.with(|c| c.set((info.pt, None)));
+            note_press(
+                unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) },
+                info.pt,
+            );
         }
         WM_LBUTTONUP => {
             LEFT_DOWN.with(|c| c.set(false));
             LEFT_AT.with(|c| c.set((c.get().0, Some(info.pt))));
+            ARMED.store(false, Relaxed);
+            if let Some(p) = press().as_mut() {
+                p.up = true;
+            }
         }
+        WM_MOUSEMOVE if ARMED.load(Relaxed) => shrink_now(info.pt),
         _ => {}
     }
     // A release that never reached the hook (it went to an admin window or the
@@ -470,6 +569,7 @@ unsafe extern "system" fn movesize_proc(
     match event {
         EVENT_SYSTEM_MOVESIZESTART => {
             RESIZING.store(false, Relaxed);
+            ARMED.store(false, Relaxed);
             MOVING.store(hwnd.0 as isize, Relaxed);
             let at = if left_really_down() {
                 LEFT_AT.with(|c| c.get().0)
@@ -529,9 +629,53 @@ impl Drop for MouseHooks {
     }
 }
 
+/// The left button's events, as the hook gets them. The press goes to `hwnd`:
+/// Wine doesn't find a window by its title bar.
+#[cfg(test)]
+pub fn test_left(hwnd: HWND, msg: u32, pt: POINT) {
+    let info = MSLLHOOKSTRUCT {
+        pt,
+        ..Default::default()
+    };
+    handle(msg, &info);
+    if msg == WM_LBUTTONDOWN {
+        note_press(hwnd, pt);
+    }
+}
+
+#[cfg(test)]
+pub fn test_resizing() -> bool {
+    RESIZING.load(Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_window_gets_its_size_as_the_drag_begins() {
+        use crate::zoned::test_window::{close, open_app, rect};
+        let h = open_app(rect(0, 0, 500, 500), 100);
+        let event = |msg, x, y| test_left(h, msg, POINT { x, y });
+        let left = || press_on(h).map(|p| p.shrunk);
+        let to = rect(100, 0, 400, 200);
+        let at = POINT { x: 250, y: 10 };
+        event(WM_LBUTTONDOWN, 250, 10);
+        assert!(pressed_window(at) == Some(h));
+        assert!(shrink_on_drag(at, to));
+        event(WM_MOUSEMOVE, 252, 11);
+        assert_eq!(left(), Some(false));
+        event(WM_MOUSEMOVE, 256, 14);
+        assert_eq!(left(), Some(true));
+        let mut now = RECT::default();
+        unsafe { GetWindowRect(h, &mut now).unwrap() };
+        assert_eq!(now, to);
+        event(WM_LBUTTONUP, 256, 14);
+        // Let go: too late.
+        assert!(!shrink_on_drag(at, to));
+        close(h);
+    }
 
     #[test]
     fn a_lost_release_does_not_touch_the_next_click() {
