@@ -221,13 +221,23 @@ fn main() -> ExitCode {
         }
         Mode::Desktop { pid } => {
             let _log = logging::init("desktop");
-            match desktop::window::run(pid) {
-                Ok(()) => ExitCode::SUCCESS,
+            let code = match desktop::window::run(pid) {
+                Ok(()) => 0,
                 Err(e) => {
                     tracing::error!("desktop: {e}");
-                    ExitCode::FAILURE
+                    1
                 }
+            };
+            drop(_log);
+            // Not the normal exit: unloading every program's menu add-ons
+            // takes seconds, and any of them can hang there.
+            unsafe {
+                let _ = windows::Win32::System::Threading::TerminateProcess(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    code,
+                );
             }
+            ExitCode::FAILURE
         }
         Mode::Restore => {
             let _log = logging::init("cli");
