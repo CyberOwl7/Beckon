@@ -160,17 +160,15 @@ pub fn place_rect(hwnd: HWND, target: RECT) {
         let (dx, dy) = back_inside(&frame, &work);
         if (dx, dy) != (0, 0) {
             let mut win = RECT::default();
+            // Queued only if it is busy: where it ends up is looked at next.
+            let how = if crate::winlist::responsive(hwnd) {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            };
             unsafe {
                 let _ = GetWindowRect(hwnd, &mut win);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    win.left + dx,
-                    win.top + dy,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                );
+                let _ = SetWindowPos(hwnd, None, win.left + dx, win.top + dy, 0, 0, how);
             }
         }
     }

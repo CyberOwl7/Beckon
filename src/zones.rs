@@ -427,6 +427,8 @@ pub fn closest(rects: &[RECT], was: &RECT) -> Option<RECT> {
     let alike = |r: &RECT| share_in(r, was) * share_in(was, r);
     rects
         .iter()
+        // Of equal ones the first: the upper of two.
+        .rev()
         .max_by(|a, b| alike(a).total_cmp(&alike(b)))
         .copied()
 }
@@ -792,6 +794,21 @@ mod tests {
         let four = of("columns-4");
         assert_eq!(closest(&four, &wide[1]), Some(union(&four[1], &four[2])));
         assert_eq!(closest(&halves, &wide[0]), Some(halves[0]));
+        // A side zone and two cells as like it as each other: the upper one.
+        let cell = |x, y| RECT {
+            left: x,
+            top: y,
+            right: x + 1720,
+            bottom: y + 720,
+        };
+        let cells = [cell(0, 0), cell(1720, 0), cell(0, 720), cell(1720, 720)];
+        let side = RECT {
+            left: 0,
+            top: 0,
+            right: 860,
+            bottom: 1440,
+        };
+        assert_eq!(closest(&cells, &side), Some(cells[0]));
         assert_eq!(closest(&halves, &wide[2]), Some(halves[1]));
     }
 

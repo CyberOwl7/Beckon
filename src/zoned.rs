@@ -2,9 +2,11 @@
 //! one out gives it back.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::layout::Frac;
@@ -48,11 +50,27 @@ struct Zoned {
     /// Where it was first put, as shares of the work area: when the zones
     /// change (and change back), its new place is found from this.
     home: Frac,
-    /// The zones changed while it was minimized or maximized.
-    waiting: bool,
+    /// The zones changed while it was minimized or maximized: tells when it
+    /// is back.
+    waiting: Option<Watch>,
     /// Stretched with the keyboard: the zone it started from, and the one the
     /// other end is in.
     ends: Option<(usize, usize)>,
+}
+
+/// The windows in `ZONED`, for the mouse hook's thread.
+static KNOWN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Whether the window was put in a zone; it may have left it since.
+pub fn known(hwnd: HWND) -> bool {
+    let all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    all.contains(&util::hwnd_to_isize(hwnd))
+}
+
+/// To be called when windows were added to `ZONED` or taken out.
+fn publish() {
+    let now = ZONED.with(|z| z.borrow().iter().map(|e| e.hwnd).collect());
+    *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = now;
 }
 
 thread_local! {
@@ -174,7 +192,7 @@ fn put(hwnd: HWND, target: RECT, before: Option<Size>, home: Frac) {
         settled: false,
         moving: false,
         home,
-        waiting: false,
+        waiting: None,
         ends: None,
     };
     ZONED.with(|z| {
@@ -182,6 +200,7 @@ fn put(hwnd: HWND, target: RECT, before: Option<Size>, home: Frac) {
         z.retain(|o| o.hwnd != e.hwnd);
         z.push(e);
     });
+    publish();
     unsafe {
         SetTimer(None, 0, SETTLE_MS, Some(settle));
     }
@@ -210,12 +229,14 @@ unsafe extern "system" fn settle(_: HWND, _: u32, id: usize, _: u32) {
             continue;
         }
         layout::place_rect(hwnd, target);
+        // Now, and again once a slow app is done.
         let now = layout::visible_frame(hwnd);
         ZONED.with(|z| {
             if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
                 e.actual = now;
             }
         });
+        resized(&[hwnd]);
     }
 }
 
@@ -259,7 +280,9 @@ fn measure() {
         for e in z.borrow_mut().iter_mut().filter(|e| e.moving) {
             e.moving = false;
             let h = util::isize_to_hwnd(e.hwnd);
-            if !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+            // One that is being dragged out isn't in its place any more.
+            let dragged = crate::mouse::moving_window() == Some(h);
+            if !dragged && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
                 e.actual = layout::visible_frame(h);
             }
         }
@@ -270,6 +293,7 @@ fn measure() {
 pub fn forget(hwnd: HWND) {
     let h = util::hwnd_to_isize(hwnd);
     ZONED.with(|z| z.borrow_mut().retain(|e| e.hwnd != h));
+    publish();
 }
 
 /// The zones, the gap or the work area changed: windows in zones move along,
@@ -300,7 +324,7 @@ fn follow_zones(waiting: bool) {
     let list: Vec<(isize, RECT, RECT, Option<Size>, Frac)> = ZONED.with(|z| {
         z.borrow()
             .iter()
-            .filter(|e| e.waiting || !waiting)
+            .filter(|e| e.waiting.is_some() || !waiting)
             .map(|e| (e.hwnd, e.target, e.actual, e.before, e.home))
             .collect()
     });
@@ -338,9 +362,61 @@ fn follow_zones(waiting: bool) {
 fn set_waiting(h: isize, on: bool) {
     ZONED.with(|z| {
         if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
-            e.waiting = on;
+            if on != e.waiting.is_some() {
+                e.waiting = on.then(|| Watch::new(util::isize_to_hwnd(h)));
+            }
         }
     });
+}
+
+/// Hears of the moves and sizes of one window's thread. A window that is no
+/// longer maximized gives no other sign.
+struct Watch(HWINEVENTHOOK);
+
+impl Watch {
+    fn new(hwnd: HWND) -> Watch {
+        unsafe extern "system" fn moved(
+            _: HWINEVENTHOOK,
+            _: u32,
+            hwnd: HWND,
+            object: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) {
+            unsafe extern "system" fn due(_: HWND, _: u32, id: usize, _: u32) {
+                let _ = KillTimer(None, id);
+                windows_changed();
+            }
+            // Not from here: this can come in the middle of something else.
+            if object == OBJID_WINDOW.0 && known(hwnd) && !IsZoomed(hwnd).as_bool() {
+                SetTimer(None, 0, 10, Some(due));
+            }
+        }
+        unsafe {
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            Watch(SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(moved),
+                pid,
+                thread,
+                WINEVENT_OUTOFCONTEXT,
+            ))
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+        }
+    }
 }
 
 /// Called when windows changed: drops the ones that are gone, and brings
@@ -350,7 +426,7 @@ pub fn windows_changed() {
     let back = ZONED.with(|z| {
         z.borrow().iter().any(|e| {
             let h = util::isize_to_hwnd(e.hwnd);
-            e.waiting && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() }
+            e.waiting.is_some() && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() }
         })
     });
     if back {
@@ -363,6 +439,7 @@ fn prune() {
         z.borrow_mut()
             .retain(|e| unsafe { IsWindow(Some(util::isize_to_hwnd(e.hwnd))).as_bool() })
     });
+    publish();
 }
 
 /// Real windows for tests.
@@ -370,6 +447,7 @@ fn prune() {
 pub mod test_window {
     use super::*;
     use windows::core::w;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 
     /// A visible window of a standard class at `r`, outer rectangle.
     pub fn open(style: WINDOW_STYLE, r: RECT) -> HWND {
@@ -392,6 +470,55 @@ pub mod test_window {
         .unwrap()
     }
 
+    /// A window as programs make them, no narrower than `min`.
+    pub fn open_app(r: RECT, min: i32) -> HWND {
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_GETMINMAXINFO {
+                let min = GetWindowLongPtrW(h, GWLP_USERDATA) as i32;
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize.x = min;
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: w!("BeckonZoneTest"),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&class);
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("zone test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SetWindowLongPtrW(h, GWLP_USERDATA, min as isize);
+            h
+        }
+    }
+
+    /// Lets timers and messages run for a while.
+    pub fn pump(ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            let mut m = MSG::default();
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {
             left,
@@ -411,7 +538,9 @@ pub mod test_window {
 
 #[cfg(test)]
 mod tests {
-    use super::test_window::{close, open, rect};
+    use windows::Win32::UI::Accessibility::NotifyWinEvent;
+
+    use super::test_window::{close, open, open_app, pump, rect};
     use super::*;
 
     #[test]
@@ -460,6 +589,50 @@ mod tests {
         zones::set_gap(0);
         close(h);
         close(away);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_window_too_big_for_its_zone_is_remembered() {
+        zones::set_gap(0);
+        let work = crate::monitors::all().remove(0).work;
+        let h = open_app(rect(50, 50, 750, 350), 600);
+        let zone = rect(work.right - 300, work.top, work.right, work.bottom);
+        place(h, zone);
+        pump(900);
+        let r = layout::visible_frame(h);
+        assert_eq!((r.right - r.left, r.right), (600, work.right));
+        assert_eq!(size_before(h).unwrap().at(96), (700, 300));
+        assert_eq!(zone_of(h), Some(zone));
+        close(h);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_maximized_window_follows_once_it_is_back() {
+        zones::set_gap(0);
+        let m = crate::monitors::all().remove(0);
+        let h = open(WS_OVERLAPPEDWINDOW, rect(50, 50, 350, 250));
+        place(h, zones::rects_for(&m)[0]);
+        pump(500);
+        unsafe {
+            let _ = ShowWindow(h, SW_MAXIMIZE);
+        }
+        zones::set_gap(20);
+        follow_zones(false);
+        pump(100);
+        assert!(unsafe { IsZoomed(h) }.as_bool());
+        unsafe {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        // Windows says so by itself, Wine doesn't.
+        unsafe {
+            NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, h, OBJID_WINDOW.0, 0);
+        }
+        pump(300);
+        assert!(near(&layout::visible_frame(h), &zones::rects_for(&m)[0], 0));
+        zones::set_gap(0);
+        close(h);
     }
 
     #[test]
