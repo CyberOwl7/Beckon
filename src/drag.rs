@@ -375,9 +375,14 @@ pub fn ended(p: POINT) {
         return;
     }
     let now = outer(d.hwnd);
-    let Some(size) = d.before.filter(|_| d.restored || moved(&d.start, &now)) else {
+    let Some(size) = d.before else { return };
+    if !d.restored && !moved(&d.start, &now) {
+        // Only clicked, with a hand that shook: back to where it was.
+        if slid(&d.start, &now) {
+            layout::move_outer(d.hwnd, d.start);
+        }
         return;
-    };
+    }
     zoned::forget(d.hwnd);
     let (w, h) = size.at(monitors::dpi_of_window(d.hwnd));
     // Any other size is Windows' own doing: let go at the edge of the screen,
@@ -429,6 +434,11 @@ mod tests {
         started(h, press, o);
         ended(press);
         assert!(zoned::size_before(h).is_some());
+        // Nudged: back into it.
+        started(h, press, o);
+        layout::move_outer(h, rect(3, 2, 503, 502));
+        ended(press);
+        assert_eq!(outer(h), rect(0, 0, 500, 500));
         // Dragged and let go: the old size, with the pointer over it.
         started(h, press, o);
         layout::move_outer(h, rect(100, 100, 600, 600));
