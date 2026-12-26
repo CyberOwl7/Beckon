@@ -21,6 +21,15 @@ use crate::{util, winlist};
 
 const CLASS: &str = "Beckon.Zones";
 const TIMER_MESSAGE: usize = 1;
+/// How close a line in the editor comes to a good place before it takes it,
+/// in DIPs.
+const SNAP: f32 = 12.0;
+
+/// The help card: what the mouse does, then the keys.
+const HELP: [&str; 2] = [
+    "Click to split · Shift+click to split across · Drag a line to resize · Right-click a line to merge · Alt: don't snap",
+    "1–7 presets · Ctrl+Z undoes · Backspace clears · Enter saves · Esc cancels",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -50,10 +59,28 @@ struct Overlay {
     message: String,
     /// Preset loaded with a number key and not edited since: saved by name.
     preset: Option<&'static str>,
+    /// Alt is held: lines go where they are put, without snapping.
+    free: bool,
+    /// The zones before each change, for Ctrl+Z.
+    undo: Vec<Edited>,
+    /// The monitor's layout when the editor opened.
+    base: Vec<Frac>,
+}
+
+/// Zones in the editor, and the preset they are, if any.
+type Edited = (Vec<Frac>, Option<&'static str>);
+
+/// Changes left unsaved by clicking away from the editor.
+struct Draft {
+    monitor: RECT,
+    base: Vec<Frac>,
+    now: Edited,
+    undo: Vec<Edited>,
 }
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+    static DRAFT: RefCell<Option<Draft>> = const { RefCell::new(None) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
@@ -103,7 +130,10 @@ pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
     close();
     let Some(m) = monitor_at(at) else { return };
     if let Some(h) = open(Mode::Editor, m, theme, gap) {
-        with(|o| o.cursor = cursor());
+        with(|o| {
+            o.cursor = cursor();
+            o.take_draft();
+        });
         paint();
         fade_in(h, SW_SHOW);
         unsafe {
@@ -147,15 +177,30 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
         drag_div: None,
         message: String::new(),
         preset: None,
+        free: false,
+        undo: Vec::new(),
+        base: Vec::new(),
     };
+    o.base = o.zones.clone();
     o.update_rects();
     OVERLAY.with(|s| *s.borrow_mut() = Some(o));
     Some(hwnd)
 }
 
 pub fn close() {
-    let h = OVERLAY.with(|s| s.borrow_mut().take().map(|o| o.hwnd));
-    if let Some(h) = h {
+    let o = OVERLAY.with(|s| s.borrow_mut().take());
+    if let Some(o) = o {
+        let h = o.hwnd;
+        if !o.undo.is_empty() {
+            DRAFT.with(|d| {
+                *d.borrow_mut() = Some(Draft {
+                    monitor: o.monitor.rect,
+                    base: o.base,
+                    now: (o.zones, o.preset),
+                    undo: o.undo,
+                })
+            });
+        }
         unsafe {
             let _ = DestroyWindow(h);
         }
@@ -236,6 +281,51 @@ impl Overlay {
         )
     }
 
+    /// Brings back changes left unsaved here, unless the layout was changed
+    /// some other way since.
+    fn take_draft(&mut self) {
+        let ours = |d: &mut Draft| d.monitor == self.monitor.rect && d.base == self.base;
+        if let Some(d) = DRAFT.with(|c| c.borrow_mut().take_if(ours)) {
+            (self.zones, self.preset) = d.now;
+            self.undo = d.undo;
+            self.update_rects();
+            self.flash("Your unsaved changes are back · Enter saves them, Esc drops them");
+        }
+    }
+
+    /// Call before changing the zones.
+    fn remember(&mut self) {
+        self.undo.push((self.zones.clone(), self.preset));
+    }
+
+    fn undo(&mut self) {
+        match self.undo.pop() {
+            Some((zones, preset)) => {
+                (self.zones, self.preset) = (zones, preset);
+                self.drag_div = None;
+                self.update_rects();
+            }
+            None => self.flash("Nothing to undo"),
+        }
+    }
+
+    /// Where a line drawn (or dragged) to `p` goes, as a fraction.
+    fn line_at(&self, p: POINT, vertical: bool, splits: Option<usize>) -> f32 {
+        let (fx, fy) = self.frac_at(p);
+        let at = if vertical { fx } else { fy };
+        if self.free {
+            return at;
+        }
+        let w = self.monitor.work;
+        let len = if vertical {
+            w.right - w.left
+        } else {
+            w.bottom - w.top
+        };
+        let tol = SNAP * self.scale() / len.max(1) as f32;
+        zones::snap_line(&self.zones, at, vertical, tol, self.drag_div, splits)
+    }
+
     fn zone_at_frac(&self, p: POINT) -> Option<usize> {
         let (fx, fy) = self.frac_at(p);
         self.zones
@@ -313,11 +403,15 @@ impl Overlay {
                 let split_preview = match (div, hover_zone) {
                     (None, Some(i)) => {
                         let r = rects[i];
+                        let at = self.line_at(self.cursor, !self.shift, Some(i));
+                        let wk = self.monitor.work;
+                        let x = wk.left + (at * (wk.right - wk.left) as f32).round() as i32;
+                        let y = wk.top + (at * (wk.bottom - wk.top) as f32).round() as i32;
                         let c = self.local(&RECT {
-                            left: self.cursor.x,
-                            top: self.cursor.y,
-                            right: self.cursor.x,
-                            bottom: self.cursor.y,
+                            left: x,
+                            top: y,
+                            right: x,
+                            bottom: y,
                         });
                         Some(if self.shift {
                             RectF::new(r.x, c.y - 1.0, r.w, 2.0)
@@ -364,8 +458,17 @@ impl Overlay {
                     p.fill_round_rect(full, 0.0, Rgba::hex(0x000000, 0.45));
                     for (i, r) in rects.iter().enumerate() {
                         let hot = hover_zone == Some(i);
-                        p.fill_round_rect(*r, 8.0, if hot { panel.with_alpha(0.98) } else { panel });
-                        p.stroke_round_rect(*r, 8.0, if hot { accent } else { theme.bar_border }, if hot { 2.0 } else { 1.0 });
+                        p.fill_round_rect(
+                            *r,
+                            8.0,
+                            if hot { panel.with_alpha(0.98) } else { panel },
+                        );
+                        p.stroke_round_rect(
+                            *r,
+                            8.0,
+                            if hot { accent } else { theme.bar_border },
+                            if hot { 2.0 } else { 1.0 },
+                        );
                         let mid = RectF::new(r.x, r.y + r.h / 2.0 - 40.0, r.w, 56.0);
                         p.text(&(i + 1).to_string(), mid, 44.0, 600, true, theme.text);
                         let sub = RectF::new(r.x, r.y + r.h / 2.0 + 16.0, r.w, 24.0);
@@ -378,21 +481,41 @@ impl Overlay {
                         p.fill_round_rect(d, 2.0, accent);
                     }
                     // Help card at the top.
-                    let cw = 760.0f32.min(full.w - 40.0);
-                    let card = RectF::new((full.w - cw) / 2.0, 24.0, cw, if message.is_empty() { 76.0 } else { 100.0 });
+                    let cw = 860.0f32.min(full.w - 40.0);
+                    let card = RectF::new(
+                        (full.w - cw) / 2.0,
+                        24.0,
+                        cw,
+                        if message.is_empty() { 86.0 } else { 110.0 },
+                    );
                     p.fill_round_rect(card, 10.0, panel.with_alpha(0.98));
                     p.stroke_round_rect(card, 10.0, theme.bar_border, 1.0);
-                    p.text(&title, RectF::new(card.x + 18.0, card.y + 8.0, card.w - 36.0, 26.0), 14.0, 600, false, theme.text);
                     p.text(
-                        "Click to split · Shift+click to split across · Drag a line to resize · Right-click a line to merge · 1–7 presets · Backspace clears · Enter saves · Esc cancels",
-                        RectF::new(card.x + 18.0, card.y + 36.0, card.w - 36.0, 30.0),
-                        12.0,
-                        400,
+                        &title,
+                        RectF::new(card.x + 18.0, card.y + 8.0, card.w - 36.0, 26.0),
+                        14.0,
+                        600,
                         false,
-                        theme.text_dim,
+                        theme.text,
                     );
+                    for (i, line) in HELP.iter().enumerate() {
+                        let at = RectF::new(
+                            card.x + 18.0,
+                            card.y + 36.0 + 20.0 * i as f32,
+                            card.w - 36.0,
+                            20.0,
+                        );
+                        p.text(line, at, 12.0, 400, false, theme.text_dim);
+                    }
                     if !message.is_empty() {
-                        p.text(&message, RectF::new(card.x + 18.0, card.y + 66.0, card.w - 36.0, 26.0), 12.5, 600, false, accent);
+                        p.text(
+                            &message,
+                            RectF::new(card.x + 18.0, card.y + 78.0, card.w - 36.0, 26.0),
+                            12.5,
+                            600,
+                            false,
+                            accent,
+                        );
                     }
                 })
             }
@@ -491,12 +614,14 @@ pub fn follow(p: POINT) {
 fn editor_key(vk: VIRTUAL_KEY) -> bool {
     match vk {
         VK_ESCAPE => {
+            with(|o| o.undo.clear());
             close();
         }
         VK_RETURN => {
             let saved = with(|o| {
+                o.undo.clear();
                 match o.preset {
-                    Some(name) => zones::assign_preset(&o.monitor, name),
+                    Some(name) => zones::assign(&o.monitor, name),
                     None => zones::save_custom(&o.monitor, &o.zones),
                 }
                 o.monitor.number
@@ -508,6 +633,7 @@ fn editor_key(vk: VIRTUAL_KEY) -> bool {
         }
         VK_BACK => {
             with(|o| {
+                o.remember();
                 o.zones = vec![Frac(0.0, 0.0, 1.0, 1.0)];
                 o.preset = None;
                 o.update_rects();
@@ -519,11 +645,20 @@ fn editor_key(vk: VIRTUAL_KEY) -> bool {
             with(|o| o.shift = true);
             paint();
         }
+        VK_MENU => {
+            with(|o| o.free = true);
+            paint();
+        }
+        VK_Z if crate::winkey::key_held(VK_CONTROL) => {
+            with(|o| o.undo());
+            paint();
+        }
         k if (0x31..=0x37).contains(&k.0) => {
             let idx = (k.0 - 0x31) as usize;
             with(|o| {
                 let (name, label) = zones::PRESETS[idx];
                 if let Some(z) = zones::preset(name) {
+                    o.remember();
                     o.zones = z;
                     o.preset = Some(name);
                     o.update_rects();
@@ -581,6 +716,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
+        // Not passed on: Windows would open the window's (missing) menu.
+        (WM_KEYUP | WM_SYSKEYUP, Some(Mode::Editor)) if wparam.0 as u16 == VK_MENU.0 => {
+            with(|o| o.free = false);
+            paint();
+            LRESULT(0)
+        }
         (WM_SETCURSOR, Some(Mode::Editor)) => {
             let id = with(|o| match o.drag_div.or_else(|| o.divider_at(o.cursor)) {
                 Some(d) if d.vertical => IDC_SIZEWE,
@@ -598,10 +739,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with(|o| {
                 o.cursor = p;
                 o.shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                o.free = GetKeyState(VK_MENU.0 as i32) < 0;
                 if let Some(mut d) = o.drag_div {
-                    let (fx, fy) = o.frac_at(p);
+                    let to = o.line_at(p, d.vertical, None);
                     o.preset = None;
-                    d.pos = zones::move_divider(&mut o.zones, d, if d.vertical { fx } else { fy });
+                    d.pos = zones::move_divider(&mut o.zones, d, to);
                     o.drag_div = Some(d);
                     o.update_rects();
                 }
@@ -615,17 +757,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let capture = with(|o| {
                 o.cursor = p;
                 if let Some(d) = o.divider_at(p) {
+                    o.remember();
                     o.drag_div = Some(d);
                     return true;
                 }
                 if let Some(i) = o.zone_at_frac(p) {
-                    let (fx, fy) = o.frac_at(p);
-                    let ok = if shift {
-                        zones::split(&mut o.zones, i, fy, false)
-                    } else {
-                        zones::split(&mut o.zones, i, fx, true)
-                    };
-                    if ok {
+                    let at = o.line_at(p, !shift, Some(i));
+                    let before = (o.zones.clone(), o.preset);
+                    if zones::split(&mut o.zones, i, at, !shift) {
+                        o.undo.push(before);
                         o.preset = None;
                         o.update_rects();
                     } else {
@@ -641,9 +781,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         (WM_LBUTTONUP, Some(Mode::Editor)) => {
-            if with(|o| o.drag_div.take().is_some()) == Some(true) {
-                let _ = ReleaseCapture();
-            }
+            with(|o| {
+                // Only clicked: nothing to undo.
+                if o.drag_div.take().is_some() && o.undo.last().is_some_and(|(z, _)| *z == o.zones)
+                {
+                    if let Some((_, preset)) = o.undo.pop() {
+                        o.preset = preset;
+                    }
+                }
+            });
+            let _ = ReleaseCapture();
             paint();
             LRESULT(0)
         }
@@ -651,7 +798,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let p = screen_point(hwnd, lparam);
             with(|o| match o.divider_at(p) {
                 Some(d) => {
+                    let before = (o.zones.clone(), o.preset);
                     if zones::merge_at(&mut o.zones, d) {
+                        o.undo.push(before);
                         o.preset = None;
                         o.update_rects();
                     } else {

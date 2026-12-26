@@ -523,7 +523,8 @@ Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide ce
 - **Changing zones:** windows in zones move along when you change the layout or the gap.
 - **Windows that don't fit:** one with a fixed size goes to the middle of the zone; one that needs more room than the zone has stays on the screen.
 - **From the menu:** `Alt`+`Shift`+`L` lists the zones of the window's monitor under "Zones".
-- **Edit zones:** `Alt`+`Shift`+`Z` (or "Edit zones" in the Layout menu) opens the editor on the monitor under the pointer. Click a zone to split it, `Shift`+click to split it across, drag a line to resize, right-click a line to merge the zones on both sides. Keys `1`–`7` start from a preset (two, three or four columns, wide center, grid, priority grid, two rows), `Backspace` clears, `Enter` saves and `Esc` cancels.
+- **Edit zones:** `Alt`+`Shift`+`Z` (or "Edit zones" in the Layout menu) opens the editor on the monitor under the pointer. Click a zone to split it, `Shift`+click to split it across, drag a line to resize, right-click a line to merge the zones on both sides. Keys `1`–`7` start from a preset (two, three or four columns, wide center, grid, priority grid, two rows), `Backspace` clears, `Ctrl`+`Z` undoes, `Enter` saves and `Esc` cancels. Lines snap to halves, thirds and quarters of the screen, to other lines and to the middle of the zone they split; hold `Alt` to put them anywhere. If you click away before saving, the editor brings your changes back the next time you open it on that monitor.
+- **Choose a layout:** Settings > Zones steps through the presets and the monitor's own custom layout. Layouts belong to the monitor itself, so they stay with it when monitors are added or change places.
 
 Layouts are saved in `%APPDATA%\Beckon\zones.toml`, which you can also edit by hand. The gap between zones is set in config.toml:
 
