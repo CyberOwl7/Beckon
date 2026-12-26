@@ -497,8 +497,37 @@ pub struct Mouse {
     pub wheel_double_click: Option<bool>,
     /// A single right-click on empty desktop opens the menu.
     pub desktop_right_click: bool,
-    /// While dragging a window with the left button, click right to show zones.
-    pub zone_right_click: bool,
+    /// What shows the zones while a window is dragged: "click" (the right
+    /// button), "shift" (while held), "always" or "off". Unset follows the
+    /// older `zone_right_click` key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone_trigger: Option<ZoneTrigger>,
+    /// Older setting, read only for configs written before `zone_trigger`.
+    #[serde(skip_serializing)]
+    pub zone_right_click: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZoneTrigger {
+    /// A right-click during the drag.
+    Click,
+    /// While Shift is held.
+    Shift,
+    /// Every time a window is dragged.
+    Always,
+    Off,
+}
+
+impl ZoneTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZoneTrigger::Click => "click",
+            ZoneTrigger::Shift => "shift",
+            ZoneTrigger::Always => "always",
+            ZoneTrigger::Off => "off",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +557,15 @@ impl Mouse {
             (Some(c), _) => c,
             (None, Some(false)) => MenuClick::Off,
             (None, _) => MenuClick::Right,
+        }
+    }
+
+    /// What shows the zones during a drag.
+    pub fn zone_trigger(&self) -> ZoneTrigger {
+        match (self.zone_trigger, self.zone_right_click) {
+            (Some(t), _) => t,
+            (None, Some(false)) => ZoneTrigger::Off,
+            (None, _) => ZoneTrigger::Click,
         }
     }
 }
@@ -814,7 +852,8 @@ impl Default for Mouse {
             menu_click: None,
             wheel_double_click: None,
             desktop_right_click: true,
-            zone_right_click: true,
+            zone_trigger: None,
+            zone_right_click: None,
         }
     }
 }
@@ -900,6 +939,18 @@ mod tests {
         assert_eq!(icon(64, 48), 48.0);
         assert_eq!(icon(40, 48), 36.0);
         assert_eq!(icon(24, 12), 12.0);
+    }
+
+    #[test]
+    fn zone_trigger_follows_old_right_click_setting() {
+        let m = |t: &str| toml::from_str::<Config>(t).unwrap().mouse.zone_trigger();
+        assert_eq!(m(""), ZoneTrigger::Click);
+        assert_eq!(m("[mouse]\nzone_right_click = true\n"), ZoneTrigger::Click);
+        assert_eq!(m("[mouse]\nzone_right_click = false\n"), ZoneTrigger::Off);
+        assert_eq!(
+            m("[mouse]\nzone_right_click = false\nzone_trigger = \"shift\"\n"),
+            ZoneTrigger::Shift
+        );
     }
 
     #[test]

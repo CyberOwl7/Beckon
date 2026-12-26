@@ -28,6 +28,7 @@ mod cpltasks;
 mod crash;
 mod desktop;
 mod dnd;
+mod drag;
 mod find;
 mod folders;
 mod footer;
@@ -92,6 +93,7 @@ mod util;
 mod vdesk;
 mod winkey;
 mod winlist;
+mod zoned;
 mod zones;
 
 use std::process::ExitCode;

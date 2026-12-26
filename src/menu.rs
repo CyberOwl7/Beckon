@@ -2802,7 +2802,7 @@ fn run_tile(id: TileId) {
             if let Some((h, gap)) = target {
                 if let Some((_, rects)) = crate::overlay::zones_for_window(h, gap) {
                     if let Some(r) = rects.get(i) {
-                        layout::place_rect(h, *r);
+                        crate::zoned::place(h, *r);
                         winlist::activate(h);
                     }
                 }

@@ -78,6 +78,10 @@ pub enum Action {
     None,
     Menu(MenuSection),
     ZonesToggle,
+    /// The user began to move or resize a window; the point is where the
+    /// button went down.
+    DragStarted,
+    /// It ended; the point is where the button was let go.
     DragEnded,
     EscapeHatch,
     ZoneEditor,
@@ -123,6 +127,7 @@ impl Action {
             Action::MenuFromRightClick => 15,
             Action::DesktopRightClick => 16,
             Action::DesktopIcon => 17,
+            Action::DragStarted => 18,
             Action::Profile(i) => 100 + i,
         }
     }
@@ -146,6 +151,7 @@ impl Action {
             15 => Action::MenuFromRightClick,
             16 => Action::DesktopRightClick,
             17 => Action::DesktopIcon,
+            18 => Action::DragStarted,
             n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
         }
@@ -324,15 +330,17 @@ fn recent_self_broadcast() -> bool {
 /// Zone overlay work, run outside the app borrow because it creates windows.
 #[derive(Clone, Copy)]
 enum Overlay {
-    Drag(HWND, crate::theme::Theme, u32),
-    DragEnded,
+    DragStarted(HWND, POINT, crate::drag::Options),
+    DragToggle,
+    DragEnded(POINT),
     Editor(POINT, crate::theme::Theme, u32),
 }
 
 fn run_pending_overlay() {
     match PENDING_OVERLAY.with(|p| p.take()) {
-        Some(Overlay::Drag(h, theme, gap)) => crate::overlay::toggle_drag(h, theme, gap),
-        Some(Overlay::DragEnded) => crate::overlay::drag_ended(),
+        Some(Overlay::DragStarted(h, at, o)) => crate::drag::started(h, at, o),
+        Some(Overlay::DragToggle) => crate::drag::toggle(),
+        Some(Overlay::DragEnded(at)) => crate::drag::ended(at),
         Some(Overlay::Editor(at, theme, gap)) => crate::overlay::open_editor(at, theme, gap),
         None => {}
     }
@@ -597,7 +605,7 @@ impl App {
                 self.config.mouse.menu_click()
             },
             self.config.mouse.desktop_right_click && !self.paused,
-            self.config.mouse.zone_right_click && !self.paused,
+            self.config.mouse.zone_trigger() != crate::config::ZoneTrigger::Off && !self.paused,
         );
         let keys = crate::winkey::KeyOptions {
             overrides: crate::winkey::Overrides::from_config(&self.config.windows_shortcuts),
@@ -689,15 +697,19 @@ impl App {
                 PENDING_MENU.with(|p| p.set(Some((section, at, main))));
                 PENDING_CFG.with(|p| *p.borrow_mut() = Some(cfg));
             }
-            Action::ZonesToggle => {
+            Action::DragStarted => {
                 let Some(target) = crate::mouse::moving_window() else {
                     return;
                 };
-                let theme = crate::theme::Theme::current(self.config.bar.theme, false);
-                PENDING_OVERLAY
-                    .with(|p| p.set(Some(Overlay::Drag(target, theme, self.config.zones.gap))));
+                let o = crate::drag::Options {
+                    theme: crate::theme::Theme::current(self.config.bar.theme, false),
+                    gap: self.config.zones.gap,
+                    trigger: self.config.mouse.zone_trigger(),
+                };
+                PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragStarted(target, at, o))));
             }
-            Action::DragEnded => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragEnded))),
+            Action::ZonesToggle => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragToggle))),
+            Action::DragEnded => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragEnded(at)))),
             Action::ZoneEditor => {
                 let theme = crate::theme::Theme::current(self.config.bar.theme, false);
                 PENDING_OVERLAY
@@ -1252,6 +1264,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::menu::windows_changed();
             }
             crate::shellkeys::windows_changed();
+            crate::zoned::prune();
             crate::badges::windows_changed();
             crate::startwin::check();
             LRESULT(0)

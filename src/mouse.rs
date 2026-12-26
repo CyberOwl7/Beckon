@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{Action, WM_BECKON_ACTION};
+use crate::app::Action;
 use crate::config::MenuClick;
 use crate::winkey::key_held;
 
@@ -39,6 +39,8 @@ static ZONES_ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
 /// Window currently being moved or resized by the user (0 if none).
 static MOVING: AtomicIsize = AtomicIsize::new(0);
+/// The window is being resized, not moved.
+static RESIZING: AtomicBool = AtomicBool::new(false);
 /// The last drag ended with the button still down (Esc).
 static DRAG_CANCELLED: AtomicBool = AtomicBool::new(false);
 static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -50,6 +52,9 @@ thread_local! {
     static SWALLOW_MUP: Cell<bool> = const { Cell::new(false) };
     static SWALLOW_RUP: Cell<bool> = const { Cell::new(false) };
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
+    /// Where the left button last went down, and was let go since.
+    static LEFT_AT: Cell<(POINT, Option<POINT>)> =
+        const { Cell::new((POINT { x: 0, y: 0 }, None)) };
 }
 
 /// A right-press on Explorer's desktop, held back while Explorer is asked
@@ -278,6 +283,11 @@ pub fn moving_window() -> Option<HWND> {
     (v != 0).then(|| crate::util::isize_to_hwnd(v))
 }
 
+/// The drag going on turned out to resize the window.
+pub fn set_resizing(on: bool) {
+    RESIZING.store(on, Relaxed);
+}
+
 /// Whether the last window drag was cancelled with Esc.
 pub fn drag_cancelled() -> bool {
     DRAG_CANCELLED.load(Relaxed)
@@ -359,8 +369,14 @@ pub fn hook_calls() -> u32 {
 /// Returns Some(true) when the event must be swallowed.
 fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
     match msg {
-        WM_LBUTTONDOWN => LEFT_DOWN.with(|c| c.set(true)),
-        WM_LBUTTONUP => LEFT_DOWN.with(|c| c.set(false)),
+        WM_LBUTTONDOWN => {
+            LEFT_DOWN.with(|c| c.set(true));
+            LEFT_AT.with(|c| c.set((info.pt, None)));
+        }
+        WM_LBUTTONUP => {
+            LEFT_DOWN.with(|c| c.set(false));
+            LEFT_AT.with(|c| c.set((c.get().0, Some(info.pt))));
+        }
         _ => {}
     }
     // A release that never reached the hook (it went to an admin window or the
@@ -387,7 +403,11 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
         }
         WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
         WM_RBUTTONDOWN => {
-            if ZONES_ENABLED.load(Relaxed) && left_really_down() && MOVING.load(Relaxed) != 0 {
+            if ZONES_ENABLED.load(Relaxed)
+                && left_really_down()
+                && MOVING.load(Relaxed) != 0
+                && !RESIZING.load(Relaxed)
+            {
                 SWALLOW_RUP.with(|c| c.set(true));
                 post(Action::ZonesToggle, info.pt);
                 return Some(true);
@@ -448,17 +468,25 @@ unsafe extern "system" fn movesize_proc(
         return;
     }
     match event {
-        EVENT_SYSTEM_MOVESIZESTART => MOVING.store(hwnd.0 as isize, Relaxed),
+        EVENT_SYSTEM_MOVESIZESTART => {
+            RESIZING.store(false, Relaxed);
+            MOVING.store(hwnd.0 as isize, Relaxed);
+            let at = if left_really_down() {
+                LEFT_AT.with(|c| c.get().0)
+            } else {
+                crate::util::pointer()
+            };
+            post(Action::DragStarted, at);
+        }
         EVENT_SYSTEM_MOVESIZEEND => {
             MOVING.store(0, Relaxed);
             // Letting go ends a drag; still holding, it was Esc.
             DRAG_CANCELLED.store(left_really_down(), Relaxed);
-            let _ = PostMessageW(
-                Some(target()),
-                WM_BECKON_ACTION,
-                WPARAM(Action::DragEnded.to_wparam()),
-                LPARAM(0),
-            );
+            // Where the button was let go: the pointer may have moved on.
+            let at = LEFT_AT
+                .with(|c| c.get().1)
+                .unwrap_or_else(crate::util::pointer);
+            post(Action::DragEnded, at);
         }
         _ => {}
     }
