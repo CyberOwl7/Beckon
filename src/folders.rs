@@ -192,6 +192,11 @@ pub fn is_open() -> bool {
     LEVELS.with(|l| l.try_borrow().map_or(true, |l| !l.is_empty()))
 }
 
+/// The first list's window while one is open.
+pub fn window() -> Option<HWND> {
+    LEVELS.with(|l| l.try_borrow().ok()?.first().map(|l| l.hwnd))
+}
+
 pub fn open_pin() -> Option<usize> {
     OPEN_PIN.with(|c| c.get()).filter(|_| is_open())
 }

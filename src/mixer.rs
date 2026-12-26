@@ -83,6 +83,11 @@ pub fn is_open() -> bool {
     MIXER.with(|m| m.try_borrow().map_or(true, |m| m.is_some()))
 }
 
+/// The mixer's window while it is open.
+pub fn window() -> Option<HWND> {
+    MIXER.with(|m| m.try_borrow().ok()?.as_ref().map(|m| m.hwnd))
+}
+
 fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
     MIXER.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -145,7 +150,6 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
     });
     place();
     paint();
-    crate::bar::hold(true);
     let (motion, dpi) = MIXER.with(|m| {
         m.borrow().as_ref().map_or((None, 96), |m| {
             (m.surface.as_ref().map(Surface::motion), m.dpi)
@@ -165,7 +169,6 @@ pub fn close() {
     crate::app::schedule_trim();
     let m = MIXER.with(|m| m.borrow_mut().take());
     if let Some(m) = m {
-        crate::bar::hold(false);
         unsafe {
             let _ = DestroyWindow(m.hwnd);
         }

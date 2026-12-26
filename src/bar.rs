@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, MONITOR_DEFAULTTONULL,
+    CreateRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, HMONITOR,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -307,9 +308,10 @@ struct Bar {
     /// The button giving way under the pointer, or springing back: its scale.
     press: Option<(Hit, Run)>,
     tracking: bool,
-    hidden_for_fullscreen: bool,
-    /// A docked bar hidden because a game has the focus on its monitor.
-    hidden_for_game: bool,
+    /// A bar that is always up, hidden while its monitor shows a full-screen app.
+    away: bool,
+    /// The bar just went out of a full-screen app's way: its tip and preview go too.
+    gave_way: bool,
     /// Shown over a fullscreen app for a menu; hidden again once the menu closes.
     forced: bool,
     time: String,
@@ -665,8 +667,6 @@ thread_local! {
     static BARS: RefCell<Vec<Bar>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
-    /// Open popups (context menus) that keep auto-hiding bars on screen.
-    static HOLD: Cell<u32> = const { Cell::new(0) };
     /// The mixer lists every output device (config `[mixer] all_devices`).
     static MIXER_ALL: Cell<bool> = const { Cell::new(true) };
     /// The volume icon's last drawn state, to repaint when it changes elsewhere.
@@ -756,7 +756,7 @@ enum Wake {
         bottom: bool,
         shared: bool,
     },
-    /// Docked bar: the focus changes (a game may have taken it).
+    /// Bar that is always up: the focus changes (a game may have taken it).
     Focus,
 }
 
@@ -939,12 +939,9 @@ pub fn typed() {
         if fg.is_invalid() || crate::gamemode::is_ours(fg) || crate::gamemode::is_desktop(fg) {
             return;
         }
-        windows::Win32::Graphics::Gdi::MonitorFromWindow(
-            fg,
-            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-        )
+        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
     };
-    if held_by_panel() {
+    if held_by_panel(monitor) {
         return;
     }
     let mut pt = POINT::default();
@@ -957,19 +954,24 @@ pub fn typed() {
             .iter_mut()
             .find(|x| x.monitor.handle == monitor && x.hides_for_typing())?;
         bar.typed_away = true;
-        bar.show_target = 0.0;
-        bar.hover = None;
-        bar.tracking = false;
-        bar.edge_since = None;
-        bar.show_marks();
-        bar.start_slide();
-        Some((bar.hwnd, bar.on_monitor(pt)))
+        bar.slide_out();
+        Some(bar.hwnd)
     });
-    let Some((hwnd, pointer_here)) = hidden else {
+    let Some(hwnd) = hidden else {
         return;
     };
     *typed_at() = Some(pt);
-    if pointer_here {
+    gone_from_pointer(hwnd);
+}
+
+/// The bar went away without the pointer leaving it: what the pointer had
+/// opened or lit up on it goes too.
+fn gone_from_pointer(hwnd: HWND) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    if with_bar(hwnd, |b| b.on_monitor(pt)) == Some(true) {
         // The tip and preview belong to the bar under the pointer.
         crate::trayui::hide_tip();
         crate::preview::hide();
@@ -1032,11 +1034,15 @@ fn check(hwnd: HWND) {
         let changed = with_bar(hwnd, |b| {
             let changed = b.poll(&s.cfg);
             b.pace_poll(&s.cfg);
-            changed
+            (changed, std::mem::take(&mut b.gave_way))
         });
         (changed, s.cfg.volume_icon)
     });
-    if let Some((changed, volume_icon)) = polled {
+    if let Some((polled, volume_icon)) = polled {
+        let changed = polled.map(|(changed, _)| changed);
+        if polled.is_some_and(|(_, gave_way)| gave_way) {
+            gone_from_pointer(hwnd);
+        }
         // A bar that starts to move repaints by itself if it has to.
         if changed != Some(true)
             && ((!crate::audiowatch::live()
@@ -1060,23 +1066,12 @@ fn pushed_back(m: RECT, bottom: bool, mut pt: POINT) -> POINT {
     pt
 }
 
-/// The focus moved to another window: docked bars check for games now. If it
-/// moved to an admin window, no bar can sleep: Windows hides the pointer from
-/// the hook that would wake it.
+/// The focus moved to another window, or its app went full screen: shown bars
+/// check for full-screen apps now. If the focus moved to an admin window, no
+/// bar can sleep: Windows hides the pointer from the hook that would wake it.
 pub fn focus_changed() {
     let blind = util::admin_in_front();
-    wake(|_, w| blind || matches!(w, Wake::Focus));
-}
-
-/// Keeps auto-hiding bars shown while a popup opened from them is up.
-pub fn hold(on: bool) {
-    HOLD.with(|h| {
-        h.set(if on {
-            h.get() + 1
-        } else {
-            h.get().saturating_sub(1)
-        })
-    });
+    wake(|_, w| blind || matches!(w, Wake::Focus | Wake::Leaves { .. }));
 }
 
 /// Brings up the bar on the monitor that contains `pt` (screen pixels), even
@@ -1328,12 +1323,18 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
             continue;
         }
         match create(monitor.clone(), mode, cfg) {
-            Ok(bar) => {
+            Ok(mut bar) => {
                 let hwnd = bar.hwnd;
+                // Games change the resolution, which rebuilds the bars: not a
+                // moment over the game.
+                bar.start_hidden(cfg);
+                let visible = bar.visible && !bar.away;
                 BARS.with(|b| b.borrow_mut().push(bar));
                 paint_now(hwnd);
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if visible {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
                 }
             }
             Err(e) => tracing::error!(monitor = monitor.number, "could not create bar: {e}"),
@@ -1556,8 +1557,8 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         hover: None,
         pressed: None,
         tracking: false,
-        hidden_for_fullscreen: false,
-        hidden_for_game: false,
+        away: false,
+        gave_way: false,
         forced: false,
         time: String::new(),
         date: String::new(),
@@ -2118,13 +2119,24 @@ impl Bar {
         cfg.auto_hide && matches!(self.mode, BarMode::Centered | BarMode::Floating)
     }
 
+    /// A new bar on a monitor with a full-screen app starts out of its way.
+    fn start_hidden(&mut self, cfg: &config::Bar) {
+        if !self.auto_hides(cfg) {
+            self.away = crate::gamemode::shown_on(self.monitor.handle);
+        } else if crate::gamemode::active_on(self.monitor.handle) {
+            self.shown = 0.0;
+            self.show_target = 0.0;
+            self.visible = false;
+            self.rest_offset();
+        }
+    }
+
     /// Whether typing on this monitor slides the bar away: it is up, floats
     /// over windows (a docked bar has its own space), and isn't being used.
     fn hides_for_typing(&self) -> bool {
         self.show_target > 0.0
             && matches!(self.mode, BarMode::Centered | BarMode::Floating)
-            && !self.hidden_for_fullscreen
-            && !self.hidden_for_game
+            && !self.away
             && !self.forced
             && self.pressed.is_none()
             && self.drag.is_none()
@@ -2234,9 +2246,19 @@ impl Bar {
         }
     }
 
+    /// Slides the bar away from under the pointer.
+    fn slide_out(&mut self) {
+        self.show_target = 0.0;
+        self.hover = None;
+        self.tracking = false;
+        self.edge_since = None;
+        self.show_marks();
+        self.start_slide();
+    }
+
     /// Starts sliding the bar in. Returns true if it was hidden or hiding.
     fn reveal(&mut self) -> bool {
-        if self.hidden_for_fullscreen || self.show_target >= 1.0 {
+        if self.away || self.show_target >= 1.0 {
             return false;
         }
         // A game has the focus here: only a key press (force_reveal) brings it.
@@ -2260,14 +2282,8 @@ impl Bar {
     fn force_reveal(&mut self) {
         self.wake();
         self.last_inside = std::time::Instant::now();
-        if self.hidden_for_fullscreen {
-            self.hidden_for_fullscreen = false;
-            self.forced = true;
-        } else if crate::gamemode::active_on(self.monitor.handle) {
-            self.forced = true;
-        }
-        if self.hidden_for_game {
-            self.hidden_for_game = false;
+        if self.away || crate::gamemode::active_on(self.monitor.handle) {
+            self.away = false;
             self.forced = true;
         }
         self.reveal();
@@ -2297,53 +2313,48 @@ impl Bar {
                 return true;
             }
         }
-        if self.forced && !held() {
-            // The menu that brought the bar over a fullscreen app has closed.
+        let monitor = self.monitor.handle;
+        if self.forced && !menu_on(monitor) {
+            // The menu that brought the bar over a full-screen app has closed.
             self.forced = false;
-            if crate::gamemode::active_on(self.monitor.handle) && !self.auto_hides(cfg) {
-                // A docked bar over a game: hide it until the game loses focus.
-                self.hidden_for_game = true;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                return false;
-            }
-            if crate::gamemode::enabled() && self.covered_by_fullscreen() {
-                self.hidden_for_fullscreen = true;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                return false;
-            }
         }
-        // The setting was turned off while hidden over a full-screen app.
-        if self.hidden_for_fullscreen && !crate::gamemode::enabled() {
-            self.hidden_for_fullscreen = false;
-            if self.visible {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                }
+        if self.auto_hides(cfg) {
+            // An app that goes full screen under the pointer has the bar slide
+            // away too, without waiting for the pointer to leave.
+            if self.show_target > 0.0
+                && !self.forced
+                && self.pressed.is_none()
+                && self.drag.is_none()
+                && crate::gamemode::active_on(monitor)
+                && !menu_on(monitor)
+            {
+                self.gave_way = true;
+                self.slide_out();
+                return true;
             }
-        }
-        // A docked bar steps aside while a game has the focus here, and comes
-        // back when the game loses it (borderless games send no appbar notice).
-        if !self.auto_hides(cfg) && !self.forced {
-            let game = crate::gamemode::active_on(self.monitor.handle) && !held();
-            if game && !self.hidden_for_game {
-                self.hidden_for_game = true;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+        } else if !self.forced {
+            // A bar that is always up steps aside for as long as the monitor
+            // shows a full-screen app, wherever the focus is.
+            // The app's own menus don't bring the bar back over it.
+            let away = crate::gamemode::shown_on(monitor)
+                && !panel_on(monitor)
+                && (self.away || !native_menu_on(monitor));
+            if away != self.away {
+                self.away = away;
+                self.gave_way = away;
+                if away {
+                    self.hover = None;
+                    self.tracking = false;
                 }
-            } else if !game && self.hidden_for_game {
-                self.hidden_for_game = false;
-                if !self.hidden_for_fullscreen && self.visible {
+                if self.visible {
                     unsafe {
-                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        let _ =
+                            ShowWindow(self.hwnd, if away { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
                 }
             }
         }
-        if self.hidden_for_fullscreen {
+        if self.away {
             return false;
         }
         let mut pt = POINT::default();
@@ -2399,7 +2410,7 @@ impl Bar {
             // Not under something being dragged off it, either.
             if keeps_up(self.full_rect, m, bottom, pt) || self.drag.is_some() {
                 self.last_inside = now;
-            } else if let Some((next, more)) = holding() {
+            } else if let Some((next, more)) = holding(self.monitor.handle) {
                 self.held_until = now + ms(next + more);
             }
         }
@@ -2470,7 +2481,7 @@ impl Bar {
                 // The hide delay is running: keep checking. While something
                 // holds the bar open (Settings, a menu) there is only the
                 // end of the hold to notice, which needs no 10 checks a second.
-                let next = holding().map_or_else(
+                let next = holding(self.monitor.handle).map_or_else(
                     || {
                         // The last one comes when the delay is over.
                         let left = self.stays_for(cfg, std::time::Instant::now());
@@ -3638,62 +3649,56 @@ impl Bar {
         let m = self.monitor.rect;
         pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
     }
-
-    fn covered_by_fullscreen(&self) -> bool {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if fg.is_invalid()
-                || MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != self.monitor.handle
-            {
-                return false;
-            }
-            let name = crate::util::class_name(fg);
-            if name == "Progman" || name == "WorkerW" {
-                return false; // the desktop is screen-sized but not full screen
-            }
-            // With nothing reserving screen space (an auto-hiding bar), a maximized
-            // window fills the monitor too, but it isn't full screen.
-            if IsZoomed(fg).as_bool() {
-                return false;
-            }
-            let mut r = RECT::default();
-            GetWindowRect(fg, &mut r).is_ok()
-                && r.left <= self.monitor.rect.left
-                && r.top <= self.monitor.rect.top
-                && r.right >= self.monitor.rect.right
-                && r.bottom >= self.monitor.rect.bottom
-        }
-    }
 }
 
-/// Something opened from a bar is up, so auto-hiding bars stay shown.
-fn held() -> bool {
-    holding().is_some()
-}
-
-/// While something holds the bars open: when to look at it again, and how much
-/// longer than that they stay, in milliseconds.
-fn holding() -> Option<(u32, u32)> {
-    if held_by_panel() {
+/// While something holds the bar on `monitor` open: when to look at it again,
+/// and how much longer than that it stays, in milliseconds.
+fn holding(monitor: HMONITOR) -> Option<(u32, u32)> {
+    if held_by_panel(monitor) {
         return Some((POLL_HELD_MS, HELD_MORE_MS));
     }
     // It goes by itself soon after the pointer left.
-    crate::preview::is_visible().then_some((POLL_FAST_MS, 0))
+    (crate::preview::is_visible() && is_on(crate::preview::window(), monitor))
+        .then_some((POLL_FAST_MS, 0))
 }
 
-/// `held`, not counting a preview, which only follows the pointer.
-fn held_by_panel() -> bool {
-    HOLD.with(|h| h.get()) > 0
-        || crate::trayui::flyout_open()
-        || crate::notes::is_open()
-        || crate::menu::is_visible()
-        || crate::start::is_visible()
-        || crate::folders::is_open()
-        || crate::settings::keeps_bar()
-        || crate::popup::is_open()
-        || crate::mixer::is_open()
-        || STEP.with(|c| c.get()).is_some()
-        || unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
+/// `holding`, not counting a preview, which only follows the pointer. Settings
+/// keep the bars up on every monitor, to show what a change does.
+fn held_by_panel(monitor: HMONITOR) -> bool {
+    crate::settings::keeps_bar() || menu_on(monitor)
+}
+
+/// A menu is open on `monitor`, Beckon's or another app's (a tray icon's).
+fn menu_on(monitor: HMONITOR) -> bool {
+    panel_on(monitor) || native_menu_on(monitor)
+}
+
+/// A plain Windows menu is open on `monitor`, whichever app it belongs to.
+fn native_menu_on(monitor: HMONITOR) -> bool {
+    unsafe {
+        FindWindowW(w!("#32768"), None)
+            .is_ok_and(|h| IsWindowVisible(h).as_bool() && is_on(Some(h), monitor))
+    }
+}
+
+/// One of Beckon's menus or panels is open on `monitor`.
+fn panel_on(monitor: HMONITOR) -> bool {
+    (crate::trayui::flyout_open() && is_on(crate::trayui::flyout_window(), monitor))
+        || (crate::notes::is_open() && is_on(crate::notes::window(), monitor))
+        || (crate::menu::is_visible() && is_on(crate::menu::window(), monitor))
+        || (crate::start::is_visible() && is_on(crate::start::window(), monitor))
+        || (crate::folders::is_open() && is_on(crate::folders::window(), monitor))
+        || (crate::popup::is_open() && is_on(crate::popup::window(), monitor))
+        || (crate::mixer::is_open() && is_on(crate::mixer::window(), monitor))
+        || STEP
+            .with(|c| c.get())
+            .is_some_and(|(_, bar)| is_on(Some(util::isize_to_hwnd(bar)), monitor))
+}
+
+/// Whether an open window is on `monitor`. One that is just opening or closing
+/// (None) may be.
+fn is_on(window: Option<HWND>, monitor: HMONITOR) -> bool {
+    window.is_none_or(|h| unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } == monitor)
 }
 
 fn post_action(action: Action) {
@@ -3945,8 +3950,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // Windows reports a move when the bar slides under a resting pointer:
-        // no hover, tip or preview for a bar that typing sent away.
-        WM_MOUSEMOVE if with_bar(hwnd, |b| b.typed_away) == Some(true) => LRESULT(0),
+        // no hover, tip or preview for a bar that is on its way out.
+        WM_MOUSEMOVE if with_bar(hwnd, |b| b.typed_away || b.show_target <= 0.0) == Some(true) => {
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(hwnd, lparam) {
                 let dragging = with_bar(hwnd, |b| {
@@ -4496,19 +4503,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 ABN_FULLSCREENAPP => {
-                    // "Stay hidden in full-screen apps and games" off: stay put.
-                    let opening = lparam.0 != 0 && crate::gamemode::enabled();
-                    with_bar(hwnd, |b| {
-                        if opening && b.covered_by_fullscreen() {
-                            b.hidden_for_fullscreen = true;
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        } else if !opening && b.hidden_for_fullscreen {
-                            b.hidden_for_fullscreen = false;
-                            if b.visible {
-                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            }
-                        }
-                    });
+                    // Only a hint to look now: it doesn't say which monitor,
+                    // and the app may not be done changing.
+                    crate::gamemode::invalidate();
+                    check(hwnd);
                 }
                 _ => {}
             }
@@ -4592,12 +4590,7 @@ fn task_menu(bar: HWND, target: HWND, group: Vec<HWND>) {
 /// The same menu for one window, at the pointer (on its preview, or its row in
 /// the cursor menu). The bar stays up meanwhile.
 pub fn window_menu(target: HWND, theme: Theme) {
-    app_menu(target, vec![target], |items| {
-        hold(true);
-        let picked = crate::menu::ask(items, theme);
-        hold(false);
-        picked
-    });
+    app_menu(target, vec![target], |items| crate::menu::ask(items, theme));
 }
 
 fn app_menu(
@@ -4837,9 +4830,7 @@ fn run_popup(bar: HWND, items: Vec<crate::popup::Item>) -> Option<usize> {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    hold(true);
     let picked = crate::popup::show_from_bar(items, theme, pt.x, edge_y, above);
-    hold(false);
     paint(bar);
     picked
 }
