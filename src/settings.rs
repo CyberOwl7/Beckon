@@ -130,6 +130,8 @@ enum Act {
     CustomColor,
     /// Which monitor the per-monitor rows on the Bar page edit.
     PickMonitor,
+    /// A monitor's own wallpaper (by Windows' name of it): Choose / Reset.
+    Picture(String),
     /// A monitor's bar style: first option follows the main setting.
     MonitorMode(usize),
     /// A per-monitor switch: Default (remove) / Show (true) / Hide (false).
@@ -165,6 +167,7 @@ fn keywords(r: &Row) -> String {
         }
         Act::PickMonitor | Act::MonitorMode(_) => "per monitor display screen layout".into(),
         Act::Hotkey(k) => format!("{k} shortcut keyboard"),
+        Act::Picture(_) => "background picture desktop image per monitor".into(),
         _ => String::new(),
     };
     let t = r.title.to_lowercase();
@@ -2259,6 +2262,35 @@ impl Settings {
                     c.desktop.wallpaper,
                     &["desktop", "wallpaper"],
                 ));
+                let monitors = crate::monitors::all();
+                if c.desktop.wallpaper && monitors.len() > 1 {
+                    for m in &monitors {
+                        let Some(name) = crate::monitors::device_path(m.handle) else {
+                            continue;
+                        };
+                        let own = c.desktop.pictures.get(&name);
+                        r.push(row(
+                            &format!("Wallpaper on monitor {}", m.number),
+                            &match own.map(std::path::Path::new) {
+                                Some(p) if p.is_file() => p.file_name().map_or_else(
+                                    || p.display().to_string(),
+                                    |n| n.to_string_lossy().into_owned(),
+                                ),
+                                Some(p) => format!(
+                                    "{} is gone, so your Windows wallpaper shows",
+                                    p.display()
+                                ),
+                                None => "Your Windows wallpaper".to_string(),
+                            },
+                            Ctl::Buttons(if own.is_some() {
+                                vec!["Choose…".into(), "Reset".into()]
+                            } else {
+                                vec!["Choose…".into()]
+                            }),
+                            Act::Picture(name),
+                        ));
+                    }
+                }
                 r.push(toggle(
                     "Desktop icons",
                     "While Beckon is your shell: shows the files, folders and shortcuts on your desktop, in the same second process. Shift+right-click empty space for Windows' desktop menu",
@@ -2855,6 +2887,22 @@ fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
 
 /// Shows a file or folder picker; returns the chosen path.
 pub fn pick(owner: HWND, folder: bool) -> Option<String> {
+    pick_with(owner, folder, &[])
+}
+
+fn pick_picture(owner: HWND) -> Option<String> {
+    const PICTURES: [(&str, &str); 2] = [
+        (
+            "Pictures",
+            "*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.webp;*.heic;*.avif;*.jxl",
+        ),
+        ("All files", "*.*"),
+    ];
+    pick_with(owner, false, &PICTURES)
+}
+
+/// `types`: the kinds of files to choose from, as (name, patterns).
+fn pick_with(owner: HWND, folder: bool, types: &[(&str, &str)]) -> Option<String> {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
@@ -2868,6 +2916,10 @@ pub fn pick(owner: HWND, folder: bool) -> Option<String> {
             o |= FOS_PICKFOLDERS;
         }
         dlg.SetOptions(o).ok()?;
+        let (_keep, specs) = file_types(types);
+        if !specs.is_empty() {
+            dlg.SetFileTypes(&specs).ok()?;
+        }
         dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
         let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -2879,11 +2931,14 @@ pub fn pick(owner: HWND, folder: bool) -> Option<String> {
 
 const ZIP_FILTER: [(&str, &str); 1] = [("Beckon settings", "*.zip")];
 
-fn zip_filter() -> (
+/// File types for a file dialog. The texts must outlive the specs.
+fn file_types(
+    types: &[(&str, &str)],
+) -> (
     Vec<windows::core::HSTRING>,
     Vec<windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC>,
 ) {
-    let strings: Vec<windows::core::HSTRING> = ZIP_FILTER
+    let strings: Vec<windows::core::HSTRING> = types
         .iter()
         .flat_map(|(n, p)| [util::wide(n), util::wide(p)])
         .collect();
@@ -2906,7 +2961,7 @@ fn save_zip(owner: HWND) -> Option<std::path::PathBuf> {
     unsafe {
         let dlg: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (_keep, specs) = zip_filter();
+        let (_keep, specs) = file_types(&ZIP_FILTER);
         dlg.SetFileTypes(&specs).ok()?;
         dlg.SetDefaultExtension(windows::core::w!("zip")).ok()?;
         dlg.SetFileName(windows::core::w!("beckon-settings.zip"))
@@ -2929,7 +2984,7 @@ fn open_zip(owner: HWND) -> Option<std::path::PathBuf> {
     unsafe {
         let dlg: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (_keep, specs) = zip_filter();
+        let (_keep, specs) = file_types(&ZIP_FILTER);
         dlg.SetFileTypes(&specs).ok()?;
         dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
@@ -3361,6 +3416,14 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             crate::apps::open(&p.display().to_string());
         }
         (Act::RuleRemove(i), _) => crate::apprules::remove(*i),
+        (Act::Picture(monitor), _) => {
+            let at = path(&["desktop", "pictures", monitor]);
+            if part == 1 {
+                write_value(&at, None);
+            } else if let Some(p) = pick_picture(hwnd) {
+                write_value(&at, Some(p.into()));
+            }
+        }
         (Act::QuietRemove(exe), _) => set_quiet_app(exe, false),
         (Act::QuietAdd, _) => {
             let picked = if part == 0 {
