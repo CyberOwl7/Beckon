@@ -103,10 +103,20 @@ pub fn run(beckon: u32) -> Result<(), String> {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                // By now a drag or a menu that it started is over too.
+                // By now a drag or a menu that it started is over too. (The
+                // icons open theirs from the press of the right button.)
                 if matches!(
                     msg.message,
-                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
+                    WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_CONTEXTMENU
+                        | WM_KEYDOWN
+                        | WM_KEYUP
+                        | WM_SYSKEYDOWN
+                        | WM_SYSKEYUP
+                        | WM_MOUSEWHEEL
                 ) {
                     front_changed();
                     icons::used(window);
