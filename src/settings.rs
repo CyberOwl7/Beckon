@@ -1905,10 +1905,10 @@ impl Settings {
                 r.push(header("Layouts"));
                 for m in monitors::all() {
                     let name = zones::layout_name(&m);
-                    let label = zones::PRESETS
-                        .iter()
+                    let label = zones::choices(&m)
+                        .into_iter()
                         .find(|(n, _)| *n == name)
-                        .map_or_else(|| "Custom".into(), |(_, l)| l.to_string());
+                        .map_or_else(|| "Custom".into(), |(_, l)| l);
                     r.push(row(
                         &format!("Monitor {}", m.number),
                         &label,
@@ -3331,14 +3331,15 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 return;
             }
             let cur = zones::layout_name(&m);
-            let idx = zones::PRESETS.iter().position(|(p, _)| *p == cur);
-            let len = zones::PRESETS.len();
+            let choices = zones::choices(&m);
+            let idx = choices.iter().position(|(n, _)| *n == cur);
+            let len = choices.len();
             let next = match (idx, part) {
                 (Some(k), 0) => (k + len - 1) % len,
                 (Some(k), _) => (k + 1) % len,
                 (None, _) => 0,
             };
-            zones::assign_preset(&m, zones::PRESETS[next].0);
+            zones::assign(&m, &choices[next].0);
         }
         (Act::WeatherCity, _) => {
             if part == 1 {

@@ -1351,6 +1351,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 return LRESULT(0);
             }
             let _ = KillTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE);
+            crate::zones::monitors_changed();
+            crate::zoned::zones_changed();
             crate::theme::apply_menu_mode();
             with_app(|a| a.apply_bars());
             LRESULT(0)
