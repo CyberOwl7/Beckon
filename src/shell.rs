@@ -17,13 +17,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    REG_CREATED_NEW_KEY, REG_CREATE_KEY_DISPOSITION, REG_OPTION_VOLATILE,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject,
@@ -127,11 +133,16 @@ pub fn pids_named(exe_name: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Ends a process and waits up to `ms` for it to go.
+/// Exit code for a process that owns the shell window. When such a process
+/// goes, Windows starts the sign-in shell again, unless it ended with 1.
+const EXIT_NO_SHELL_RESTART: u32 = 1;
+
+/// Ends a process and waits up to `ms` for it to go. Windows does not start
+/// the sign-in shell again if it was the one that owned the shell window.
 fn end_process(pid: u32, ms: u32) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = TerminateProcess(h, 0);
+            let _ = TerminateProcess(h, EXIT_NO_SHELL_RESTART);
             let _ = WaitForSingleObject(h, ms);
             let _ = CloseHandle(h);
         }
@@ -187,11 +198,6 @@ pub fn prepare() {
 /// launcher. The key is volatile: it goes away at sign-out, as Explorer's does.
 fn mark_startup_ran() {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_CREATED_NEW_KEY,
-        REG_CREATE_KEY_DISPOSITION, REG_OPTION_VOLATILE,
-    };
     let mut session = 0u32;
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_err() {
         tracing::warn!("startup marker: no session id; ShellAppRuntime may run startup apps too");
@@ -480,10 +486,80 @@ unsafe extern "system" fn desktop_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 
 // ---------- Handing back to Explorer ----------
 
+/// A volatile key: it exists while Explorer has the shell back in a sign-in
+/// that may have started with Beckon, and goes away at sign-out.
+const HANDED_BACK: PCWSTR = w!("Software\\Beckon\\ExplorerThisSignIn");
+
+/// Notes that Explorer is the shell for the rest of this sign-in.
+fn set_handed_back() {
+    let mut key = HKEY::default();
+    let r = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            HANDED_BACK,
+            None,
+            None,
+            REG_OPTION_VOLATILE,
+            KEY_READ,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if r != ERROR_SUCCESS {
+        tracing::warn!("could not note that Explorer has the shell back ({r:?})");
+        return;
+    }
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+}
+
+/// Beckon takes the shell on purpose (Try now, or a restart as the shell).
+pub fn clear_handed_back() {
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, HANDED_BACK);
+    }
+}
+
+fn handed_back() -> bool {
+    let mut key = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, HANDED_BACK, None, KEY_READ, &mut key) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let _ = RegCloseKey(key);
+    }
+    true
+}
+
+/// Windows started `beckon --shell`, but Explorer already has the shell back
+/// in this sign-in: Windows restarts the sign-in shell when the shell window's
+/// owner goes, also when that was Explorer crashing. Taking the shell again
+/// would undo the hand-back, so only make sure Explorer is there. Returns true
+/// if this process should exit.
+pub fn yield_to_explorer() -> bool {
+    if !handed_back() {
+        return false;
+    }
+    tracing::info!("Explorer has the shell back in this sign-in; not taking it again");
+    // Whoever handed the shell back may still be starting Explorer. A second
+    // Explorer would only open a folder window.
+    if !wait_until(Duration::from_secs(5), || {
+        crate::taskbar::explorer_primary().is_some()
+    }) {
+        start_explorer();
+    }
+    true
+}
+
 /// Starts Explorer as the full shell. Ends ShellAppRuntime first, which would
 /// otherwise own the shell window and make Explorer open only a folder.
 /// Beckon's own desktop must be gone (other process, or after `teardown`).
 pub fn start_explorer() -> bool {
+    // Before ShellAppRuntime goes: Windows may start the sign-in shell again then.
+    set_handed_back();
     for pid in pids_named("ShellAppRuntime.exe") {
         tracing::info!(pid, "ending ShellAppRuntime so Explorer can be the shell");
         end_process(pid, 3000);
@@ -560,7 +636,7 @@ pub fn explorer_helper(pid: u32, restart: bool) {
         return;
     }
     let up = wait_until(Duration::from_secs(20), || {
-        crate::taskbar::primary().is_some()
+        crate::taskbar::explorer_primary().is_some()
     });
     tracing::info!(up, "Explorer's taskbar is back");
     if restart {
@@ -639,7 +715,7 @@ pub fn try_now() {
         unsafe {
             if WaitForSingleObject(h, 8000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
                 tracing::warn!("Explorer did not exit in 8 s; ending it");
-                let _ = TerminateProcess(h, 0);
+                let _ = TerminateProcess(h, EXIT_NO_SHELL_RESTART);
                 let _ = WaitForSingleObject(h, 3000);
             }
             let _ = CloseHandle(h);
@@ -653,4 +729,32 @@ pub fn try_now() {
     tracing::info!("Explorer closed; starting Beckon as the shell");
     // 3. Beckon as the shell. The startup apps already ran this sign-in.
     spawn_self(&["--shell", "--session"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_back_is_noted_until_beckon_takes_the_shell() {
+        clear_handed_back();
+        assert!(!handed_back());
+        assert!(!yield_to_explorer());
+        set_handed_back();
+        set_handed_back();
+        assert!(handed_back());
+        clear_handed_back();
+        assert!(!handed_back());
+    }
+
+    #[test]
+    fn ended_processes_do_not_restart_the_shell() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        end_process(child.id(), 5000);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
 }
