@@ -48,7 +48,9 @@ const SAVE_MS: u32 = 1500;
 /// Brings the icons in line with the desktop's folders, a moment after a change.
 pub const TIMER_SYNC: usize = 12;
 const SYNC_MS: u32 = 300;
-/// How long after a drop new icons are taken to come from it.
+/// The same while files that were just dropped arrive.
+const SYNC_DROP_MS: u32 = 50;
+/// How long after a drop, or its last file, new icons are taken to come from it.
 const DROP_MS: u128 = 10_000;
 
 /// Windows' default size on the desktop ("Medium icons").
@@ -145,8 +147,38 @@ struct Icons {
     /// Windows was told to list everything anew because it didn't take single
     /// changes: not again before the next change.
     relisted: bool,
-    /// Where on the screen files were last dropped.
-    dropped: Option<(POINT, Instant)>,
+    dropped: Option<Dropped>,
+}
+
+/// Files dropped on empty space, which arrive a little later. Windows' view
+/// often adds their icons itself, in the first free place.
+struct Dropped {
+    /// Where on the screen.
+    at: POINT,
+    /// When, or when the last of them came.
+    when: Instant,
+    /// The icons that were there before, and those that came since.
+    known: HashSet<String>,
+    /// How many came.
+    count: i32,
+}
+
+impl Dropped {
+    /// Which of the icons `now` came with this drop, and the number of each.
+    fn arrived(&mut self, now: &HashSet<String>) -> Vec<(i32, String)> {
+        let gone = self.known.difference(now).count();
+        let mut new: Vec<String> = now.difference(&self.known).cloned().collect();
+        self.known.clone_from(now);
+        // As many went as came: files were renamed.
+        if new.is_empty() || new.len() == gone {
+            return Vec::new();
+        }
+        new.sort();
+        self.when = Instant::now();
+        let first = self.count;
+        self.count += new.len() as i32;
+        (first..).zip(new).collect()
+    }
 }
 
 thread_local! {
@@ -397,7 +429,9 @@ pub fn place(desktop: HWND) {
                 continue;
             };
             let to = (want.0 - origin.left, want.1 - origin.top);
-            if p.done.insert(name.clone())
+            // Windows' view may still be finding a place for one it just added.
+            let again = p.looks == 2 && p.wanted.contains_key(name);
+            if (p.done.insert(name.clone()) || again)
                 && !arranged
                 && (at.x, at.y) != to
                 && visible(*want, &monitors)
@@ -426,7 +460,10 @@ pub fn place(desktop: HWND) {
         tracing::info!(icons = now.len(), "desktop icons in place");
         with(|i| {
             i.before = now;
-            i.placing = None;
+            // A new icon's place is where it is, not one noted in between.
+            for name in i.placing.take().unwrap_or_default().wanted.keys() {
+                i.layout.places.remove(name);
+            }
         });
         save();
         // What Windows listed may have changed by now, or be too much.
@@ -491,9 +528,20 @@ pub fn shift(desktop: HWND, dx: i32, dy: i32) {
     used(desktop);
 }
 
-/// Files were dropped at `at` (on the screen): their icons belong there.
+/// Files are being dropped at `at` (on the screen): their icons belong there.
 pub fn expect_at(at: POINT) {
-    with(|i| i.dropped = Some((at, Instant::now())));
+    let Some(folder) = with(|i| i.folder.clone()) else {
+        return;
+    };
+    let known = places(&folder).into_iter().map(|x| x.0).collect();
+    with(|i| {
+        i.dropped = Some(Dropped {
+            at,
+            when: Instant::now(),
+            known,
+            count: 0,
+        })
+    });
 }
 
 /// What to wait for: changes in the desktop's folders and system icons.
@@ -517,9 +565,19 @@ pub fn changed(desktop: HWND, handle: HANDLE) {
 
 /// Files came, went or were renamed, or other system icons are wanted.
 pub fn sync_soon(desktop: HWND) {
-    if with(|i| i.relisted = false).is_some() {
+    let wait = with(|i| {
+        i.relisted = false;
+        i.dropped
+            .take_if(|d| d.when.elapsed().as_millis() >= DROP_MS);
+        if i.dropped.is_some() {
+            SYNC_DROP_MS
+        } else {
+            SYNC_MS
+        }
+    });
+    if let Some(wait) = wait {
         unsafe {
-            SetTimer(Some(desktop), TIMER_SYNC, SYNC_MS, None);
+            SetTimer(Some(desktop), TIMER_SYNC, wait, None);
         }
     }
 }
@@ -560,7 +618,12 @@ pub fn sync(desktop: HWND) {
     };
     let shown = places(&folder);
     let (gone, new) = difference(&shown, &wanted);
+    let dropped = places_for_dropped(&folder, &wanted);
     if gone.is_empty() && new.is_empty() {
+        if !dropped.is_empty() {
+            save();
+            put(desktop, dropped);
+        }
         return;
     }
     // Icons moved a moment ago must not go back to their old places.
@@ -578,7 +641,14 @@ pub fn sync(desktop: HWND) {
         new = new.len(),
         "the desktop's icons changed"
     );
-    let places_for_new = places_for_new(&folder, &gone, &new);
+    let places_for_new = if let ([old], [new]) = (&gone[..], &new[..]) {
+        // A renamed file stays where it was.
+        let origin = crate::shell::virtual_screen();
+        let at = (old.2.x + origin.left, old.2.y + origin.top);
+        BTreeMap::from([(new.0.clone(), at)])
+    } else {
+        dropped
+    };
     let changed = view.cast::<IShellFolderView>().and_then(|v| unsafe {
         for (_, id, _) in &gone {
             v.RemoveObject(Some(id.get()))?;
@@ -597,16 +667,28 @@ pub fn sync(desktop: HWND) {
             tracing::warn!("the desktop could not be listed anew: {e}");
         }
     }
+    unsafe {
+        let _ = InvalidateRect(Some(list), None, true);
+    }
     // New icons go to their places, and after a new list all of them do.
+    put(desktop, places_for_new);
+}
+
+/// Puts icons in their places, those in `wanted` there instead.
+fn put(desktop: HWND, wanted: BTreeMap<String, (i32, i32)>) {
     with(|i| {
         i.placing = Some(Placing {
-            wanted: places_for_new,
+            wanted,
             ..Default::default()
         })
     });
     unsafe {
-        let _ = InvalidateRect(Some(list), None, true);
         SetTimer(Some(desktop), TIMER_PLACE, PLACE_MS, None);
+    }
+    // Those that are there already, at once. After a new list the view still
+    // has the old icons for a moment.
+    if with(|i| i.relisted) == Some(false) {
+        place(desktop);
     }
 }
 
@@ -629,39 +711,27 @@ fn difference<'a>(shown: &'a [Shown], wanted: &'a [Wanted]) -> (Vec<&'a Shown>, 
     )
 }
 
-/// Where new icons go: a renamed file stays where it was, and dropped files go
-/// where they were dropped. Others take the first free place.
-fn places_for_new(
-    folder: &IFolderView2,
-    gone: &[&Shown],
-    new: &[&Wanted],
-) -> BTreeMap<String, (i32, i32)> {
-    if let ([old], [new]) = (gone, new) {
-        let origin = crate::shell::virtual_screen();
-        let at = (old.2.x + origin.left, old.2.y + origin.top);
-        return BTreeMap::from([(new.0.clone(), at)]);
-    }
-    if new.is_empty() {
-        return BTreeMap::new();
-    }
-    let Some((Some((at, when)), size)) = with(|i| (i.dropped.take(), i.layout.icon_size)) else {
-        return BTreeMap::new();
-    };
-    if when.elapsed().as_millis() >= DROP_MS {
-        return BTreeMap::new();
-    }
+/// Where files go that came with a drop. Other new icons take the first free
+/// place.
+fn places_for_dropped(folder: &IFolderView2, wanted: &[Wanted]) -> BTreeMap<String, (i32, i32)> {
     let mut step = POINT { x: 75, y: 100 };
     unsafe {
         let _ = folder.GetSpacing(&mut step);
     }
-    // One below the other, the first one's picture under the pointer.
-    new.iter()
-        .zip(0..)
-        .map(|((name, _), n)| {
-            let y = at.y - size / 2 + n * step.y;
-            (name.clone(), (at.x - size / 2, y))
-        })
-        .collect()
+    let now: HashSet<String> = wanted.iter().map(|x| x.0.clone()).collect();
+    with(|i| {
+        let size = i.layout.icon_size;
+        let Some(d) = i.dropped.as_mut() else {
+            return BTreeMap::new();
+        };
+        let at = d.at;
+        // One below the other, the first one's picture under the pointer.
+        d.arrived(&now)
+            .into_iter()
+            .map(|(n, name)| (name, (at.x - size / 2, at.y - size / 2 + n * step.y)))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Whether enough of an icon at `at` is on a monitor to be seen and dragged.
@@ -908,6 +978,25 @@ mod tests {
         // An empty answer forgets nothing.
         l.note(&BTreeMap::new(), &now);
         assert_eq!(l.places.len(), 1);
+    }
+
+    #[test]
+    fn dropped_files_are_told_from_renamed_ones() {
+        let set = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<HashSet<_>>();
+        let mut d = Dropped {
+            at: POINT::default(),
+            when: Instant::now(),
+            known: set(&["a", "b"]),
+            count: 0,
+        };
+        assert!(d.arrived(&set(&["a", "b"])).is_empty());
+        let two = [(0, "c".to_string()), (1, "d".to_string())];
+        assert_eq!(d.arrived(&set(&["a", "b", "c", "d"])), two);
+        assert!(d.arrived(&set(&["a", "b", "c", "e"])).is_empty());
+        assert_eq!(
+            d.arrived(&set(&["a", "b", "c", "e", "f"])),
+            [(2, "f".to_string())]
+        );
     }
 
     #[test]
