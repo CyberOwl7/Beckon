@@ -1,12 +1,13 @@
 //! Monitor enumeration, numbered left to right starting at 1.
 
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, DISPLAY_DEVICEW,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
 
 #[derive(Debug, Clone)]
 pub struct Monitor {
@@ -46,6 +47,32 @@ fn info(h: HMONITOR) -> Option<MONITORINFO> {
         ..Default::default()
     };
     unsafe { GetMonitorInfoW(h, &mut mi).as_bool() }.then_some(mi)
+}
+
+/// Windows' lasting name of a monitor (`\\?\DISPLAY#...`), the same after a
+/// restart. It is what Windows keeps wallpapers under.
+pub fn device_path(h: HMONITOR) -> Option<String> {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut d = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO)
+            .as_bool()
+            .then_some(())?;
+        EnumDisplayDevicesW(
+            PCWSTR(mi.szDevice.as_ptr()),
+            0,
+            &mut d,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+        .then_some(())?;
+    }
+    let n = d.DeviceID.iter().position(|c| *c == 0)?;
+    (n > 0).then(|| String::from_utf16_lossy(&d.DeviceID[..n]))
 }
 
 /// The part of the monitor no docked bar holds, as it is now.
