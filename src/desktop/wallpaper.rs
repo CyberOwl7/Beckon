@@ -1,5 +1,6 @@
 //! Which wallpaper goes where, and its pixels at each monitor's size.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
@@ -74,97 +75,179 @@ fn take_string(p: PWSTR) -> String {
     }
 }
 
-/// The picture Windows keeps of the current wallpaper, for when the original
-/// file is gone (deleted, or on a drive that isn't there).
+/// Where Windows keeps its copies of the current wallpapers.
+fn themes() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Themes"))
+}
+
+/// The copy of the current wallpaper, for when the original file is gone
+/// (deleted, or on a drive that isn't there).
 fn windows_copy() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("APPDATA")?)
-        .join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+    let p = themes()?.join("TranscodedWallpaper");
     p.is_file().then_some(p)
 }
 
-/// What every monitor should show according to Windows' settings.
-pub fn plans(virtual_screen: RECT) -> Vec<Plan> {
+/// What every monitor should show: the picture chosen for it in Beckon's
+/// settings (`own`, by the monitor's name), or else according to Windows.
+pub fn plans(virtual_screen: RECT, own: &BTreeMap<String, String>) -> Vec<Plan> {
     let monitors = crate::monitors::all();
-    let (pictures, fit, color) = match from_windows() {
-        Ok(x) => x,
-        Err(e) => {
-            // Without Explorer's part of it: one picture for all monitors.
-            tracing::warn!("asking Windows for the wallpaper failed ({e}); using the registry");
-            from_registry()
-        }
-    };
+    let found = from_windows().unwrap_or_else(|e| {
+        // Only Explorer answers this. What it saved is still there.
+        tracing::debug!("asking Windows for the wallpaper failed ({e}); using the registry");
+        from_registry()
+    });
     monitors
         .into_iter()
         .map(|m| {
-            let own = pictures.iter().find(|(r, _)| *r == Some(m.rect));
-            let path = own
-                .or_else(|| pictures.iter().find(|(r, _)| r.is_none()))
-                .map(|(_, p)| p.as_str())
-                .unwrap_or_default();
-            let file = (!path.is_empty())
-                .then(|| PathBuf::from(path))
-                .and_then(|p| if p.is_file() { Some(p) } else { windows_copy() })
-                .map(|p| {
-                    let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-                    (p, t)
-                });
+            let name = crate::monitors::device_path(m.handle);
+            let mine = name
+                .as_deref()
+                .and_then(|n| own.get(n))
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            let fit = found.fit;
             Plan {
                 monitor: m.rect,
-                file,
+                file: mine
+                    .or_else(|| found.picture_for(name.as_deref()))
+                    .map(|p| {
+                        let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                        (p, t)
+                    }),
                 fit,
                 area: if fit == Fit::Span {
                     virtual_screen
                 } else {
                     m.rect
                 },
-                color,
+                color: found.color,
             }
         })
         .collect()
 }
 
-/// Pictures by monitor (None: any monitor without its own).
-type Found = (Vec<(Option<RECT>, String)>, Fit, u32);
+/// Windows' wallpaper settings.
+struct Found {
+    /// The picture of a monitor, by its name, and Windows' copy of it.
+    by_monitor: Vec<(String, PathBuf, Option<PathBuf>)>,
+    /// For monitors without their own.
+    all: Option<PathBuf>,
+    fit: Fit,
+    color: u32,
+}
+
+impl Found {
+    fn picture_for(&self, monitor: Option<&str>) -> Option<PathBuf> {
+        let own = self
+            .by_monitor
+            .iter()
+            .find(|(m, ..)| monitor.is_some_and(|n| n.eq_ignore_ascii_case(m)));
+        if let Some((_, file, copy)) = own {
+            if file.as_os_str().is_empty() {
+                return None;
+            }
+            let there = [Some(file), copy.as_ref()].into_iter().flatten();
+            if let Some(p) = there.into_iter().find(|p| p.is_file()) {
+                return Some(p.clone());
+            }
+        }
+        let all = self.all.as_ref()?;
+        if all.is_file() {
+            Some(all.clone())
+        } else {
+            windows_copy()
+        }
+    }
+}
 
 fn from_windows() -> windows::core::Result<Found> {
     unsafe {
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
-        let fit = Fit::from_windows(dw.GetPosition()?);
-        let color = dw.GetBackgroundColor().map_or(0, |c| c.0);
-        let mut pictures = Vec::new();
+        let mut by_monitor = Vec::new();
         for i in 0..dw.GetMonitorDevicePathCount()? {
-            let Ok(id) = dw.GetMonitorDevicePathAt(i).map(take_string) else {
+            let Ok(monitor) = dw.GetMonitorDevicePathAt(i).map(take_string) else {
                 continue;
             };
-            let id = HSTRING::from(id);
-            // Monitors that were connected once are listed too, without a place.
-            let (Ok(rect), Ok(path)) = (dw.GetMonitorRECT(&id), dw.GetWallpaper(&id)) else {
-                continue;
-            };
-            pictures.push((Some(rect), take_string(path)));
+            if let Ok(file) = dw.GetWallpaper(&HSTRING::from(&monitor)) {
+                by_monitor.push((monitor, take_string(file).into(), None));
+            }
         }
-        if let Some(p) = crate::theme::wallpaper_path() {
-            pictures.push((None, p));
-        }
-        Ok((pictures, fit, color))
+        Ok(Found {
+            by_monitor,
+            all: crate::theme::wallpaper_path().map(Into::into),
+            fit: Fit::from_windows(dw.GetPosition()?),
+            color: dw.GetBackgroundColor().map_or(0, |c| c.0),
+        })
     }
 }
 
 fn from_registry() -> Found {
     use windows::core::w;
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-    let value = |name: PCWSTR| {
-        crate::util::reg_string(HKEY_CURRENT_USER, w!(r"Control Panel\Desktop"), name)
-            .unwrap_or_default()
+    const KEY: PCWSTR = w!(r"Control Panel\Desktop");
+    let value =
+        |name: PCWSTR| crate::util::reg_string(HKEY_CURRENT_USER, KEY, name).unwrap_or_default();
+    let all = crate::theme::wallpaper_path().map(PathBuf::from);
+    let themes = themes();
+    // With a picture per monitor Explorer notes each in a value of its own and
+    // copies it to a file with the same number.
+    let by_monitor: Vec<_> = (0..16)
+        .map_while(|n| {
+            let name = HSTRING::from(format!("TranscodedImageCache_{n:03}"));
+            crate::util::reg_binary(HKEY_CURRENT_USER, KEY, &name)
+        })
+        .enumerate()
+        .filter_map(|(n, v)| {
+            let (file, monitor) = cached(&v)?;
+            let copy = themes
+                .as_ref()
+                .map(|t| t.join(format!("Transcoded_{n:03}")));
+            Some((monitor, file.into(), copy))
+        })
+        .collect();
+    Found {
+        by_monitor: if still_current(&by_monitor, all.as_deref(), themes.as_deref()) {
+            by_monitor
+        } else {
+            Vec::new()
+        },
+        all,
+        fit: Fit::from_registry(&value(w!("WallpaperStyle")), &value(w!("TileWallpaper"))),
+        color: unsafe { GetSysColor(COLOR_BACKGROUND) },
+    }
+}
+
+/// The picture's file and the monitor in one of Explorer's TranscodedImageCache
+/// values: 24 bytes about the picture, then two texts with room for 260 and
+/// 128 characters.
+fn cached(value: &[u8]) -> Option<(String, String)> {
+    let text = |from: usize, chars: usize| {
+        let units: Vec<u16> = value
+            .get(from..from + chars * 2)?
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|c| *c != 0)
+            .collect();
+        (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
     };
-    (
-        crate::theme::wallpaper_path()
-            .map(|p| (None, p))
-            .into_iter()
-            .collect(),
-        Fit::from_registry(&value(w!("WallpaperStyle")), &value(w!("TileWallpaper"))),
-        unsafe { GetSysColor(COLOR_BACKGROUND) },
-    )
+    Some((text(24, 260)?, text(24 + 260 * 2, 128)?))
+}
+
+/// Whether Explorer's pictures per monitor are still what was chosen last. A
+/// program can set one picture for all (or none) without Explorer, and then
+/// Windows' current one is neither from that list nor one of Explorer's copies.
+fn still_current(
+    by_monitor: &[(String, PathBuf, Option<PathBuf>)],
+    current: Option<&Path>,
+    copies: Option<&Path>,
+) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    current.is_some_and(|c| {
+        by_monitor.iter().any(|(_, f, _)| lower(f) == lower(c))
+            || c.parent()
+                .zip(copies)
+                .is_some_and(|(a, b)| lower(a) == lower(b))
+    })
 }
 
 /// A rectangle in whole pixels.
@@ -545,6 +628,37 @@ mod tests {
         tile(&mut out, 5, 2, 2, 1);
         let firsts: Vec<u8> = out.iter().step_by(4).copied().collect();
         assert_eq!(firsts, [1, 2, 1, 2, 1, 1, 2, 1, 2, 1]);
+    }
+
+    fn cache_value(file: &str, monitor: &str) -> Vec<u8> {
+        let mut v = vec![0u8; 800];
+        for (at, text) in [(24, file), (544, monitor)] {
+            for (n, c) in text.encode_utf16().enumerate() {
+                v[at + n * 2..at + n * 2 + 2].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn reads_explorers_picture_per_monitor() {
+        let m = r"\\?\DISPLAY#GSM774B#5&1&0&UID4352#{e6f07b5f}";
+        let v = cache_value(r"C:\p\é.jpg", m);
+        assert_eq!(cached(&v), Some((r"C:\p\é.jpg".into(), m.into())));
+        assert_eq!(cached(&v[..600]), None);
+        assert_eq!(cached(&cache_value("", m)), None);
+        assert_eq!(cached(&[]), None);
+    }
+
+    #[test]
+    fn a_picture_set_later_for_all_monitors_wins() {
+        let list = [("m".to_string(), PathBuf::from(r"C:\p\a.jpg"), None)];
+        let copies = Some(Path::new(r"C:\Themes"));
+        let current = |c: Option<&str>| still_current(&list, c.map(Path::new), copies);
+        assert!(current(Some(r"c:\P\a.jpg")));
+        assert!(current(Some(r"C:\Themes\TranscodedWallpaper")));
+        assert!(!current(Some(r"C:\p\new.jpg")));
+        assert!(!current(None));
     }
 
     #[test]

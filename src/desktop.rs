@@ -9,6 +9,8 @@
 //! This file is Beckon's side: starting it, telling it about changed settings,
 //! and starting it again after a crash. `window` is the other side.
 
+mod contents;
+mod dropping;
 mod icons;
 pub mod wallpaper;
 pub mod window;

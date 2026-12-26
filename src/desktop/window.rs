@@ -1,6 +1,6 @@
 //! The desktop process: one window behind all others, over every monitor.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -12,13 +12,14 @@ use windows::Win32::Graphics::Gdi::{
     RDW_INVALIDATE, SRCCOPY,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
-    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_THREAD_AGNOSTIC,
+    RegCloseKey, RegCreateKeyExW, RegNotifyChangeKeyValue, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_THREAD_AGNOSTIC, REG_OPTION_NON_VOLATILE,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, TerminateProcess,
     WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::wallpaper::{self, Picture, Plan};
@@ -51,6 +52,7 @@ pub fn run(beckon: u32) -> Result<(), String> {
         // COM with drag and drop, for the icons.
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
+    crate::theme::apply_menu_mode();
     let window = create().map_err(|e| format!("no desktop window: {e}"))?;
     // Read only now that the window can be told about changes, so none is missed.
     if !reload(window) {
@@ -62,25 +64,29 @@ pub fn run(beckon: u32) -> Result<(), String> {
     fit(window);
     tracing::info!("desktop shown");
 
+    watch_front(window);
+
     // Settings write the wallpaper here; not every change is broadcast.
-    let watch = KeyWatch::new(w!(r"Control Panel\Desktop"));
+    let wallpaper = KeyWatch::new(w!(r"Control Panel\Desktop"));
     loop {
-        let handles: &[HANDLE] = watch
-            .as_ref()
-            .map_or(&[], |k| std::slice::from_ref(&k.event));
+        let mut handles: Vec<HANDLE> = wallpaper.iter().map(|k| k.event).collect();
+        handles.extend(icons::watched());
         let r = unsafe {
             MsgWaitForMultipleObjectsEx(
-                (!handles.is_empty()).then_some(handles),
+                (!handles.is_empty()).then_some(&handles),
                 INFINITE,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
         };
-        if r == WAIT_OBJECT_0 && !handles.is_empty() {
-            if let Some(k) = &watch {
+        let signalled = r.0.checked_sub(WAIT_OBJECT_0.0);
+        if let Some(&h) = signalled.and_then(|n| handles.get(n as usize)) {
+            if let Some(k) = wallpaper.as_ref().filter(|k| k.event == h) {
                 k.arm();
+                refresh_soon(window);
+            } else {
+                icons::changed(window, h);
             }
-            refresh_soon(window);
             continue;
         }
         unsafe {
@@ -122,18 +128,30 @@ fn end_with(beckon: u32) -> Result<(), String> {
 }
 
 /// An event that fires when a value under a key of the current user changes.
-struct KeyWatch {
+pub struct KeyWatch {
     key: HKEY,
-    event: HANDLE,
+    pub event: HANDLE,
 }
 
 impl KeyWatch {
-    fn new(path: PCWSTR) -> Option<KeyWatch> {
+    /// The key is made if it isn't there yet: Windows writes some only once
+    /// their setting is changed.
+    pub fn new(path: PCWSTR) -> Option<KeyWatch> {
         unsafe {
             let mut key = HKEY::default();
-            RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_NOTIFY, &mut key)
-                .ok()
-                .ok()?;
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                path,
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_NOTIFY,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            .ok()?;
             let Ok(event) = CreateEventW(None, false, false, None) else {
                 let _ = RegCloseKey(key);
                 return None;
@@ -144,7 +162,7 @@ impl KeyWatch {
         }
     }
 
-    fn arm(&self) {
+    pub fn arm(&self) {
         unsafe {
             let _ = RegNotifyChangeKeyValue(
                 self.key,
@@ -212,6 +230,105 @@ fn fit(window: HWND) {
     }
 }
 
+thread_local! {
+    /// The desktop window (an HWND), for the hooks.
+    static WINDOW: Cell<isize> = const { Cell::new(0) };
+    /// Tells about windows that appear. Only there while the desktop is in front.
+    static APPEARING: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+}
+
+/// Keeps windows that open while the desktop is in front above it. Windows puts
+/// one that may not take the focus right behind the window that has it, which
+/// here would be behind the desktop.
+fn watch_front(window: HWND) {
+    WINDOW.set(util::hwnd_to_isize(window));
+    hook(EVENT_SYSTEM_FOREGROUND);
+    front_changed(unsafe { GetForegroundWindow() });
+}
+
+fn hook(event: u32) -> Option<HWINEVENTHOOK> {
+    let h = unsafe {
+        SetWinEventHook(
+            event,
+            event,
+            None,
+            Some(on_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if h.is_invalid() {
+        tracing::warn!(
+            event,
+            "no window events; windows may open behind the desktop"
+        );
+        return None;
+    }
+    Some(h)
+}
+
+fn front_changed(front: HWND) {
+    let desktop = util::isize_to_hwnd(WINDOW.get());
+    let ours = !front.is_invalid() && (front == desktop || front == unsafe { GetShellWindow() });
+    match (ours, APPEARING.get()) {
+        (true, None) => {
+            APPEARING.set(hook(EVENT_OBJECT_SHOW));
+            sink(desktop); // one may have come before the hook
+        }
+        (false, Some(h)) => {
+            APPEARING.set(None);
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn on_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object != OBJID_WINDOW.0 || child != 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        front_changed(window);
+    } else if GetAncestor(window, GA_ROOT) == window {
+        sink(util::isize_to_hwnd(WINDOW.get()));
+    }
+}
+
+/// Puts the desktop below everything again if a window is behind it.
+fn sink(desktop: HWND) {
+    unsafe {
+        let shell = GetShellWindow();
+        let mut next = GetWindow(desktop, GW_HWNDNEXT);
+        while let Ok(w) = next {
+            if w != shell && IsWindowVisible(w).as_bool() {
+                // `stay_behind` finds the place.
+                let _ = SetWindowPos(
+                    desktop,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                return;
+            }
+            next = GetWindow(w, GW_HWNDNEXT);
+        }
+    }
+}
+
 /// Reads the settings and shows them. False when nothing is to be shown.
 fn reload(window: HWND) -> bool {
     let cfg = match Config::load() {
@@ -247,11 +364,11 @@ fn refresh_soon(window: HWND) {
 
 /// Brings the pictures up to date. Costs next to nothing when none changed.
 fn refresh(window: HWND) {
-    let Some(on) = DESKTOP.with(|d| d.borrow().as_ref().map(|d| d.cfg.wallpaper)) else {
+    let Some(cfg) = DESKTOP.with(|d| d.borrow().as_ref().map(|d| d.cfg.clone())) else {
         return;
     };
-    let plans = if on {
-        wallpaper::plans(crate::shell::virtual_screen())
+    let plans = if cfg.wallpaper {
+        wallpaper::plans(crate::shell::virtual_screen(), &cfg.pictures)
     } else {
         Vec::new()
     };
@@ -389,6 +506,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            crate::theme::apply_menu_mode();
             icons::forward(msg, w, l);
             refresh_soon(h);
             LRESULT(0)
@@ -406,6 +524,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_TIMER if w.0 == icons::TIMER_PLACE => {
             icons::place(h);
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == icons::TIMER_SYNC => {
+            icons::sync(h);
             LRESULT(0)
         }
         WM_TIMER if w.0 == icons::TIMER_SAVE => {

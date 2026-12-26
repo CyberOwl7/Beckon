@@ -32,6 +32,9 @@ pub struct Config {
 pub struct DesktopCfg {
     /// The Windows wallpaper, on every monitor.
     pub wallpaper: bool,
+    /// Another picture for a monitor: Windows' name of the monitor = file.
+    /// (Windows' own settings can only do that while Explorer runs.)
+    pub pictures: std::collections::BTreeMap<String, String>,
     /// The icons of your desktop folder.
     pub icons: bool,
 }
