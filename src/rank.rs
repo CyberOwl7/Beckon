@@ -195,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_page_of_just_that_name_comes_before_longer_names() {
+        let page = crate::find::setting_score("Sound ", "Sound", "").unwrap();
+        let longer = score_app("sound", "SoundCraft").unwrap();
+        assert!(page > longer + PIN && page > longer + APP);
+        // Not before an open window, nor an app that is used a lot.
+        assert!(page < window_score(Some(longer), None, None).unwrap());
+        assert!(page < longer + APP + 100);
+        // With only part of it typed, the app is still first.
+        let part = crate::find::setting_score("soun", "Sound", "").unwrap();
+        assert!(part < score_app("soun", "SoundCraft").unwrap() + APP);
+    }
+
+    #[test]
     fn every_way_to_an_app_is_one_habit() {
         let apps = [
             an_app("Web Mail", "Browser.Mail", ""),
