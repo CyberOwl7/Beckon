@@ -5,7 +5,7 @@
 //! `dropping` takes what is dropped.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,11 @@ pub const TIMER_PLACE: usize = 10;
 const PLACE_MS: u32 = 200;
 /// Looks with no new icon after which the list counts as complete.
 const CALM_LOOKS: u32 = 5;
+/// The same after icons came or went: Windows may move the others only a
+/// moment later.
+const CALM_LOOKS_CHANGED: u32 = 10;
+/// How often an icon that keeps being moved away is put back.
+const MAX_TRIES: u32 = 8;
 /// The most looks (a huge or slow desktop keeps what is placed by then).
 const MAX_LOOKS: u32 = 100;
 /// Notes where the icons are, a moment after the mouse or keyboard was used.
@@ -125,9 +130,38 @@ struct Placing {
     looks: u32,
     calm: u32,
     count: usize,
-    done: HashSet<String>,
+    /// Icons came or went, rather than all being listed for the first time.
+    changed: bool,
+    /// Windows is listing them all, so what it shows is incomplete.
+    listing: bool,
+    put: HashMap<String, Put>,
     /// Where new icons go (on the screen), before any saved place.
     wanted: BTreeMap<String, (i32, i32)>,
+}
+
+/// One icon being put in its place.
+#[derive(Default)]
+struct Put {
+    tries: u32,
+    /// Where it was found after it had been put in its place.
+    landed: Option<(i32, i32)>,
+}
+
+impl Put {
+    /// Whether to move the icon, found at `at` instead of in its place.
+    /// Windows moves icons again when it makes room for new ones or lists
+    /// them anew. Where an icon ends up twice is where Windows wants it
+    /// (it keeps to its grid).
+    fn again(&mut self, at: (i32, i32)) -> bool {
+        if self.tries >= MAX_TRIES || self.landed == Some(at) {
+            return false;
+        }
+        if self.tries > 0 {
+            self.landed = Some(at);
+        }
+        self.tries += 1;
+        true
+    }
 }
 
 struct Icons {
@@ -139,6 +173,8 @@ struct Icons {
     layout: Layout,
     /// Where the icons were when last looked at.
     before: BTreeMap<String, (i32, i32)>,
+    /// `layout` has changes that are not in the file yet.
+    unsaved: bool,
     placing: Option<Placing>,
     areas: Vec<RECT>,
     folders: FolderWatch,
@@ -148,6 +184,14 @@ struct Icons {
     /// changes: not again before the next change.
     relisted: bool,
     dropped: Option<Dropped>,
+}
+
+impl Icons {
+    /// Where an icon belongs on the screen, if that is known.
+    fn place_of(&self, name: &str) -> Option<(i32, i32)> {
+        let wanted = self.placing.as_ref().and_then(|p| p.wanted.get(name));
+        wanted.or_else(|| self.layout.places.get(name)).copied()
+    }
 }
 
 /// Files dropped on empty space, which arrive a little later. Windows' view
@@ -277,6 +321,7 @@ fn open(desktop: HWND) -> windows::core::Result<Icons> {
             list,
             layout,
             before: BTreeMap::new(),
+            unsaved: false,
             placing: None,
             areas: Vec::new(),
             folders: FolderWatch::new(),
@@ -378,7 +423,10 @@ pub fn refit(desktop: HWND) {
     }
     with(|i| {
         i.areas = areas;
-        i.placing = Some(Placing::default());
+        i.placing = Some(Placing {
+            listing: true,
+            ..Default::default()
+        });
     });
 }
 
@@ -409,37 +457,65 @@ fn on_screen(folder: &IFolderView2) -> BTreeMap<String, (i32, i32)> {
         .collect()
 }
 
-/// `TIMER_PLACE`: Windows lists the icons in the background, so newly listed
-/// ones are put in their places every moment until no more come.
+/// `TIMER_PLACE`: Windows lists the icons in the background, and may move the
+/// others for new ones, so all are put in their places every moment until
+/// nothing changes any more.
 pub fn place(desktop: HWND) {
-    let Some((folder, saved, arranged)) = with(|i| {
-        let arranged = i.layout.flags & FWF_AUTOARRANGE.0 as u32 != 0;
-        (i.folder.clone(), i.layout.places.clone(), arranged)
-    }) else {
+    let Some((folder, saved, areas)) =
+        with(|i| (i.folder.clone(), i.layout.places.clone(), i.areas.clone()))
+    else {
         return;
     };
+    let arranged = unsafe { folder.GetCurrentFolderFlags() }
+        .is_ok_and(|flags| flags & FWF_AUTOARRANGE.0 as u32 != 0);
     let origin = crate::shell::virtual_screen();
     let monitors: Vec<RECT> = crate::monitors::all().iter().map(|m| m.rect).collect();
+    let step = spacing(&folder);
     let all = places(&folder);
     let mut moves = Vec::new();
     with(|i| {
         let Some(p) = i.placing.as_mut() else { return };
+        if arranged {
+            return; // Windows says where they go
+        }
+        let mut taken = Vec::new();
+        let mut new = Vec::new();
         for (name, id, at) in &all {
             let Some(want) = p.wanted.get(name).or_else(|| saved.get(name)) else {
+                new.push((name, id, (at.x, at.y)));
                 continue;
             };
+            if !visible(*want, &monitors) {
+                taken.push((at.x, at.y));
+                continue;
+            }
             let to = (want.0 - origin.left, want.1 - origin.top);
-            // Windows' view may still be finding a place for one it just added.
-            let again = p.looks == 2 && p.wanted.contains_key(name);
-            if (p.done.insert(name.clone()) || again)
-                && !arranged
-                && (at.x, at.y) != to
-                && visible(*want, &monitors)
-            {
+            taken.push(to);
+            if (at.x, at.y) != to && p.put.entry(name.clone()).or_default().again((at.x, at.y)) {
+                moves.push((id.get(), POINT { x: to.0, y: to.1 }));
+            }
+        }
+        // Windows gave new icons a place while the others were elsewhere. Once
+        // those are back it shows which places are free.
+        if p.calm < 2 {
+            return;
+        }
+        for (name, id, at) in new {
+            let to = if taken.iter().any(|t| overlap(*t, at, step)) {
+                areas.first().and_then(|a| free_place(&taken, a, step))
+            } else {
+                None
+            };
+            taken.push(to.unwrap_or(at));
+            if let Some(to) = to {
+                let on_screen = (to.0 + origin.left, to.1 + origin.top);
+                p.wanted.insert(name.clone(), on_screen);
+                p.put.entry(name.clone()).or_default().again(at);
                 moves.push((id.get(), POINT { x: to.0, y: to.1 }));
             }
         }
     });
+    let moved = !moves.is_empty();
     move_to(&folder, moves);
     let count = all.len();
     drop(all);
@@ -448,9 +524,18 @@ pub fn place(desktop: HWND) {
             return true;
         };
         p.looks += 1;
-        p.calm = if count == p.count { p.calm + 1 } else { 0 };
+        p.calm = if count == p.count && !moved {
+            p.calm + 1
+        } else {
+            0
+        };
         p.count = count;
-        p.calm >= CALM_LOOKS || p.looks >= MAX_LOOKS
+        let enough = if p.changed {
+            CALM_LOOKS_CHANGED
+        } else {
+            CALM_LOOKS
+        };
+        p.calm >= enough || p.looks >= MAX_LOOKS
     });
     if finished != Some(false) {
         unsafe {
@@ -525,6 +610,27 @@ pub fn shift(desktop: HWND, dx: i32, dy: i32) {
         &folder,
         moved.iter().map(|(id, at)| (id.get(), *at)).collect(),
     );
+    // Noted at once: when Windows moves icons for a new one a moment later,
+    // these go back to where they were dragged.
+    let now: Vec<_> = moved
+        .iter()
+        .filter_map(|(id, _)| {
+            let at = unsafe { folder.GetItemPosition(id.get()) }.ok()?;
+            let at = (at.x + origin.left, at.y + origin.top);
+            Some((contents::name_of(id.get())?, at))
+        })
+        .collect();
+    with(|i| {
+        for (name, at) in now {
+            if let Some(p) = i.placing.as_mut() {
+                p.put.remove(&name);
+                p.wanted.insert(name.clone(), at);
+            }
+            i.before.insert(name.clone(), at);
+            i.layout.places.insert(name, at);
+            i.unsaved = true;
+        }
+    });
     used(desktop);
 }
 
@@ -589,7 +695,8 @@ pub fn sync(desktop: HWND) {
         let _ = KillTimer(Some(desktop), TIMER_SYNC);
     }
     let Some((view, folder, list, placing, relisted)) = with(|i| {
-        let placing = i.placing.is_some();
+        // More may come while the last ones are being put in their places.
+        let placing = i.placing.as_ref().is_some_and(|p| p.listing);
         (
             i.view.clone(),
             i.folder.clone(),
@@ -619,15 +726,16 @@ pub fn sync(desktop: HWND) {
     let shown = places(&folder);
     let (gone, new) = difference(&shown, &wanted);
     let dropped = places_for_dropped(&folder, &wanted);
+    // Icons moved a moment ago must not go back to their old places. Not so
+    // when Windows' view already added or removed some: then it may have
+    // moved others too.
+    let same = save();
     if gone.is_empty() && new.is_empty() {
-        if !dropped.is_empty() {
-            save();
+        if !same || !dropped.is_empty() {
             put(desktop, dropped);
         }
         return;
     }
-    // Icons moved a moment ago must not go back to their old places.
-    save();
     if relisted {
         tracing::warn!(
             gone = gone.len(),
@@ -645,6 +753,10 @@ pub fn sync(desktop: HWND) {
         // A renamed file stays where it was.
         let origin = crate::shell::virtual_screen();
         let at = (old.2.x + origin.left, old.2.y + origin.top);
+        // Windows may just have moved it for others.
+        let monitors: Vec<RECT> = crate::monitors::all().iter().map(|m| m.rect).collect();
+        let saved = with(|i| i.place_of(&old.0)).flatten();
+        let at = saved.filter(|at| visible(*at, &monitors)).unwrap_or(at);
         BTreeMap::from([(new.0.clone(), at)])
     } else {
         dropped
@@ -677,8 +789,13 @@ pub fn sync(desktop: HWND) {
 /// Puts icons in their places, those in `wanted` there instead.
 fn put(desktop: HWND, wanted: BTreeMap<String, (i32, i32)>) {
     with(|i| {
+        // Those of a moment ago may not be in their places yet.
+        let mut all = i.placing.take().unwrap_or_default().wanted;
+        all.extend(wanted);
         i.placing = Some(Placing {
-            wanted,
+            changed: true,
+            listing: i.relisted,
+            wanted: all,
             ..Default::default()
         })
     });
@@ -714,10 +831,7 @@ fn difference<'a>(shown: &'a [Shown], wanted: &'a [Wanted]) -> (Vec<&'a Shown>, 
 /// Where files go that came with a drop. Other new icons take the first free
 /// place.
 fn places_for_dropped(folder: &IFolderView2, wanted: &[Wanted]) -> BTreeMap<String, (i32, i32)> {
-    let mut step = POINT { x: 75, y: 100 };
-    unsafe {
-        let _ = folder.GetSpacing(&mut step);
-    }
+    let step = spacing(folder);
     let now: HashSet<String> = wanted.iter().map(|x| x.0.clone()).collect();
     with(|i| {
         let size = i.layout.icon_size;
@@ -732,6 +846,45 @@ fn places_for_dropped(folder: &IFolderView2, wanted: &[Wanted]) -> BTreeMap<Stri
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// How far apart Windows puts icons.
+fn spacing(folder: &IFolderView2) -> POINT {
+    let mut step = POINT { x: 75, y: 100 };
+    unsafe {
+        let _ = folder.GetSpacing(&mut step);
+    }
+    POINT {
+        x: step.x.max(1),
+        y: step.y.max(1),
+    }
+}
+
+/// Whether icons at these places cover each other by more than a quarter.
+fn overlap(a: (i32, i32), b: (i32, i32), step: POINT) -> bool {
+    (a.0 - b.0).abs() < step.x * 3 / 4 && (a.1 - b.1).abs() < step.y * 3 / 4
+}
+
+/// The first place in `area` with no icon, in columns from the top left, in
+/// line with the icons there.
+fn free_place(taken: &[(i32, i32)], area: &RECT, step: POINT) -> Option<(i32, i32)> {
+    let inside = |t: &&(i32, i32)| {
+        (area.left..area.right).contains(&t.0) && (area.top..area.bottom).contains(&t.1)
+    };
+    let (x, y) = taken
+        .iter()
+        .filter(inside)
+        .min()
+        .map_or((0, 0), |t| (t.0 - area.left, t.1 - area.top));
+    let column = |x| {
+        (area.top + y % step.y..=area.bottom - step.y)
+            .step_by(step.y as usize)
+            .map(move |y| (x, y))
+    };
+    (area.left + x % step.x..=area.right - step.x)
+        .step_by(step.x as usize)
+        .flat_map(column)
+        .find(|p| !taken.iter().any(|t| overlap(*t, *p, step)))
 }
 
 /// Whether enough of an icon at `at` is on a monitor to be seen and dragged.
@@ -750,13 +903,30 @@ pub fn used(desktop: HWND) {
     }
 }
 
-/// Saves the icons' places, size and arrangement if they changed.
-pub fn save() {
+/// `TIMER_SAVE`.
+pub fn save_used(desktop: HWND) {
+    if !save() {
+        sync_soon(desktop);
+    }
+}
+
+/// Saves the icons' places, size and arrangement if they changed. False when
+/// other icons are there than before: Windows may have moved some for them,
+/// so `sync` must put those back first.
+fn save() -> bool {
     // While icons are being put back, their places mean nothing yet.
     let Some(Some(folder)) = with(|i| i.placing.is_none().then(|| i.folder.clone())) else {
-        return;
+        return true;
     };
     let now = on_screen(&folder);
+    if with(|i| !now.is_empty() && !now.keys().eq(i.before.keys())) == Some(true) {
+        // What was dragged is known all the same.
+        let dragged = with(|i| std::mem::take(&mut i.unsaved).then(|| i.layout.clone()));
+        if let Some(Some(l)) = dragged {
+            l.save();
+        }
+        return false;
+    }
     let (mut mode, mut size) = (FVM_ICON, 0);
     let flags = unsafe {
         let _ = folder.GetViewModeAndIconSize(&mut mode, &mut size);
@@ -772,7 +942,7 @@ pub fn save() {
             l.flags = f & KEPT_FLAGS;
         }
         i.before = now;
-        (l != i.layout).then(|| {
+        (std::mem::take(&mut i.unsaved) || l != i.layout).then(|| {
             i.layout = l.clone();
             l
         })
@@ -780,6 +950,7 @@ pub fn save() {
     if let Some(Some(l)) = changed {
         l.save();
     }
+    true
 }
 
 /// Keys for the icons (F2, Delete, Ctrl+C...). True when one was handled.
@@ -978,6 +1149,46 @@ mod tests {
         // An empty answer forgets nothing.
         l.note(&BTreeMap::new(), &now);
         assert_eq!(l.places.len(), 1);
+    }
+
+    #[test]
+    fn an_icon_moved_away_is_put_back_until_it_stays() {
+        // Put in its place, then moved for new icons, then for more of them.
+        let mut p = Put::default();
+        assert!(p.again((0, 300)));
+        assert!(p.again((0, 300)));
+        assert!(p.again((0, 600)));
+        // Windows' grid has it a little off: left alone the second time.
+        let mut p = Put::default();
+        assert!(p.again((500, 500)));
+        assert!(p.again((21, 2)));
+        assert!(!p.again((21, 2)));
+        // Never without end.
+        let mut p = Put::default();
+        assert_eq!((0..50).filter(|n| p.again((*n, 0))).count(), 8);
+    }
+
+    #[test]
+    fn a_new_icon_goes_to_the_first_free_place() {
+        let area = RECT {
+            left: 0,
+            top: 40,
+            right: 300,
+            bottom: 340,
+        };
+        let step = POINT { x: 75, y: 100 };
+        let free = |taken: &[(i32, i32)]| free_place(taken, &area, step);
+        assert_eq!(free(&[]), Some((0, 40)));
+        assert_eq!(free(&[(21, 42), (21, 242)]), Some((21, 142)));
+        assert_eq!(free(&[(21, 42), (21, 142), (21, 242)]), Some((96, 42)));
+        // One between two places takes up both.
+        assert_eq!(free(&[(21, 42), (21, 190)]), Some((96, 42)));
+        // Icons on another monitor don't count.
+        assert_eq!(free(&[(21, -900)]), Some((0, 40)));
+        let full: Vec<_> = (0..4)
+            .flat_map(|x| (0..3).map(move |y| (x * 75, 40 + y * 100)))
+            .collect();
+        assert_eq!(free(&full), None);
     }
 
     #[test]
