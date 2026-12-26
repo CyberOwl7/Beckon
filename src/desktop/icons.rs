@@ -356,6 +356,13 @@ unsafe extern "system" fn behind(
             let at = (*(l.0 as *const NMLISTVIEW)).ptAction;
             dropping::from_here(at, || DefSubclassProc(h, msg, w, l))
         }
+        // Something may have been chosen from Windows' menu ("Auto arrange").
+        WM_EXITMENULOOP => {
+            if let Ok(desktop) = GetParent(h) {
+                used(desktop);
+            }
+            DefSubclassProc(h, msg, w, l)
+        }
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(h, Some(behind), 1);
             DefSubclassProc(h, msg, w, l)

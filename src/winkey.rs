@@ -10,7 +10,7 @@
 //! are untouched.
 //!
 //! When the desktop itself has focus (not a window, not an icon being
-//! renamed), a letter or digit typed without Ctrl, Alt or Win is kept from the
+//! renamed, not a menu), a letter or digit typed without Ctrl, Alt or Win is kept from the
 //! desktop and sent to Beckon, which opens the start menu with it.
 
 use std::cell::Cell;
@@ -50,7 +50,8 @@ pub fn key_held(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// True when the desktop (Progman/WorkerW) is in front and nothing on it is being edited.
+/// True when the desktop (Progman/WorkerW) is in front and nothing on it takes
+/// letters itself: a name being edited, or a menu, where they choose an entry.
 fn desktop_focused() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -66,13 +67,12 @@ fn desktop_focused() -> bool {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        if GetGUIThreadInfo(tid, &mut gui).is_ok()
-            && !gui.hwndFocus.is_invalid()
-            && crate::util::class_name(gui.hwndFocus) == "Edit"
-        {
-            return false;
+        if GetGUIThreadInfo(tid, &mut gui).is_err() {
+            return true;
         }
-        true
+        let menu = (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0;
+        let edit = !gui.hwndFocus.is_invalid() && crate::util::class_name(gui.hwndFocus) == "Edit";
+        !menu && !edit
     }
 }
 
