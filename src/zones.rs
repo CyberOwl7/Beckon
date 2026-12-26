@@ -162,6 +162,17 @@ pub fn layout_for(m: &Monitor) -> Vec<Frac> {
         .unwrap_or_else(|| preset(auto_layout(m)).unwrap_or_default())
 }
 
+/// The zones windows are put in on monitor `m`, in pixels: its layout, or its
+/// two halves when that has only one zone.
+pub fn rects_for(m: &Monitor) -> Vec<RECT> {
+    let mut fracs = layout_for(m);
+    if fracs.len() < 2 {
+        fracs = vec![Frac(0.0, 0.0, 0.5, 1.0), Frac(0.5, 0.0, 0.5, 1.0)];
+    }
+    let gap = gap().min(64) as i32;
+    fracs.iter().map(|f| zone_rect(m.work, *f, gap)).collect()
+}
+
 /// Saves `zones` as the custom layout of monitor `m` and assigns it.
 pub fn save_custom(m: &Monitor, zones: &[Frac]) {
     let name = format!("custom-{}", m.number);
@@ -244,6 +255,37 @@ pub fn zone_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
         .min_by_key(|(_, r)| dist(r))
         .filter(|(_, r)| dist(r) < 64 * 64)
         .map(|(i, _)| i)
+}
+
+/// How much of `a` lies in `b`, 0 to 1.
+fn share_in(a: &RECT, b: &RECT) -> f32 {
+    let area = |r: &RECT| (r.right - r.left).max(0) as f32 * (r.bottom - r.top).max(0) as f32;
+    let both = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    if both.left >= both.right || both.top >= both.bottom {
+        return 0.0;
+    }
+    area(&both) / area(a).max(1.0)
+}
+
+/// Where a window that covered `was` belongs among `rects`, after the zones
+/// changed: over all zones that lie mostly in it, else in the one most like it.
+pub fn closest(rects: &[RECT], was: &RECT) -> Option<RECT> {
+    let inside: Vec<usize> = (0..rects.len())
+        .filter(|&i| share_in(&rects[i], was) > 0.6)
+        .collect();
+    if let Some((_, r)) = span_all(rects, &inside) {
+        return Some(r);
+    }
+    let alike = |r: &RECT| share_in(r, was) * share_in(was, r);
+    rects
+        .iter()
+        .max_by(|a, b| alike(a).total_cmp(&alike(b)))
+        .copied()
 }
 
 /// The zones pointed at: the one under the point, or near a line between
@@ -551,6 +593,34 @@ mod tests {
         // A whole rectangle of zones: the one below the first comes along.
         assert_eq!(span_all(&pg, &at).unwrap().0, vec![0, 1, 2]);
         assert!(span_all(&pg, &[]).is_none());
+    }
+
+    #[test]
+    fn windows_find_their_zone_after_a_change() {
+        let a = RECT {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 1000,
+        };
+        let rects = |z: &[Frac]| -> Vec<RECT> { z.iter().map(|f| zone_rect(a, *f, 0)).collect() };
+        let of = |name: &str| rects(&preset(name).unwrap());
+        // The same place under a new line.
+        let halves = of("columns-2");
+        let uneven = rects(&[Frac(0.0, 0.0, 0.3, 1.0), Frac(0.3, 0.0, 0.7, 1.0)]);
+        assert_eq!(closest(&uneven, &halves[0]), Some(uneven[0]));
+        assert_eq!(closest(&uneven, &halves[1]), Some(uneven[1]));
+        // Three columns and back: each window to its own.
+        let (wide, thirds) = (of("wide-center"), of("columns-3"));
+        for i in 0..3 {
+            assert_eq!(closest(&thirds, &wide[i]), Some(thirds[i]));
+            assert_eq!(closest(&wide, &thirds[i]), Some(wide[i]));
+        }
+        // A wide center is the two middle ones of four.
+        let four = of("columns-4");
+        assert_eq!(closest(&four, &wide[1]), Some(union(&four[1], &four[2])));
+        assert_eq!(closest(&halves, &wide[0]), Some(halves[0]));
+        assert_eq!(closest(&halves, &wide[2]), Some(halves[1]));
     }
 
     #[test]

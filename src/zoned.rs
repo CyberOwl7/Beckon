@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{layout, util};
+use crate::layout::Frac;
+use crate::monitors::Monitor;
+use crate::{layout, util, zones};
 
 /// How long a window gets to come to rest after it was put in a zone.
 const SETTLE_MS: u32 = 150;
@@ -41,6 +43,14 @@ struct Zoned {
     before: Option<Size>,
     placed: Instant,
     settled: bool,
+    /// Where it was first put, as shares of the work area: when the zones
+    /// change (and change back), its new place is found from this.
+    home: Frac,
+    /// The zones changed while it was minimized or maximized.
+    waiting: bool,
+    /// Stretched with the keyboard: the zone it started from, and the one the
+    /// other end is in.
+    ends: Option<(usize, usize)>,
 }
 
 thread_local! {
@@ -97,6 +107,27 @@ pub fn size_before(hwnd: HWND) -> Option<Size> {
     with_placed(hwnd, |e| e.before).flatten()
 }
 
+/// Where a window in a zone belongs (it may be larger, if the app insists).
+pub fn zone_of(hwnd: HWND) -> Option<RECT> {
+    with_placed(hwnd, |e| e.target)
+}
+
+/// The ends of a window stretched with `stretch`.
+pub fn ends(hwnd: HWND) -> Option<(usize, usize)> {
+    with_placed(hwnd, |e| e.ends).flatten()
+}
+
+/// `place` over the zones from one to another; `ends` tells the next stretch.
+pub fn stretch(hwnd: HWND, target: RECT, ends: (usize, usize)) {
+    place(hwnd, target);
+    let h = util::hwnd_to_isize(hwnd);
+    ZONED.with(|z| {
+        if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
+            e.ends = Some(ends);
+        }
+    });
+}
+
 /// Puts the window in a zone (or several, `target` around them).
 pub fn place(hwnd: HWND, target: RECT) {
     let before = size_before(hwnd).or_else(|| size_of(hwnd));
@@ -106,6 +137,31 @@ pub fn place(hwnd: HWND, target: RECT) {
 /// `place`, for a window that had the size `before` when it was last outside
 /// zones.
 pub fn place_from(hwnd: HWND, target: RECT, before: Option<Size>) {
+    let home = monitor_of(&target).map_or(Frac(0.0, 0.0, 1.0, 1.0), |m| share_of(&target, &m.work));
+    put(hwnd, target, before, home);
+}
+
+fn monitor_of(r: &RECT) -> Option<Monitor> {
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    crate::monitors::all()
+        .into_iter()
+        .find(|m| zones::rect_contains(&m.rect, x, y))
+}
+
+fn share_of(r: &RECT, work: &RECT) -> Frac {
+    let (w, h) = (
+        (work.right - work.left).max(1) as f32,
+        (work.bottom - work.top).max(1) as f32,
+    );
+    Frac(
+        (r.left - work.left) as f32 / w,
+        (r.top - work.top) as f32 / h,
+        (r.right - r.left) as f32 / w,
+        (r.bottom - r.top) as f32 / h,
+    )
+}
+
+fn put(hwnd: HWND, target: RECT, before: Option<Size>, home: Frac) {
     layout::place_rect(hwnd, target);
     let e = Zoned {
         hwnd: util::hwnd_to_isize(hwnd),
@@ -114,6 +170,9 @@ pub fn place_from(hwnd: HWND, target: RECT, before: Option<Size>) {
         before,
         placed: Instant::now(),
         settled: false,
+        home,
+        waiting: false,
+        ends: None,
     };
     ZONED.with(|z| {
         let mut z = z.borrow_mut();
@@ -177,8 +236,93 @@ pub fn forget(hwnd: HWND) {
     ZONED.with(|z| z.borrow_mut().retain(|e| e.hwnd != h));
 }
 
-/// Drops windows that are gone.
-pub fn prune() {
+/// The zones, the gap or the work area changed: windows in zones move along,
+/// once things have settled.
+pub fn zones_changed() {
+    thread_local! {
+        static TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    unsafe extern "system" fn due(_: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(None, id);
+        if TIMER.with(|t| t.get()) == id {
+            TIMER.with(|t| t.set(0));
+            follow_zones(false);
+        }
+    }
+    let new = unsafe { SetTimer(None, 0, 250, Some(due)) };
+    let old = TIMER.with(|t| t.replace(new));
+    if old != 0 {
+        unsafe {
+            let _ = KillTimer(None, old);
+        }
+    }
+}
+
+/// Puts every window that is in a zone where that zone is now. Minimized and
+/// maximized ones wait until they are back; `waiting` looks only at those.
+fn follow_zones(waiting: bool) {
+    let list: Vec<(isize, RECT, RECT, Option<Size>, Frac)> = ZONED.with(|z| {
+        z.borrow()
+            .iter()
+            .filter(|e| e.waiting || !waiting)
+            .map(|e| (e.hwnd, e.target, e.actual, e.before, e.home))
+            .collect()
+    });
+    if list.is_empty() {
+        return;
+    }
+    let mut known: Vec<(usize, Vec<RECT>)> = Vec::new();
+    for (h, target, actual, before, home) in list {
+        let hwnd = util::isize_to_hwnd(h);
+        let away = unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+        if away {
+            set_waiting(h, true);
+            continue;
+        }
+        set_waiting(h, false);
+        if !near(&layout::visible_frame(hwnd), &actual, TOLERANCE)
+            || crate::mouse::moving_window() == Some(hwnd)
+        {
+            continue;
+        }
+        let Some(m) = monitor_of(&target) else {
+            continue;
+        };
+        if !known.iter().any(|(n, _)| *n == m.number) {
+            known.push((m.number, zones::rects_for(&m)));
+        }
+        let rects = &known.iter().find(|(n, _)| *n == m.number).unwrap().1;
+        let was = zones::zone_rect(m.work, home, 0);
+        if let Some(to) = zones::closest(rects, &was).filter(|to| *to != target) {
+            put(hwnd, to, before, home);
+        }
+    }
+}
+
+fn set_waiting(h: isize, on: bool) {
+    ZONED.with(|z| {
+        if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
+            e.waiting = on;
+        }
+    });
+}
+
+/// Called when windows changed: drops the ones that are gone, and brings
+/// those to their zone that were away when it changed.
+pub fn windows_changed() {
+    prune();
+    let back = ZONED.with(|z| {
+        z.borrow().iter().any(|e| {
+            let h = util::isize_to_hwnd(e.hwnd);
+            e.waiting && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() }
+        })
+    });
+    if back {
+        follow_zones(true);
+    }
+}
+
+fn prune() {
     ZONED.with(|z| {
         z.borrow_mut()
             .retain(|e| unsafe { IsWindow(Some(util::isize_to_hwnd(e.hwnd))).as_bool() })
@@ -250,6 +394,36 @@ mod tests {
         assert!(size_before(h).is_none());
         close(h);
         assert!(ZONED.with(|z| z.borrow().is_empty()));
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn windows_follow_their_zones() {
+        zones::set_gap(0);
+        let m = crate::monitors::all().remove(0);
+        let left = zones::rects_for(&m)[0];
+        let h = open(WS_OVERLAPPEDWINDOW, rect(50, 50, 350, 250));
+        let away = open(WS_OVERLAPPEDWINDOW, rect(50, 50, 350, 250));
+        place(h, left);
+        place(away, left);
+        unsafe {
+            let _ = ShowWindow(away, SW_MINIMIZE);
+        }
+        zones::set_gap(20);
+        let now = zones::rects_for(&m)[0];
+        assert_ne!(now, left);
+        follow_zones(false);
+        assert!(near(&layout::visible_frame(h), &now, 0));
+        assert_eq!(size_before(h).unwrap().at(96), (300, 200));
+        // Minimized meanwhile: once it is back.
+        unsafe {
+            let _ = ShowWindow(away, SW_RESTORE);
+        }
+        windows_changed();
+        assert!(near(&layout::visible_frame(away), &now, 0));
+        zones::set_gap(0);
+        close(h);
+        close(away);
     }
 
     #[test]
