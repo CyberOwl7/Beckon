@@ -309,11 +309,16 @@ impl Default for Tray {
 pub struct Zones {
     /// Space in pixels between zones and around the screen edge.
     pub gap: u32,
+    /// Dragging the edge between two windows in zones resizes both.
+    pub resize_together: bool,
 }
 
 impl Default for Zones {
     fn default() -> Self {
-        Zones { gap: 8 }
+        Zones {
+            gap: 8,
+            resize_together: true,
+        }
     }
 }
 

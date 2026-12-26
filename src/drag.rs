@@ -9,6 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::ZoneTrigger;
+use crate::joint::Joint;
 use crate::theme::Theme;
 use crate::zoned::{self, Size};
 use crate::{layout, monitors, mouse, overlay, util, winlist};
@@ -22,6 +23,8 @@ pub struct Options {
     pub theme: Theme,
     pub gap: u32,
     pub trigger: ZoneTrigger,
+    /// Resizing a window in a zone resizes its neighbours along.
+    pub together: bool,
 }
 
 struct Drag {
@@ -30,6 +33,8 @@ struct Drag {
     /// The window (its outer rectangle) when the drag began.
     start: RECT,
     resizing: bool,
+    /// Resizing: the neighbours that follow.
+    joint: Option<Joint>,
     /// The size to give back: the window comes out of a zone.
     before: Option<Size>,
     /// It has that size again.
@@ -95,7 +100,10 @@ pub fn started(hwnd: HWND, press: POINT, options: Options) {
     let auto = !resizing
         && matches!(options.trigger, ZoneTrigger::Shift | ZoneTrigger::Always)
         && winlist::is_task_window(hwnd);
-    let timer = if auto || (before.is_some() && !resizing) {
+    let joint = (resizing && options.together)
+        .then(|| Joint::start(hwnd))
+        .flatten();
+    let timer = if auto || joint.is_some() || (before.is_some() && !resizing) {
         start_timer()
     } else {
         0
@@ -106,6 +114,7 @@ pub fn started(hwnd: HWND, press: POINT, options: Options) {
             options,
             start: outer(hwnd),
             resizing,
+            joint,
             before,
             restored: false,
             auto,
@@ -171,6 +180,12 @@ fn tick() {
     let show = DRAG.with(|d| {
         let mut d = d.borrow_mut();
         let d = d.as_mut()?;
+        if d.resizing {
+            if let Some(j) = d.joint.as_mut() {
+                j.follow(false);
+            }
+            return None;
+        }
         let now = outer(d.hwnd);
         let has_moved = moved(&d.start, &now);
         if let Some(size) = d.before.filter(|_| has_moved && !d.restored) {
@@ -238,7 +253,7 @@ fn same_size(a: &RECT, w: i32, h: i32) -> bool {
 
 /// The button was let go at `p` (or Esc ended the drag).
 pub fn ended(p: POINT) {
-    let Some(d) = stop() else {
+    let Some(mut d) = stop() else {
         if overlay::drag_active() {
             overlay::close();
         }
@@ -253,12 +268,24 @@ pub fn ended(p: POINT) {
         target = overlay::drag_target();
         overlay::close();
     }
-    if d.resizing || d.hwnd.is_invalid() {
+    if d.resizing {
+        let mut all = vec![d.hwnd];
+        if let Some(j) = d.joint.as_mut() {
+            // After Esc too: the window is back, so they go back with it.
+            j.follow(true);
+            all.extend(j.windows());
+        }
+        if d.before.is_some() {
+            zoned::resized(&all);
+        }
+        return;
+    }
+    if d.hwnd.is_invalid() {
         return;
     }
     if cancelled {
         if d.restored {
-            zoned::put_back(d.hwnd);
+            layout::move_outer(d.hwnd, d.start);
         }
         return;
     }
@@ -323,6 +350,7 @@ mod tests {
             theme: Theme::current(crate::config::ThemeMode::Dark, false),
             gap: 0,
             trigger: ZoneTrigger::Click,
+            together: true,
         };
         // Only clicked: it stays in its zone.
         started(h, press, o);

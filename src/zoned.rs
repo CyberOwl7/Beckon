@@ -43,6 +43,8 @@ struct Zoned {
     before: Option<Size>,
     placed: Instant,
     settled: bool,
+    /// It was resized in its zone, and `actual` is not up to date yet.
+    moving: bool,
     /// Where it was first put, as shares of the work area: when the zones
     /// change (and change back), its new place is found from this.
     home: Frac,
@@ -170,6 +172,7 @@ fn put(hwnd: HWND, target: RECT, before: Option<Size>, home: Frac) {
         before,
         placed: Instant::now(),
         settled: false,
+        moving: false,
         home,
         waiting: false,
         ends: None,
@@ -216,18 +219,51 @@ unsafe extern "system" fn settle(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
-/// Puts a window back where its zone is, after a drag that was cancelled.
-pub fn put_back(hwnd: HWND) {
-    let h = util::hwnd_to_isize(hwnd);
-    let e = ZONED.with(|z| {
-        z.borrow()
-            .iter()
-            .find(|e| e.hwnd == h)
-            .map(|e| (e.target, e.before))
-    });
-    if let Some((target, before)) = e {
-        place_from(hwnd, target, before);
+/// The windows that are in zones right now, and in sight.
+pub fn in_place() -> Vec<HWND> {
+    let all: Vec<isize> = ZONED.with(|z| z.borrow().iter().map(|e| e.hwnd).collect());
+    all.into_iter()
+        .map(util::isize_to_hwnd)
+        .filter(|h| {
+            unsafe { IsWindowVisible(*h) }.as_bool()
+                && !crate::winlist::is_cloaked(*h)
+                && zone_of(*h).is_some()
+        })
+        .collect()
+}
+
+/// These windows were resized in their zones and still belong to them, until
+/// the zones change.
+pub fn resized(windows: &[HWND]) {
+    unsafe extern "system" fn arrived(_: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(None, id);
+        measure();
     }
+    ZONED.with(|z| {
+        for e in z.borrow_mut().iter_mut() {
+            if windows.iter().any(|h| util::hwnd_to_isize(*h) == e.hwnd) {
+                e.placed = Instant::now();
+                e.settled = true;
+                e.moving = true;
+            }
+        }
+    });
+    unsafe {
+        SetTimer(None, 0, SETTLE_MS * 2, Some(arrived));
+    }
+}
+
+/// Notes where the windows from `resized` ended up.
+fn measure() {
+    ZONED.with(|z| {
+        for e in z.borrow_mut().iter_mut().filter(|e| e.moving) {
+            e.moving = false;
+            let h = util::isize_to_hwnd(e.hwnd);
+            if !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+                e.actual = layout::visible_frame(h);
+            }
+        }
+    });
 }
 
 /// The window was taken out of its zone.
