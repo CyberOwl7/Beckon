@@ -94,6 +94,7 @@ mod vdesk;
 mod winkey;
 mod winlist;
 mod zoned;
+mod zonekeys;
 mod zones;
 
 use std::process::ExitCode;
