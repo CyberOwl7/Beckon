@@ -15,6 +15,7 @@ use crate::zoned::{self, Size};
 use crate::{layout, monitors, mouse, overlay, util, winlist};
 
 const TICK_MS: u32 = 15;
+const HELD_MS: u32 = 150;
 /// A window that moved less than this was only clicked.
 const MOVED: i32 = 4;
 
@@ -37,7 +38,7 @@ struct Drag {
     joint: Option<Joint>,
     /// The size to give back: the window comes out of a zone.
     before: Option<Size>,
-    /// It has that size again.
+    /// It got that size as the drag began.
     restored: bool,
     /// The zones may come up without a right-click: it is an app's window,
     /// not a dialog or a palette.
@@ -47,8 +48,21 @@ struct Drag {
     timer: usize,
 }
 
+/// A window in a zone, held by its title bar: about to be dragged, or only
+/// clicked.
+struct Held {
+    hwnd: HWND,
+    /// Its place in the zone (the outer rectangle).
+    start: RECT,
+    before: Size,
+    /// The button was up already when last looked at.
+    up: bool,
+    timer: usize,
+}
+
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 fn outer(hwnd: HWND) -> RECT {
@@ -59,10 +73,27 @@ fn outer(hwnd: HWND) -> RECT {
     r
 }
 
-/// Whether pressing the button at `press` takes hold of the window's border.
-/// Asked of the window itself, and for apps that run their own resizing, seen
-/// from the pointer's shape.
-fn takes_border(hwnd: HWND, press: POINT) -> bool {
+/// Whether a window went from `a` to `b` whole. One that is resized keeps the
+/// opposite edge where it is.
+fn slid(a: &RECT, b: &RECT) -> bool {
+    (a.left != b.left || a.top != b.top)
+        && a.right - a.left == b.right - b.left
+        && a.bottom - a.top == b.bottom - b.top
+}
+
+/// Whether the drag that began at `press` resizes the window. By now it can
+/// have moved away from there, and what is at that point says nothing.
+fn resizes(hwnd: HWND, press: POINT) -> bool {
+    let was = mouse::press_on(hwnd);
+    if was.is_some_and(|p| p.zoomed || p.shrunk) {
+        return false;
+    }
+    let was = was.map_or_else(|| outer(hwnd), |p| p.rect);
+    !slid(&was, &outer(hwnd)) && takes_border(hwnd, press) && !slid(&was, &outer(hwnd))
+}
+
+/// What the window says is at `press`.
+fn hit_test(hwnd: HWND, press: POINT) -> u32 {
     let at = (press.y as u32 & 0xFFFF) << 16 | (press.x as u32 & 0xFFFF);
     let mut hit = 0usize;
     unsafe {
@@ -75,12 +106,20 @@ fn takes_border(hwnd: HWND, press: POINT) -> bool {
             50,
             Some(&mut hit),
         );
-        if hit as u32 == HTCAPTION {
-            return false;
-        }
-        if (HTLEFT..=HTBOTTOMRIGHT).contains(&(hit as u32)) || hit as u32 == HTGROWBOX {
-            return true;
-        }
+    }
+    hit as u32
+}
+
+/// Whether pressing the button at `press` takes hold of the window's border.
+/// Asked of the window itself, and for apps that run their own resizing, seen
+/// from the pointer's shape.
+fn takes_border(hwnd: HWND, press: POINT) -> bool {
+    match hit_test(hwnd, press) {
+        HTCAPTION => return false,
+        HTLEFT..=HTBOTTOMRIGHT | HTGROWBOX => return true,
+        _ => {}
+    }
+    unsafe {
         let mut c = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
@@ -92,10 +131,78 @@ fn takes_border(hwnd: HWND, press: POINT) -> bool {
     }
 }
 
+/// The left button went down at `at` on a window that is in a zone. Held by
+/// the title bar, it gets its old size the moment a drag begins.
+pub fn pressed(at: POINT) {
+    let_go();
+    let Some(hwnd) = mouse::pressed_window(at) else {
+        return;
+    };
+    let Some(before) = zoned::size_before(hwnd) else {
+        return;
+    };
+    let start = outer(hwnd);
+    let (w, h) = before.at(monitors::dpi_of_window(hwnd));
+    if hit_test(hwnd, at) != HTCAPTION {
+        return;
+    }
+    if !same_size(&start, w, h) && !mouse::shrink_on_drag(at, resized_under(&start, w, h, at)) {
+        return;
+    }
+    let timer = unsafe { SetTimer(None, 0, HELD_MS, Some(on_held)) };
+    HELD.with(|p| {
+        *p.borrow_mut() = Some(Held {
+            hwnd,
+            start,
+            before,
+            up: false,
+            timer,
+        })
+    });
+}
+
+fn let_go() -> Option<Held> {
+    let p = HELD.with(|p| p.borrow_mut().take())?;
+    unsafe {
+        let _ = KillTimer(None, p.timer);
+    }
+    Some(p)
+}
+
+/// The window got its old size, but no drag came of it: back into the zone.
+unsafe extern "system" fn on_held(_: HWND, _: u32, id: usize, _: u32) {
+    let over = HELD.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(p) = p.as_mut().filter(|p| p.timer == id) else {
+            let _ = KillTimer(None, id);
+            return false;
+        };
+        // Asked twice, for a drag whose start is still on its way here.
+        let up = mouse::press_on(p.hwnd).is_none_or(|m| m.up);
+        std::mem::replace(&mut p.up, up) && up
+    });
+    if !over {
+        return;
+    }
+    if let Some(p) = let_go() {
+        if mouse::press_on(p.hwnd).is_some_and(|m| m.shrunk) {
+            layout::move_outer(p.hwnd, p.start);
+        }
+    }
+}
+
 pub fn started(hwnd: HWND, press: POINT, options: Options) {
     stop();
-    let before = zoned::size_before(hwnd);
-    let resizing = takes_border(hwnd, press);
+    let held = let_go().filter(|p| p.hwnd == hwnd);
+    let was = mouse::press_on(hwnd);
+    let restored = held.is_some() && was.is_some_and(|p| p.shrunk);
+    let start = match (&held, was) {
+        (Some(p), _) => p.start,
+        (None, Some(p)) if !p.zoomed => p.rect,
+        _ => outer(hwnd),
+    };
+    let before = held.map(|p| p.before).or_else(|| zoned::size_before(hwnd));
+    let resizing = resizes(hwnd, press);
     mouse::set_resizing(resizing);
     let auto = !resizing
         && matches!(options.trigger, ZoneTrigger::Shift | ZoneTrigger::Always)
@@ -103,7 +210,7 @@ pub fn started(hwnd: HWND, press: POINT, options: Options) {
     let joint = (resizing && options.together)
         .then(|| Joint::start(hwnd))
         .flatten();
-    let timer = if auto || joint.is_some() || (before.is_some() && !resizing) {
+    let timer = if auto || joint.is_some() {
         start_timer()
     } else {
         0
@@ -112,11 +219,11 @@ pub fn started(hwnd: HWND, press: POINT, options: Options) {
         *d.borrow_mut() = Some(Drag {
             hwnd,
             options,
-            start: outer(hwnd),
+            start,
             resizing,
             joint,
             before,
-            restored: false,
+            restored,
             auto,
             manual: None,
             timer,
@@ -169,12 +276,6 @@ fn moved(from: &RECT, to: &RECT) -> bool {
     (from.left - to.left).abs() >= MOVED || (from.top - to.top).abs() >= MOVED
 }
 
-/// Whether a window at `r` still is under the pointer once it is `w` by `h`.
-fn stays_under(r: &RECT, w: i32, h: i32, p: POINT) -> bool {
-    const EDGE: i32 = 40;
-    p.x >= r.left && p.x < r.left + w - EDGE && p.y >= r.top && p.y < r.top + h
-}
-
 fn tick() {
     let p = util::pointer();
     let show = DRAG.with(|d| {
@@ -188,16 +289,6 @@ fn tick() {
         }
         let now = outer(d.hwnd);
         let has_moved = moved(&d.start, &now);
-        if let Some(size) = d.before.filter(|_| has_moved && !d.restored) {
-            // Windows keeps track of the drag from the window's corner, which
-            // therefore can't move. Held too far right for the old size, the
-            // window gets it when it is let go.
-            let (w, h) = size.at(monitors::dpi_of_window(d.hwnd));
-            if stays_under(&now, w, h, p) {
-                d.restored = true;
-                resize(d.hwnd, w, h);
-            }
-        }
         let auto = d.auto
             && has_moved
             && match d.options.trigger {
@@ -213,20 +304,6 @@ fn tick() {
         (true, false) => overlay::show_drag(p, o.theme, o.gap),
         (false, true) => overlay::close(),
         (false, false) => {}
-    }
-}
-
-fn resize(hwnd: HWND, w: i32, h: i32) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        );
     }
 }
 
@@ -298,7 +375,7 @@ pub fn ended(p: POINT) {
         return;
     }
     let now = outer(d.hwnd);
-    let Some(size) = d.before.filter(|_| moved(&d.start, &now)) else {
+    let Some(size) = d.before.filter(|_| d.restored || moved(&d.start, &now)) else {
         return;
     };
     zoned::forget(d.hwnd);
@@ -329,10 +406,6 @@ mod tests {
     #[test]
     fn the_old_size_comes_back_under_the_pointer() {
         let p = |x| POINT { x, y: 10 };
-        // Held near the left: it can shrink while it is dragged.
-        assert!(stays_under(&ZONE, 600, 400, p(1300)));
-        // Held near the right end: it would shrink away from the pointer.
-        assert!(!stays_under(&ZONE, 600, 400, p(1900)));
         let r = resized_under(&ZONE, 600, 400, p(1900));
         assert_eq!((r.left, r.right, r.bottom), (1360, 1960, 400));
         // Moved with the keyboard, the pointer may be anywhere.
@@ -365,6 +438,81 @@ mod tests {
         assert!(r.left < 550 && r.right > 550);
         assert!(zoned::size_before(h).is_none());
         close(h);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn the_old_size_is_there_from_the_start_of_the_drag() {
+        use crate::zoned::test_window::{close, open_app, pump, rect};
+        let h = open_app(rect(50, 50, 350, 250), 100);
+        let zone = rect(0, 0, 500, 500);
+        let at = POINT { x: 250, y: 10 };
+        let to = POINT { x: 258, y: 16 };
+        let o = Options {
+            theme: Theme::current(crate::config::ThemeMode::Dark, false),
+            gap: 0,
+            trigger: ZoneTrigger::Click,
+            together: true,
+        };
+        zoned::place(h, zone);
+        pump(600);
+        let size = || {
+            let r = outer(h);
+            (r.right - r.left, r.bottom - r.top)
+        };
+        // Pulled a little, but no drag came of it: back into the zone.
+        mouse::test_left(h, WM_LBUTTONDOWN, at);
+        pressed(at);
+        mouse::test_left(h, WM_MOUSEMOVE, to);
+        assert_eq!(size(), (300, 200));
+        mouse::test_left(h, WM_LBUTTONUP, to);
+        pump(500);
+        assert_eq!(outer(h), zone);
+        assert!(zoned::size_before(h).is_some());
+        // Dragged: small from the start, and it stays so.
+        mouse::test_left(h, WM_LBUTTONDOWN, at);
+        pressed(at);
+        mouse::test_left(h, WM_MOUSEMOVE, to);
+        started(h, at, o);
+        assert!(!mouse::test_resizing());
+        layout::move_outer(h, rect(200, 100, 500, 300));
+        mouse::test_left(h, WM_LBUTTONUP, to);
+        ended(to);
+        pump(400);
+        assert_eq!(outer(h), rect(200, 100, 500, 300));
+        assert!(zoned::size_before(h).is_none());
+        close(h);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_quick_drag_down_is_no_resizing() {
+        use crate::zoned::test_window::{close, open_app, rect};
+        let h = open_app(rect(100, 100, 500, 400), 100);
+        let at = POINT { x: 300, y: 110 };
+        mouse::test_left(h, WM_LBUTTONDOWN, at);
+        assert!(!resizes(h, at));
+        // The press point is on the top border by now.
+        layout::move_outer(h, rect(100, 109, 500, 409));
+        assert!(takes_border(h, at));
+        assert!(!resizes(h, at));
+        layout::move_outer(h, rect(100, 100, 500, 400));
+        let border = POINT { x: 300, y: 101 };
+        mouse::test_left(h, WM_LBUTTONDOWN, border);
+        layout::move_outer(h, rect(100, 103, 500, 400));
+        assert!(resizes(h, POINT { x: 300, y: 104 }));
+        close(h);
+    }
+
+    #[test]
+    fn a_window_that_slides_is_not_resized() {
+        let mut to = ZONE;
+        assert!(!slid(&ZONE, &to));
+        // The top border pulled down.
+        to.top += 30;
+        assert!(!slid(&ZONE, &to));
+        to.bottom += 30;
+        assert!(slid(&ZONE, &to));
     }
 
     #[test]

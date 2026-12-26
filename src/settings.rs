@@ -1882,7 +1882,7 @@ impl Settings {
             Page::Zones => {
                 r.push(choice(
                     "Show zones while dragging a window",
-                    "Let go over a zone to put the window there, or over the line between two zones to cover both",
+                    "Let go over a zone, or on the line between two to cover both",
                     &[
                         ("click", "Right-click"),
                         ("shift", "Hold Shift"),

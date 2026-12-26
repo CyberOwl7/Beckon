@@ -738,8 +738,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let p = screen_point(hwnd, lparam);
             with(|o| {
                 o.cursor = p;
-                o.shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                o.free = GetKeyState(VK_MENU.0 as i32) < 0;
+                o.shift = crate::winkey::key_held(VK_SHIFT);
+                o.free = crate::winkey::key_held(VK_MENU);
                 if let Some(mut d) = o.drag_div {
                     let to = o.line_at(p, d.vertical, None);
                     o.preset = None;
@@ -753,7 +753,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         (WM_LBUTTONDOWN, Some(Mode::Editor)) => {
             let p = screen_point(hwnd, lparam);
-            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let shift = crate::winkey::key_held(VK_SHIFT);
             let capture = with(|o| {
                 o.cursor = p;
                 if let Some(d) = o.divider_at(p) {

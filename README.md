@@ -519,7 +519,7 @@ Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide ce
 - **Drag into a zone:** while dragging a window by its title bar, click the right mouse button. The zones appear; release the left button over one to snap the window into it. Click right again to hide the zones and drop normally. Settings > Zones can also show them while `Shift` is held, or on every drag (a right-click then hides them).
 - **Two zones at once:** let go over the line between two zones to cover both; where more zones meet, all of them.
 - **Span zones:** hold `Ctrl` while dragging over zones to cover every zone between the first and the current one.
-- **Out of a zone:** a window dragged out of its zone gets back the size it had before.
+- **Out of a zone:** a window dragged out of its zone gets back the size it had before, as soon as you drag it. If you first hold it still for a moment, it changes when you let go.
 - **Changing zones:** windows in zones move along when you change the layout or the gap.
 - **Resize neighbors together:** dragging the edge between two windows in zones resizes both, and every other window along that edge. The layout itself stays as it is. Settings > Zones turns this off.
 - **Windows that don't fit:** one with a fixed size goes to the middle of the zone; one that needs more room than the zone has stays on the screen.

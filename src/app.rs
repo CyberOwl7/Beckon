@@ -81,6 +81,8 @@ pub enum Action {
     /// The user began to move or resize a window; the point is where the
     /// button went down.
     DragStarted,
+    /// The left button went down on a window that is in a zone.
+    ZonedPress,
     /// It ended; the point is where the button was let go.
     DragEnded,
     EscapeHatch,
@@ -128,6 +130,7 @@ impl Action {
             Action::DesktopRightClick => 16,
             Action::DesktopIcon => 17,
             Action::DragStarted => 18,
+            Action::ZonedPress => 19,
             Action::Profile(i) => 100 + i,
         }
     }
@@ -152,6 +155,7 @@ impl Action {
             16 => Action::DesktopRightClick,
             17 => Action::DesktopIcon,
             18 => Action::DragStarted,
+            19 => Action::ZonedPress,
             n if (100..200).contains(&n) => Action::Profile(n - 100),
             _ => Action::None,
         }
@@ -713,6 +717,7 @@ impl App {
                 };
                 PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragStarted(target, at, o))));
             }
+            Action::ZonedPress => crate::drag::pressed(at),
             Action::ZonesToggle => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragToggle))),
             Action::DragEnded => PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragEnded(at)))),
             Action::ZoneEditor => {
