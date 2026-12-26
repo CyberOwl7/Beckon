@@ -1,6 +1,6 @@
 //! Zone overlays:
-//! - the drag overlay, shown while a window is being dragged (left held + right click),
-//!   which highlights the zone under the pointer and snaps the window there on release;
+//! - the drag overlay, shown while a window is being dragged ,
+//!   which highlights the zone under the pointer (`drag` runs it);
 //! - the zone editor, a full-screen editor for one monitor's layout.
 
 use std::cell::RefCell;
@@ -17,11 +17,10 @@ use crate::monitors::Monitor;
 use crate::render::{RectF, Rgba, Surface};
 use crate::theme::Theme;
 use crate::zones::{self, Divider};
-use crate::{layout, util, winlist};
+use crate::{util, winlist};
 
 const CLASS: &str = "Beckon.Zones";
-const TIMER_TRACK: usize = 1;
-const TIMER_MESSAGE: usize = 2;
+const TIMER_MESSAGE: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -40,7 +39,6 @@ struct Overlay {
     /// Zone rectangles in screen pixels.
     rects: Vec<RECT>,
     // Drag mode.
-    target: HWND,
     hover: Option<usize>,
     anchor: Option<usize>,
     selection: Vec<usize>,
@@ -83,69 +81,28 @@ pub fn drag_active() -> bool {
     with(|o| o.mode == Mode::Drag).unwrap_or(false)
 }
 
-/// Right click during a drag: show the zones, or hide them if they are showing.
-pub fn toggle_drag(target: HWND, theme: Theme, gap: u32) {
-    if drag_active() {
-        close();
-        return;
-    }
+/// Shows the zones of the monitor at `p` while a window is dragged.
+pub fn show_drag(p: POINT, theme: Theme, gap: u32) {
     close();
-    let Some(m) = monitor_at(cursor()) else {
+    let Some(m) = monitor_at(p) else {
         return;
     };
-    if open(Mode::Drag, m, theme, gap, target).is_some() {
-        if let Some(h) = with(|o| o.hwnd) {
-            unsafe {
-                let _ = SetTimer(Some(h), TIMER_TRACK, 15, None);
-            }
-        }
-        tick();
+    if open(Mode::Drag, m, theme, gap).is_some() {
+        follow(p);
     }
 }
 
-/// The drag finished: snap the window into the highlighted zone(s).
-pub fn drag_ended() {
-    if !drag_active() {
-        return;
-    }
-    let result = with(|o| (o.target, o.target_rect)).unwrap_or((HWND::default(), None));
-    close();
-    if crate::mouse::drag_cancelled() {
-        return;
-    }
-    if let (h, Some(r)) = result {
-        if !h.is_invalid() {
-            layout::place_rect(h, r);
-            winlist::activate(h);
-            // Some windows finish their own move loop after the end event and
-            // put themselves back where the drag left them; place them again.
-            PENDING_PLACE.with(|p| p.set(Some((h.0 as isize, r))));
-            unsafe {
-                SetTimer(None, 0, 150, Some(replace_after_drag));
-            }
-        }
-    }
-}
-
-thread_local! {
-    static PENDING_PLACE: std::cell::Cell<Option<(isize, RECT)>> = const { std::cell::Cell::new(None) };
-}
-
-unsafe extern "system" fn replace_after_drag(_: HWND, _: u32, id: usize, _: u32) {
-    let _ = KillTimer(None, id);
-    if let Some((h, r)) = PENDING_PLACE.with(|p| p.take()) {
-        let h = util::isize_to_hwnd(h);
-        if IsWindow(Some(h)).as_bool() {
-            layout::place_rect(h, r);
-        }
-    }
+/// Where a dragged window goes when it is let go now, if the zones are up and
+/// one is pointed at.
+pub fn drag_target() -> Option<RECT> {
+    with(|o| o.target_rect.filter(|_| o.mode == Mode::Drag)).flatten()
 }
 
 /// Opens the zone editor on the monitor at `at`.
 pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
     close();
     let Some(m) = monitor_at(at) else { return };
-    if let Some(h) = open(Mode::Editor, m, theme, gap, HWND::default()) {
+    if let Some(h) = open(Mode::Editor, m, theme, gap) {
         with(|o| o.cursor = cursor());
         paint();
         fade_in(h, SW_SHOW);
@@ -163,7 +120,7 @@ fn fade_in(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     crate::panel::show(hwnd, cmd, motion, 0.0, crate::anim::TIP_MS);
 }
 
-fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32, target: HWND) -> Option<HWND> {
+fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
     let hwnd = match create_window(mode, &m) {
         Ok(h) => h,
         Err(e) => {
@@ -181,7 +138,6 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32, target: HWND) -> Option<
         gap: gap.min(64) as i32,
         zones,
         rects: Vec::new(),
-        target,
         hover: None,
         anchor: None,
         selection: Vec::new(),
@@ -459,23 +415,30 @@ fn paint() {
     }
 }
 
+/// How close to a line between zones covers both of them, in DIPs.
+const LINE_REACH: f32 = 24.0;
+
 /// Drag mode: follow the pointer, switch monitors, and update the highlighted zones.
-fn tick() {
-    let p = cursor();
-    // Moving to another monitor rebuilds the overlay there.
+pub fn follow(p: POINT) {
+    // On another monitor its overlay comes up first, in full, and then this
+    // one goes: nothing blinks.
     let switch = with(|o| {
         let h = unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
-        (h != o.monitor.handle).then_some((o.target, o.theme, o.gap as u32))
+        (o.mode == Mode::Drag && h != o.monitor.handle).then_some((
+            o.hwnd,
+            o.theme,
+            o.gap as u32,
+            o.surface.is_some(),
+        ))
     })
     .flatten();
-    if let Some((target, theme, gap)) = switch {
-        close();
-        if let Some(m) = monitor_at(p) {
-            if let Some(h) = open(Mode::Drag, m, theme, gap, target) {
-                unsafe {
-                    let _ = SetTimer(Some(h), TIMER_TRACK, 15, None);
-                }
-            }
+    let mut old = None;
+    if let Some((hwnd, theme, gap, shown)) = switch {
+        if monitor_at(p)
+            .and_then(|m| open(Mode::Drag, m, theme, gap))
+            .is_some()
+        {
+            old = Some((hwnd, shown));
         }
     }
     let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -488,14 +451,15 @@ fn tick() {
         } else {
             o.anchor = None;
         }
-        let (sel, rect) = match (o.anchor, hover) {
-            (Some(a), Some(b)) => {
-                let (s, r) = zones::span(&o.rects, a, b);
-                (s, Some(r))
+        let picked = match (o.anchor, hover) {
+            (Some(a), Some(b)) => Some(zones::span(&o.rects, a, b)),
+            (None, Some(_)) => {
+                let reach = (LINE_REACH * o.scale()) as i32 + o.gap / 2;
+                zones::span_all(&o.rects, &zones::zones_at(&o.rects, p.x, p.y, reach))
             }
-            (None, Some(b)) => (vec![b], Some(o.rects[b])),
-            _ => (Vec::new(), None),
+            _ => None,
         };
+        let (sel, rect) = picked.map_or((Vec::new(), None), |(s, r)| (s, Some(r)));
         o.hover = hover;
         let changed = sel != o.selection || o.surface.is_none();
         o.selection = sel;
@@ -504,8 +468,22 @@ fn tick() {
     });
     if let Some((hwnd, first)) = changed.flatten() {
         paint();
-        if first {
-            fade_in(hwnd, SW_SHOWNOACTIVATE);
+        match old {
+            Some((_, true)) if first => {
+                if let Some(m) = with(|o| o.surface.as_ref().map(Surface::motion)).flatten() {
+                    m.set(1.0, 0.0);
+                }
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            _ if first => fade_in(hwnd, SW_SHOWNOACTIVATE),
+            _ => {}
+        }
+    }
+    if let Some((h, _)) = old {
+        unsafe {
+            let _ = DestroyWindow(h);
         }
     }
 }
@@ -572,10 +550,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match (msg, mode) {
         (WM_NCHITTEST, Some(Mode::Drag)) => LRESULT(HTTRANSPARENT as isize),
         (WM_MOUSEACTIVATE, Some(Mode::Drag)) => LRESULT(MA_NOACTIVATE as isize),
-        (WM_TIMER, _) if wparam.0 == TIMER_TRACK => {
-            tick();
-            LRESULT(0)
-        }
         (WM_TIMER, _) if wparam.0 == TIMER_MESSAGE => {
             let _ = KillTimer(Some(hwnd), TIMER_MESSAGE);
             with(|o| o.message.clear());

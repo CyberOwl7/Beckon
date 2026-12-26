@@ -1559,12 +1559,6 @@ impl Settings {
                     c.mouse.desktop_right_click,
                     &["mouse", "desktop_right_click"],
                 ));
-                r.push(toggle(
-                    "Right-click while dragging a window to show zones",
-                    "Hold the left button on a window, then click right",
-                    c.mouse.zone_right_click,
-                    &["mouse", "zone_right_click"],
-                ));
                 r.push(number(
                     "Menu width",
                     "",
@@ -1886,6 +1880,18 @@ impl Settings {
                 }
             }
             Page::Zones => {
+                r.push(choice(
+                    "Show zones while dragging a window",
+                    "Let go over a zone to put the window there, or over the line between two zones to cover both",
+                    &[
+                        ("click", "Right-click"),
+                        ("shift", "Hold Shift"),
+                        ("always", "Always"),
+                        ("off", "Off"),
+                    ],
+                    c.mouse.zone_trigger().as_str(),
+                    &["mouse", "zone_trigger"],
+                ));
                 r.push(number(
                     "Gap between zones",
                     "",

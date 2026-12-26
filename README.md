@@ -516,8 +516,11 @@ config.toml: `quiet_while_gaming`, `quiet_apps` and `quiet_strong` under
 
 Each monitor has a zone layout. Wide screens (2:1 or wider) start with a wide center column between two side columns; other screens start with two columns.
 
-- **Drag into a zone:** while dragging a window by its title bar, click the right mouse button. The zones appear; release the left button over one to snap the window into it. Click right again to hide the zones and drop normally.
+- **Drag into a zone:** while dragging a window by its title bar, click the right mouse button. The zones appear; release the left button over one to snap the window into it. Click right again to hide the zones and drop normally. Settings > Zones can also show them while `Shift` is held, or on every drag (a right-click then hides them).
+- **Two zones at once:** let go over the line between two zones to cover both; where more zones meet, all of them.
 - **Span zones:** hold `Ctrl` while dragging over zones to cover every zone between the first and the current one.
+- **Out of a zone:** a window dragged out of its zone gets back the size it had before.
+- **Windows that don't fit:** one with a fixed size goes to the middle of the zone; one that needs more room than the zone has stays on the screen.
 - **From the menu:** `Alt`+`Shift`+`L` lists the zones of the window's monitor under "Zones".
 - **Edit zones:** `Alt`+`Shift`+`Z` (or "Edit zones" in the Layout menu) opens the editor on the monitor under the pointer. Click a zone to split it, `Shift`+click to split it across, drag a line to resize, right-click a line to merge the zones on both sides. Keys `1`–`7` start from a preset (two, three or four columns, wide center, grid, priority grid, two rows), `Backspace` clears, `Enter` saves and `Esc` cancels.
 
@@ -534,7 +537,7 @@ gap = 8   # pixels between zones and around the edge
 | --- | --- |
 | Double right-click | Menu at the cursor |
 | Right-click the empty desktop | Menu at the cursor |
-| While dragging a window with the left button, click right | Show zones |
+| While dragging a window with the left button, click right | Show zones (or hold `Shift`, or always: Settings > Zones) |
 | `Alt` + `` ` `` | Menu at the cursor |
 | `Alt` + `Shift` + `W` / `Q` / `A` / `L` | Menu: windows / quick settings / apps / layout |
 | `Ctrl` + `Alt` + `Shift` + `B` | Escape hatch: bring the Windows taskbar back and pause Beckon (press again to resume) |
@@ -638,7 +641,7 @@ escape_hatch = "Ctrl+Alt+Shift+B"
 [mouse]
 menu_click = "right"         # "wheel" or "off"
 desktop_right_click = true
-zone_right_click = true
+zone_trigger = "click"       # "shift", "always" or "off"
 
 [bar]
 edge = "bottom"             # or "top"
