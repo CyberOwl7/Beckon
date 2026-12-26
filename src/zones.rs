@@ -246,10 +246,43 @@ pub fn zone_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// The zones pointed at: the one under the point, or near a line between
+/// zones (within `reach` pixels) all that meet there.
+pub fn zones_at(rects: &[RECT], x: i32, y: i32, reach: i32) -> Vec<usize> {
+    let Some(first) = zone_at(rects, x, y) else {
+        return Vec::new();
+    };
+    let near = |r: &RECT| {
+        x >= r.left - reach && x < r.right + reach && y >= r.top - reach && y < r.bottom + reach
+    };
+    (0..rects.len())
+        // Overlapping zones have no line between them: the first one counts.
+        .filter(|&i| i == first || (near(&rects[i]) && !intersects(&rects[i], &rects[first])))
+        .collect()
+}
+
+/// `span` over any number of zones; nothing for none.
+pub fn span_all(rects: &[RECT], of: &[usize]) -> Option<(Vec<usize>, RECT)> {
+    let (first, rest) = of.split_first()?;
+    let start = (vec![*first], rects[*first]);
+    if rest.is_empty() {
+        return Some(start);
+    }
+    let mut bounds = start.1;
+    for &i in rest {
+        bounds = union(&bounds, &rects[i]);
+    }
+    Some(grow(rects, bounds))
+}
+
 /// Zones covered when spanning from zone `a` to zone `b`: every zone that
 /// touches their bounding box. Returns the indexes and the bounding rect.
 pub fn span(rects: &[RECT], a: usize, b: usize) -> (Vec<usize>, RECT) {
-    let mut bounds = union(&rects[a], &rects[b]);
+    grow(rects, union(&rects[a], &rects[b]))
+}
+
+/// Every zone that touches `bounds`, and the rectangle around them.
+fn grow(rects: &[RECT], mut bounds: RECT) -> (Vec<usize>, RECT) {
     // Grow until stable, so the result is a clean rectangle of whole zones.
     loop {
         let mut grown = bounds;
@@ -487,6 +520,37 @@ mod tests {
         let (set, b) = span(&rects, 0, 2);
         assert_eq!(set, vec![0, 1, 2]);
         assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 750, 1000));
+    }
+
+    #[test]
+    fn the_line_between_zones_covers_both() {
+        let a = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 1000,
+        };
+        let rects = |name: &str, gap: i32| -> Vec<RECT> {
+            preset(name)
+                .unwrap()
+                .into_iter()
+                .map(|f| zone_rect(a, f, gap))
+                .collect()
+        };
+        for gap in [0, 8] {
+            let grid = rects("grid", gap);
+            assert_eq!(zones_at(&grid, 200, 200, 24), vec![0]);
+            assert_eq!(zones_at(&grid, 490, 200, 24), vec![0, 1]);
+            assert_eq!(zones_at(&grid, 505, 495, 24), vec![0, 1, 2, 3]);
+            // The screen's own edge is not a line between zones.
+            assert_eq!(zones_at(&grid, 2, 200, 24), vec![0]);
+        }
+        let pg = rects("priority-grid", 0);
+        let at = zones_at(&pg, 255, 200, 24);
+        assert_eq!(at, vec![0, 2]);
+        // A whole rectangle of zones: the one below the first comes along.
+        assert_eq!(span_all(&pg, &at).unwrap().0, vec![0, 1, 2]);
+        assert!(span_all(&pg, &[]).is_none());
     }
 
     #[test]

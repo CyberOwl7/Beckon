@@ -188,30 +188,13 @@ fn zone_rects(m: &crate::monitors::Monitor) -> Vec<RECT> {
     rects
 }
 
-fn visible_frame(h: HWND) -> RECT {
-    let mut r = RECT::default();
-    unsafe {
-        if DwmGetWindowAttribute(
-            h,
-            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            let _ = GetWindowRect(h, &mut r);
-        }
-    }
-    r
-}
-
 /// Win+Left / Win+Right: move the window one zone over, onto the next
 /// monitor past the last zone.
 fn snap_step(dir: i32) {
     let Some(h) = snap_target() else { return };
     let mut monitors = crate::monitors::all();
     monitors.sort_by_key(|m| (m.rect.left, m.rect.top));
-    let frame = visible_frame(h);
+    let frame = crate::layout::visible_frame(h);
     let (cx, cy) = (
         (frame.left + frame.right) / 2,
         (frame.top + frame.bottom) / 2,
@@ -258,7 +241,7 @@ fn snap_step(dir: i32) {
         }),
     };
     if let Some(t) = target {
-        crate::layout::place_rect(h, t);
+        crate::zoned::place(h, t);
     }
 }
 
@@ -294,7 +277,7 @@ fn stretch_up() {
     if unsafe { IsZoomed(h).as_bool() } {
         return;
     }
-    let frame = visible_frame(h);
+    let frame = crate::layout::visible_frame(h);
     let cx = (frame.left + frame.right) / 2;
     let cy = (frame.top + frame.bottom) / 2;
     let Some(m) = crate::monitors::all()
