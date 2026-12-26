@@ -476,6 +476,13 @@ when Windows reports exclusive Direct3D full screen or presentation mode, or
 when the focused window covers the whole monitor without being maximized
 (borderless games).
 
+A bar that is always up (docked, or with auto-hide off) stays away for as long
+as its monitor shows a full-screen app, also while you work on another
+monitor. It comes back when you leave full screen or bring another window to
+the front there; small windows kept on top don't count. A window that was
+maximized before it went full screen counts here too. A bar that auto-hides
+still comes up at the screen edge while the focus is on another monitor.
+
 Games in a window keep their double-clicks too: the menu's double-click is left
 to any window that belongs to a game, full screen or not. A game is an app
 Windows' Game Bar has recognized (its list in `HKCU\System\GameConfigStore`)

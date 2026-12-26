@@ -491,6 +491,11 @@ pub fn flyout_open() -> bool {
     FLY.with(|f| f.try_borrow().map_or(true, |f| f.is_some()))
 }
 
+/// The overflow flyout's window while it is open.
+pub fn flyout_window() -> Option<HWND> {
+    FLY.with(|f| f.try_borrow().ok()?.as_ref().map(|f| f.popup.hwnd))
+}
+
 /// Opens (or closes, if open) the overflow flyout above or below `anchor`.
 pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
     hide_tip();

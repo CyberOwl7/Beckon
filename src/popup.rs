@@ -228,6 +228,11 @@ pub fn is_open() -> bool {
     OPEN.load(Relaxed)
 }
 
+/// The menu's window (not a submenu's) while one is open.
+pub fn window() -> Option<HWND> {
+    LEVELS.with(|l| l.try_borrow().ok()?.first().map(|l| l.hwnd))
+}
+
 /// Closes an open Beckon right-click menu as if another app took focus, so
 /// whatever opened it closes as well.
 pub fn cancel() {

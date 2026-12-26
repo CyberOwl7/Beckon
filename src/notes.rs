@@ -100,6 +100,11 @@ pub fn is_open() -> bool {
     PANEL.with(|p| p.try_borrow().map_or(true, |p| p.is_some()))
 }
 
+/// The panel's window while it is open.
+pub fn window() -> Option<HWND> {
+    PANEL.with(|p| p.try_borrow().ok()?.as_ref().map(|p| p.hwnd))
+}
+
 /// Refreshes the badge count in the background (only when allowed).
 pub fn poll(main: HWND) {
     if notify::access() == Access::Allowed {
