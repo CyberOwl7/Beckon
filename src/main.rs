@@ -26,6 +26,7 @@ mod clipboard;
 mod config;
 mod cpltasks;
 mod crash;
+mod desktop;
 mod dnd;
 mod find;
 mod folders;
@@ -104,6 +105,7 @@ enum Mode {
     ShellOff,
     Explorer,
     ExplorerHelper { pid: u32, restart: bool },
+    Desktop { pid: u32 },
     Restore,
     Quit,
     Install,
@@ -144,6 +146,12 @@ fn parse_args() -> Result<Mode, String> {
             let restart = args.get(2).is_some_and(|s| s == "1");
             Ok(Mode::ExplorerHelper { pid, restart })
         }
+        Some("--desktop") => Ok(Mode::Desktop {
+            pid: args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or("--desktop needs a pid")?,
+        }),
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
         Some("--install") => Ok(Mode::Install),
@@ -210,6 +218,16 @@ fn main() -> ExitCode {
         Mode::Help => {
             println!("{HELP}");
             ExitCode::SUCCESS
+        }
+        Mode::Desktop { pid } => {
+            let _log = logging::init("desktop");
+            match desktop::window::run(pid) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!("desktop: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Mode::Restore => {
             let _log = logging::init("cli");

@@ -121,7 +121,7 @@ fn accent() -> Rgba {
 }
 
 /// The current wallpaper's file.
-fn wallpaper_path() -> Option<String> {
+pub fn wallpaper_path() -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };

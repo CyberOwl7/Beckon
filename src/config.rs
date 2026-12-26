@@ -22,6 +22,23 @@ pub struct Config {
     pub theme: ThemeCfg,
     pub dnd: DndCfg,
     pub startup: StartupCfg,
+    pub desktop: DesktopCfg,
+}
+
+/// What the desktop shows while Beckon is the shell (Explorer draws its own).
+/// With both off it is plain black and costs nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DesktopCfg {
+    /// The Windows wallpaper, on every monitor.
+    pub wallpaper: bool,
+}
+
+impl DesktopCfg {
+    /// Whether anything is on (then the desktop process runs).
+    pub fn any(&self) -> bool {
+        self.wallpaper
+    }
 }
 
 /// What happens to the windows of startup apps after sign-in (when Beckon is

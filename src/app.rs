@@ -434,6 +434,7 @@ impl App {
         self.apply_taskbar();
         self.apply_bars();
         self.apply_tray();
+        crate::desktop::apply(&self.config.desktop, self.hwnd);
     }
 
     /// Hosts the tray while Beckon's bars replace the taskbar.
@@ -800,8 +801,7 @@ fn focused_monitor_point() -> Option<POINT> {
         if fg.is_invalid() {
             return None;
         }
-        let class = crate::util::class_name(fg);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        if crate::gamemode::is_desktop(fg) {
             return None;
         }
         // Beckon's own windows (an open menu, Settings) don't count.
@@ -993,6 +993,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     match msg {
         WM_HOTKEY if wparam.0 as i32 == crate::shell::HOTKEY_EXPLORER => {
             crate::shell::leave(hwnd, true);
+            LRESULT(0)
+        }
+        crate::desktop::WM_BECKON_DESKTOP_GONE => {
+            crate::desktop::gone(wparam.0 as u32, hwnd);
             LRESULT(0)
         }
         crate::shell::WM_BECKON_SHELL_EXIT => {

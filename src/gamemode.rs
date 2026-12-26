@@ -254,11 +254,25 @@ pub unsafe fn is_ours(hwnd: HWND) -> bool {
 
 pub unsafe fn is_desktop(hwnd: HWND) -> bool {
     let name = crate::util::class_name(hwnd);
-    name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd"
+    desktop_class(&name) || name == "Shell_TrayWnd"
+}
+
+/// Whether windows of this class are the desktop: Explorer's, the shell
+/// window's, or Beckon's own with the wallpaper. They fill the screen but are
+/// never a full-screen app.
+pub fn desktop_class(name: &str) -> bool {
+    matches!(name, "Progman" | "WorkerW" | "Beckon.Desktop")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn beckons_desktop_is_a_desktop() {
+        let class = unsafe { crate::desktop::CLASS.to_string() }.unwrap();
+        assert!(super::desktop_class(&class));
+        assert!(!super::desktop_class("Chrome_WidgetWin_1"));
+    }
+
     #[test]
     fn disabled_never_blocks() {
         super::set_options(false, false);

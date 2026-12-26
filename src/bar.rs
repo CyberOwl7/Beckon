@@ -3648,7 +3648,7 @@ impl Bar {
                 return false;
             }
             let name = crate::util::class_name(fg);
-            if name == "Progman" || name == "WorkerW" {
+            if crate::gamemode::desktop_class(&name) {
                 return false; // the desktop is screen-sized but not full screen
             }
             // With nothing reserving screen space (an auto-hiding bar), a maximized
