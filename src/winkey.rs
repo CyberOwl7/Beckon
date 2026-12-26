@@ -558,10 +558,12 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 // As the shell Beckon answers every Win+ key Explorer would.
                 // Win+M / Win+Shift+M always: Explorer's undo (Win+Shift+M)
                 // does nothing while its taskbar is hidden.
+                let ctrl_alt = key_held(VK_CONTROL) && key_held(VK_MENU) && !key_held(VK_SHIFT);
                 let shell_key =
                     ((o.shell || vk.0 == 0x4D) && !key_held(VK_CONTROL) && !key_held(VK_MENU))
                         .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
-                        .flatten();
+                        .flatten()
+                        .or_else(|| crate::shellkeys::stretch_key(vk).filter(|_| ctrl_alt));
                 if let Some(k) = shell_key {
                     swallow(vk);
                     send_mask();

@@ -427,7 +427,10 @@ impl App {
             self.config.windows_shortcuts.volume_osd && !self.paused,
             self.config.bar.theme,
         );
-        crate::zones::set_gap(self.config.zones.gap);
+        if crate::zones::gap() != self.config.zones.gap {
+            crate::zones::set_gap(self.config.zones.gap);
+            crate::zoned::zones_changed();
+        }
         crate::calendar::set_options(&self.config.clock);
         crate::dnd::apply(&self.config.dnd);
         crate::theme::set_options(&self.config.theme);
@@ -630,6 +633,7 @@ impl App {
         let before = std::mem::replace(&mut self.stamps, now.clone());
         if now.zones != before.zones {
             crate::zones::load();
+            crate::zoned::zones_changed();
         }
         if now.pins != before.pins && crate::bar::reload_pins() {
             crate::settings::on_pins_changed();
@@ -1264,7 +1268,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::menu::windows_changed();
             }
             crate::shellkeys::windows_changed();
-            crate::zoned::prune();
+            crate::zoned::windows_changed();
             crate::badges::windows_changed();
             crate::startwin::check();
             LRESULT(0)
@@ -1355,6 +1359,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             // SPI_SETMINIMIZEDMETRICS from someone else (Explorer) in shell mode.
             if wparam.0 == 0x002C && crate::shell::active() {
                 crate::shell::hide_minimized();
+            }
+            if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                crate::zoned::zones_changed();
             }
             // SPI_SETDESKWALLPAPER: a new wallpaper can mean a new accent colour.
             if wparam.0 == 0x0014

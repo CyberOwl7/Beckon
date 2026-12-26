@@ -17,6 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_Screenshots, SHGetKnownFolderPath, KF_FLAG_CREATE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::zonekeys::Dir;
+
 /// Posted to the main window with a `ShellKey` in wParam.
 pub const WM_BECKON_SHELLKEY: u32 = WM_APP + 62;
 
@@ -40,6 +42,10 @@ pub enum ShellKey {
     MonitorPrev = 16,
     MonitorNext = 17,
     StretchUp = 18,
+    ExtendLeft = 19,
+    ExtendRight = 20,
+    ExtendUp = 21,
+    ExtendDown = 22,
 }
 
 impl ShellKey {
@@ -64,6 +70,10 @@ impl ShellKey {
             16 => MonitorPrev,
             17 => MonitorNext,
             18 => StretchUp,
+            19 => ExtendLeft,
+            20 => ExtendRight,
+            21 => ExtendUp,
+            22 => ExtendDown,
             _ => return None,
         })
     }
@@ -91,6 +101,18 @@ pub fn key_for(vk: VIRTUAL_KEY, shift: bool) -> Option<ShellKey> {
         (v, true) if v == VK_LEFT.0 => MonitorPrev,
         (v, true) if v == VK_RIGHT.0 => MonitorNext,
         (v, true) if v == VK_UP.0 => StretchUp,
+        _ => return None,
+    })
+}
+
+/// The key for `vk` pressed with the Windows key, Ctrl and Alt: the arrows
+/// stretch the window over the next zone. Nobody else answers these.
+pub fn stretch_key(vk: VIRTUAL_KEY) -> Option<ShellKey> {
+    Some(match vk {
+        VK_LEFT => ShellKey::ExtendLeft,
+        VK_RIGHT => ShellKey::ExtendRight,
+        VK_UP => ShellKey::ExtendUp,
+        VK_DOWN => ShellKey::ExtendDown,
         _ => return None,
     })
 }
@@ -133,25 +155,37 @@ pub fn perform(k: ShellKey) {
                 }
             });
         }
-        ShellKey::SnapLeft => snap_step(-1),
-        ShellKey::SnapRight => snap_step(1),
+        ShellKey::SnapLeft => {
+            snap(Dir::Left);
+        }
+        ShellKey::SnapRight => {
+            snap(Dir::Right);
+        }
         ShellKey::SnapUp => {
-            if let Some(h) = snap_target() {
-                crate::winlist::show_cmd(h, SW_MAXIMIZE);
+            if !snap(Dir::Up) {
+                if let Some(h) = snap_target() {
+                    crate::winlist::show_cmd(h, SW_MAXIMIZE);
+                }
             }
         }
         ShellKey::SnapDown => unsafe {
-            if let Some(h) = snap_target() {
-                crate::winlist::show_cmd(
-                    h,
-                    if IsZoomed(h).as_bool() {
-                        SW_RESTORE
-                    } else {
-                        SW_MINIMIZE
-                    },
-                );
+            if !snap(Dir::Down) {
+                if let Some(h) = snap_target() {
+                    crate::winlist::show_cmd(
+                        h,
+                        if IsZoomed(h).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_MINIMIZE
+                        },
+                    );
+                }
             }
         },
+        ShellKey::ExtendLeft => extend(Dir::Left),
+        ShellKey::ExtendRight => extend(Dir::Right),
+        ShellKey::ExtendUp => extend(Dir::Up),
+        ShellKey::ExtendDown => extend(Dir::Down),
         ShellKey::MonitorPrev => move_monitor(-1),
         ShellKey::MonitorNext => move_monitor(1),
         ShellKey::StretchUp => stretch_up(),
@@ -162,87 +196,21 @@ pub fn perform(k: ShellKey) {
 
 // ---------- Win+arrows ----------
 
+/// Win+arrow: the window in front to the next zone that way. False when there
+/// is none (or it is not in a zone, for up and down).
+fn snap(dir: Dir) -> bool {
+    snap_target().is_some_and(|h| crate::zonekeys::step(h, dir))
+}
+
+fn extend(dir: Dir) {
+    if let Some(h) = snap_target() {
+        crate::zonekeys::extend(h, dir);
+    }
+}
+
 fn snap_target() -> Option<HWND> {
     let h = unsafe { GetForegroundWindow() };
     (!h.is_invalid() && crate::winlist::is_task_window(h)).then_some(h)
-}
-
-/// The zones of a monitor, left to right: the monitor's zone layout, or its
-/// two halves when it has none.
-fn zone_rects(m: &crate::monitors::Monitor) -> Vec<RECT> {
-    // From the settings in use: reading config.toml from disk on each
-    // press was a file read on the UI thread per Win+arrow.
-    let gap = crate::zones::gap().min(64) as i32;
-    let mut fracs = crate::zones::layout_for(m);
-    if fracs.len() < 2 {
-        fracs = vec![
-            crate::layout::Frac(0.0, 0.0, 0.5, 1.0),
-            crate::layout::Frac(0.5, 0.0, 0.5, 1.0),
-        ];
-    }
-    let mut rects: Vec<RECT> = fracs
-        .into_iter()
-        .map(|f| crate::zones::zone_rect(m.work, f, gap))
-        .collect();
-    rects.sort_by_key(|r| (r.left, r.top));
-    rects
-}
-
-/// Win+Left / Win+Right: move the window one zone over, onto the next
-/// monitor past the last zone.
-fn snap_step(dir: i32) {
-    let Some(h) = snap_target() else { return };
-    let mut monitors = crate::monitors::all();
-    monitors.sort_by_key(|m| (m.rect.left, m.rect.top));
-    let frame = crate::layout::visible_frame(h);
-    let (cx, cy) = (
-        (frame.left + frame.right) / 2,
-        (frame.top + frame.bottom) / 2,
-    );
-    let Some(mi) = monitors.iter().position(|m| {
-        cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom
-    }) else {
-        return;
-    };
-    let rects = zone_rects(&monitors[mi]);
-    let near = |a: &RECT, b: &RECT| {
-        (a.left - b.left).abs() < 24
-            && (a.right - b.right).abs() < 24
-            && (a.top - b.top).abs() < 24
-            && (a.bottom - b.bottom).abs() < 24
-    };
-    let zoomed = unsafe { IsZoomed(h).as_bool() };
-    let current = (!zoomed)
-        .then(|| rects.iter().position(|r| near(r, &frame)))
-        .flatten();
-    let target = match current {
-        Some(i) => {
-            let j = i as i32 + dir;
-            if j >= 0 && (j as usize) < rects.len() {
-                Some(rects[j as usize])
-            } else {
-                // Past the edge: the nearest zone of the neighbouring monitor.
-                let k = mi as i32 + dir;
-                (k >= 0 && (k as usize) < monitors.len()).then(|| {
-                    let other = zone_rects(&monitors[k as usize]);
-                    if dir < 0 {
-                        *other.last().unwrap()
-                    } else {
-                        other[0]
-                    }
-                })
-            }
-        }
-        // Not in a zone yet: the zone on that side of this monitor.
-        None => Some(if dir < 0 {
-            rects[0]
-        } else {
-            *rects.last().unwrap()
-        }),
-    };
-    if let Some(t) = target {
-        crate::zoned::place(h, t);
-    }
 }
 
 /// Win+Shift+Left / Win+Shift+Right: the window to the monitor before or
