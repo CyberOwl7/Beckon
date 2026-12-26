@@ -32,12 +32,14 @@ pub struct Config {
 pub struct DesktopCfg {
     /// The Windows wallpaper, on every monitor.
     pub wallpaper: bool,
+    /// The icons of your desktop folder.
+    pub icons: bool,
 }
 
 impl DesktopCfg {
     /// Whether anything is on (then the desktop process runs).
     pub fn any(&self) -> bool {
-        self.wallpaper
+        self.wallpaper || self.icons
     }
 }
 

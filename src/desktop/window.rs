@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::wallpaper::{self, Picture, Plan};
-use super::{CLASS, WM_DESKTOP_RELOAD};
+use super::{icons, CLASS, WM_DESKTOP_RELOAD};
 use crate::config::{Config, DesktopCfg};
 use crate::util;
 
@@ -48,8 +48,8 @@ thread_local! {
 pub fn run(beckon: u32) -> Result<(), String> {
     end_with(beckon)?;
     unsafe {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // COM with drag and drop, for the icons.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let window = create().map_err(|e| format!("no desktop window: {e}"))?;
     // Read only now that the window can be told about changes, so none is missed.
@@ -89,8 +89,17 @@ pub fn run(beckon: u32) -> Result<(), String> {
                 if msg.message == WM_QUIT {
                     return Ok(());
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !icons::key(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                // By now a drag or a menu that it started is over too.
+                if matches!(
+                    msg.message,
+                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
+                ) {
+                    icons::used(window);
+                }
             }
         }
     }
@@ -223,9 +232,10 @@ fn reload(window: HWND) -> bool {
             cfg: cfg.clone(),
             shown: Vec::new(),
         });
-        d.cfg = cfg;
+        d.cfg = cfg.clone();
     });
     refresh(window);
+    icons::set(window, cfg.icons);
     true
 }
 
@@ -293,7 +303,7 @@ fn fill(dc: HDC, r: &RECT, color: u32) {
 }
 
 /// Draws the whole background; the DC is clipped to what is needed.
-fn paint(window: HWND, dc: HDC) {
+pub fn paint(window: HWND, dc: HDC) {
     let all = crate::shell::virtual_screen();
     let mut client = RECT::default();
     unsafe {
@@ -379,12 +389,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            icons::forward(msg, w, l);
             refresh_soon(h);
             LRESULT(0)
         }
         WM_TIMER if w.0 == TIMER_REFRESH => {
             let _ = KillTimer(Some(h), TIMER_REFRESH);
             refresh(h);
+            icons::refit(h);
             LRESULT(0)
         }
         WM_TIMER if w.0 == TIMER_TRIM => {
@@ -392,9 +404,24 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             LRESULT(0)
         }
+        WM_TIMER if w.0 == icons::TIMER_PLACE => {
+            icons::place(h);
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == icons::TIMER_SAVE => {
+            let _ = KillTimer(Some(h), icons::TIMER_SAVE);
+            icons::save();
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            icons::focus();
+            LRESULT(0)
+        }
         WM_DESKTOP_RELOAD => {
             if !reload(h) {
-                let _ = DestroyWindow(h);
+                icons::close(h);
+                let _ = ShowWindow(h, SW_HIDE);
+                PostQuitMessage(0);
             }
             LRESULT(0)
         }

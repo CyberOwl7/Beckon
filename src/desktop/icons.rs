@@ -1,0 +1,667 @@
+//! The desktop's icons: Windows' own view of the desktop folder, hosted in the
+//! desktop window the way Explorer hosts it. Opening, renaming, dragging and
+//! the file menus are Windows' own; Beckon keeps the icons' places.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use windows::core::{implement, w, Interface, Ref, BOOL, GUID, PCWSTR};
+use windows::Win32::Foundation::{
+    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    RedrawWindow, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+};
+use windows::Win32::System::Com::{CoTaskMemFree, IServiceProvider, IServiceProvider_Impl};
+use windows::Win32::System::Ole::{IOleWindow_Impl, OLEMENUGROUPWIDTHS};
+use windows::Win32::UI::Controls::{
+    CLR_NONE, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SETWORKAREAS, TBBUTTON,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use windows_core::IUnknownImpl;
+
+use crate::util;
+
+/// Puts icons where they were, until Windows has listed them all.
+pub const TIMER_PLACE: usize = 10;
+const PLACE_MS: u32 = 200;
+/// Looks with no new icon after which the list counts as complete.
+const CALM_LOOKS: u32 = 5;
+/// The most looks (a huge or slow desktop keeps what is placed by then).
+const MAX_LOOKS: u32 = 100;
+/// Notes where the icons are, a moment after the mouse or keyboard was used.
+pub const TIMER_SAVE: usize = 11;
+const SAVE_MS: u32 = 1500;
+
+/// Windows' default size on the desktop ("Medium icons").
+const ICON_SIZE: i32 = 48;
+/// The choices of the View menu that are kept.
+const KEPT_FLAGS: u32 = (FWF_AUTOARRANGE.0 | FWF_SNAPTOGRID.0) as u32;
+
+/// `desktop-icons.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Layout {
+    icon_size: i32,
+    /// `KEPT_FLAGS` as Windows has them.
+    flags: u32,
+    /// Icon by its full name = its place on the screen.
+    places: BTreeMap<String, (i32, i32)>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout {
+            icon_size: ICON_SIZE,
+            flags: FWF_SNAPTOGRID.0 as u32,
+            places: BTreeMap::new(),
+        }
+    }
+}
+
+fn file() -> std::path::PathBuf {
+    crate::paths::data_dir().join("desktop-icons.toml")
+}
+
+impl Layout {
+    fn load() -> Layout {
+        let text = std::fs::read_to_string(file()).unwrap_or_default();
+        toml::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!("saved icon places not read: {e}");
+            Layout::default()
+        })
+    }
+
+    fn save(&self) {
+        match toml::to_string(self) {
+            Ok(text) => {
+                if let Err(e) = util::write_atomic(&file(), text) {
+                    tracing::warn!("icon places not saved: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("icon places not saved: {e}"),
+        }
+    }
+
+    /// Takes over where the icons are `now`. One that didn't move since
+    /// `before` keeps its saved place: it may be elsewhere only because its
+    /// monitor is away. Icons that no longer exist are forgotten.
+    fn note(&mut self, now: &BTreeMap<String, (i32, i32)>, before: &BTreeMap<String, (i32, i32)>) {
+        if now.is_empty() {
+            return; // being listed again, or not answering
+        }
+        self.places.retain(|name, _| now.contains_key(name));
+        for (name, at) in now {
+            if before.get(name) != Some(at) || !self.places.contains_key(name) {
+                self.places.insert(name.clone(), *at);
+            }
+        }
+    }
+}
+
+/// Icons being put back.
+#[derive(Default)]
+struct Placing {
+    looks: u32,
+    calm: u32,
+    count: usize,
+    done: HashSet<String>,
+}
+
+struct Icons {
+    view: IShellView,
+    folder: IFolderView2,
+    /// Windows' folder view, and the list in it that holds the icons.
+    window: HWND,
+    list: HWND,
+    layout: Layout,
+    /// Where the icons were when last looked at.
+    before: BTreeMap<String, (i32, i32)>,
+    placing: Option<Placing>,
+    areas: Vec<RECT>,
+}
+
+thread_local! {
+    static ICONS: RefCell<Option<Icons>> = const { RefCell::new(None) };
+}
+
+/// Reads from the icons' state. Never call Windows' view inside: it can send
+/// messages that come back here.
+fn with<R>(f: impl FnOnce(&mut Icons) -> R) -> Option<R> {
+    ICONS.with(|i| i.borrow_mut().as_mut().map(f))
+}
+
+/// Shows or removes the icons in the desktop window.
+pub fn set(desktop: HWND, on: bool) {
+    let shown = with(|_| ()).is_some();
+    if on && !shown {
+        // Nothing is drawn until the view is set up: it starts out white.
+        let visible = unsafe { IsWindowVisible(desktop) }.as_bool();
+        if visible {
+            unsafe {
+                SendMessageW(desktop, WM_SETREDRAW, Some(WPARAM(0)), None);
+            }
+        }
+        match open(desktop) {
+            Ok(i) => {
+                ICONS.with(|x| *x.borrow_mut() = Some(i));
+                tracing::info!("desktop icons shown");
+                refit(desktop);
+            }
+            Err(e) => tracing::error!("Windows' desktop icons could not be shown: {e}"),
+        }
+        if visible {
+            unsafe {
+                SendMessageW(desktop, WM_SETREDRAW, Some(WPARAM(1)), None);
+                let _ = RedrawWindow(
+                    Some(desktop),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+    } else if !on && shown {
+        close(desktop);
+    }
+}
+
+fn open(desktop: HWND) -> windows::core::Result<Icons> {
+    let layout = Layout::load();
+    let mut area = RECT::default();
+    unsafe {
+        GetClientRect(desktop, &mut area)?;
+        let view: IShellView = SHGetDesktopFolder()?.CreateViewObject(desktop)?;
+        let browser: IShellBrowser = Browser {
+            desktop: util::hwnd_to_isize(desktop),
+        }
+        .into();
+        let look = FWF_DESKTOP.0
+            | FWF_TRANSPARENT.0
+            | FWF_NOCLIENTEDGE.0
+            | FWF_NOSCROLL.0
+            // Explorer's own saved desktop is left alone.
+            | FWF_NOBROWSERVIEWSTATE.0;
+        let settings = FOLDERSETTINGS {
+            ViewMode: FVM_ICON.0 as u32,
+            fFlags: look as u32 | (layout.flags & KEPT_FLAGS),
+        };
+        let window = view.CreateViewWindow(None, &settings, &browser, &area)?;
+        let shown = (|| {
+            let folder: IFolderView2 = view.cast()?;
+            let list = FindWindowExW(Some(window), None, w!("SysListView32"), PCWSTR::null())?;
+            Ok((folder, list))
+        })();
+        let (folder, list) = match shown {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = view.DestroyViewWindow();
+                return Err(e);
+            }
+        };
+        let _ = folder.SetViewModeAndIconSize(FVM_ICON, layout.icon_size.clamp(16, 256));
+        // The wallpaper shows through, with white names on it. The list asks
+        // its parent, the view, for what is behind it.
+        let _ = SetWindowSubclass(window, Some(behind), 1, 0);
+        let none = Some(LPARAM(CLR_NONE as isize));
+        SendMessageW(list, LVM_SETBKCOLOR, None, none);
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, none);
+        SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(0x00FF_FFFF)));
+        let _ = view.UIActivate(SVUIA_ACTIVATE_NOFOCUS.0 as u32);
+        let _ = ShowWindow(window, SW_SHOWNA);
+        Ok(Icons {
+            view,
+            folder,
+            window,
+            list,
+            layout,
+            before: BTreeMap::new(),
+            placing: None,
+            areas: Vec::new(),
+        })
+    }
+}
+
+/// Windows' folder view, asked to draw its background: the desktop window's.
+/// (Both windows start at the same corner.)
+unsafe extern "system" fn behind(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND | WM_PRINTCLIENT => {
+            super::window::paint(h, HDC(w.0 as *mut _));
+            LRESULT(1)
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(h, Some(behind), 1);
+            DefSubclassProc(h, msg, w, l)
+        }
+        _ => DefSubclassProc(h, msg, w, l),
+    }
+}
+
+/// Saves the icons' places and removes the view.
+pub fn close(desktop: HWND) {
+    save();
+    let Some(i) = ICONS.with(|x| x.borrow_mut().take()) else {
+        return;
+    };
+    unsafe {
+        let _ = KillTimer(Some(desktop), TIMER_PLACE);
+        let _ = KillTimer(Some(desktop), TIMER_SAVE);
+        let _ = i.view.UIActivate(SVUIA_DEACTIVATE.0 as u32);
+        let _ = i.view.DestroyViewWindow();
+    }
+    tracing::info!("desktop icons removed");
+}
+
+/// The monitors or the room beside docked bars changed: icons keep to the
+/// free part of each monitor, and go back to their places on it.
+pub fn refit(desktop: HWND) {
+    let Some((window, list, old)) = with(|i| (i.window, i.list, i.areas.clone())) else {
+        return;
+    };
+    let origin = crate::shell::virtual_screen();
+    let mut monitors = crate::monitors::all();
+    // New icons go to the first area: the main monitor, which is at (0, 0).
+    monitors.sort_by_key(|m| (m.rect.left, m.rect.top) != (0, 0));
+    let areas: Vec<RECT> = monitors
+        .iter()
+        .map(|m| RECT {
+            left: m.work.left - origin.left,
+            top: m.work.top - origin.top,
+            right: m.work.right - origin.left,
+            bottom: m.work.bottom - origin.top,
+        })
+        .collect();
+    if areas == old {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            window,
+            None,
+            0,
+            0,
+            origin.right - origin.left,
+            origin.bottom - origin.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SendMessageW(
+            list,
+            LVM_SETWORKAREAS,
+            Some(WPARAM(areas.len())),
+            Some(LPARAM(areas.as_ptr() as isize)),
+        );
+        SetTimer(Some(desktop), TIMER_PLACE, PLACE_MS, None);
+    }
+    with(|i| {
+        i.areas = areas;
+        i.placing = Some(Placing::default());
+    });
+}
+
+/// Name and place (in the view) of every icon.
+fn places(folder: &IFolderView2) -> Vec<(String, *mut ITEMIDLIST, POINT)> {
+    let mut out = Vec::new();
+    unsafe {
+        for n in 0..folder.ItemCount(SVGIO_ALLVIEW).unwrap_or(0) {
+            // Relative to the desktop, the root of all: a full id as well.
+            let Ok(id) = folder.Item(n) else { continue };
+            let text = SHGetNameFromIDList(id, SIGDN_DESKTOPABSOLUTEPARSING).map(|name| {
+                let text = name.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(name.0 as *const _));
+                text
+            });
+            let place = text.and_then(|t| Ok((t, folder.GetItemPosition(id)?)));
+            match place {
+                Ok((text, at)) => out.push((text, id, at)),
+                Err(_) => CoTaskMemFree(Some(id as *const _)),
+            }
+        }
+    }
+    out
+}
+
+/// Where every icon is on the screen.
+fn on_screen(folder: &IFolderView2) -> BTreeMap<String, (i32, i32)> {
+    let origin = crate::shell::virtual_screen();
+    places(folder)
+        .into_iter()
+        .map(|(name, id, at)| {
+            unsafe { CoTaskMemFree(Some(id as *const _)) };
+            (name, (at.x + origin.left, at.y + origin.top))
+        })
+        .collect()
+}
+
+/// `TIMER_PLACE`: Windows lists the icons in the background, so newly listed
+/// ones are put in their places every moment until no more come.
+pub fn place(desktop: HWND) {
+    let Some((folder, saved, arranged)) = with(|i| {
+        let arranged = i.layout.flags & FWF_AUTOARRANGE.0 as u32 != 0;
+        (i.folder.clone(), i.layout.places.clone(), arranged)
+    }) else {
+        return;
+    };
+    let origin = crate::shell::virtual_screen();
+    let monitors: Vec<RECT> = crate::monitors::all().iter().map(|m| m.rect).collect();
+    let all = places(&folder);
+    let mut moves = Vec::new();
+    with(|i| {
+        let Some(p) = i.placing.as_mut() else { return };
+        for (name, id, at) in &all {
+            let Some(want) = saved.get(name) else {
+                continue;
+            };
+            let to = (want.0 - origin.left, want.1 - origin.top);
+            if p.done.insert(name.clone())
+                && !arranged
+                && (at.x, at.y) != to
+                && visible(*want, &monitors)
+            {
+                moves.push((*id as *const ITEMIDLIST, POINT { x: to.0, y: to.1 }));
+            }
+        }
+    });
+    if !moves.is_empty() {
+        let (ids, to): (Vec<_>, Vec<_>) = moves.into_iter().unzip();
+        let flags = (SVSI_POSITIONITEM.0 | SVSI_NOTAKEFOCUS.0) as u32;
+        let r = unsafe {
+            folder.SelectAndPositionItems(ids.len() as u32, ids.as_ptr(), Some(to.as_ptr()), flags)
+        };
+        if let Err(e) = r {
+            tracing::warn!("icons not put back in their places: {e}");
+        }
+    }
+    let count = all.len();
+    for (_, id, _) in all {
+        unsafe { CoTaskMemFree(Some(id as *const _)) };
+    }
+    let finished = with(|i| {
+        let Some(p) = i.placing.as_mut() else {
+            return true;
+        };
+        p.looks += 1;
+        p.calm = if count == p.count { p.calm + 1 } else { 0 };
+        p.count = count;
+        p.calm >= CALM_LOOKS || p.looks >= MAX_LOOKS
+    });
+    if finished != Some(false) {
+        unsafe {
+            let _ = KillTimer(Some(desktop), TIMER_PLACE);
+        }
+        let now = on_screen(&folder);
+        tracing::info!(icons = now.len(), "desktop icons in place");
+        with(|i| {
+            i.before = now;
+            i.placing = None;
+        });
+        save();
+    }
+}
+
+/// Whether enough of an icon at `at` is on a monitor to be seen and dragged.
+fn visible(at: (i32, i32), monitors: &[RECT]) -> bool {
+    monitors.iter().any(|m| {
+        at.0 >= m.left - 16 && at.0 < m.right - 16 && at.1 >= m.top - 16 && at.1 < m.bottom - 16
+    })
+}
+
+/// The mouse or keyboard was used on the desktop: icons may have moved.
+pub fn used(desktop: HWND) {
+    if with(|_| ()).is_some() {
+        unsafe {
+            SetTimer(Some(desktop), TIMER_SAVE, SAVE_MS, None);
+        }
+    }
+}
+
+/// Saves the icons' places, size and arrangement if they changed.
+pub fn save() {
+    // While icons are being put back, their places mean nothing yet.
+    let Some(Some(folder)) = with(|i| i.placing.is_none().then(|| i.folder.clone())) else {
+        return;
+    };
+    let now = on_screen(&folder);
+    let (mut mode, mut size) = (FVM_ICON, 0);
+    let flags = unsafe {
+        let _ = folder.GetViewModeAndIconSize(&mut mode, &mut size);
+        folder.GetCurrentFolderFlags()
+    };
+    let changed = with(|i| {
+        let mut l = i.layout.clone();
+        l.note(&now, &i.before);
+        if size > 0 {
+            l.icon_size = size;
+        }
+        if let Ok(f) = flags {
+            l.flags = f & KEPT_FLAGS;
+        }
+        i.before = now;
+        (l != i.layout).then(|| {
+            i.layout = l.clone();
+            l
+        })
+    });
+    if let Some(Some(l)) = changed {
+        l.save();
+    }
+}
+
+/// Keys for the icons (F2, Delete, Ctrl+C...). True when one was handled.
+pub fn key(msg: &MSG) -> bool {
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
+        return false;
+    }
+    let Some((view, window)) = with(|i| (i.view.clone(), i.window)) else {
+        return false;
+    };
+    unsafe {
+        // While a name is typed the keys are for the text.
+        IsChild(window, msg.hwnd).as_bool()
+            && util::class_name(GetFocus()) != "Edit"
+            && view.TranslateAccelerator(msg) == windows::Win32::Foundation::S_OK
+    }
+}
+
+/// The desktop window got the focus: the icons want it.
+pub fn focus() {
+    if let Some(list) = with(|i| i.list) {
+        unsafe {
+            let _ = SetFocus(Some(list));
+        }
+    }
+}
+
+/// Passes on a broadcast (colors, fonts, settings), which only top-level
+/// windows get.
+pub fn forward(msg: u32, w: WPARAM, l: LPARAM) {
+    if let Some(window) = with(|i| i.window) {
+        unsafe {
+            SendMessageW(window, msg, Some(w), Some(l));
+        }
+    }
+}
+
+/// What Windows' folder view expects around it.
+#[implement(IShellBrowser, IServiceProvider)]
+struct Browser {
+    /// The desktop window (an HWND).
+    desktop: isize,
+}
+
+type Done = windows::core::Result<()>;
+
+impl IOleWindow_Impl for Browser_Impl {
+    fn GetWindow(&self) -> windows::core::Result<HWND> {
+        Ok(util::isize_to_hwnd(self.desktop))
+    }
+    fn ContextSensitiveHelp(&self, _on: BOOL) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl IShellBrowser_Impl for Browser_Impl {
+    fn InsertMenusSB(&self, _menu: HMENU, _widths: *mut OLEMENUGROUPWIDTHS) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetMenuSB(&self, _menu: HMENU, _ole: isize, _window: HWND) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+    fn RemoveMenusSB(&self, _menu: HMENU) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetStatusTextSB(&self, _text: &PCWSTR) -> Done {
+        Ok(())
+    }
+    fn EnableModelessSB(&self, _on: BOOL) -> Done {
+        Ok(())
+    }
+    fn TranslateAcceleratorSB(&self, _msg: *const MSG, _id: u16) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+    /// A folder was opened: in a window of its own, the desktop stays.
+    fn BrowseObject(&self, folder: *const ITEMIDLIST, flags: u32) -> Done {
+        const ELSEWHERE: u32 = SBSP_PARENT | SBSP_NAVIGATEBACK | SBSP_NAVIGATEFORWARD;
+        if folder.is_null() || flags & ELSEWHERE != 0 {
+            return Err(E_NOTIMPL.into());
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST,
+            hwnd: util::isize_to_hwnd(self.desktop),
+            lpIDList: folder as *mut _,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info) }
+    }
+    fn GetViewStateStream(
+        &self,
+        _mode: u32,
+    ) -> windows::core::Result<windows::Win32::System::Com::IStream> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetControlWindow(&self, _id: u32) -> windows::core::Result<HWND> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SendControlMsg(
+        &self,
+        _id: u32,
+        _msg: u32,
+        _w: WPARAM,
+        _l: LPARAM,
+        _result: *mut LRESULT,
+    ) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+    fn QueryActiveShellView(&self) -> windows::core::Result<IShellView> {
+        with(|i| i.view.clone()).ok_or_else(|| E_NOINTERFACE.into())
+    }
+    fn OnViewWindowActive(&self, _view: Ref<IShellView>) -> Done {
+        Ok(())
+    }
+    fn SetToolbarItems(&self, _buttons: *const TBBUTTON, _count: u32, _flags: u32) -> Done {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl IServiceProvider_Impl for Browser_Impl {
+    fn QueryService(
+        &self,
+        service: *const GUID,
+        iid: *const GUID,
+        out: *mut *mut core::ffi::c_void,
+    ) -> Done {
+        if service.is_null() || iid.is_null() || out.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe {
+            *out = std::ptr::null_mut();
+            if *service == SID_STopLevelBrowser || *service == IShellBrowser::IID {
+                let me: IShellBrowser = self.to_interface();
+                return me.query(iid, out).ok();
+            }
+        }
+        Err(E_NOINTERFACE.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(list: &[(&str, (i32, i32))]) -> BTreeMap<String, (i32, i32)> {
+        list.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+    }
+
+    #[test]
+    fn only_icons_that_moved_get_a_new_place() {
+        let mut l = Layout {
+            places: map(&[("a", (5000, 10)), ("b", (10, 10)), ("gone", (1, 1))]),
+            ..Default::default()
+        };
+        // "a"'s monitor is away, so Windows shows it at (0, 0) meanwhile.
+        let before = map(&[("a", (0, 0)), ("b", (10, 10))]);
+        let now = map(&[("a", (0, 0)), ("b", (90, 10)), ("new", (0, 90))]);
+        l.note(&now, &before);
+        assert_eq!(
+            l.places,
+            map(&[("a", (5000, 10)), ("b", (90, 10)), ("new", (0, 90))])
+        );
+        // Moved by hand after all.
+        l.note(&map(&[("a", (90, 90))]), &now);
+        assert_eq!(l.places, map(&[("a", (90, 90))]));
+        // An empty answer forgets nothing.
+        l.note(&BTreeMap::new(), &now);
+        assert_eq!(l.places.len(), 1);
+    }
+
+    #[test]
+    fn the_file_reads_back_as_written() {
+        let l = Layout {
+            icon_size: 96,
+            flags: 1,
+            places: map(&[
+                (r"C:\Users\a b\Desktop\x.y = z.lnk", (-20, 1500)),
+                ("::{645FF040-5081-101B-9F08-00AA002F954E}", (21, 2)),
+            ]),
+        };
+        let text = toml::to_string(&l).unwrap();
+        assert_eq!(toml::from_str::<Layout>(&text).unwrap(), l);
+        assert_eq!(toml::from_str::<Layout>("").unwrap(), Layout::default());
+    }
+
+    #[test]
+    fn places_off_every_monitor_are_not_used() {
+        let m = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: -1080,
+                right: 1920,
+                bottom: 0,
+            },
+        ];
+        assert!(visible((21, 2), &m));
+        assert!(visible((21, -1000), &m));
+        assert!(!visible((2000, 100), &m));
+        assert!(!visible((100, 1079), &m));
+    }
+}

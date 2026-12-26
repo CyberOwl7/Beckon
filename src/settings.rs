@@ -193,6 +193,7 @@ fn keywords(r: &Row) -> String {
         ),
         ("accent", "theme color colour wallpaper highlight"),
         ("wallpaper", "background picture desktop image"),
+        ("desktop icons", "files shortcuts folders recycle bin"),
         ("animation", "motion smooth slide fade effects speed reduce"),
         ("colour", "color hex accent theme"),
         (
@@ -2257,6 +2258,12 @@ impl Settings {
                     "While Beckon is your shell: shows your Windows wallpaper instead of plain black, using a second small Beckon process. Off costs nothing",
                     c.desktop.wallpaper,
                     &["desktop", "wallpaper"],
+                ));
+                r.push(toggle(
+                    "Desktop icons",
+                    "While Beckon is your shell: shows the files, folders and shortcuts on your desktop, in the same second process. Shift+right-click empty space for Windows' desktop menu",
+                    c.desktop.icons,
+                    &["desktop", "icons"],
                 ));
                 r.push(header("Games"));
                 r.push(toggle(
