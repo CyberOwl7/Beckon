@@ -33,6 +33,10 @@ const REFRESH_MS: u32 = 400;
 /// Hands back the memory that loading pictures touched.
 const TIMER_TRIM: usize = 2;
 const TRIM_MS: u32 = 5_000;
+/// Looks once more for windows behind the desktop: one can get its place just
+/// after it is shown.
+const TIMER_BEHIND: usize = 3;
+const BEHIND_MS: u32 = 200;
 
 struct Desktop {
     cfg: DesktopCfg,
@@ -104,6 +108,7 @@ pub fn run(beckon: u32) -> Result<(), String> {
                     msg.message,
                     WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_MOUSEWHEEL
                 ) {
+                    front_changed();
                     icons::used(window);
                 }
             }
@@ -243,7 +248,7 @@ thread_local! {
 fn watch_front(window: HWND) {
     WINDOW.set(util::hwnd_to_isize(window));
     hook(EVENT_SYSTEM_FOREGROUND);
-    front_changed(unsafe { GetForegroundWindow() });
+    front_changed();
 }
 
 fn hook(event: u32) -> Option<HWINEVENTHOOK> {
@@ -268,21 +273,44 @@ fn hook(event: u32) -> Option<HWINEVENTHOOK> {
     Some(h)
 }
 
-fn front_changed(front: HWND) {
+/// Whether the desktop is what the user has in front: this window, one it
+/// opened, or the shell window right behind it (after Win+D).
+fn in_front(desktop: HWND, front: HWND) -> bool {
+    let shell = unsafe { GetShellWindow() };
+    if front == desktop || (!shell.is_invalid() && front == shell) {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(front, Some(&mut pid));
+    }
+    pid == std::process::id()
+}
+
+/// Looks at which window is in front now. (An event's own window can be gone
+/// already.)
+fn front_changed() {
     let desktop = util::isize_to_hwnd(WINDOW.get());
-    let ours = !front.is_invalid() && (front == desktop || front == unsafe { GetShellWindow() });
-    match (ours, APPEARING.get()) {
-        (true, None) => {
-            APPEARING.set(hook(EVENT_OBJECT_SHOW));
-            sink(desktop); // one may have come before the hook
+    if desktop.is_invalid() {
+        return; // still starting
+    }
+    let front = unsafe { GetForegroundWindow() };
+    if front.is_invalid() {
+        return; // between two windows
+    }
+    if in_front(desktop, front) {
+        desktop_in_front(desktop);
+    } else if let Some(h) = APPEARING.take() {
+        unsafe {
+            let _ = UnhookWinEvent(h);
         }
-        (false, Some(h)) => {
-            APPEARING.set(None);
-            unsafe {
-                let _ = UnhookWinEvent(h);
-            }
-        }
-        _ => {}
+    }
+}
+
+fn desktop_in_front(desktop: HWND) {
+    if APPEARING.get().is_none() {
+        APPEARING.set(hook(EVENT_OBJECT_SHOW));
+        uncover_soon(desktop); // one may have come before the hook
     }
 }
 
@@ -299,34 +327,73 @@ unsafe extern "system" fn on_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        front_changed(window);
+        front_changed();
     } else if GetAncestor(window, GA_ROOT) == window {
-        sink(util::isize_to_hwnd(WINDOW.get()));
+        uncover_soon(util::isize_to_hwnd(WINDOW.get()));
     }
 }
 
-/// Puts the desktop below everything again if a window is behind it.
-fn sink(desktop: HWND) {
+/// Brings windows behind the desktop in front of it, now and a moment later.
+fn uncover_soon(desktop: HWND) {
+    uncover(desktop);
+    unsafe {
+        SetTimer(Some(desktop), TIMER_BEHIND, BEHIND_MS, None);
+    }
+}
+
+/// The visible windows behind the desktop, from front to back.
+fn behind(desktop: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
     unsafe {
         let shell = GetShellWindow();
         let mut next = GetWindow(desktop, GW_HWNDNEXT);
         while let Ok(w) = next {
+            // The limit is for a list that changes while it is walked.
+            if out.len() >= 200 {
+                break;
+            }
             if w != shell && IsWindowVisible(w).as_bool() {
-                // `stay_behind` finds the place.
-                let _ = SetWindowPos(
-                    desktop,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                return;
+                out.push(w);
             }
             next = GetWindow(w, GW_HWNDNEXT);
         }
     }
+    out
+}
+
+fn uncover(desktop: HWND) {
+    const ONLY_ORDER: SET_WINDOW_POS_FLAGS =
+        SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
+    let hidden = behind(desktop);
+    if hidden.is_empty() {
+        return;
+    }
+    unsafe {
+        // `stay_behind` finds the place.
+        let _ = SetWindowPos(desktop, Some(HWND_BOTTOM), 0, 0, 0, 0, ONLY_ORDER);
+    }
+    // Behind the shell window too, where the desktop can't go: those come
+    // forward themselves, to right in front of the desktop.
+    let still = behind(desktop);
+    for w in still.iter().filter(|w| !unsafe { IsIconic(**w) }.as_bool()) {
+        unsafe {
+            let above = GetWindow(desktop, GW_HWNDPREV).unwrap_or(HWND_TOP);
+            // Behind an always-on-top window is simply the top for others.
+            let topmost = above != HWND_TOP
+                && GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let after = if topmost { HWND_TOP } else { above };
+            // Not waiting for the window: its program may hang.
+            let r = SetWindowPos(*w, Some(after), 0, 0, 0, 0, ONLY_ORDER | SWP_ASYNCWINDOWPOS);
+            if let Err(e) = r {
+                tracing::debug!("a window stays behind the desktop: {e}");
+            }
+        }
+    }
+    tracing::debug!(
+        behind = hidden.len(),
+        lifted = still.len(),
+        "windows had opened behind the desktop"
+    );
 }
 
 /// Reads the settings and shows them. False when nothing is to be shown.
@@ -517,6 +584,19 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             icons::refit(h);
             LRESULT(0)
         }
+        WM_TIMER if w.0 == TIMER_BEHIND => {
+            let _ = KillTimer(Some(h), TIMER_BEHIND);
+            uncover(h);
+            LRESULT(0)
+        }
+        // Windows reports no change of the front window when the one before
+        // ended with its program, but this window is still told.
+        WM_ACTIVATE if w.0 as u32 & 0xFFFF != WA_INACTIVE => {
+            if WINDOW.get() != 0 {
+                desktop_in_front(h);
+            }
+            DefWindowProcW(h, msg, w, l)
+        }
         WM_TIMER if w.0 == TIMER_TRIM => {
             let _ = KillTimer(Some(h), TIMER_TRIM);
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -536,6 +616,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SETFOCUS => {
+            front_changed();
             icons::focus();
             LRESULT(0)
         }
