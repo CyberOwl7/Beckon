@@ -473,6 +473,11 @@ pub fn is_visible() -> bool {
     with_menu(|m| m.visible).unwrap_or(false)
 }
 
+/// The menu's window, once it was made.
+pub fn window() -> Option<HWND> {
+    with_menu(|m| m.hwnd)
+}
+
 /// The menu window while it is shown, else 0. For the mouse hook, which runs on
 /// a thread of its own.
 static SHOWN: AtomicIsize = AtomicIsize::new(0);

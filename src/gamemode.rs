@@ -1,6 +1,7 @@
 //! Game and full-screen detection. While a game or other full-screen app has
 //! the focus on a monitor, Beckon keeps its bar down there and lets the game
-//! have the menu's double-click. Windowed games get their double-clicks too:
+//! have the menu's double-click. A bar that is always up also stays away while
+//! the app only shows there and the focus is on another monitor. Windowed games get their double-clicks too:
 //! a game is an app in Windows' own game list (the Game Bar's) or installed
 //! in a game store's library folder. The Windows key and Beckon's keyboard
 //! shortcuts still work, because they are pressed on purpose.
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONULL,
@@ -19,8 +21,10 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
-    WindowFromPoint, GA_ROOT,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WindowFromPoint, GA_ROOT,
+    GWL_EXSTYLE, GWL_STYLE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -60,6 +64,13 @@ pub fn enabled() -> bool {
 /// True when a game or full-screen app has the focus on `monitor`.
 pub fn active_on(monitor: HMONITOR) -> bool {
     ENABLED.load(Ordering::Relaxed) && game_monitor().is_some_and(|m| m == monitor.0 as isize)
+}
+
+/// True when a full-screen app is what `monitor` shows, whether it has the
+/// focus or the user is working on another monitor. For bars that are always
+/// up. Looks at the windows each time, so not for the mouse hook.
+pub fn shown_on(monitor: HMONITOR) -> bool {
+    enabled() && (active_on(monitor) || covered(monitor))
 }
 
 /// True when a game or full-screen app has the focus on any monitor, whether
@@ -216,7 +227,7 @@ fn detect() -> Option<isize> {
         // monitor (borderless full screen) for that.
         let state = SHQueryUserNotificationState().unwrap_or_default();
         let exclusive = state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
-        if exclusive || covers(fg, mon) {
+        if exclusive || (!IsZoomed(fg).as_bool() && covers(fg, mon)) {
             Some(mon.0 as isize)
         } else {
             None
@@ -224,12 +235,9 @@ fn detect() -> Option<isize> {
     }
 }
 
-/// A borderless full-screen window: covers its whole monitor without being
-/// maximized (maximized windows are ordinary windows).
-unsafe fn covers(fg: HWND, mon: HMONITOR) -> bool {
-    if IsZoomed(fg).as_bool() {
-        return false;
-    }
+/// The window reaches all edges of the monitor, as a borderless full-screen
+/// window does. With nothing docked, a maximized window does too.
+unsafe fn covers(hwnd: HWND, mon: HMONITOR) -> bool {
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -239,11 +247,91 @@ unsafe fn covers(fg: HWND, mon: HMONITOR) -> bool {
     }
     let m = mi.rcMonitor;
     let mut r = RECT::default();
-    GetWindowRect(fg, &mut r).is_ok()
+    GetWindowRect(hwnd, &mut r).is_ok()
         && r.left <= m.left
         && r.top <= m.top
         && r.right >= m.right
         && r.bottom >= m.bottom
+}
+
+/// A maximized window that dropped its title bar and frame is full screen:
+/// browsers and players that were maximized before keep that state.
+fn full_screen_look(maximized: bool, style: WINDOW_STYLE) -> bool {
+    !maximized || !(style.contains(WS_CAPTION) || style.contains(WS_THICKFRAME))
+}
+
+/// What counts about a window when looking for what a monitor shows.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// Full screen on the monitor asked about.
+    covers: bool,
+    /// On that monitor.
+    here: bool,
+    focused: bool,
+    topmost: bool,
+    layered: bool,
+}
+
+/// Whether this window decides what the monitor shows: Some(true) for a
+/// full-screen app, Some(false) for an ordinary window in front, None to look
+/// at the window behind it.
+fn decides(w: Seen) -> Option<bool> {
+    if w.topmost && !w.focused && (w.layered || !w.covers) {
+        // Recording and chat overlays, and small windows kept on top (picture
+        // in picture), don't end what is full screen behind them.
+        return None;
+    }
+    if w.covers {
+        Some(true)
+    } else {
+        w.here.then_some(false)
+    }
+}
+
+/// Whether the front app window on `monitor` is full screen.
+fn covered(monitor: HMONITOR) -> bool {
+    struct Look {
+        monitor: HMONITOR,
+        focused: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
+        let look = &mut *(data.0 as *mut Look);
+        // Cloaked first: such windows aren't on screen, and asking whether
+        // they are on another desktop is slow.
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || crate::winlist::is_cloaked(hwnd)
+            || !crate::winlist::is_task_window(hwnd)
+            || is_desktop(hwnd)
+        {
+            return true.into();
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        if ex.contains(WS_EX_TRANSPARENT) {
+            return true.into(); // clicks go through it: an overlay
+        }
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let verdict = decides(Seen {
+            covers: full_screen_look(IsZoomed(hwnd).as_bool(), style) && covers(hwnd, look.monitor),
+            here: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == look.monitor,
+            focused: hwnd == look.focused,
+            topmost: ex.contains(WS_EX_TOPMOST),
+            layered: ex.contains(WS_EX_LAYERED),
+        });
+        look.found = verdict == Some(true);
+        verdict.is_none().into()
+    }
+    let mut look = Look {
+        monitor,
+        focused: unsafe { GetForegroundWindow() },
+        found: false,
+    };
+    // Front to back. Stopping early counts as an error.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut look as *mut _ as isize));
+    }
+    look.found
 }
 
 pub unsafe fn is_ours(hwnd: HWND) -> bool {
@@ -259,6 +347,74 @@ pub unsafe fn is_desktop(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_front_window_decides_what_a_monitor_shows() {
+        let full = Seen {
+            covers: true,
+            here: true,
+            ..Default::default()
+        };
+        let small = Seen {
+            here: true,
+            ..Default::default()
+        };
+        // With or without the focus.
+        assert_eq!(decides(full), Some(true));
+        assert_eq!(
+            decides(Seen {
+                focused: true,
+                ..full
+            }),
+            Some(true)
+        );
+        assert_eq!(decides(small), Some(false));
+        // Windows of other monitors say nothing, unless they span this one.
+        assert_eq!(decides(Seen::default()), None);
+        assert_eq!(
+            decides(Seen {
+                here: false,
+                ..full
+            }),
+            Some(true)
+        );
+        // A small window kept on top only counts while it is worked in.
+        let on_top = Seen {
+            topmost: true,
+            ..small
+        };
+        assert_eq!(decides(on_top), None);
+        assert_eq!(
+            decides(Seen {
+                focused: true,
+                ..on_top
+            }),
+            Some(false)
+        );
+        // A see-through overlay isn't full screen; a player kept on top is.
+        let player = Seen {
+            topmost: true,
+            ..full
+        };
+        assert_eq!(decides(player), Some(true));
+        assert_eq!(
+            decides(Seen {
+                layered: true,
+                ..player
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_is_full_screen_only_without_its_frame() {
+        assert!(full_screen_look(false, WS_CAPTION | WS_THICKFRAME));
+        assert!(!full_screen_look(true, WS_CAPTION | WS_THICKFRAME));
+        assert!(!full_screen_look(true, WS_THICKFRAME));
+        assert!(full_screen_look(true, WINDOW_STYLE(0)));
+    }
+
     #[test]
     fn disabled_never_blocks() {
         super::set_options(false, false);
