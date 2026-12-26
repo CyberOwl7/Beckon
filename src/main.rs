@@ -40,6 +40,7 @@ mod hooks;
 mod hotkey;
 mod icons;
 mod install;
+mod joint;
 mod jumplist;
 mod layout;
 mod learn;

@@ -1902,6 +1902,12 @@ impl Settings {
                     32,
                     2,
                 ));
+                r.push(toggle(
+                    "Resize neighbors together",
+                    "Dragging the edge between two windows in zones resizes both. The layout stays as it is",
+                    c.zones.resize_together,
+                    &["zones", "resize_together"],
+                ));
                 r.push(header("Layouts"));
                 for m in monitors::all() {
                     let name = zones::layout_name(&m);
