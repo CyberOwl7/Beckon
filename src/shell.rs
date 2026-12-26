@@ -380,7 +380,8 @@ pub fn teardown() {
     }
 }
 
-fn virtual_screen() -> RECT {
+/// The rectangle around all monitors.
+pub fn virtual_screen() -> RECT {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -595,7 +596,7 @@ pub fn try_now() {
     }
     let text = util::wide(
         "Beckon will close Explorer and be your shell until you sign out.\n\n\
-         Settings, Store apps, tray icons and notifications keep working. Desktop icons and the wallpaper go away.\n\n\
+         Settings, Store apps, tray icons and notifications keep working. The desktop is plain black without icons; Settings > About > Shell can show your wallpaper.\n\n\
          To get Explorer back: Ctrl+Win+Alt+E, Beckon's Settings (About), or sign out.\n\n\
          Close Explorer now?",
     );

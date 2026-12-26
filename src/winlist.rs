@@ -233,10 +233,9 @@ pub fn is_task_window(hwnd: HWND) -> bool {
         if GetWindowTextLengthW(hwnd) == 0 {
             return false;
         }
-        !matches!(
-            crate::util::class_name(hwnd).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        )
+        let class = crate::util::class_name(hwnd);
+        !crate::gamemode::desktop_class(&class)
+            && !matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
     }
 }
 

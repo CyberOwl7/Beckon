@@ -563,18 +563,33 @@ fn helper_command(rundll32: &str, file: &str, args: &str) -> String {
     line
 }
 
-/// Starts rundll32's ShellExec_RunDLL with the desktop-app breakaway policy,
-/// so it (and what it opens) runs without Beckon's package identity.
+/// Starts rundll32's ShellExec_RunDLL outside Beckon's package, so what it
+/// opens runs without Beckon's package identity.
 fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let line = helper_command(&format!(r"{root}\System32\rundll32.exe"), file, args);
+    let process = spawn_outside_package(&line, start_dir(file))?;
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+    }
+    tracing::info!(%line, "opened outside the package");
+    Ok(())
+}
+
+/// Starts a command line with the desktop-app breakaway policy, so the process
+/// and everything it starts run without Beckon's package identity. `dir` is
+/// its folder (the user's own without one). The caller closes the handle.
+pub fn spawn_outside_package(
+    line: &str,
+    dir: Option<&std::path::Path>,
+) -> windows::core::Result<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::*;
     // PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE | _OVERRIDE:
     // the child runs outside the package, and so do its own children.
     const BREAKAWAY: u32 = 0x01 | 0x04;
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let line = helper_command(&format!(r"{root}\System32\rundll32.exe"), file, args);
     let mut cmd: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-    let dir = match start_dir(file) {
+    let dir = match dir {
         Some(d) => HSTRING::from(d.as_os_str()),
         None => HSTRING::from(std::env::var("USERPROFILE").unwrap_or_default()),
     };
@@ -645,10 +660,8 @@ fn open_unpackaged(file: &str, args: &str) -> windows::core::Result<()> {
         }
         r?;
         let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
+        Ok(pi.hProcess)
     }
-    tracing::info!(%line, "opened outside the package");
-    Ok(())
 }
 
 #[cfg(test)]

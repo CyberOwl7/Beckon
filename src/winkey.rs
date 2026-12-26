@@ -58,7 +58,7 @@ fn desktop_focused() -> bool {
             return false;
         }
         let class = crate::util::class_name(fg);
-        if class != "Progman" && class != "WorkerW" {
+        if !crate::gamemode::desktop_class(&class) {
             return false;
         }
         let tid = GetWindowThreadProcessId(fg, None);
