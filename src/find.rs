@@ -1056,10 +1056,17 @@ fn has_touchpad() -> bool {
 /// Matches a name (full weight) and its extra words (a bit less, and not for
 /// single letters). Every word of the query must appear somewhere.
 pub fn setting_score(q: &str, name: &str, words: &str) -> Option<u32> {
+    // The page of just that name comes before apps and pins that only start
+    // with it ("sound": Sound, then SoundCraft), unless those are used more.
     // One that starts with it stays ahead of apps with it further on in
     // their name (see `score_app`).
-    let starts = fold(name).starts_with(&*fold(q.trim()));
-    let by_name = score(q, name).map(|s| s + if starts { 30 } else { 0 });
+    let typed = fold(q.trim());
+    let extra = match fold(name).strip_prefix(&*typed) {
+        Some("") => 70,
+        Some(_) => 30,
+        None => 0,
+    };
+    let by_name = score(q, name).map(|s| s + extra);
     let by_word = (q.trim().len() > 1)
         .then(|| {
             let hay = format!("{name} {words}");
