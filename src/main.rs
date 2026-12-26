@@ -311,6 +311,11 @@ fn main() -> ExitCode {
             }
             if let Mode::Shell { session } = mode {
                 tracing::info!(session, "starting as the shell");
+                if session {
+                    shell::clear_handed_back();
+                } else if shell::yield_to_explorer() {
+                    return ExitCode::FAILURE;
+                }
                 if !session && !shell::sign_in_check() {
                     return ExitCode::SUCCESS; // Explorer took over this sign-in
                 }
