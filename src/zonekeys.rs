@@ -19,7 +19,7 @@ const SLACK: i32 = 24;
 
 /// `r` turned so that `dir` points to the right: (near edge, far edge) along
 /// it, then the two edges across.
-fn turned(r: &RECT, dir: Dir) -> (i32, i32, i32, i32) {
+pub fn turned(r: &RECT, dir: Dir) -> (i32, i32, i32, i32) {
     match dir {
         Dir::Right => (r.left, r.right, r.top, r.bottom),
         Dir::Left => (-r.right, -r.left, r.top, r.bottom),

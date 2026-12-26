@@ -709,6 +709,7 @@ impl App {
                     theme: crate::theme::Theme::current(self.config.bar.theme, false),
                     gap: self.config.zones.gap,
                     trigger: self.config.mouse.zone_trigger(),
+                    together: self.config.zones.resize_together,
                 };
                 PENDING_OVERLAY.with(|p| p.set(Some(Overlay::DragStarted(target, at, o))));
             }
