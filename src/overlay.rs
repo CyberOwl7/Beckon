@@ -711,7 +711,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         }
-        (WM_KEYUP, Some(Mode::Editor)) if wparam.0 as u16 == VK_SHIFT.0 => {
+        // A "system" key while Alt is still down, as after Alt+Shift+Z.
+        (WM_KEYUP | WM_SYSKEYUP, Some(Mode::Editor)) if wparam.0 as u16 == VK_SHIFT.0 => {
             with(|o| o.shift = false);
             paint();
             LRESULT(0)
