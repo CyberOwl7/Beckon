@@ -559,6 +559,11 @@ pub fn is_visible() -> bool {
     with(|p| p.shown.is_some()).unwrap_or(false)
 }
 
+/// The preview's window, once it was made.
+pub fn window() -> Option<HWND> {
+    with(|p| p.popup.hwnd)
+}
+
 /// True if the shown preview covers this screen point.
 pub fn contains(pt: POINT) -> bool {
     let Some(Some(hwnd)) = with(|p| p.shown.is_some().then_some(p.popup.hwnd)) else {

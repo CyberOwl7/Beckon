@@ -229,6 +229,11 @@ pub fn is_visible() -> bool {
     with_start(|m| m.visible).unwrap_or(false)
 }
 
+/// The start menu's window, once it was made.
+pub fn window() -> Option<HWND> {
+    with_start(|m| m.hwnd)
+}
+
 pub fn repaint_if_visible() {
     if is_visible() {
         paint();
