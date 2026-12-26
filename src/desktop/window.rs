@@ -612,7 +612,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_TIMER if w.0 == icons::TIMER_SAVE => {
             let _ = KillTimer(Some(h), icons::TIMER_SAVE);
-            icons::save();
+            icons::save_used(h);
             LRESULT(0)
         }
         WM_SETFOCUS => {
