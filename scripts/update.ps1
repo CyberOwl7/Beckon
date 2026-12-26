@@ -103,7 +103,7 @@ if ($package) {
 function Get-Beckon {
     # The main Beckon process (not its guard, an installer or a helper).
     @(Get-CimInstance Win32_Process -Filter "name='beckon.exe'" | Where-Object {
-            $_.CommandLine -notmatch '--(guard|update|install|uninstall|explorer-helper|quit|restore)'
+            $_.CommandLine -notmatch '--(guard|desktop|update|install|uninstall|explorer-helper|quit|restore)'
         })
 }
 function Get-ShellValue {

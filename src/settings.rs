@@ -192,6 +192,7 @@ fn keywords(r: &Row) -> String {
             "startup autostart boot login log-in tray minimize",
         ),
         ("accent", "theme color colour wallpaper highlight"),
+        ("wallpaper", "background picture desktop image"),
         ("animation", "motion smooth slide fade effects speed reduce"),
         ("colour", "color hex accent theme"),
         (
@@ -2235,7 +2236,7 @@ impl Settings {
                 } else {
                     r.push(row(
                         "Try Beckon as your shell",
-                        "Closes Explorer until you sign out to save its memory and CPU. Desktop icons and wallpaper go away; Ctrl+Win+Alt+E brings Explorer back",
+                        "Closes Explorer until you sign out to save its memory and CPU. Ctrl+Win+Alt+E brings Explorer back",
                         Ctl::Buttons(vec!["Try now…".into()]),
                         Act::About(AboutAct::Shell),
                     ));
@@ -2250,6 +2251,12 @@ impl Settings {
                     },
                     Ctl::Buttons(vec![if on { "Turn off…".into() } else { "Turn on…".into() }]),
                     Act::About(AboutAct::ShellAtSignIn),
+                ));
+                r.push(toggle(
+                    "Desktop wallpaper",
+                    "While Beckon is your shell: shows your Windows wallpaper instead of plain black, using a second small Beckon process. Off costs nothing",
+                    c.desktop.wallpaper,
+                    &["desktop", "wallpaper"],
                 ));
                 r.push(header("Games"));
                 r.push(toggle(

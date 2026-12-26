@@ -254,7 +254,7 @@ fn shift_down() -> bool {
 }
 
 /// The desktop under `pt`: Some(true) for Beckon's own (shell mode),
-/// Some(false) for Explorer's, None when something else is there.
+/// Some(false) for Explorer's or the desktop process's, None when something else is there.
 fn desktop_at(pt: POINT) -> Option<bool> {
     unsafe {
         let w = WindowFromPoint(pt);
@@ -263,7 +263,7 @@ fn desktop_at(pt: POINT) -> Option<bool> {
         }
         let root = GetAncestor(w, GA_ROOT);
         let class = crate::util::class_name(root);
-        if class != "Progman" && class != "WorkerW" {
+        if !crate::gamemode::desktop_class(&class) {
             return None;
         }
         let mut pid = 0u32;

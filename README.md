@@ -103,7 +103,7 @@ Command line:
 
 ## Beckon as your shell
 
-Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. Desktop icons and the wallpaper go away (the desktop is plain black); tray icons, app bars, Settings and Store apps keep working.
+Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. The desktop is plain black unless you turn on its wallpaper (below); tray icons, app bars, Settings and Store apps keep working.
 
 - **Every sign-in:** Settings > About > Shell > **Sign in to Beckon** (or `beckon --shell-on`) makes Windows start the installed Beckon instead of Explorer for your account only. Turn it off the same way or with `beckon --shell-off`. If Beckon fails to get ready on two sign-ins in a row, Explorer starts instead. `restore-explorer-shell.cmd` in your user folder undoes it from Task Manager (Ctrl+Shift+Esc, Run new task).
 - **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back.
@@ -113,6 +113,7 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 - **Win+arrows:** Win+Left/Right move the window one zone over (your zone layout, or screen halves), onto the next monitor past the edge; Win+Up maximizes, Win+Down restores or minimizes. Win+Shift+Left/Right move the window to the previous or next monitor, and Win+Shift+Up stretches it to the full height of its screen.
 - **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps). It stays while the pointer is on it; click it for the app it is from, or its X to close it. The next one waits until the pointer is off the card.
 - **USB drives:** search for *Safely remove hardware*.
+- **Desktop wallpaper:** off by default. Settings > About > Shell > **Desktop wallpaper** (`wallpaper = true` under `[desktop]` in `config.toml`) shows your Windows wallpaper on every monitor, with the fit and background colour from Windows' Settings. A second Beckon process draws it, which exists only while this is on: off, there is no extra process and no picture in memory. A slideshow or Windows Spotlight shows its current picture but doesn't move on by itself.
 - **If Beckon crashes** it restarts as the shell, up to twice in 5 minutes; a third crash brings Explorer back on its own, with Beckon as your taskbar again.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
 

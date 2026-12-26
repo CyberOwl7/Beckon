@@ -731,7 +731,7 @@ pub fn toggle_shell_at_sign_in(on: bool) {
     let text = if on {
         format!(
             "Start Beckon instead of Explorer every time you sign in?\n\n\
-             Settings, Store apps, tray icons, notifications and your startup apps keep working; desktop icons and the wallpaper don't show.\n\n\
+             Settings, Store apps, tray icons, notifications and your startup apps keep working. The desktop is plain black without icons; Settings > About > Shell can show your wallpaper.\n\n\
              Ways back: Ctrl+Win+Alt+E (this sign-in), Settings > About > Shell, or {} from Task Manager (Ctrl+Shift+Esc, Run new task). If Beckon fails to start twice in a row, Explorer comes back by itself.",
             restore_script().display()
         )
