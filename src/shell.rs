@@ -596,7 +596,7 @@ pub fn try_now() {
     }
     let text = util::wide(
         "Beckon will close Explorer and be your shell until you sign out.\n\n\
-         Settings, Store apps, tray icons and notifications keep working. The desktop is plain black without icons; Settings > About > Shell can show your wallpaper.\n\n\
+         Settings, Store apps, tray icons and notifications keep working. The desktop is plain black; Settings > About > Shell can show your wallpaper and icons.\n\n\
          To get Explorer back: Ctrl+Win+Alt+E, Beckon's Settings (About), or sign out.\n\n\
          Close Explorer now?",
     );
