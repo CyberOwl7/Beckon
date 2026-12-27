@@ -1,19 +1,35 @@
-//! Battery levels of Bluetooth devices (headphones, mice, keyboards), as
+//! Battery levels of connected Bluetooth devices (headphones, mice, keyboards,
+//! controllers), shown on the bar, in the cursor menu and in the mixer.
+//!
 //! Windows reports them in the device property `DEVPKEY_Bluetooth_Battery`.
-//! Read on a background thread every few minutes while `[mixer] bluetooth_battery`
-//! is on; shown on the mixer's device rows and as a "Devices" line in the
-//! cursor menu's quick settings.
+//! Low Energy devices are also asked themselves. A background thread does both
+//! when a device connects or disconnects, when something that shows the levels
+//! opens, and every few minutes, while `[mixer] bluetooth_battery` is on.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING};
+use windows::Devices::Bluetooth::GenericAttributeProfile::*;
+use windows::Devices::Bluetooth::{
+    BluetoothCacheMode, BluetoothConnectionStatus as Status, BluetoothDevice, BluetoothLEDevice,
+};
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
 use windows::Win32::Foundation::{DEVPROPKEY, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::battery::{Battery, Kind};
+
+/// The standard Bluetooth battery service and the level in it.
+const BATTERY_SERVICE: GUID = GUID::from_u128(0x0000180F_0000_1000_8000_00805F9B34FB);
+const BATTERY_LEVEL: GUID = GUID::from_u128(0x00002A19_0000_1000_8000_00805F9B34FB);
 const BATTERY: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
     pid: 2,
@@ -33,41 +49,79 @@ const THIS_PC: GUID = GUID::from_u128(0x00000000_0000_0000_FFFF_FFFFFFFFFFFF);
 /// Tells the main window that the list changed.
 pub const WM_BECKON_BATTERIES: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 76;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Device {
-    pub name: String,
-    pub percent: u8,
-}
-
-static LIST: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+static LIST: Mutex<Vec<Battery>> = Mutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Set to read again now (the mixer or quick settings opened); paired with
-/// a condvar so the thread sleeps between reads instead of ticking.
-static WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// Why the thread should read again before its time.
+#[derive(Default)]
+struct Wake {
+    /// Something that shows the batteries opened.
+    asked: bool,
+    /// A device connected or disconnected, or reading was switched off.
+    changed: bool,
+}
 
-/// Between reads while nothing shows the batteries.
+/// Paired with a condvar so the thread sleeps between reads instead of ticking.
+static WAKE: (Mutex<Wake>, std::sync::Condvar) = (
+    Mutex::new(Wake {
+        asked: false,
+        changed: false,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// The Bluetooth Low Energy devices that are connected, by Windows' ID.
+static CONNECTED_LE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Between reads while nothing happens.
 const IDLE_READ: Duration = Duration::from_secs(300);
-/// Reads at most this often, even when asked.
+/// Reads at most this often because something asks.
 const MIN_GAP: Duration = Duration::from_secs(20);
+/// Reads after a device connected or disconnected: Windows takes a moment to
+/// note it, and headphones tell their level some seconds after they connect.
+const AFTER_CHANGE: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+    Duration::from_secs(40),
+];
 
-/// The mixer or quick settings opened: read the batteries again soon.
-pub fn refresh_soon() {
+fn wake(set: impl Fn(&mut Wake)) {
     if let Ok(mut w) = WAKE.0.lock() {
-        *w = true;
+        set(&mut w);
         WAKE.1.notify_all();
     }
 }
 
-fn sleep_until_wanted() {
+/// The mixer or the cursor menu opened: read the batteries again soon.
+pub fn refresh_soon() {
+    wake(|w| w.asked = true);
+}
+
+/// How long after the last read the next one is due. `follow_up` is the
+/// nearest read that a change asked for, counted from the last read too.
+fn due(asked: bool, follow_up: Option<Duration>) -> Duration {
+    let regular = if asked { MIN_GAP } else { IDLE_READ };
+    follow_up.map_or(regular, |f| f.min(regular))
+}
+
+/// Sleeps until it is time for the next read. `follow_ups` are the reads still
+/// to come after the last change.
+fn sleep_until_wanted(read_at: Instant, follow_ups: &mut Vec<Instant>) {
     let Ok(mut w) = WAKE.0.lock() else {
         std::thread::sleep(IDLE_READ);
         return;
     };
-    let start = std::time::Instant::now();
-    while !*w && ENABLED.load(Ordering::SeqCst) {
-        let left = IDLE_READ.saturating_sub(start.elapsed());
+    while ENABLED.load(Ordering::SeqCst) {
+        if std::mem::take(&mut w.changed) {
+            let now = Instant::now();
+            *follow_ups = AFTER_CHANGE.iter().map(|d| now + *d).collect();
+        }
+        let next = follow_ups
+            .first()
+            .map(|t| t.saturating_duration_since(read_at));
+        let left = due(w.asked, next).saturating_sub(read_at.elapsed());
         if left.is_zero() {
             break;
         }
@@ -76,16 +130,47 @@ fn sleep_until_wanted() {
             Err(_) => return,
         }
     }
-    *w = false;
+    w.asked = false;
+    let now = Instant::now();
+    follow_ups.retain(|t| *t > now);
+}
+
+/// Shows `found`; `main` gets WM_BECKON_BATTERIES if it is news.
+fn publish(found: Vec<Battery>, main: isize) {
+    let changed = LIST.lock().is_ok_and(|mut l| {
+        // Turned off while reading: leave the list empty.
+        let new = ENABLED.load(Ordering::SeqCst) && *l != found;
+        if new {
+            *l = found;
+        }
+        new
+    });
+    if changed {
+        tell(main);
+    }
+}
+
+fn tell(main: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(crate::util::isize_to_hwnd(main)),
+            WM_BECKON_BATTERIES,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
 }
 
 /// `main` gets WM_BECKON_BATTERIES when the list changes.
 pub fn set_enabled(on: bool, main: isize) {
     ENABLED.store(on, Ordering::SeqCst);
     if !on {
-        refresh_soon();
-        if let Ok(mut l) = LIST.lock() {
-            l.clear();
+        wake(|w| w.changed = true);
+        if LIST
+            .lock()
+            .is_ok_and(|mut l| !std::mem::take(&mut *l).is_empty())
+        {
+            tell(main);
         }
         return;
     }
@@ -95,36 +180,66 @@ pub fn set_enabled(on: bool, main: isize) {
     let _ = std::thread::Builder::new()
         .name("bt-battery".into())
         .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let watchers = [
+                BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
+                    .and_then(|s| watch(&s, true)),
+                BluetoothDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
+                    .and_then(|s| watch(&s, false)),
+            ];
+            for e in watchers.iter().filter_map(|w| w.as_ref().err()) {
+                tracing::warn!("not told when Bluetooth devices connect: {e}");
+            }
+            let mut follow_ups = Vec::new();
+            // What the connected devices said themselves.
+            let mut told = Vec::new();
+            let mut silent = BTreeSet::new();
             while ENABLED.load(Ordering::SeqCst) {
-                let found = {
-                    let _probe = crate::stats::probe("bluetooth battery scan");
-                    read()
-                };
-                let changed = LIST.lock().is_ok_and(|mut l| {
-                    // Turned off while reading: leave the list empty.
-                    let new = ENABLED.load(Ordering::SeqCst) && *l != found;
-                    if new {
-                        *l = found;
-                    }
-                    new
-                });
-                if changed {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(crate::util::isize_to_hwnd(main)),
-                            WM_BECKON_BATTERIES,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                let read_at = Instant::now();
+                if let Some(mut list) = crate::battery::simulated() {
+                    list.retain(|b| b.kind != Kind::ThisPc);
+                    publish(list, main);
+                } else {
+                    let nodes = {
+                        let _probe = crate::stats::probe("bluetooth battery scan");
+                        read()
+                    };
+                    let connected = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
+                    told.retain(|t: &Told| connected.contains(&t.id));
+                    publish(connected_batteries(&nodes, &told), main);
+                    // Asking takes a moment, over the air.
+                    if !connected.is_empty() {
+                        for id in &connected {
+                            match ask(id) {
+                                Ok(Some(t)) => {
+                                    told.retain(|old| old.id != t.id);
+                                    told.push(t);
+                                }
+                                Ok(None) => {}
+                                // Said once for each device.
+                                Err(e) => {
+                                    if silent.insert(id.clone()) {
+                                        tracing::info!(
+                                            "a Bluetooth device didn't tell its battery level: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let still = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
+                        told.retain(|t| still.contains(&t.id));
+                        publish(connected_batteries(&nodes, &told), main);
                     }
                 }
-                let read_at = std::time::Instant::now();
-                sleep_until_wanted();
-                // Asked again right after a read: wait out the minimum gap.
-                let since = read_at.elapsed();
-                if since < MIN_GAP && ENABLED.load(Ordering::SeqCst) {
-                    std::thread::sleep(MIN_GAP - since);
-                }
+                sleep_until_wanted(read_at, &mut follow_ups);
+            }
+            for w in watchers.iter().flatten() {
+                let _ = w.Stop();
+            }
+            if let Ok(mut c) = CONNECTED_LE.lock() {
+                c.clear();
             }
             RUNNING.store(false, Ordering::SeqCst);
             // Turned back on while we were finishing: keep going.
@@ -134,8 +249,132 @@ pub fn set_enabled(on: bool, main: isize) {
         });
 }
 
+/// Watches the devices `selector` finds: the connected ones, so one that
+/// connects is added and one that disconnects removed.
+fn watch(selector: &HSTRING, le: bool) -> windows::core::Result<DeviceWatcher> {
+    let w = DeviceInformation::CreateWatcherAqsFilter(selector)?;
+    w.Added(&TypedEventHandler::new(
+        move |_, info: windows::core::Ref<DeviceInformation>| {
+            if let (true, Some(info)) = (le, info.as_ref()) {
+                let id = info.Id()?.to_string_lossy();
+                if let Ok(mut c) = CONNECTED_LE.lock() {
+                    c.insert(id);
+                }
+            }
+            wake(|w| w.changed = true);
+            Ok(())
+        },
+    ))?;
+    w.Removed(&TypedEventHandler::new(
+        move |_, info: windows::core::Ref<DeviceInformationUpdate>| {
+            if let (true, Some(info)) = (le, info.as_ref()) {
+                let id = info.Id()?.to_string_lossy();
+                if let Ok(mut c) = CONNECTED_LE.lock() {
+                    c.remove(&id);
+                }
+            }
+            wake(|w| w.changed = true);
+            Ok(())
+        },
+    ))?;
+    // Without a handler for this one the others stop after the first round.
+    w.Updated(&TypedEventHandler::new(|_, _| Ok(())))?;
+    w.Start()?;
+    Ok(w)
+}
+
+/// What a connected Low Energy device said about itself.
+struct Told {
+    id: String,
+    address: u64,
+    name: String,
+    kind: Kind,
+    percent: u8,
+}
+
+/// Asks a connected Low Energy device for its battery level. Windows only
+/// reads it now and then, so the level it knows can be hours old. None if it
+/// has none to tell, or isn't connected after all.
+fn ask(id: &str) -> windows::core::Result<Option<Told>> {
+    let device = BluetoothLEDevice::FromIdAsync(&HSTRING::from(id))?.join()?;
+    let told = told_by(id, &device);
+    // Left open, it would keep the device connected.
+    let _ = device.Close();
+    told
+}
+
+fn told_by(id: &str, device: &BluetoothLEDevice) -> windows::core::Result<Option<Told>> {
+    // Never the one to connect a device: asking would.
+    if device.ConnectionStatus()? != Status::Connected {
+        return Ok(None);
+    }
+    let Some(percent) = level(device)? else {
+        return Ok(None);
+    };
+    let look = device.Appearance().and_then(|a| a.RawValue());
+    Ok(Some(Told {
+        id: id.into(),
+        address: device.BluetoothAddress()?,
+        name: clean(&device.Name()?.to_string_lossy()),
+        kind: look.map(kind_of_appearance).unwrap_or_default(),
+        percent,
+    }))
+}
+
+fn level(device: &BluetoothLEDevice) -> windows::core::Result<Option<u8>> {
+    let services = device
+        .GetGattServicesForUuidWithCacheModeAsync(BATTERY_SERVICE, BluetoothCacheMode::Cached)?
+        .join()?
+        .Services()?;
+    let mut found = Ok(None);
+    for i in 0..services.Size()? {
+        let service = services.GetAt(i)?;
+        if !matches!(found, Ok(Some(_))) {
+            found = level_in(&service);
+        }
+        let _ = service.Close();
+    }
+    found
+}
+
+fn level_in(service: &GattDeviceService) -> windows::core::Result<Option<u8>> {
+    let found = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(BATTERY_LEVEL, BluetoothCacheMode::Cached)?
+        .join()?
+        .Characteristics()?;
+    if found.Size()? == 0 {
+        return Ok(None);
+    }
+    let read = found
+        .GetAt(0)?
+        .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?
+        .join()?;
+    if read.Status()? != GattCommunicationStatus::Success {
+        return Ok(None);
+    }
+    let value = read.Value()?;
+    if value.Length()? == 0 {
+        return Ok(None);
+    }
+    let percent = DataReader::FromBuffer(&value)?.ReadByte()?;
+    Ok((percent <= 100).then_some(percent))
+}
+
+/// What a Low Energy device says it is: the category in the upper ten bits,
+/// and for keyboards, mice and the like which of them in the lower six.
+fn kind_of_appearance(look: u16) -> Kind {
+    match (look >> 6, look & 0x3F) {
+        (0x0F, 1) => Kind::Keyboard,
+        (0x0F, 2) => Kind::Mouse,
+        (0x0F, 3 | 4) => Kind::Controller,
+        // Audio sinks and wearable audio devices.
+        (0x21 | 0x25, _) => Kind::Headphones,
+        _ => Kind::Other,
+    }
+}
+
 /// Connected devices that report a battery level.
-pub fn devices() -> Vec<Device> {
+pub fn devices() -> Vec<Battery> {
     LIST.lock().map(|l| l.clone()).unwrap_or_default()
 }
 
@@ -148,17 +387,6 @@ pub fn battery_for(name: &str) -> Option<u8> {
         .filter(|d| d.name.len() >= 3 && lower.contains(&d.name.to_lowercase()))
         .max_by_key(|d| d.name.len())
         .map(|d| d.percent)
-}
-
-/// "WH-1000XM4 80%   MX Master 55%"
-pub fn summary() -> Option<String> {
-    let list = devices();
-    (!list.is_empty()).then(|| {
-        list.iter()
-            .map(|d| format!("{} {}%", d.name, d.percent))
-            .collect::<Vec<_>>()
-            .join("   ")
-    })
 }
 
 /// A device property of up to `N` bytes: its type, the bytes and their number.
@@ -189,7 +417,7 @@ unsafe fn container(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<GUID> {
 }
 
 /// The level and name of a node that reports a battery.
-unsafe fn battery(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<Device> {
+unsafe fn battery(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<(String, u8)> {
     let (_, [percent], _) = property::<1>(set, data, &BATTERY)?;
     if percent > 100 {
         return None;
@@ -205,23 +433,80 @@ unsafe fn battery(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<Device> {
         .take_while(|c| *c != 0)
         .collect();
     let name = clean(&String::from_utf16_lossy(&units));
-    (!name.is_empty()).then_some(Device { name, percent })
+    (!name.is_empty()).then_some((name, percent))
 }
 
-/// A node with a battery, or one that says whether its device is connected.
+/// The Bluetooth address in a device's instance ID
+/// ("BTHLE\\DEV_AABBCCDDEEFF\\7&…").
+fn address_in(id: &str) -> Option<u64> {
+    let id = id.to_ascii_uppercase();
+    let hex = id.split_once("\\DEV_")?.1.get(..12)?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+unsafe fn address(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<u64> {
+    let mut id = [0u16; 256];
+    SetupDiGetDeviceInstanceIdW(set, data, Some(&mut id), None).ok()?;
+    let len = id.iter().position(|c| *c == 0).unwrap_or(id.len());
+    address_in(&String::from_utf16_lossy(&id[..len]))
+}
+
+/// What a node of this class is a part of.
+fn kind_of_class(class: &GUID) -> Kind {
+    /// Sound inputs and outputs, and Xbox controllers of both generations.
+    const AUDIO_ENDPOINT: GUID = GUID::from_u128(0xC166523C_FE0C_4A94_A586_F1A80CFBBF3E);
+    const XBOX: GUID = GUID::from_u128(0x05F5CFE2_4733_4950_A6BB_07AAD01A3A84);
+    const XBOX_360: GUID = GUID::from_u128(0xD61CA365_5AF4_4486_998B_9DB734C6CA3E);
+    match *class {
+        GUID_DEVCLASS_MOUSE => Kind::Mouse,
+        GUID_DEVCLASS_KEYBOARD => Kind::Keyboard,
+        GUID_DEVCLASS_MEDIA | AUDIO_ENDPOINT => Kind::Headphones,
+        XBOX | XBOX_360 => Kind::Controller,
+        _ => Kind::Other,
+    }
+}
+
+/// What a device is, from its name and the kinds of its nodes. Many mice can
+/// also press keys and many keyboards move the pointer: without a word in the
+/// name that settles it, those are neither.
+fn kind_of(name: &str, nodes: &[Kind]) -> Kind {
+    let name = name.to_lowercase();
+    let named = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    let has = |k| nodes.contains(&k);
+    if named(&["controller", "gamepad", "joy-con"]) || has(Kind::Controller) {
+        Kind::Controller
+    } else if has(Kind::Headphones) || named(&["headphone", "headset", "earbud", "buds"]) {
+        Kind::Headphones
+    } else if named(&["keyboard"]) {
+        Kind::Keyboard
+    } else if named(&["mouse", "trackball"]) {
+        Kind::Mouse
+    } else {
+        match (has(Kind::Mouse), has(Kind::Keyboard)) {
+            (true, false) => Kind::Mouse,
+            (false, true) => Kind::Keyboard,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// A node with a battery, one that says whether its device is connected, or
+/// one that shows what kind of device it is.
 #[derive(Default)]
 struct Node {
     container: Option<GUID>,
+    address: Option<u64>,
     connected: Option<bool>,
-    battery: Option<Device>,
+    kind: Kind,
+    battery: Option<(String, u8)>,
 }
 
-fn read() -> Vec<Device> {
+fn read() -> Vec<Node> {
     let mut nodes: Vec<Node> = Vec::new();
     unsafe {
         let Ok(set) = SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
         else {
-            return Vec::new();
+            return nodes;
         };
         let mut i = 0u32;
         loop {
@@ -237,42 +522,82 @@ fn read() -> Vec<Device> {
                 .filter(|(ty, ..)| *ty == DEVPROP_TYPE_BOOLEAN)
                 .map(|(_, [b], _)| b != 0);
             let battery = battery(set, &data);
-            if connected.is_some() || battery.is_some() {
+            let kind = kind_of_class(&data.ClassGuid);
+            if connected.is_some() || battery.is_some() || kind != Kind::Other {
                 nodes.push(Node {
                     container: container(set, &data),
+                    address: connected.and_then(|_| address(set, &data)),
                     connected,
+                    kind,
                     battery,
                 });
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
     }
-    connected_batteries(&nodes)
+    nodes
 }
 
 /// The batteries of devices that are connected. A device shows up as several
 /// nodes (one for each service, and for each kind of Bluetooth): it is away
-/// when some say so and none says it is connected.
-fn connected_batteries(nodes: &[Node]) -> Vec<Device> {
-    let mut out: Vec<Device> = Vec::new();
+/// when some say so and none says it is connected. What a device `told` itself
+/// counts more than what Windows remembers.
+fn connected_batteries(nodes: &[Node], told: &[Told]) -> Vec<Battery> {
+    let same = |a: &Node, b: &Node| a.container.is_some() && a.container == b.container;
+    // Each level with its name, what kind of device has it, and how much it
+    // can be trusted.
+    let mut found: Vec<(String, u8, Kind, u8)> = Vec::new();
     for node in nodes {
-        let Some(b) = &node.battery else { continue };
-        let said = nodes
-            .iter()
-            .filter(|n| n.container.is_some() && n.container == node.container)
-            .filter_map(|n| n.connected)
-            .chain(node.connected)
-            .max();
-        if said == Some(false) {
+        let Some((name, percent)) = &node.battery else {
+            continue;
+        };
+        let device = || nodes.iter().filter(|n| same(n, node));
+        let said = device().filter_map(|n| n.connected).chain(node.connected);
+        if said.max() == Some(false) {
             continue;
         }
-        // One physical device shows up as several nodes: keep one per name.
-        match out.iter_mut().find(|d| d.name == b.name) {
-            Some(d) => d.percent = d.percent.min(b.percent),
-            None => out.push(b.clone()),
+        let kinds: Vec<Kind> = device().map(|n| n.kind).collect();
+        // Connected in another way than this one: an old level.
+        let trust = u8::from(node.connected != Some(false));
+        found.push((name.clone(), *percent, kind_of(name, &kinds), trust));
+    }
+    for t in told {
+        let own = nodes.iter().find(|n| n.address == Some(t.address));
+        let device: Vec<&Node> = own
+            .into_iter()
+            .flat_map(|own| nodes.iter().filter(move |n| same(n, own)))
+            .collect();
+        // Under the name the rest of the device has.
+        let name = device
+            .iter()
+            .find_map(|n| n.battery.as_ref().map(|(name, _)| name))
+            .unwrap_or(&t.name);
+        if name.is_empty() {
+            continue;
+        }
+        let kinds: Vec<Kind> = device.iter().map(|n| n.kind).collect();
+        let kind = match t.kind {
+            Kind::Other => kind_of(name, &kinds),
+            k => k,
+        };
+        found.push((name.clone(), t.percent, kind, 2));
+    }
+    // One of each name: the level to trust most, and the lowest of those.
+    found.sort_by(|a, b| (&a.0, b.3, a.1).cmp(&(&b.0, a.3, b.1)));
+    let mut out: Vec<Battery> = Vec::new();
+    for (name, percent, kind, _) in found {
+        match out.last_mut().filter(|b| b.name == name) {
+            Some(b) if b.kind == Kind::Other => b.kind = kind,
+            Some(_) => {}
+            None => out.push(Battery {
+                kind,
+                name,
+                percent,
+                charging: false,
+                minutes_left: None,
+            }),
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -297,34 +622,104 @@ fn clean(name: &str) -> String {
 mod tests {
     use super::*;
 
+    fn node(id: u128, connected: Option<bool>, battery: Option<(&str, u8)>) -> Node {
+        Node {
+            container: (id != 0).then(|| GUID::from_u128(id)),
+            address: connected.map(|_| id as u64),
+            connected,
+            battery: battery.map(|(name, percent)| (name.into(), percent)),
+            ..Default::default()
+        }
+    }
+
+    fn told(address: u64, name: &str, percent: u8) -> Told {
+        Told {
+            id: name.into(),
+            address,
+            name: name.into(),
+            kind: Kind::Other,
+            percent,
+        }
+    }
+
+    fn levels(nodes: &[Node], told: &[Told]) -> Vec<(String, u8)> {
+        connected_batteries(nodes, told)
+            .into_iter()
+            .map(|d| (d.name, d.percent))
+            .collect()
+    }
+
+    fn named(list: &[(&str, u8)]) -> Vec<(String, u8)> {
+        list.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+    }
+
     #[test]
     fn only_connected_devices_show_their_battery() {
-        let node = |id: u128, connected, battery: Option<(&str, u8)>| Node {
-            container: (id != 0).then(|| GUID::from_u128(id)),
-            connected,
-            battery: battery.map(|(name, percent)| Device {
-                name: name.into(),
-                percent,
-            }),
-        };
         let nodes = [
             // Away: the service keeps the last level, the device says no.
             node(1, None, Some(("Buds", 70))),
             node(1, Some(false), None),
-            // Connected one way (of two).
-            node(2, Some(false), Some(("Headset", 60))),
+            // Connected one way (of two): the other way's level is old.
+            node(2, Some(false), Some(("Headset", 20))),
             node(2, Some(true), None),
             node(2, None, Some(("Headset", 50))),
             // Nothing says so either way, also not the devices without an ID.
             node(3, None, Some(("Mouse", 40))),
             node(0, None, Some(("Pen", 30))),
             node(0, Some(false), Some(("Old pen", 20))),
+            // Only the way that isn't connected has a level: better than none.
+            node(4, Some(false), Some(("Speaker", 60))),
+            node(4, Some(true), None),
         ];
-        let found: Vec<_> = connected_batteries(&nodes)
-            .into_iter()
-            .map(|d| (d.name, d.percent))
-            .collect();
-        let expected = [("Headset", 50), ("Mouse", 40), ("Pen", 30)];
-        assert_eq!(found, expected.map(|(n, p)| (n.to_string(), p)));
+        let expected = [("Headset", 50), ("Mouse", 40), ("Pen", 30), ("Speaker", 60)];
+        assert_eq!(levels(&nodes, &[]), named(&expected));
+    }
+
+    #[test]
+    fn what_a_device_says_itself_counts_most() {
+        let nodes = [
+            node(1, Some(true), Some(("Mouse", 40))),
+            // Windows has no level for this one.
+            node(2, Some(true), None),
+        ];
+        let told = [told(1, "MX", 90), told(2, "Keys", 35), told(9, "New", 5)];
+        // The first keeps the name that Windows shows.
+        let expected = [("Keys", 35), ("Mouse", 90), ("New", 5)];
+        assert_eq!(levels(&nodes, &told), named(&expected));
+    }
+
+    #[test]
+    fn kinds_of_devices() {
+        use Kind::*;
+        assert_eq!(
+            kind_of("SOUNDPEATS Air6 Pro", &[Other, Headphones]),
+            Headphones
+        );
+        assert_eq!(kind_of("MX Master 3", &[Mouse]), Mouse);
+        assert_eq!(kind_of("MX Master 3", &[Mouse, Keyboard]), Other);
+        assert_eq!(kind_of("Some Mouse", &[Mouse, Keyboard]), Mouse);
+        assert_eq!(kind_of("Xbox Wireless Controller", &[]), Controller);
+        assert_eq!(kind_of_appearance(0x03C2), Mouse);
+        assert_eq!(kind_of_appearance(0x03C1), Keyboard);
+        assert_eq!(kind_of_appearance(0x0941), Headphones);
+        assert_eq!(kind_of_appearance(0), Other);
+    }
+
+    #[test]
+    fn addresses_in_device_ids() {
+        let id = r"BTHLE\Dev_a1b2c3d4e5f6\7&1a2b&0&a1b2c3d4e5f6";
+        assert_eq!(address_in(id), Some(0xA1B2_C3D4_E5F6));
+        assert_eq!(address_in(r"BTHENUM\{0000111E-0000}\7&1"), None);
+        assert_eq!(address_in(r"BTHLE\DEV_12"), None);
+    }
+
+    #[test]
+    fn when_the_next_read_is_due() {
+        let soon = Some(Duration::from_secs(4));
+        assert_eq!(due(false, None), IDLE_READ);
+        assert_eq!(due(true, None), MIN_GAP);
+        // A change doesn't wait for the gap.
+        assert_eq!(due(true, soon), Duration::from_secs(4));
+        assert_eq!(due(false, soon), Duration::from_secs(4));
     }
 }

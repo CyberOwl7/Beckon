@@ -22,6 +22,9 @@ version = "0.101"
 features = [
     "ApplicationModel",
     "ApplicationModel_Appointments",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
