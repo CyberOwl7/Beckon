@@ -564,7 +564,7 @@ fn run_cmd(session: Option<&Session>, c: Cmd, keys: bool) {
         .unwrap_or(false);
     let app = session.map(aumid);
     let app = app.as_deref().unwrap_or("no app");
-    tracing::info!("media button {c:?} sent to {app}: taken {ok}");
+    tracing::info!(app, ok, "media button {c:?}");
     if !ok && keys {
         tracing::info!("media key pressed instead: any app may answer it");
         crate::system::media(match c {

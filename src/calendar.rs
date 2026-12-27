@@ -436,7 +436,7 @@ fn fetch_weather(city: &str, fahrenheit: bool) -> Result<Weather, String> {
             })
         })
         .or(results.first())
-        .ok_or_else(|| format!("no place called {name}"))?;
+        .ok_or_else(|| format!("no place called \"{name}\""))?;
     let (lat, lon) = (
         hit["latitude"].as_f64().unwrap_or(0.0),
         hit["longitude"].as_f64().unwrap_or(0.0),

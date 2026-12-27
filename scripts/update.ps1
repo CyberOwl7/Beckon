@@ -167,6 +167,20 @@ try {
     if (-not (Test-Path $built)) { Fail "$built is missing after the build." }
     $builtHash = (Get-FileHash $built -Algorithm SHA256).Hash
     Ok "built $($builtHash.Substring(0, 12))"
+
+    # The symbols of the 5 newest builds, by commit: a crash report from
+    # another PC names the commit, and only that build's file fits it.
+    $pdb = Join-Path $repo 'target\release\beckon.pdb'
+    if (Test-Path $pdb) {
+        $symbols = Join-Path $env:LOCALAPPDATA 'Beckon\symbols'
+        try {
+            New-Item -ItemType Directory -Force $symbols | Out-Null
+            Copy-Item $pdb (Join-Path $symbols "beckon-$((git rev-parse --short HEAD) -join '').pdb") -Force
+            Get-ChildItem $symbols -Filter 'beckon-*.pdb' | Sort-Object LastWriteTime -Descending |
+                Select-Object -Skip 5 | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        catch { Warn "the symbol file was not kept: $_" }
+    }
 }
 finally {
     Pop-Location

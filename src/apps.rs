@@ -241,7 +241,7 @@ pub fn launch(app: &App) {
     crate::startwin::user_launched(&target, "");
     on_launcher(move || {
         if let Err(e) = shell_open(&target, "") {
-            tracing::error!(app = %name, "launch failed: {e}");
+            tracing::error!(%name, "launch failed: {e}");
         }
     });
 }

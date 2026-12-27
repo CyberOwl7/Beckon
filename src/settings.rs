@@ -2409,7 +2409,7 @@ impl Settings {
                             vec!["Update".into(), "What's new".into()],
                         ),
                         None => (
-                            format!("Beckon {}", env!("CARGO_PKG_VERSION")),
+                            format!("Beckon {}", crate::report::BUILD),
                             match crate::update::last_error() {
                                 Some(e) => format!("Couldn't check for updates: {e}"),
                                 None => "A taskbar for Windows 11".into(),
