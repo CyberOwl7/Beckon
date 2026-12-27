@@ -2,11 +2,13 @@
 //! program or the Recycle Bin, and files dragged in from other programs. The
 //! icon view leaves this to its host. What happens to files is up to Windows'
 //! own targets (the folder, the program...), asked for the icon under the
-//! pointer; only moving icons around is done here.
+//! pointer; only moving icons around is done here. So is the menu for our own
+//! icons dropped with the right button: Windows' "Move here" would move the
+//! files to the folder they are in.
 
 use std::cell::{Cell, RefCell};
 
-use windows::core::{implement, Ref};
+use windows::core::{implement, w, Ref};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoCreateInstance, IDataObject, CLSCTX_INPROC_SERVER};
@@ -15,7 +17,7 @@ use windows::Win32::System::Ole::{
     DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, MK_ALT,
 };
 use windows::Win32::System::SystemServices::{
-    MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+    MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
 use windows::Win32::UI::Controls::{
     LVHITTESTINFO, LVHT_ONITEMICON, LVHT_ONITEMLABEL, LVIS_DROPHILITED, LVIS_SELECTED, LVITEMW,
@@ -23,7 +25,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper, SHGetDesktopFolder};
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, SendMessageW, SetForegroundWindow,
+    SetMenuDefaultItem, TrackPopupMenu, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+};
 
 use super::icons;
 use crate::util;
@@ -96,6 +101,62 @@ enum Under {
     Files { icon: bool, target: IDropTarget },
     /// Nothing takes this.
     Nothing,
+}
+
+/// What to do with our own icons, dropped with the right button.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Choice {
+    Copy = 1,
+    Move,
+    Link,
+    /// Windows' own menu, where other programs add entries.
+    More,
+}
+
+impl Choice {
+    fn from_id(id: i32) -> Option<Choice> {
+        [Choice::Copy, Choice::Move, Choice::Link, Choice::More]
+            .into_iter()
+            .find(|c| *c as i32 == id)
+    }
+
+    /// The keys that ask Windows' targets for this without a menu.
+    fn keys(self) -> Option<MODIFIERKEYS_FLAGS> {
+        match self {
+            Choice::Copy => Some(MK_CONTROL),
+            Choice::Link => Some(MK_CONTROL | MK_SHIFT),
+            Choice::Move | Choice::More => None,
+        }
+    }
+}
+
+/// Asks what to do with the dropped icons. None: nothing.
+fn ask(desktop: HWND, at: &POINTL) -> Option<Choice> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (choice, text) in [
+            (Choice::Copy, w!("&Copy here")),
+            (Choice::Move, w!("&Move here")),
+            (Choice::Link, w!("Create &shortcuts here")),
+        ] {
+            let _ = AppendMenuW(menu, MF_STRING, choice as usize, text);
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            Choice::More as usize,
+            w!("More &options..."),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, 0, w!("Cancel"));
+        let _ = SetMenuDefaultItem(menu, Choice::Move as u32, 0);
+        let _ = SetForegroundWindow(desktop);
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        let id = TrackPopupMenu(menu, flags, at.x, at.y, None, desktop, None);
+        let _ = DestroyMenu(menu);
+        Choice::from_id(id.0)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -200,6 +261,16 @@ impl Target {
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
         }
+    }
+
+    /// Our own icons, grabbed at `from`, were dropped at `pt`. The effect of
+    /// the drop stays "none", as nothing happened to the files: a source told
+    /// of a move would delete them.
+    fn shift(&self, from: Option<POINT>, pt: &POINTL) {
+        let Some(from) = from else { return };
+        let to = self.in_list(pt);
+        let desktop = util::isize_to_hwnd(self.desktop);
+        icons::shift(desktop, to.x - from.x, to.y - from.y);
     }
 
     /// The target for `icon`, or for empty space.
@@ -357,7 +428,7 @@ impl IDropTarget_Impl for Target_Impl {
             }
         }
         let grabbed = GRABBED.take();
-        let over = end().over;
+        let Drag { over, right, .. } = end();
         let desktop = util::isize_to_hwnd(self.desktop);
         *effect = DROPEFFECT_NONE;
         let Some((icon, _, under)) = over else {
@@ -365,18 +436,41 @@ impl IDropTarget_Impl for Target_Impl {
         };
         self.highlight(icon, false);
         match under {
-            // The effect stays "none", as nothing happened to the files: a
-            // source told of a move would delete them.
             Under::Place => {
-                if let Some(from) = grabbed {
-                    let to = self.in_list(pt);
-                    icons::shift(desktop, to.x - from.x, to.y - from.y);
-                }
+                self.shift(grabbed, pt);
                 Ok(())
             }
-            Under::Files { icon, target } => {
+            Under::Files { icon, mut target } => {
+                let mut keys = keys;
+                if !icon && right && grabbed.is_some() {
+                    let choice = ask(desktop, pt);
+                    if choice != Some(Choice::More) {
+                        unsafe {
+                            let _ = target.DragLeave();
+                        }
+                    }
+                    let Some(choice) = choice else {
+                        return Ok(());
+                    };
+                    if choice == Choice::Move {
+                        self.shift(grabbed, pt);
+                        return Ok(());
+                    }
+                    if let Some(with) = choice.keys() {
+                        // As if dragged with these keys and the left button.
+                        let Some(new) = self.files(None) else {
+                            return Ok(());
+                        };
+                        target = new;
+                        keys = with;
+                        let mut would = allowed;
+                        unsafe {
+                            target.DragEnter(data.as_ref(), with | MK_LBUTTON, *pt, &mut would)?;
+                        }
+                    }
+                }
                 if !icon {
-                    icons::expect_at(POINT { x: pt.x, y: pt.y });
+                    icons::expect_at(POINT { x: pt.x, y: pt.y }, grabbed.is_some());
                 }
                 *effect = allowed;
                 let r = unsafe { target.Drop(data.as_ref(), keys, *pt, effect) };
@@ -399,6 +493,15 @@ mod tests {
         assert!(!only_moves(MK_CONTROL, false));
         assert!(!only_moves(MK_SHIFT, false));
         assert!(!only_moves(MODIFIERKEYS_FLAGS(MK_ALT), false));
+    }
+
+    #[test]
+    fn the_menu_gives_what_was_chosen() {
+        for c in [Choice::Copy, Choice::Move, Choice::Link, Choice::More] {
+            assert_eq!(Choice::from_id(c as i32), Some(c));
+        }
+        assert_eq!(Choice::from_id(0), None);
+        assert!(Choice::Move.keys().is_none());
     }
 
     #[test]
