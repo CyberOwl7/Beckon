@@ -66,6 +66,7 @@ mod qnotes;
 mod quiet;
 mod rank;
 mod render;
+mod report;
 mod scrollbar;
 mod search;
 mod settings;
@@ -102,20 +103,37 @@ use std::process::ExitCode;
 
 enum Mode {
     Normal,
-    Guard { pid: u32, hwnd: isize, shell: bool },
-    Shell { session: bool },
+    Guard {
+        pid: u32,
+        hwnd: isize,
+        shell: bool,
+    },
+    Shell {
+        session: bool,
+    },
     ShellNow,
     ShellOn,
     ShellOff,
     Explorer,
-    ExplorerHelper { pid: u32, restart: bool },
-    Desktop { pid: u32 },
+    ExplorerHelper {
+        pid: u32,
+        restart: bool,
+    },
+    Desktop {
+        pid: u32,
+    },
     Restore,
     Quit,
     Install,
     Update,
     Uninstall,
-    Apps { out: Option<String> },
+    Apps {
+        out: Option<String>,
+    },
+    Report {
+        file: Option<String>,
+        hide_apps: bool,
+    },
     Help,
 }
 
@@ -164,6 +182,10 @@ fn parse_args() -> Result<Mode, String> {
         Some("--apps") => Ok(Mode::Apps {
             out: args.get(1).cloned(),
         }),
+        Some("--report") => Ok(Mode::Report {
+            file: args[1..].iter().find(|a| !a.starts_with("--")).cloned(),
+            hide_apps: args[1..].iter().any(|a| a == "--hide-apps"),
+        }),
         Some("--help") | Some("-h") | Some("/?") => Ok(Mode::Help),
         Some(other) => Err(format!("unknown argument: {other}")),
     }
@@ -185,6 +207,9 @@ USAGE:
   beckon --shell     Run as the shell (what Windows starts at sign-in in shell mode)
   beckon --apps [file]  Write which app each pin and open window belongs to
                      (default beckon-apps.txt in the current folder)
+  beckon --report [file] [--hide-apps]
+                     Write a problem report to read and send to someone who
+                     can help (default beckon-report.txt in your user folder)
 ";
 
 fn main() -> ExitCode {
@@ -217,6 +242,13 @@ fn main() -> ExitCode {
             match std::fs::write(&path, appgroup::explain()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
+            }
+        }
+        Mode::Report { file, hide_apps } => {
+            if report::command(file, hide_apps) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
         Mode::Help => {

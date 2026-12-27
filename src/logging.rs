@@ -26,7 +26,7 @@ pub fn init(prefix: &str) -> Option<WorkerGuard> {
         .with_target(false)
         .init();
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = crate::report::BUILD,
         pid = std::process::id(),
         "{prefix} started"
     );

@@ -97,5 +97,8 @@ features = [
 opt-level = 3
 lto = true
 codegen-units = 1
-strip = true
+# The symbol file (beckon.pdb) turns the addresses in a crash report back into
+# lines of code. It is a file of its own: the exe stays as small as stripped.
+strip = "none"
+debug = "line-tables-only"
 panic = "unwind"

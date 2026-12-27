@@ -84,7 +84,7 @@ pub fn log_memory() {
 /// A plain-text report for "Copy report".
 pub fn report() -> String {
     let m = memory();
-    let mut s = format!("Beckon {}\n", env!("CARGO_PKG_VERSION"));
+    let mut s = format!("Beckon {}\n", crate::report::BUILD);
     s.push_str("Startup:\n");
     if let Ok(p) = PHASES.lock() {
         for (name, ms) in p.iter() {
