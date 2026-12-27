@@ -716,7 +716,11 @@ Logs are in `%LOCALAPPDATA%\Beckon\logs`. Set `BECKON_LOG=debug` for more detail
 
 ## Report a problem
 
-`beckon --report` writes one text file (`beckon-report.txt` in your user folder, or `beckon --report <file>`) that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, then send it yourself. It works while Beckon runs, and also when Beckon is frozen or won't start, with a little less in it.
+**Report a problem** (Settings > General and about, or right-click the Beckon button) makes one text file that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, delete what you don't want to share, then save or copy it and send it yourself.
+
+**Make it now** looks at the screen as it is. **In 10 seconds** closes the window and Settings first, so you can bring the problem back; open settings keep the bars up, which hides many faults. Untick **Name the programs that run** to have them numbered instead.
+
+`beckon --report` does the same without the window (to `beckon-report.txt` in your user folder, or `beckon --report <file>`). It also works when Beckon is frozen or won't start, with a little less in it.
 
 It holds the exact build, the Windows version, graphics driver and monitors, the settings that differ from the defaults, each monitor's windows from front to back as the full-screen check sees them (program, position, style), recent crashes and log lines, and the memory and CPU counters.
 

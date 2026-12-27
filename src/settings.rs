@@ -147,6 +147,7 @@ enum AboutAct {
     Update,
     Backup,
     Report,
+    Problem,
     Shell,
     ShellAtSignIn,
 }
@@ -190,6 +191,10 @@ fn keywords(r: &Row) -> String {
             "efficiency mode ecoqos priority background game gaming performance",
         ),
         ("volume", "sound audio"),
+        (
+            "report a problem",
+            "debug diagnostics bug log troubleshoot support crash",
+        ),
         (
             "sign-in",
             "startup autostart boot login log-in tray minimize",
@@ -435,6 +440,15 @@ pub fn keeps_bar() -> bool {
 
 fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     SETTINGS.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Closes the settings window, if it is open.
+pub fn close() {
+    if let Some(h) = with_settings(|s| s.hwnd) {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Opens the settings window, or brings it to the front.
@@ -2364,6 +2378,13 @@ impl Settings {
                     Ctl::Buttons(vec!["Running apps…".into(), "Browse…".into()]),
                     Act::QuietAdd,
                 ));
+                r.push(header("Help"));
+                r.push(row(
+                    "Report a problem",
+                    "Makes one text file about Beckon and this PC for someone who can help. You read it first; Beckon doesn't send it",
+                    Ctl::Buttons(vec!["Report…".into()]),
+                    Act::About(AboutAct::Problem),
+                ));
                 r.push(header("Performance"));
                 let m = crate::stats::memory();
                 r.push(row(
@@ -2967,6 +2988,16 @@ fn file_types(
 
 /// Asks where to save beckon-settings.zip.
 fn save_zip(owner: HWND) -> Option<std::path::PathBuf> {
+    save_as(owner, &ZIP_FILTER, "zip", "beckon-settings.zip")
+}
+
+/// Asks where to save a file: its types, their ending and the name offered.
+pub fn save_as(
+    owner: HWND,
+    types: &[(&str, &str)],
+    ending: &str,
+    name: &str,
+) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
@@ -2974,11 +3005,10 @@ fn save_zip(owner: HWND) -> Option<std::path::PathBuf> {
     unsafe {
         let dlg: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (_keep, specs) = file_types(&ZIP_FILTER);
+        let (_keep, specs) = file_types(types);
         dlg.SetFileTypes(&specs).ok()?;
-        dlg.SetDefaultExtension(windows::core::w!("zip")).ok()?;
-        dlg.SetFileName(windows::core::w!("beckon-settings.zip"))
-            .ok()?;
+        dlg.SetDefaultExtension(&util::wide(ending)).ok()?;
+        dlg.SetFileName(&util::wide(name)).ok()?;
         let o = dlg.GetOptions().ok()? | FOS_OVERWRITEPROMPT;
         dlg.SetOptions(o).ok()?;
         dlg.Show(Some(owner)).ok()?;
@@ -3491,6 +3521,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
         },
         (Act::About(AboutAct::Install), _) => crate::install::spawn_installer(),
+        (Act::About(AboutAct::Problem), _) => crate::report::window::open(),
         (Act::About(AboutAct::Report), _) => {
             crate::stats::log_memory();
             crate::textbox::set_clipboard(&crate::stats::report());
