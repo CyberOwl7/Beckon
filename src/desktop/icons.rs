@@ -205,6 +205,23 @@ struct Dropped {
     known: HashSet<String>,
     /// How many came.
     count: i32,
+    /// What the names of the new files begin with, if that is known.
+    from: Option<Vec<String>>,
+}
+
+/// A file's name without its folder and extension, to compare.
+fn stem(path: &str) -> String {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    let end = name.rfind('.').filter(|n| *n > 0).unwrap_or(name.len());
+    name[..end].to_lowercase()
+}
+
+/// Whether `path` can be a copy of, or a shortcut to, a file with this stem:
+/// "a - Copy.txt" or "a.txt - Shortcut.lnk", but not "apple.txt".
+fn made_from(path: &str, of: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+    name.strip_prefix(of)
+        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
 }
 
 impl Dropped {
@@ -215,6 +232,13 @@ impl Dropped {
         self.known.clone_from(now);
         // As many went as came: files were renamed.
         if new.is_empty() || new.len() == gone {
+            return Vec::new();
+        }
+        // Others only happened to appear now.
+        if let Some(from) = &self.from {
+            new.retain(|n| from.iter().any(|f| made_from(n, f)));
+        }
+        if new.is_empty() {
             return Vec::new();
         }
         new.sort();
@@ -525,13 +549,24 @@ pub fn place(desktop: HWND) {
     let moved = !moves.is_empty();
     move_to(&folder, moves);
     let count = all.len();
+    // One that was dragged or dropped may be missing for a moment: Windows'
+    // view takes out and adds again what changes. Its place is kept until then.
+    let missing = with(|i| {
+        let p = i.placing.as_ref().filter(|p| !p.listing)?;
+        let gone = |n: &&String| !all.iter().any(|x| x.0 == **n);
+        Some(p.wanted.keys().filter(gone).cloned().collect::<Vec<_>>())
+    })
+    .flatten()
+    .filter(|names| !names.is_empty())
+    .and_then(|names| Some((names, contents::list()?)))
+    .is_some_and(|(names, there)| there.iter().any(|x| names.contains(&x.0)));
     drop(all);
     let finished = with(|i| {
         let Some(p) = i.placing.as_mut() else {
             return true;
         };
         p.looks += 1;
-        p.calm = if count == p.count && !moved {
+        p.calm = if count == p.count && !moved && !missing {
             p.calm + 1
         } else {
             0
@@ -544,6 +579,10 @@ pub fn place(desktop: HWND) {
         };
         p.calm >= enough || p.looks >= MAX_LOOKS
     });
+    // Added if Windows doesn't. (Not each time: that would put it off.)
+    if missing && with(|i| i.placing.as_ref().is_some_and(|p| p.looks % 5 == 0)) == Some(true) {
+        sync_soon(desktop);
+    }
     if finished != Some(false) {
         unsafe {
             let _ = KillTimer(Some(desktop), TIMER_PLACE);
@@ -641,18 +680,42 @@ pub fn shift(desktop: HWND, dx: i32, dy: i32) {
     used(desktop);
 }
 
+/// Full names of the selected icons.
+fn selected(folder: &IFolderView2) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last = -1;
+    unsafe {
+        // S_FALSE with -1: no more.
+        while let Ok(n) = folder.GetSelectedItem(last) {
+            if n <= last {
+                break;
+            }
+            last = n;
+            let id = folder.Item(n).map(Id::new);
+            out.extend(id.ok().and_then(|id| contents::name_of(id.get())));
+        }
+    }
+    out
+}
+
 /// Files are being dropped at `at` (on the screen): their icons belong there.
-pub fn expect_at(at: POINT) {
+/// `ours`: they are made from the selected icons.
+pub fn expect_at(at: POINT, ours: bool) {
     let Some(folder) = with(|i| i.folder.clone()) else {
         return;
     };
     let known = places(&folder).into_iter().map(|x| x.0).collect();
+    // A system icon ("::{...}") doesn't tell what its shortcut will be called.
+    let from = Some(selected(&folder))
+        .filter(|all| ours && !all.is_empty() && !all.iter().any(|n| n.starts_with("::")))
+        .map(|all| all.iter().map(|n| stem(n)).collect());
     with(|i| {
         i.dropped = Some(Dropped {
             at,
             when: Instant::now(),
             known,
             count: 0,
+            from,
         })
     });
 }
@@ -1206,6 +1269,7 @@ mod tests {
             when: Instant::now(),
             known: set(&["a", "b"]),
             count: 0,
+            from: None,
         };
         assert!(d.arrived(&set(&["a", "b"])).is_empty());
         let two = [(0, "c".to_string()), (1, "d".to_string())];
@@ -1215,6 +1279,30 @@ mod tests {
             d.arrived(&set(&["a", "b", "c", "e", "f"])),
             [(2, "f".to_string())]
         );
+    }
+
+    #[test]
+    fn an_unrelated_file_does_not_come_from_a_drop() {
+        let set = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<HashSet<_>>();
+        let (a, copy, other) = (r"C:\D\A.b.txt", r"C:\D\A.b - Copy.txt", r"C:\D\new.txt");
+        let mut d = Dropped {
+            at: POINT::default(),
+            when: Instant::now(),
+            known: set(&[a]),
+            count: 0,
+            from: Some(vec![stem(a)]),
+        };
+        assert!(d.arrived(&set(&[a, other])).is_empty());
+        let one = [(0, copy.to_string())];
+        assert_eq!(d.arrived(&set(&[a, other, copy])), one);
+
+        assert!(made_from(
+            r"C:\D\a.txt - Shortcut.lnk",
+            &stem(r"C:\D\a.txt")
+        ));
+        assert!(made_from(r"C:\D\v1.2 - Copy", &stem(r"C:\D\v1.2")));
+        assert!(!made_from(r"C:\D\apple.txt", &stem(r"C:\D\a.txt")));
+        assert_eq!(stem(r"C:\D\.profile"), ".profile");
     }
 
     #[test]
