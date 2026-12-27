@@ -1043,7 +1043,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_BECKON_REPORT => {
-            crate::report::on_request(wparam);
+            crate::report::on_request(wparam, lparam);
             LRESULT(0)
         }
         crate::shell::WM_BECKON_SHELL_EXIT => {
@@ -1699,6 +1699,7 @@ pub fn run() -> Result<(), String> {
     };
 
     // Startup safety net: a previous run left the taskbar hidden (power cut, kill -9).
+    let first = !crate::paths::state_file().exists();
     let mut state = State::load();
     // As the shell there is no Explorer taskbar; the flag stays for when
     // Explorer and the taskbar Beckon come back.
@@ -1710,7 +1711,7 @@ pub fn run() -> Result<(), String> {
         // The last Beckon did not exit by itself (crash, kill, power loss).
         crate::preview::end_stale_peek();
     }
-    state.clean_exit = false;
+    state.started(first);
     state.save();
 
     crate::crash::install();
