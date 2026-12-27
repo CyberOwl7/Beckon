@@ -481,6 +481,11 @@ fn command(id: usize) {
 }
 
 fn draw_text(hdc: HDC, text: &str, mut r: RECT, how: DRAW_TEXT_FORMAT) {
+    // DrawTextW reads the first unit even when the length is 0, and an empty
+    // Vec points nowhere.
+    if text.is_empty() {
+        return;
+    }
     let mut t: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         DrawTextW(hdc, &mut t, &mut r, how | DT_NOPREFIX);
@@ -707,6 +712,24 @@ pub fn pre_translate(msg: &MSG) -> bool {
             SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             return true;
         }
+        if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL.0 as i32) >= 0 {
+            // The text boxes keep Tab from the dialog keys.
+            if msg.wParam.0 == VK_TAB.0 as usize {
+                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if let Ok(next) = GetNextDlgTabItem(hwnd, Some(msg.hwnd), back) {
+                    let _ = SetFocus(Some(next));
+                }
+                return true;
+            }
+            // Owner-drawn buttons don't take Enter by themselves.
+            if msg.wParam.0 == VK_RETURN.0 as usize && !matches!(id, 0 | NOTE | TEXT) {
+                // Not again while the key is held.
+                if msg.lParam.0 & (1 << 30) == 0 {
+                    command(id);
+                }
+                return true;
+            }
+        }
         IsDialogMessageW(hwnd, msg).as_bool()
     }
 }
@@ -759,8 +782,31 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
+        // The control with the focus after `key`.
+        let press = |key: VIRTUAL_KEY| unsafe {
+            let _ = PostMessageW(
+                Some(GetFocus()),
+                WM_KEYDOWN,
+                WPARAM(key.0 as usize),
+                LPARAM(1),
+            );
+            run(50);
+            GetDlgCtrlID(GetFocus()) as usize
+        };
         open();
         run(3000);
+        focus(NOTE);
+        assert_eq!([(); 4].map(|_| press(VK_TAB)), [APPS, NOW, LATER, NOTE]);
+        assert_eq!(text_of(NOTE), "");
+        turn(true);
+        // Painted once with nothing to say about the buttons yet.
+        run(300);
+        focus(TEXT);
+        assert_eq!([(); 4].map(|_| press(VK_TAB)), [SAVE, COPY, BACK, TEXT]);
+        // Enter presses the button that has the focus.
+        focus(BACK);
+        press(VK_RETURN);
+        assert_eq!(with(|s| s.reading), Some(false));
         turn(true);
         let c = item(TEXT).unwrap();
         let text = super::super::from_outside(true).replace('\n', "\r\n");
