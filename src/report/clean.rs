@@ -506,6 +506,13 @@ mod tests {
             ),
             "startup app started line=WaveLink.exe"
         );
+        // Why a startup app was started or not, and which one it was.
+        assert_eq!(
+            log(
+                r#"startup entry skipped name=Smithson sync app=OneDrive.exe why="turned off in Windows""#
+            ),
+            "startup entry skipped name=<left out> app=OneDrive.exe why=turned off in Windows"
+        );
         assert_eq!(
             log(
                 r#"parents pid=4 exe="game.exe" chain=["steam.exe", "C:\\x y\\z.exe"] launcher="steam.exe""#
