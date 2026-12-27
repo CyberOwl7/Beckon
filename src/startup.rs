@@ -6,6 +6,11 @@
 //! Startup folders, then Store apps' startup tasks. Entries turned off in Task
 //! Manager's Startup apps page or Settings are skipped, and so are startup
 //! tasks of Store apps nobody opened yet (see `Start::Held`).
+//!
+//! Beckon has switches of its own on top (Settings > Startup apps, `off` under
+//! `[startup]` in config.toml). They go by program, so an app that adds itself
+//! again under another name stays off. Beckon also remembers which entries
+//! Windows had turned off (`startup_off.toml`): such a switch can disappear.
 
 use std::path::PathBuf;
 
@@ -125,46 +130,103 @@ fn dword(k: &Key, name: &str) -> Option<u32> {
     crate::util::reg_dword(k.0, PCWSTR::null(), &HSTRING::from(name))
 }
 
-/// Task Manager's on/off switch of an entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Switch {
-    /// Never touched, which counts as on.
-    Unset,
-    On,
-    Off,
+/// Task Manager's on/off switch of an entry: the first byte of its value in
+/// StartupApproved\<list>, even when on and odd when off. None: never touched,
+/// which counts as on. One for all users that says off wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Switch {
+    user: Option<u8>,
+    machine: Option<u8>,
 }
 
 impl Switch {
-    /// For the log.
-    fn why(self) -> &'static str {
-        match self {
-            Switch::Unset => "never turned off in Windows",
-            Switch::On => "turned on in Windows",
-            Switch::Off => "turned off in Windows",
+    fn read(list: &str, name: &str) -> Switch {
+        let byte = |root| {
+            let k = open(root, &format!(r"{APPROVED}\{list}"), KEY_READ)?;
+            values(&k)
+                .into_iter()
+                .find(|(n, ..)| n.eq_ignore_ascii_case(name))
+                .and_then(|(_, _, d)| d.first().copied())
+        };
+        Switch {
+            user: byte(HKEY_CURRENT_USER),
+            machine: byte(HKEY_LOCAL_MACHINE),
         }
+    }
+
+    fn unset(self) -> bool {
+        self.user.is_none() && self.machine.is_none()
+    }
+
+    fn off(self) -> bool {
+        [self.user, self.machine]
+            .into_iter()
+            .flatten()
+            .any(|b| b & 1 == 1)
+    }
+
+    fn start(self) -> Start {
+        if self.off() {
+            Start::No("turned off in Windows")
+        } else if self.unset() {
+            Start::Yes("never turned off in Windows")
+        } else {
+            Start::Yes("turned on in Windows")
+        }
+    }
+
+    /// For the problem report.
+    fn describe(self) -> String {
+        let one = |b: Option<u8>| b.map_or("none".to_string(), |b| format!("{b:02x}"));
+        format!(
+            "switch {} (this account) {} (all users)",
+            one(self.user),
+            one(self.machine)
+        )
     }
 }
 
-/// StartupApproved\<list> holds a binary value per entry whose first byte is
-/// even when on and odd when off.
-fn switch(list: &str, name: &str) -> Switch {
-    let mut found = Switch::Unset;
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let Some(k) = open(root, &format!(r"{APPROVED}\{list}"), KEY_READ) else {
-            continue;
-        };
-        for (n, _, d) in values(&k) {
-            if !n.eq_ignore_ascii_case(name) {
-                continue;
-            }
-            match d.first() {
-                Some(b) if b & 1 == 1 => return Switch::Off,
-                Some(_) => found = Switch::On,
-                None => {}
-            }
-        }
+/// Now, as Windows counts time.
+fn filetime() -> u64 {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
+
+/// The value Task Manager writes: on, or off since `now`.
+fn switch_value(on: bool, now: u64) -> [u8; 12] {
+    let mut v = [0u8; 12];
+    v[0] = if on { 2 } else { 3 };
+    if !on {
+        v[4..].copy_from_slice(&now.to_le_bytes());
     }
-    found
+    v
+}
+
+fn write(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> bool {
+    let mut h = HKEY::default();
+    let r = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(path),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut h,
+            None,
+        )
+    };
+    if r != ERROR_SUCCESS {
+        tracing::warn!("startup switch not written ({r:?})");
+        return false;
+    }
+    let k = Key(h);
+    let r = unsafe { RegSetValueExW(k.0, &HSTRING::from(name), None, kind, Some(data)) };
+    if r != ERROR_SUCCESS {
+        tracing::warn!("startup switch not written ({r:?})");
+    }
+    r == ERROR_SUCCESS
 }
 
 /// Starts a Run-key command line the way Windows does: CreateProcess, which
@@ -225,25 +287,313 @@ fn open_here(target: &str) {
     }
 }
 
-fn run_key(root: HKEY, path: &str, list: &str) {
-    let Some(k) = open(root, path, KEY_READ) else {
-        return;
+/// Where a startup app is listed.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// A Run key: its list in StartupApproved, and the command line.
+    Run {
+        list: &'static str,
+        machine: bool,
+        line: String,
+    },
+    /// A Startup folder.
+    Folder { machine: bool, path: PathBuf },
+    /// A Store app's startup task and the Application Id that holds it.
+    Task { family: String, app: String },
+}
+
+impl Place {
+    /// Its list in StartupApproved. Store apps have their switch elsewhere.
+    fn list(&self) -> Option<&'static str> {
+        match self {
+            Place::Run { list, .. } => Some(list),
+            Place::Folder { .. } => Some("StartupFolder"),
+            Place::Task { .. } => None,
+        }
+    }
+
+    /// The account's own entry, whose switch in Windows Beckon can set.
+    fn own(&self) -> bool {
+        !matches!(
+            self,
+            Place::Run { machine: true, .. } | Place::Folder { machine: true, .. }
+        )
+    }
+}
+
+/// One entry of what Windows starts at sign-in.
+#[derive(Debug, Clone)]
+struct Entry {
+    place: Place,
+    /// Of the value, file or task.
+    name: String,
+    /// The program it starts, if that can be told.
+    exe: Option<String>,
+    switch: Switch,
+    /// The values behind `start`, for the problem report.
+    raw: String,
+    start: Start,
+}
+
+impl Entry {
+    /// What Beckon calls it: the program, or the entry's own name when that
+    /// says nothing about the app.
+    fn program(&self) -> &str {
+        match &self.exe {
+            Some(exe) if !HOSTS.contains(&exe.to_lowercase().as_str()) => exe,
+            _ => &self.name,
+        }
+    }
+
+    /// What `startup_off.toml` calls it.
+    fn id(&self) -> Option<String> {
+        let list = self.place.list()?;
+        Some(format!("{list}|{}", self.name).to_lowercase())
+    }
+
+    /// The program for the log; the name of an entry may say too much.
+    fn app(&self) -> &str {
+        self.exe.as_deref().unwrap_or_default()
+    }
+
+    fn run(&self) {
+        let why = self.start.why();
+        let (name, app) = (&self.name, self.app());
+        if !matches!(self.start, Start::Yes(_)) {
+            tracing::info!(%name, %app, why, "startup app skipped");
+            return;
+        }
+        match &self.place {
+            Place::Run { line, .. } => run_command(line, why),
+            Place::Folder { path, .. } => {
+                tracing::info!(%name, %app, why, "startup item opened");
+                open_here(&path.to_string_lossy());
+            }
+            // The app starts as if it was clicked: only Explorer can tell an
+            // app that this is a startup launch, so some open their window
+            // (`startwin` puts it away).
+            Place::Task { family, app: id } => {
+                tracing::info!(%family, %app, why, "startup task started");
+                open_here(&format!("shell:AppsFolder\\{family}!{id}"));
+            }
+        }
+    }
+}
+
+/// Beckon's own switches and memory on top of what Windows says.
+fn settle(windows: Start, unset: bool, was_off: bool, off_here: bool) -> Start {
+    if off_here {
+        Start::No("turned off in Beckon")
+    } else if was_off && unset {
+        Start::No("turned off before, but Windows lost the switch")
+    } else {
+        windows
+    }
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Every startup app in Explorer's order, on or off. `off` is the user's list
+/// of programs turned off in Beckon.
+fn entries(off: &[String]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for (root, path, list) in [
+        (HKEY_LOCAL_MACHINE, RUN, "Run"),
+        (HKEY_LOCAL_MACHINE, RUN_32, "Run32"),
+        (HKEY_CURRENT_USER, RUN, "Run"),
+    ] {
+        let Some(k) = open(root, path, KEY_READ) else {
+            continue;
+        };
+        for (name, kind, data) in values(&k) {
+            if kind != REG_SZ && kind != REG_EXPAND_SZ {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("Beckon") {
+                continue; // that is us, already running as the shell
+            }
+            let line = as_string(&data);
+            let switch = Switch::read(list, &name);
+            out.push(Entry {
+                exe: exe_of_command(&line),
+                place: Place::Run {
+                    list,
+                    machine: root == HKEY_LOCAL_MACHINE,
+                    line,
+                },
+                name,
+                switch,
+                raw: switch.describe(),
+                start: switch.start(),
+            });
+        }
+    }
+    for (dir, machine) in startup_folders() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("desktop.ini") || e.path().is_dir() {
+                continue;
+            }
+            let switch = Switch::read("StartupFolder", &name);
+            out.push(Entry {
+                exe: exe_of_item(&e.path(), &name),
+                place: Place::Folder {
+                    machine,
+                    path: e.path(),
+                },
+                name,
+                switch,
+                raw: switch.describe(),
+                start: switch.start(),
+            });
+        }
+    }
+    tasks(&mut out);
+    let was_off = Memory::load().off;
+    for e in &mut out {
+        let known = e.id().is_some_and(|id| was_off.contains(&id));
+        let off_here = off.iter().any(|o| same(o, e.program()));
+        let unset = e.place.list().is_some() && e.switch.unset();
+        e.start = settle(e.start, unset, known, off_here);
+    }
+    out
+}
+
+/// The entries that were off in Windows when Beckon last looked.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Memory {
+    off: std::collections::BTreeSet<String>,
+}
+
+impl Memory {
+    fn file() -> PathBuf {
+        crate::paths::data_dir().join("startup_off.toml")
+    }
+
+    fn load() -> Memory {
+        std::fs::read_to_string(Self::file())
+            .ok()
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        crate::util::save_toml(
+            &Self::file(),
+            "# Startup apps that were turned off in Windows. Written by Beckon.\n\n",
+            self,
+        );
+    }
+
+    /// An entry whose switch is missing keeps what was known about it.
+    fn update(&mut self, id: String, switch: Switch) {
+        if switch.off() {
+            self.off.insert(id);
+        } else if !switch.unset() {
+            self.off.remove(&id);
+        }
+    }
+}
+
+fn remember(list: &[Entry]) {
+    let old = Memory::load();
+    let mut new = Memory {
+        off: old.off.clone(),
     };
-    for (name, kind, data) in values(&k) {
-        if kind != REG_SZ && kind != REG_EXPAND_SZ {
-            continue;
+    for e in list {
+        if let Some(id) = e.id() {
+            new.update(id, e.switch);
         }
-        if name.eq_ignore_ascii_case("Beckon") {
-            continue; // that is us, already running as the shell
+    }
+    if new != old {
+        new.save();
+    }
+}
+
+/// Notes what is off in Windows, a while after Beckon started. Also with
+/// Explorer as the shell, so that it is known when Beckon becomes the shell.
+pub fn remember_later() {
+    std::thread::Builder::new()
+        .name("startup-switches".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            com();
+            remember(&entries(&[]));
+        })
+        .ok();
+}
+
+/// Shortcuts and Store apps need COM on this thread.
+fn com() {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+}
+
+/// Sets Windows' own switches of `program`, and forgets that it was off when
+/// it is turned on. Returns what the user has to do themselves, if anything.
+/// Beckon's own switch is in the config.
+pub fn set_in_windows(program: &str, on: bool) -> Option<&'static str> {
+    let mut memory = Memory::load();
+    let mut left = None;
+    for e in entries(&[]).iter().filter(|e| same(program, e.program())) {
+        if on {
+            memory.off.retain(|o| Some(o) != e.id().as_ref());
         }
-        let line = as_string(&data);
-        let switch = switch(list, &name);
-        if switch == Switch::Off {
-            let app = exe_of_command(&line).unwrap_or_default();
-            tracing::info!(%name, %app, why = switch.why(), "startup entry skipped");
-            continue;
+        match &e.place {
+            Place::Task { family, .. } => {
+                left = left.or(set_task(family, &e.name, on));
+            }
+            place => {
+                let Some(list) = place.list() else { continue };
+                // An entry for all users has its switch where only
+                // administrators can write; Beckon's own does the job.
+                let wrong = e.switch.user.is_some_and(|b| b & 1 == 1);
+                if (place.own() && e.switch.off() == on) || (on && wrong) {
+                    write(
+                        &format!(r"{APPROVED}\{list}"),
+                        &e.name,
+                        REG_BINARY,
+                        &switch_value(on, filetime()),
+                    );
+                }
+                if on && e.switch.machine.is_some_and(|b| b & 1 == 1) {
+                    left = Some("This app is turned off for all users of this PC. Turn it on in Task Manager > Startup apps.");
+                }
+            }
         }
-        run_command(&line, switch.why());
+    }
+    memory.save();
+    left
+}
+
+/// The switch of a Store app's startup task, as Windows' Settings sets it.
+fn set_task(family: &str, id: &str, on: bool) -> Option<&'static str> {
+    let path = format!(r"{TASKS}\{family}\{id}");
+    let state = open(HKEY_CURRENT_USER, &path, KEY_READ).and_then(|k| dword(&k, "State"))?;
+    let set = |name, v: u32| write(&path, name, REG_DWORD, &v.to_le_bytes());
+    match (state, on) {
+        (3, true) => Some("Your organization turned this app's startup off."),
+        (4, false) => None, // Beckon's own switch does it
+        (0..=2, true) => {
+            set("State", 2);
+            set("UserEnabledStartupOnce", 1);
+            None
+        }
+        (2, false) => {
+            set("State", 1);
+            // Seconds since 1970.
+            let now = (filetime() / 10_000_000).saturating_sub(11_644_473_600);
+            set("LastDisabledTime", now as u32);
+            None
+        }
+        _ => None,
     }
 }
 
@@ -271,43 +621,18 @@ fn run_once() {
     }
 }
 
-fn startup_folders() -> Vec<(PathBuf, &'static str)> {
-    let mut out = Vec::new();
-    if let Some(a) = std::env::var_os("APPDATA") {
-        out.push((
-            PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
-            "StartupFolder",
-        ));
-    }
-    if let Some(p) = std::env::var_os("ProgramData") {
-        out.push((
-            PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs\StartUp"),
-            "StartupFolder",
-        ));
-    }
-    out
-}
-
-fn run_folders() {
-    for (dir, list) in startup_folders() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.eq_ignore_ascii_case("desktop.ini") || e.path().is_dir() {
-                continue;
-            }
-            let switch = switch(list, &name);
-            let app = exe_of_item(&e.path(), &name).unwrap_or_default();
-            if switch == Switch::Off {
-                tracing::info!(%name, %app, why = switch.why(), "startup item skipped");
-                continue;
-            }
-            tracing::info!(%name, %app, why = switch.why(), "startup item opened");
-            open_here(&e.path().to_string_lossy());
-        }
-    }
+/// Both Startup folders, and whether it is the one for all users.
+fn startup_folders() -> Vec<(PathBuf, bool)> {
+    [("APPDATA", false), ("ProgramData", true)]
+        .into_iter()
+        .filter_map(|(var, machine)| {
+            let base = PathBuf::from(std::env::var_os(var)?);
+            Some((
+                base.join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+                machine,
+            ))
+        })
+        .collect()
 }
 
 /// Installed folder of a package family (the first installed version).
@@ -346,9 +671,9 @@ fn package_dir(family: &str) -> Option<PathBuf> {
     }
 }
 
-/// What Beckon does with a Store app's startup task.
+/// What Beckon does with a startup app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Start {
+pub enum Start {
     Yes(&'static str),
     No(&'static str),
     /// Marked as on, but Windows holds it back: apps can come with their
@@ -359,7 +684,7 @@ enum Start {
 
 impl Start {
     /// For the log.
-    fn why(self) -> &'static str {
+    pub fn why(self) -> &'static str {
         match self {
             Start::Yes(why) | Start::No(why) => why,
             Start::Held => "on, but the app was never opened",
@@ -443,39 +768,8 @@ fn hidden_app(manifest: &str, task_id: &str) -> bool {
     application(manifest, task_id).is_some_and(|(app, _)| app.contains("AppListEntry=\"none\""))
 }
 
-/// Starts Store apps' startup tasks. Each app starts as if it was clicked:
-/// only Explorer can tell an app that this is a startup launch, so some open
-/// their window (`startwin` puts it away).
-fn run_tasks() {
-    // Look at all of them before starting any: a started app has run.
-    let mut tasks = Vec::new();
-    each_task(|t| {
-        let exe = exe_for_task(t.manifest, t.id).unwrap_or_default();
-        tasks.push((t.family.to_string(), t.app.to_string(), exe, t.start));
-    });
-    for (family, id, app, start) in tasks {
-        let why = start.why();
-        if matches!(start, Start::Yes(_)) {
-            tracing::info!(%family, %app, why, "startup task started");
-            open_here(&format!("shell:AppsFolder\\{family}!{id}"));
-        } else {
-            tracing::info!(%family, %app, why, "startup task skipped");
-        }
-    }
-}
-
-struct Task<'a> {
-    family: &'a str,
-    id: &'a str,
-    /// The Application Id that holds it.
-    app: &'a str,
-    manifest: &'a str,
-    start: Start,
-}
-
-/// Calls `f` with every Store startup task ("Startup" switches for packaged
-/// apps), on or off.
-fn each_task(mut f: impl FnMut(&Task)) {
+/// Adds every Store startup task ("Startup" switches for packaged apps).
+fn tasks(out: &mut Vec<Entry>) {
     let Some(root) = open(HKEY_CURRENT_USER, TASKS, KEY_READ) else {
         return;
     };
@@ -508,19 +802,26 @@ fn each_task(mut f: impl FnMut(&Task)) {
             let Some(app) = app_for_task(&manifest, &id) else {
                 continue;
             };
+            let user = dword(&tk, "UserEnabledStartupOnce");
+            let disabled = dword(&tk, "LastDisabledTime");
             // Turned off at some time and on again, or switched on in Settings.
-            let chosen = dword(&tk, "UserEnabledStartupOnce").is_some_and(|v| v != 0)
-                || dword(&tk, "LastDisabledTime").is_some_and(|v| v != 0);
+            let chosen = [user, disabled].into_iter().flatten().any(|v| v != 0);
             let opened = notes.then(|| {
                 app_ran(family, &app)
                     || hidden_app(&manifest, &id)
                         && noted_apps(family).iter().any(|a| app_ran(family, a))
             });
-            f(&Task {
-                family,
-                id: &id,
-                app: &app,
-                manifest: &manifest,
+            out.push(Entry {
+                exe: exe_for_task(&manifest, &id),
+                place: Place::Task {
+                    family: family.clone(),
+                    app,
+                },
+                name: id.clone(),
+                switch: Switch::default(),
+                raw: format!(
+                    "state {state}, on by user {user:?}, off at {disabled:?}, opened {opened:?}"
+                ),
                 start: decide(state, chosen, immediate(&manifest, &id), opened),
             });
         }
@@ -576,9 +877,8 @@ fn exe_for_task(manifest: &str, task_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Programs that never are the app itself: they start it, or belong to Windows.
-const NOT_APPS: &[&str] = &[
-    "beckon.exe",
+/// Programs that start any app: the entry's name says more.
+const HOSTS: &[&str] = &[
     "cmd.exe",
     "powershell.exe",
     "rundll32.exe",
@@ -586,57 +886,126 @@ const NOT_APPS: &[&str] = &[
     "wscript.exe",
 ];
 
-/// A startup app that is on.
+/// A startup app for the Startup apps page in Settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
-    /// Its program file name.
-    pub exe: String,
-    /// Not started, because it was never opened (see `Start::Held`).
-    pub held: bool,
+    /// Its program file name, or the entry's name.
+    pub name: String,
+    pub start: Start,
 }
 
-/// The startup apps that are on, sorted, for the Startup apps page in Settings.
+/// Every startup app, sorted. Beckon's own switches are not in it.
 pub fn programs() -> Vec<Program> {
-    let mut out: Vec<String> = Vec::new();
-    for (root, path, list) in [
-        (HKEY_LOCAL_MACHINE, RUN, "Run"),
-        (HKEY_LOCAL_MACHINE, RUN_32, "Run32"),
-        (HKEY_CURRENT_USER, RUN, "Run"),
-    ] {
-        let Some(k) = open(root, path, KEY_READ) else {
-            continue;
-        };
-        for (name, kind, data) in values(&k) {
-            if (kind == REG_SZ || kind == REG_EXPAND_SZ) && switch(list, &name) != Switch::Off {
-                out.extend(exe_of_command(&as_string(&data)));
-            }
-        }
-    }
-    for (dir, list) in startup_folders() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if switch(list, &name) != Switch::Off {
-                out.extend(exe_of_item(&e.path(), &name));
-            }
-        }
-    }
-    let mut held = Vec::new();
-    each_task(|t| match t.start {
-        Start::Yes(_) => out.extend(exe_for_task(t.manifest, t.id)),
-        Start::Held => held.extend(exe_for_task(t.manifest, t.id)),
-        Start::No(_) => {}
-    });
-    list_programs(out, held)
+    let list = entries(&[]);
+    remember(&list);
+    list_programs(list.iter().map(|e| (e.program(), e.start)))
 }
 
-/// One entry per program; one that is started some way isn't held back.
-fn list_programs(started: Vec<String>, held: Vec<String>) -> Vec<Program> {
-    let all = |list: Vec<String>, held| list.into_iter().map(move |exe| Program { exe, held });
-    let mut out: Vec<Program> = all(started, false).chain(all(held, true)).collect();
-    out.retain(|p| !NOT_APPS.contains(&p.exe.to_lowercase().as_str()));
-    out.sort_by_key(|p| (p.exe.to_lowercase(), p.held));
-    out.dedup_by(|a, b| a.exe.eq_ignore_ascii_case(&b.exe));
+/// One line per program; one that is started some way is on.
+fn list_programs<'a>(list: impl Iterator<Item = (&'a str, Start)>) -> Vec<Program> {
+    let mut out: Vec<Program> = list
+        .map(|(name, start)| Program {
+            name: name.to_string(),
+            start,
+        })
+        .collect();
+    let rank = |s: Start| match s {
+        Start::Yes(_) => 0,
+        Start::Held => 1,
+        Start::No(_) => 2,
+    };
+    out.sort_by_key(|p| (p.name.to_lowercase(), rank(p.start)));
+    out.dedup_by(|a, b| same(&a.name, &b.name));
     out
+}
+
+/// The programs Beckon starts at the next sign-in.
+pub fn starting(off: &[String]) -> Vec<String> {
+    com();
+    let list = entries(off);
+    remember(&list);
+    list_programs(list.iter().map(|e| (e.program(), e.start)))
+        .into_iter()
+        .filter(|p| matches!(p.start, Start::Yes(_)))
+        .map(|p| p.name)
+        .collect()
+}
+
+/// For the problem report: every entry with the values Beckon read, and
+/// what started the ones that run although they are off.
+pub fn explain(c: &mut crate::report::clean::Cleaner) -> String {
+    use std::fmt::Write;
+    let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+    com();
+    let running = crate::launchedby::running();
+    let mut s = String::new();
+    for e in entries(&off) {
+        let app = match &e.exe {
+            Some(exe) => c.program(exe),
+            None => "(not a program)".into(),
+        };
+        let place = match &e.place {
+            Place::Run { list, machine, .. } if *machine => format!("{list} key, all users"),
+            Place::Run { .. } => "Run key".into(),
+            Place::Folder { machine: true, .. } => "Startup folder, all users".into(),
+            Place::Folder { .. } => "Startup folder".into(),
+            Place::Task { .. } => "Store app".into(),
+        };
+        let on = matches!(e.start, Start::Yes(_));
+        let _ = writeln!(
+            s,
+            "{app}: {}, {} [{place}; {}]",
+            if on { "on" } else { "off" },
+            e.start.why(),
+            e.raw
+        );
+        if on {
+            continue;
+        }
+        for by in running.iter().filter(|r| same(&r.exe, e.app())).take(1) {
+            let by = match &by.by {
+                crate::launchedby::By::Program(exe) => c.program(exe),
+                other => other.name().to_string(),
+            };
+            let _ = writeln!(s, "  runs now, started by {by}");
+        }
+    }
+    s
+}
+
+/// Logs startup apps that run although Beckon skipped them, and what the Task
+/// Scheduler started: neither is Beckon's doing. Once at a minute after the
+/// startup apps and once when most tasks have run.
+fn watch_others(skipped: Vec<String>) {
+    std::thread::Builder::new()
+        .name("startup-check".into())
+        .spawn(move || {
+            use crate::launchedby::By;
+            let mut told: Vec<String> = Vec::new();
+            for wait in [60, 240] {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                for r in crate::launchedby::running() {
+                    let skipped = skipped.iter().any(|x| same(x, &r.exe));
+                    if !(skipped || r.by == By::Scheduler)
+                        || told.contains(&r.exe)
+                        || told.len() >= 40
+                    {
+                        continue;
+                    }
+                    let app = &r.exe;
+                    match &r.by {
+                        By::Program(launcher) => {
+                            tracing::info!(%app, skipped, %launcher, "running, not started by Beckon's startup")
+                        }
+                        by => {
+                            tracing::info!(%app, skipped, status = by.name(), "running, not started by Beckon's startup")
+                        }
+                    }
+                    told.push(r.exe);
+                }
+            }
+        })
+        .ok();
 }
 
 /// True the first time it is called in this sign-in.
@@ -673,21 +1042,24 @@ pub fn run_once_per_sign_in() {
     std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(|| {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                );
-            }
+            com();
             // Let the shell settle (tray window, desktop) first, as Explorer does.
             std::thread::sleep(std::time::Duration::from_secs(2));
             tracing::info!("running startup apps");
-            run_key(HKEY_LOCAL_MACHINE, RUN, "Run");
-            run_key(HKEY_LOCAL_MACHINE, RUN_32, "Run32");
-            run_key(HKEY_CURRENT_USER, RUN, "Run");
+            let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+            // Look at all of them before starting any: a started app has run.
+            let list = entries(&off);
+            remember(&list);
+            let run = |e: &&Entry| matches!(e.place, Place::Run { .. });
+            list.iter().filter(run).for_each(Entry::run);
             run_once();
-            run_folders();
-            run_tasks();
+            list.iter().filter(|e| !run(e)).for_each(Entry::run);
+            watch_others(
+                list.iter()
+                    .filter(|e| !matches!(e.start, Start::Yes(_)))
+                    .filter_map(|e| e.exe.clone())
+                    .collect(),
+            );
             tracing::info!("startup apps done");
         })
         .ok();
@@ -765,13 +1137,110 @@ mod tests {
     }
 
     #[test]
-    fn a_program_started_some_way_is_not_held() {
-        let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let list = list_programs(
-            own(&["b.exe", "cmd.exe", "App.exe"]),
-            own(&["app.exe", "c.exe"]),
+    fn a_program_started_some_way_is_on() {
+        let (yes, no) = (Start::Yes("on"), Start::No("off"));
+        let list = [
+            ("b.exe", no),
+            ("App.exe", Start::Held),
+            ("app.exe", yes),
+            ("c.exe", no),
+            ("C.exe", Start::Held),
+        ];
+        let got: Vec<_> = list_programs(list.into_iter())
+            .into_iter()
+            .map(|p| (p.name, p.start))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("app.exe".to_string(), yes),
+                ("b.exe".to_string(), no),
+                ("C.exe".to_string(), Start::Held)
+            ]
         );
-        let got: Vec<_> = list.iter().map(|p| (p.exe.as_str(), p.held)).collect();
-        assert_eq!(got, [("App.exe", false), ("b.exe", false), ("c.exe", true)]);
+    }
+
+    #[test]
+    fn switches_of_windows() {
+        let s = |user, machine| Switch { user, machine };
+        let on = |s: Switch| matches!(s.start(), Start::Yes(_));
+        assert!(on(s(None, None)) && s(None, None).unset());
+        assert!(on(s(Some(2), None)) && on(s(None, Some(6))));
+        assert!(!on(s(Some(3), None)) && !on(s(Some(2), Some(7))) && !on(s(Some(1), None)));
+        assert_eq!(
+            s(Some(3), None).describe(),
+            "switch 03 (this account) none (all users)"
+        );
+        assert_eq!(switch_value(true, 99), [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            switch_value(false, 0x0102),
+            [3, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn off_in_beckon_wins_and_a_lost_switch_stays_off() {
+        let yes = Start::Yes("on");
+        assert_eq!(settle(yes, false, false, false), yes);
+        assert!(matches!(settle(yes, false, false, true), Start::No(_)));
+        assert!(matches!(settle(yes, true, true, false), Start::No(_)));
+        // Turned on in Windows since.
+        assert_eq!(settle(yes, false, true, false), yes);
+        let mut m = Memory::default();
+        let s = |user| Switch {
+            user,
+            machine: None,
+        };
+        m.update("run|a".into(), s(Some(3)));
+        m.update("run|a".into(), s(None));
+        assert!(m.off.contains("run|a"));
+        m.update("run|a".into(), s(Some(2)));
+        assert!(m.off.is_empty());
+    }
+
+    /// Turns an entry of its own off and on in the registry of the test
+    /// account (Wine): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn switching_an_entry_in_the_registry() {
+        let name = "BeckonSwitchTest";
+        let line: Vec<u8> = "\"C:\\x\\SwitchTest.exe\" /background\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(write(RUN, name, REG_SZ, &line));
+        let find = |off: &[String]| {
+            entries(off)
+                .into_iter()
+                .find(|e| e.name == name)
+                .expect("the entry")
+        };
+        let on = |e: Entry| matches!(e.start, Start::Yes(_));
+        assert_eq!(find(&[]).program(), "SwitchTest.exe");
+        assert!(on(find(&[])));
+        assert!(!on(find(&["switchtest.exe".into()])));
+        assert_eq!(set_in_windows("switchtest.exe", false), None);
+        assert_eq!(find(&[]).switch.user, Some(3));
+        assert!(!on(find(&[])));
+        // The switch disappears: it stays off until it is turned on.
+        remember(&entries(&[]));
+        let list = open(
+            HKEY_CURRENT_USER,
+            &format!(r"{APPROVED}\Run"),
+            KEY_SET_VALUE,
+        )
+        .unwrap();
+        unsafe {
+            let _ = RegDeleteValueW(list.0, &HSTRING::from(name));
+        }
+        assert_eq!(find(&[]).switch.user, None);
+        assert!(!on(find(&[])));
+        assert_eq!(set_in_windows("SwitchTest.exe", true), None);
+        assert!(on(find(&[])));
+        let run = open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE).unwrap();
+        unsafe {
+            let _ = RegDeleteValueW(run.0, &HSTRING::from(name));
+            let _ = RegDeleteValueW(list.0, &HSTRING::from(name));
+        }
     }
 }

@@ -89,6 +89,7 @@ fn write_report(o: &Options, side: Side) -> String {
         section("Bars", crate::bar::explain());
     }
     section("Settings that are not the default", settings());
+    section("Startup apps", crate::startup::explain(&mut c));
     section("Screens and windows", screens(&mut c));
     if matches!(side, Side::Inside) {
         section("What happened last (UTC)", trail(&mut c));
