@@ -226,6 +226,25 @@ Hover for details (memory in GB), click to open Task Manager. Turn on
 **Network speed in the widget** (`[bar] perf_network = true`, off by default)
 to add download and upload speed, summed over your physical network adapters.
 
+## Batteries
+
+Connected Bluetooth devices that report a battery level (headphones, mice,
+keyboards, controllers) show it on the bar next to the volume icon, as a small
+symbol and a percentage. A laptop's own battery shows there too, with a charging
+symbol while it charges. At 20% or less they turn red. Hover to see the name,
+click to open the matching Windows settings page. The bar has room for the three
+emptiest devices; the others are in the last one's hover text. Without a battery
+nothing shows. Turn it off on the Bar page (`[bar] batteries = false`).
+
+The cursor menu and quick settings have a row for each battery. For a laptop it
+also says that it is charging, or how much time is left.
+
+Levels come from Windows, and Bluetooth Low Energy devices are also asked
+themselves. Beckon reads them when a device connects or disconnects, when the
+menu or mixer opens, and every five minutes. Devices with their own USB receiver
+usually don't tell Windows their level and don't show. To stop reading Bluetooth
+levels, turn off **Bluetooth battery levels** (`[mixer] bluetooth_battery = false`).
+
 ## Microphone and camera in use
 
 While an app uses the microphone or camera, a microphone or camera icon with
@@ -438,11 +457,8 @@ device = "{0.0.0.00000000}.{…}"            # an output device id
 device_name = "Headphones"
 ```
 
-**Bluetooth battery:** connected Bluetooth headphones, mice and keyboards that
-report a battery level show it: on the mixer's row for that audio device
-("Battery 80%") and as a "Devices" line under Quick settings in the cursor
-menu. Read from Windows every minute. Turn it off on the mixer settings
-(`[mixer] bluetooth_battery = false`).
+**Bluetooth battery:** the mixer shows the battery level of connected Bluetooth
+headphones on their row ("Battery 80%"). See [Batteries](#batteries).
 
 ## Volume pop-up
 

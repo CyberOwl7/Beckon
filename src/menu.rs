@@ -239,6 +239,8 @@ enum Kind {
     Clip(usize),
     /// A pinned clipboard snippet, by index.
     Snippet(usize),
+    /// A device's battery, or the PC's own (opens its Windows settings).
+    Battery(crate::battery::Battery),
     Note,
 }
 
@@ -541,10 +543,13 @@ pub fn on_media() {
     }
 }
 
-/// The Bluetooth devices or their batteries changed: only the full menu has
+/// Batteries came, went or changed: the full menu and quick settings have
 /// them, while nothing is typed.
 pub fn on_batteries() {
-    let listed = |m: &mut Menu| m.section == MenuSection::Full && m.query.trim().is_empty();
+    let listed = |m: &mut Menu| {
+        matches!(m.section, MenuSection::Full | MenuSection::QuickSettings)
+            && m.query.trim().is_empty()
+    };
     if with_menu(listed) == Some(true) {
         on_media();
     }
@@ -604,6 +609,9 @@ pub fn windows_changed() {
 /// Opens the menu at `at` (screen pixels), or closes it if it is already open on the same section.
 pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main: HWND) {
     crate::bt::refresh_soon();
+    if crate::battery::refresh_pc() {
+        crate::bar::repaint_all();
+    }
     if with_menu(|m| m.visible && m.section == section) == Some(true) {
         hide();
         return;
@@ -1008,9 +1016,7 @@ impl Menu {
                 quick.extend(app_sliders());
             }
             quick.retain(|r| !matches!(r.kind, Kind::Note));
-            if let Some(line) = crate::bt::summary() {
-                quick.push(Row::note(&format!("Devices: {line}")));
-            }
+            quick.extend(battery_rows());
             // The windows group stays first; quick controls go after it.
             let at = rows
                 .iter()
@@ -1064,6 +1070,7 @@ impl Menu {
                     }));
                 }
                 push_group(&mut rows, "Brightness", bright);
+                push_group(&mut rows, "Batteries", battery_rows());
 
                 let tiles: Vec<Tile> = self
                     .quick_tiles
@@ -1827,6 +1834,10 @@ impl Menu {
                         p.fill_circle(ix + icon / 2.0, iy + icon / 2.0, 2.5, theme.text_dim);
                     }
                     (Kind::Note, None) => {}
+                    (Kind::Battery(b), None) => {
+                        let c = b.color(&theme, theme.text);
+                        p.glyph(b.glyph(), RectF::new(ix, iy, icon, icon), 16.0, c)
+                    }
                     (Kind::Clip(i), None) => {
                         let image = crate::clipboard::is_image(*i);
                         let g = if image { '\u{EB9F}' } else { '\u{E77F}' };
@@ -1864,11 +1875,13 @@ impl Menu {
                 let sub_w = if subtitle.is_empty() {
                     0.0
                 } else {
-                    (p.measure(subtitle, 11.5, 400) + 8.0).min(if prompt.is_some() {
-                        220.0
-                    } else {
-                        140.0
-                    })
+                    (p.measure(subtitle, 11.5, 400) + 8.0).min(
+                        if prompt.is_some() || matches!(row.kind, Kind::Battery(_)) {
+                            220.0
+                        } else {
+                            140.0
+                        },
+                    )
                 };
                 let gap = if sub_w > 0.0 { 12.0 } else { 0.0 };
                 // A window's row ends with room for its X.
@@ -1903,10 +1916,10 @@ impl Menu {
                         11.5,
                         if prompt.is_some() { 600 } else { 400 },
                         false,
-                        if prompt.is_some() {
-                            theme.text
-                        } else {
-                            theme.text_dim
+                        match &row.kind {
+                            _ if prompt.is_some() => theme.text,
+                            Kind::Battery(b) => b.color(&theme, theme.text_dim),
+                            _ => theme.text_dim,
                         },
                     );
                 }
@@ -2180,6 +2193,20 @@ impl Menu {
         let t = slider_track(r);
         Some((((x - t.x) / t.w).clamp(0.0, 1.0) * 100.0).round() as u32)
     }
+}
+
+/// One row for each battery.
+fn battery_rows() -> Vec<Row> {
+    crate::battery::all()
+        .into_iter()
+        .map(|b| Row {
+            title: b.name.clone(),
+            subtitle: b.status(),
+            header: None,
+            score: 0,
+            kind: Kind::Battery(b),
+        })
+        .collect()
 }
 
 impl Row {
@@ -2620,6 +2647,10 @@ fn execute(index: usize) {
     let Some(row) = row else { return };
     match row.kind {
         Kind::Note | Kind::Slider(..) => {}
+        Kind::Battery(b) => {
+            hide();
+            b.open_settings();
+        }
         Kind::NowPlaying(np) => {
             use crate::media::Cmd;
             match with_menu(|m| m.col).unwrap_or(0) {

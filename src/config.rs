@@ -688,6 +688,8 @@ pub struct Bar {
     /// A volume icon next to the tray: click for the mixer, scroll for volume,
     /// middle-click to mute.
     pub volume_icon: bool,
+    /// Battery levels: the PC's own and those of connected devices.
+    pub batteries: bool,
     /// CPU, GPU and memory use on the bar, refreshed every 2 seconds.
     pub perf_widget: bool,
     /// Download and upload speed in the performance widget.
@@ -745,6 +747,7 @@ impl Default for Bar {
             all_desktops: false,
             media_player: false,
             volume_icon: true,
+            batteries: true,
             perf_widget: false,
             perf_network: false,
             privacy_dot: true,
