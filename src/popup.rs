@@ -178,6 +178,7 @@ pub mod icons {
     pub const ADD: char = '\u{E710}';
     pub const NEW_GROUP: char = '\u{E8F4}';
     pub const MENU: char = '\u{E700}';
+    pub const REPORT: char = '\u{EBE8}';
     pub const UPDATE: char = '\u{E896}';
     pub const WINDOW: char = '\u{E737}';
     pub const RECENT: char = '\u{E81C}';

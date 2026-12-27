@@ -1805,7 +1805,7 @@ pub fn run() -> Result<(), String> {
         }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let bill = crate::stats::message_got(&msg);
-            if !crate::qnotes::pre_translate(&msg) {
+            if !crate::qnotes::pre_translate(&msg) && !crate::report::window::pre_translate(&msg) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
