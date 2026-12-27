@@ -1385,6 +1385,12 @@ impl Settings {
                     &["bar", "volume_icon"],
                 ));
                 r.push(toggle(
+                    "Batteries",
+                    "Battery levels of connected devices, and the PC's own if it has one. Red at 20% or less. Click for the Windows settings",
+                    c.bar.batteries,
+                    &["bar", "batteries"],
+                ));
+                r.push(toggle(
                     "Mixer shows every output device",
                     "Off: only the default device and its apps",
                     c.mixer.all_devices,
@@ -1398,7 +1404,7 @@ impl Settings {
                 ));
                 r.push(toggle(
                     "Bluetooth battery levels",
-                    "Battery of Bluetooth headphones, mice and keyboards on the mixer's device rows and in quick settings",
+                    "Reads the battery of connected Bluetooth devices, for the bar, the cursor menu and the mixer",
                     c.mixer.bluetooth_battery,
                     &["mixer", "bluetooth_battery"],
                 ));

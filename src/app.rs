@@ -11,6 +11,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::SystemServices::{
+    GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING,
+};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -325,6 +329,12 @@ thread_local! {
 pub fn note_self_broadcast() {
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     SELF_BROADCAST_AT.with(|c| c.set(now));
+}
+
+/// Shows the new list of batteries everywhere.
+fn batteries_changed() {
+    crate::bar::repaint_all();
+    crate::menu::on_batteries();
 }
 
 fn recent_self_broadcast() -> bool {
@@ -1230,7 +1240,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::bt::WM_BECKON_BATTERIES => {
-            crate::menu::on_batteries();
+            batteries_changed();
             crate::mixer::repaint();
             LRESULT(0)
         }
@@ -1471,11 +1481,26 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             ) =>
         {
             crate::trail::note("PC woke up");
+            if crate::battery::refresh_pc() {
+                batteries_changed();
+            }
             crate::hooks::forget_keys();
             with_app(|a| {
                 a.hook_seen = None;
                 a.hook_blind = false;
             });
+            LRESULT(1)
+        }
+        // The PC's own battery: its level, or the charger.
+        WM_POWERBROADCAST
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMPOWERSTATUSCHANGE | PBT_POWERSETTINGCHANGE
+            ) =>
+        {
+            if crate::battery::refresh_pc() {
+                batteries_changed();
+            }
             LRESULT(1)
         }
         WM_ENDSESSION if wparam.0 != 0 => {
@@ -1722,6 +1747,12 @@ pub fn run() -> Result<(), String> {
     unsafe {
         // Up to 5 s late, so Windows can run it along with other wake-ups.
         SetCoalescableTimer(Some(hwnd), TIMER_HOOK_WATCH, HOOK_WATCH_MS, None, 5_000);
+        // The level of the PC's own battery and the charger, if it has one.
+        crate::battery::refresh_pc();
+        for what in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE] {
+            let _ =
+                RegisterPowerSettingNotification(HANDLE(hwnd.0), what, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
         // Lock and unlock, for the keyboard hook's held keys.
         let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
             hwnd,

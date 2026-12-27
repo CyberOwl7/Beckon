@@ -19,6 +19,7 @@ mod backup;
 mod badges;
 mod badgestore;
 mod bar;
+mod battery;
 mod bt;
 mod calc;
 mod calendar;

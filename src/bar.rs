@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{self, Curve, Run};
 use crate::app::{Action, MenuSection, WM_BECKON_REBUILD};
+use crate::battery::Battery;
 use crate::config::{self, BarMode, Edge, TaskScope};
 use crate::glide::Glide;
 use crate::monitors::{self, Monitor};
@@ -68,6 +69,8 @@ enum Hit {
     Bell,
     /// The volume icon: click opens the mixer.
     Volume,
+    /// A battery level, by its place among those on the bar.
+    Battery(usize),
     /// Centered bar: the button listing task icons that did not fit.
     TaskMore,
     /// A shortcut, folder or group pinned to the bar, by index.
@@ -101,6 +104,10 @@ fn pin_spot(pin: &crate::pins::Pin) -> u64 {
     key_of(&(&pin.target, &pin.name))
 }
 
+fn battery_spot(b: &Battery) -> u64 {
+    key_of(&("battery", &b.name))
+}
+
 fn key_of(what: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -115,7 +122,13 @@ const PRESSED: f32 = 0.86;
 fn gives_way(hit: Hit) -> bool {
     !matches!(
         hit,
-        Hit::Clock | Hit::Perf | Hit::Privacy | Hit::MediaInfo | Hit::MediaPlay | Hit::MediaMore
+        Hit::Clock
+            | Hit::Perf
+            | Hit::Privacy
+            | Hit::Battery(_)
+            | Hit::MediaInfo
+            | Hit::MediaPlay
+            | Hit::MediaMore
     )
 }
 
@@ -170,6 +183,29 @@ fn draw_perf(p: &crate::render::Painter, r: RectF, text: &str, theme: &Theme) {
 }
 
 const PLAYER_W: f32 = 200.0;
+
+/// The room for a battery's symbol, and that at each end of its button.
+const BATTERY_ICON: f32 = 18.0;
+const BATTERY_PAD: f32 = 5.0;
+
+/// How wide a battery's button is with its text `text` wide.
+fn battery_width(text: f32) -> f32 {
+    (BATTERY_PAD + BATTERY_ICON * ui_k() + 3.0 + text + BATTERY_PAD).ceil()
+}
+
+/// Draws a battery in `r`: its symbol, then its level.
+fn draw_battery(p: &crate::render::Painter, r: RectF, b: &Battery, theme: &Theme) {
+    let icon = RectF::new(r.x + BATTERY_PAD, r.y, BATTERY_ICON * ui_k(), r.h);
+    p.glyph(b.glyph(), icon, 14.0 * ui_k(), b.color(theme, theme.text));
+    let x = icon.x + icon.w + 3.0;
+    let text = RectF::new(x, r.y, r.x + r.w - x, r.h);
+    let c = b.color(theme, theme.text_dim);
+    p.text(&battery_text(b), text, PERF_SIZE, 400, false, c);
+}
+
+fn battery_text(b: &Battery) -> String {
+    format!("{}%", b.percent)
+}
 
 /// The compact player, if it is on and there is media: what it shows, and how
 /// many other apps have some.
@@ -256,6 +292,7 @@ struct Layout {
     player: Option<PlayerRects>,
     perf: Option<RectF>,
     privacy: Option<RectF>,
+    batteries: Vec<RectF>,
     /// The settings window's button, and its window.
     settings: Option<(RectF, isize)>,
     /// Windows behind the TaskMore button.
@@ -284,6 +321,7 @@ struct Model {
     tray_shown: Vec<crate::tray::TrayIcon>,
     tray_hidden: Vec<crate::tray::TrayIcon>,
     pins: Vec<crate::pins::Pin>,
+    batteries: Vec<Battery>,
 }
 
 struct Bar {
@@ -2674,6 +2712,9 @@ impl Bar {
         if self.layout.volume.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Volume);
         }
+        if let Some(i) = self.layout.batteries.iter().position(|r| r.contains(x, y)) {
+            return Some(Hit::Battery(i));
+        }
         if self.layout.privacy.is_some_and(|r| r.contains(x, y)) {
             return Some(Hit::Privacy);
         }
@@ -2714,6 +2755,7 @@ impl Bar {
         };
         let m = std::rc::Rc::new(Model {
             desk: desktops_shown(&cfg),
+            batteries: crate::battery::for_bar(&cfg).0,
             cfg,
             theme,
             tasks,
@@ -2783,6 +2825,7 @@ impl Bar {
         let mut bell = RectF::default();
         let mut volume_rect = None;
         let mut privacy_rect = None;
+        let mut battery_rects: Vec<RectF> = Vec::new();
         let mut settings_rect = None;
         let privacy = privacy_shown(cfg);
         let bar_pins = &m.pins;
@@ -2888,6 +2931,16 @@ impl Bar {
                 p.end_shift();
                 volume_rect = Some(r);
             }
+            for b in m.batteries.iter().rev() {
+                let bw = battery_width(p.measure(&battery_text(b), PERF_SIZE, 400));
+                let r = RectF::new(x - bw, pad, bw, h - 2.0 * pad);
+                x -= bw;
+                at(p, battery_spot(b), r);
+                draw_battery(p, r, b, &theme);
+                p.end_shift();
+                battery_rects.push(r);
+            }
+            battery_rects.reverse();
             if let Some(u) = &privacy {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
@@ -3047,6 +3100,7 @@ impl Bar {
             player: player_rects,
             perf: perf_rect,
             privacy: privacy_rect,
+            batteries: battery_rects,
             settings: settings_rect,
             task_hidden: Vec::new(),
             members: members.clone(),
@@ -3117,6 +3171,17 @@ impl Bar {
                 Some(g.measure(t, &f).ceil() + 16.0 + 6.0)
             })
             .unwrap_or(0.0);
+        let battery_w: Vec<f32> = m
+            .batteries
+            .iter()
+            .map(|b| {
+                let text = crate::render::gfx().and_then(|g| {
+                    let f = g.text_format(PERF_SIZE, 400, true)?;
+                    Some(g.measure(&battery_text(b), &f))
+                });
+                battery_width(text.unwrap_or(30.0))
+            })
+            .collect();
         let fixed = pad
             + cell
             + 4.0
@@ -3124,6 +3189,7 @@ impl Bar {
             + desk_w
             + player_w
             + perf_w
+            + battery_w.iter().sum::<f32>()
             + divider
             + right_cells as f32 * cell
             + tray_shown.len() as f32 * tray_slot()
@@ -3356,6 +3422,14 @@ impl Bar {
                 p.end_shift();
                 layout.overflow = Some(r);
             }
+            for (b, bw) in m.batteries.iter().zip(&battery_w) {
+                let r = RectF::new(x, pad, *bw, cell);
+                x += bw;
+                at(p, battery_spot(b), r);
+                draw_battery(p, r, b, &theme);
+                p.end_shift();
+                layout.batteries.push(r);
+            }
             if cfg.volume_icon {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
@@ -3415,6 +3489,7 @@ impl Bar {
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
             Hit::Settings => Some("Beckon settings".into()),
+            Hit::Battery(i) => shared(|s| crate::battery::tip(&s.cfg, i)).flatten(),
             Hit::Perf => Some(crate::perf::tip(&crate::perf::latest())),
             Hit::Privacy => {
                 let u = crate::privacy::current();
@@ -3658,6 +3733,7 @@ impl Bar {
             Hit::MediaPlay => self.layout.player.map(|l| l.play),
             Hit::MediaMore => self.layout.player.and_then(|l| l.more),
             Hit::Perf => self.layout.perf,
+            Hit::Battery(i) => self.layout.batteries.get(i).copied(),
             Hit::Privacy => self.layout.privacy,
             Hit::Settings => self.layout.settings.map(|(r, _)| r),
             Hit::Desktops => self.layout.desktops,
@@ -3875,6 +3951,12 @@ fn run_click(plan: ClickPlan) {
         }
         Hit::MediaMore => post_action_at(Action::Menu(MenuSection::QuickSettings), anchor),
         Hit::Perf => crate::apps::open("taskmgr.exe"),
+        Hit::Battery(i) => {
+            let on_bar = shared(|s| crate::battery::for_bar(&s.cfg).0).unwrap_or_default();
+            if let Some(b) = on_bar.get(i) {
+                b.open_settings();
+            }
+        }
         Hit::Privacy => {
             if crate::privacy::current().mic.is_empty() {
                 crate::apps::open("ms-settings:privacy-webcam");
