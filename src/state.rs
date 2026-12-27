@@ -15,6 +15,8 @@ pub struct State {
     pub original_autohide: Option<bool>,
     /// Set when Beckon exits on purpose. The guard restarts Beckon only when this is false.
     pub clean_exit: bool,
+    /// `clean_exit` as the running Beckon found it. None before a second start.
+    pub previous_exit_clean: Option<bool>,
     /// Unix times of recent crashes, used for the restart limit.
     pub crashes: Vec<u64>,
     /// The user said no to installing this portable copy; don't ask again.
@@ -56,6 +58,22 @@ impl State {
                 State::default()
             }),
             Err(_) => State::default(),
+        }
+    }
+
+    /// Beckon starts: until it exits on purpose, this run counts as a crash.
+    /// `first` when there was no run before it.
+    pub fn started(&mut self, first: bool) {
+        self.previous_exit_clean = (!first).then_some(self.clean_exit);
+        self.clean_exit = false;
+    }
+
+    /// Whether the last exit was on purpose. While Beckon runs, `clean_exit`
+    /// is about this run and always false.
+    pub fn last_exit_clean(&self, running: bool) -> Option<bool> {
+        match running {
+            true => self.previous_exit_clean,
+            false => Some(self.clean_exit),
         }
     }
 
@@ -105,5 +123,29 @@ impl State {
             .retain(|t| now.saturating_sub(*t) <= window_secs);
         self.crashes.push(now);
         self.crashes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_exit_is_the_one_before_this_run() {
+        let mut s = State::default();
+        s.started(true);
+        assert_eq!(s.last_exit_clean(true), None);
+        // It exits on purpose, then runs again.
+        s.clean_exit = true;
+        assert_eq!(s.last_exit_clean(false), Some(true));
+        s.started(false);
+        assert_eq!(s.last_exit_clean(true), Some(true));
+        // That run crashes; the guard starts the next one.
+        assert_eq!(s.last_exit_clean(false), Some(false));
+        s.started(false);
+        assert_eq!(s.last_exit_clean(true), Some(false));
+        // It is still known after the file was read again.
+        let read: State = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(read.last_exit_clean(true), Some(false));
     }
 }

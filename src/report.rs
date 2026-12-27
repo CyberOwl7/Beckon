@@ -5,7 +5,7 @@
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -46,11 +46,14 @@ pub struct Options {
 }
 
 /// How this process stands to the Beckon the report is about.
-enum Side<'a> {
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
     /// It is that Beckon, on its main thread.
     Inside,
-    /// Another one looks at it from outside, and why.
-    Outside(&'a str),
+    /// Another process looks from outside: no Beckon runs.
+    NotRunning,
+    /// The same, but it runs and doesn't answer.
+    Silent,
 }
 
 /// The report of the running Beckon. Call on its main thread.
@@ -66,9 +69,11 @@ fn write_report(o: &Options, side: Side) -> String {
         "Window titles, notes, searches and notification text are never in here.\n\
          <left out>, <path>, <user> and <pc> stand for something that was removed.\n",
     );
-    if let Side::Outside(why) = side {
-        let _ = writeln!(s, "\n{why}");
-    }
+    s.push_str(match side {
+        Side::Inside => "",
+        Side::NotRunning => "\nBeckon was not running.\n",
+        Side::Silent => "\nBeckon was running but did not answer (frozen, or an older version).\n",
+    });
     if !o.note.trim().is_empty() {
         let _ = writeln!(s, "\n== What went wrong ==\n{}", o.note.trim());
     }
@@ -78,7 +83,7 @@ fn write_report(o: &Options, side: Side) -> String {
         }
     };
     section("PC", c.names(&pc()));
-    section("Setup", setup());
+    section("Setup", setup(side != Side::NotRunning));
     if matches!(side, Side::Inside) {
         section("Beckon now", inside());
         section("Bars", crate::bar::explain());
@@ -140,7 +145,7 @@ fn pc() -> String {
     s
 }
 
-fn setup() -> String {
+fn setup(running: bool) -> String {
     let state = crate::state::State::load();
     let package = util::reg_string(
         HKEY_CURRENT_USER,
@@ -172,7 +177,7 @@ fn setup() -> String {
         })),
         yes(!crate::shell::pids_named("explorer.exe").is_empty()),
         yes(state.taskbar_hidden),
-        yes(state.clean_exit),
+        state.last_exit_clean(running).map_or("unknown", yes),
         state.crashes.len(),
         state.shell_unready_starts,
     )
@@ -522,14 +527,27 @@ fn handed_over() -> PathBuf {
     crate::paths::data_dir().join("report.txt")
 }
 
-/// WM_BECKON_REPORT: another process asked for a report.
-pub fn on_request(wparam: WPARAM) {
+/// WM_BECKON_REPORT: another process asked for a report and waits until
+/// `lparam`, on the clock of `util::now_ms`.
+pub fn on_request(wparam: WPARAM, lparam: LPARAM) {
     let o = Options {
         note: String::new(),
         hide_apps: wparam.0 & HIDE_APPS != 0,
     };
-    if let Err(e) = util::write_atomic(&handed_over(), build(&o)) {
+    hand_over(&handed_over(), lparam.0 as u64, || build(&o));
+}
+
+/// Writes the report to `file`, but leaves nothing there once nobody waits for
+/// it any more: a frozen Beckon gets to its messages much later.
+fn hand_over(file: &Path, until: u64, report: impl FnOnce() -> String) {
+    if util::now_ms() >= until {
+        return;
+    }
+    if let Err(e) = util::write_atomic(file, report()) {
         tracing::error!("could not write the report: {e}");
+    }
+    if util::now_ms() >= until {
+        let _ = std::fs::remove_file(file);
     }
 }
 
@@ -541,15 +559,22 @@ pub fn from_outside(hide_apps: bool) -> String {
         hide_apps,
     };
     let Some(main) = crate::app::find_running() else {
-        return write_report(&o, Side::Outside("Beckon was not running."));
+        return write_report(&o, Side::NotRunning);
     };
     let file = handed_over();
     let _ = std::fs::remove_file(&file);
     // Posted, not sent: a sent message can come in the middle of other work.
     let flags = WPARAM(if hide_apps { HIDE_APPS } else { 0 });
-    let asked = unsafe { PostMessageW(Some(main), crate::app::WM_BECKON_REPORT, flags, LPARAM(0)) };
-    let until = Instant::now() + ANSWER_WITHIN;
-    while asked.is_ok() && Instant::now() < until {
+    let until = util::now_ms() + ANSWER_WITHIN.as_millis() as u64;
+    let asked = unsafe {
+        PostMessageW(
+            Some(main),
+            crate::app::WM_BECKON_REPORT,
+            flags,
+            LPARAM(until as isize),
+        )
+    };
+    while asked.is_ok() && util::now_ms() < until {
         // It appears whole, or not at all.
         if let Ok(text) = std::fs::read_to_string(&file) {
             let _ = std::fs::remove_file(&file);
@@ -557,10 +582,9 @@ pub fn from_outside(hide_apps: bool) -> String {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    write_report(
-        &o,
-        Side::Outside("Beckon was running but did not answer (frozen, or an older version)."),
-    )
+    // One that came just before the end.
+    let _ = std::fs::remove_file(&file);
+    write_report(&o, Side::Silent)
 }
 
 /// `beckon --report [file] [--hide-apps]`. Without a file it goes to the user's
@@ -684,6 +708,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_answer_leaves_no_file() {
+        let file = std::env::temp_dir().join("beckon-late-answer.txt");
+        let _ = std::fs::remove_file(&file);
+        let now = util::now_ms();
+        hand_over(&file, now + 60_000, || "in time".into());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "in time");
+        std::fs::remove_file(&file).unwrap();
+        hand_over(&file, now, || panic!("nobody waits for this one"));
+        assert!(!file.exists());
+        // The time ran out while the report was made.
+        hand_over(&file, util::now_ms() + 50, || {
+            std::thread::sleep(Duration::from_millis(100));
+            "late".into()
+        });
+        assert!(!file.exists());
+    }
+
     /// The whole report, from outside a running Beckon.
     #[test]
     fn a_report_has_its_parts() {
@@ -692,7 +734,7 @@ mod tests {
                 note: "the bar stays".into(),
                 hide_apps: true,
             },
-            Side::Outside("Beckon was not running."),
+            Side::NotRunning,
         );
         for part in [
             "== What went wrong ==\nthe bar stays",
