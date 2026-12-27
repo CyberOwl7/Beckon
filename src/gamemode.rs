@@ -341,6 +341,13 @@ pub fn explain(hwnd: HWND, monitor: HMONITOR) -> Vec<&'static str> {
     out
 }
 
+/// The same, for the monitor the window is on.
+pub fn explain_where_it_is(hwnd: HWND) -> Vec<&'static str> {
+    explain(hwnd, unsafe {
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)
+    })
+}
+
 /// Whether the front app window on `monitor` is full screen.
 pub fn covered(monitor: HMONITOR) -> bool {
     struct Look {

@@ -11,8 +11,9 @@ const PROGRAMS: [&str; 6] = ["app", "exe", "launcher", "front", "chain", "aumid"
 /// Log fields that hold a path or command line: only the program's file name stays.
 const PATHS: [&str; 5] = ["path", "file", "target", "line", "cmd"];
 /// Log fields whose words come from Beckon itself.
-const OWN_WORDS: [&str; 10] = [
+const OWN_WORDS: [&str; 11] = [
     "version", "commit", "latest", "rule", "outcome", "thread", "dnd", "status", "k", "why",
+    "looks",
 ];
 /// Kept in full messages: file kinds that name a program or a line of code.
 const FILE_KINDS: [&str; 4] = [".exe", ".dll", ".rs", ".dmp"];

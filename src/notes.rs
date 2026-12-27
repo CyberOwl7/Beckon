@@ -219,6 +219,7 @@ pub fn close() {
     crate::app::schedule_trim();
     if let Some(p) = PANEL.with(|p| p.borrow_mut().take()) {
         unsafe {
+            crate::trail::panel(p.hwnd, false);
             let _ = DestroyWindow(p.hwnd);
         }
     }

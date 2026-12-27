@@ -170,6 +170,7 @@ pub fn close() {
     let m = MIXER.with(|m| m.borrow_mut().take());
     if let Some(m) = m {
         unsafe {
+            crate::trail::panel(m.hwnd, false);
             let _ = DestroyWindow(m.hwnd);
         }
     }

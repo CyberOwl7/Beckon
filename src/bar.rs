@@ -310,6 +310,8 @@ struct Bar {
     tracking: bool,
     /// A bar that is always up, hidden while its monitor shows a full-screen app.
     away: bool,
+    /// Why it last came up or went away, for a problem report.
+    because: &'static str,
     /// The bar just went out of a full-screen app's way: its tip and preview go too.
     gave_way: bool,
     /// Shown over a fullscreen app for a menu; hidden again once the menu closes.
@@ -955,6 +957,7 @@ pub fn typed() {
             .find(|x| x.monitor.handle == monitor && x.hides_for_typing())?;
         bar.typed_away = true;
         bar.slide_out();
+        bar.note("typing in another app");
         Some(bar.hwnd)
     });
     let Some(hwnd) = hidden else {
@@ -1258,7 +1261,7 @@ pub fn reveal_all() {
                 v.iter_mut()
                     .filter_map(|bar| {
                         bar.last_inside = std::time::Instant::now();
-                        bar.reveal().then_some(bar.hwnd)
+                        bar.reveal_for("Settings opened").then_some(bar.hwnd)
                     })
                     .collect()
             })
@@ -1558,6 +1561,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
         pressed: None,
         tracking: false,
         away: false,
+        because: "it was just made",
         gave_way: false,
         forced: false,
         time: String::new(),
@@ -2123,12 +2127,29 @@ impl Bar {
     fn start_hidden(&mut self, cfg: &config::Bar) {
         if !self.auto_hides(cfg) {
             self.away = crate::gamemode::shown_on(self.monitor.handle);
+            if self.away {
+                self.note("a full-screen app is there");
+            }
         } else if crate::gamemode::active_on(self.monitor.handle) {
             self.shown = 0.0;
             self.show_target = 0.0;
             self.visible = false;
             self.rest_offset();
+            self.note("a full-screen app has the focus there");
         }
+    }
+
+    /// The bar came up or went away: keeps the reason.
+    fn note(&mut self, because: &'static str) {
+        self.because = because;
+        crate::trail::note(format!(
+            "bar {} {}: {because}",
+            self.monitor.number,
+            match self.away || self.show_target <= 0.0 {
+                true => "goes",
+                false => "comes up",
+            }
+        ));
     }
 
     /// Whether typing on this monitor slides the bar away: it is up, floats
@@ -2277,16 +2298,32 @@ impl Bar {
         true
     }
 
+    /// `reveal`, with the reason.
+    fn reveal_for(&mut self, because: &'static str) -> bool {
+        let comes = self.reveal();
+        if comes {
+            self.note(because);
+        }
+        comes
+    }
+
     /// Brings the bar up for a menu opened by key or gesture, even over a
     /// fullscreen app, and keeps it on top while the menu is open.
     fn force_reveal(&mut self) {
         self.wake();
         self.last_inside = std::time::Instant::now();
+        let hidden = self.away || self.show_target <= 0.0;
         if self.away || crate::gamemode::active_on(self.monitor.handle) {
             self.away = false;
             self.forced = true;
         }
         self.reveal();
+        if hidden {
+            self.note(match self.forced {
+                true => "asked for, over a full-screen app",
+                false => "asked for by key, menu or click",
+            });
+        }
         // Bars that don't auto-hide keep show_target at 1, so `reveal` leaves
         // them alone: this shows them.
         self.visible = true;
@@ -2330,6 +2367,7 @@ impl Bar {
             {
                 self.gave_way = true;
                 self.slide_out();
+                self.note("a full-screen app has the focus there");
                 return true;
             }
         } else if !self.forced {
@@ -2342,6 +2380,10 @@ impl Bar {
             if away != self.away {
                 self.away = away;
                 self.gave_way = away;
+                self.note(match away {
+                    true => "a full-screen app is there",
+                    false => "no full-screen app in front there, or a panel is open",
+                });
                 if away {
                     self.hover = None;
                     self.tracking = false;
@@ -2386,7 +2428,7 @@ impl Bar {
             // Only typing slides this bar away, and the pointer moved since.
             return self.show_target <= 0.0
                 && (!typing || keeps_up(self.full_rect, m, bottom, pt))
-                && self.reveal();
+                && self.reveal_for("typing is over");
         }
         let at_edge = if self.shared_edge {
             // The pointer only passes over this edge: wait for it to rest.
@@ -2419,7 +2461,10 @@ impl Bar {
             if reveal {
                 self.edge_since = None;
                 self.last_inside = now;
-                return self.reveal();
+                return self.reveal_for(match at_edge {
+                    true => "the pointer is at the screen edge",
+                    false => "no window overlaps it",
+                });
             }
             return false;
         }
@@ -2427,6 +2472,7 @@ impl Bar {
             self.show_target = 0.0;
             crate::trayui::hide_tip();
             self.start_slide();
+            self.note("the pointer left it");
             return true;
         }
         false
@@ -3662,6 +3708,75 @@ fn holding(monitor: HMONITOR) -> Option<(u32, u32)> {
         .then_some((POLL_FAST_MS, 0))
 }
 
+/// Every bar for a problem report: whether it is up, why, and what holds it.
+pub fn explain() -> String {
+    use std::fmt::Write;
+    BARS.with(|b| {
+        let Ok(bars) = b.try_borrow() else {
+            return "busy\n".into();
+        };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let mut s = String::new();
+        for b in bars.iter() {
+            let m = b.monitor.handle;
+            let auto = shared(|s| b.auto_hides(&s.cfg)).unwrap_or(false);
+            let state = if b.away {
+                "stays away"
+            } else if b.animating {
+                "is moving"
+            } else if b.show_target <= 0.0 {
+                "is hidden"
+            } else {
+                "is up"
+            };
+            let r = b.full_rect;
+            let _ = writeln!(
+                s,
+                "Bar {}: {:?}, {:?} edge, hides by itself: {auto}. It {state} (last change: {}). {}x{} at {},{}, window visible: {}",
+                b.monitor.number,
+                b.mode,
+                b.edge,
+                b.because,
+                r.right - r.left,
+                r.bottom - r.top,
+                r.left,
+                r.top,
+                unsafe { IsWindowVisible(b.hwnd) }.as_bool(),
+            );
+            let bottom = b.edge == Edge::Bottom;
+            let holds: Vec<&str> = [
+                (keeps_up(b.full_rect, b.monitor.rect, bottom, pt), "the pointer"),
+                (crate::settings::keeps_bar(), "Settings"),
+                (panel_on(m), "a Beckon panel"),
+                (native_menu_on(m), "a Windows menu"),
+                (
+                    crate::preview::is_visible() && is_on(crate::preview::window(), m),
+                    "a preview",
+                ),
+                (b.forced, "a menu over a full-screen app"),
+                (b.pressed.is_some() || b.drag.is_some(), "a click or drag"),
+            ]
+            .into_iter()
+            .filter_map(|(is, what)| is.then_some(what))
+            .collect();
+            let _ = writeln!(
+                s,
+                "  held up by: {}; full-screen app has the focus: {}, is in front: {}",
+                match holds.is_empty() {
+                    true => "nothing".into(),
+                    false => holds.join(", "),
+                },
+                crate::gamemode::active_on(m),
+                crate::gamemode::shown_on(m),
+            );
+        }
+        s
+    })
+}
+
 /// `holding`, not counting a preview, which only follows the pointer. Settings
 /// keep the bars up on every monitor, to show what a change does.
 fn held_by_panel(monitor: HMONITOR) -> bool {
@@ -4503,6 +4618,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 ABN_FULLSCREENAPP => {
+                    crate::trail::note(format!(
+                        "Windows says: a full-screen app is open={}",
+                        lparam.0 != 0
+                    ));
                     // Only a hint to look now: it doesn't say which monitor,
                     // and the app may not be done changing.
                     crate::gamemode::invalidate();
@@ -5373,7 +5492,7 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
         .or((!bars.is_empty()).then_some(0))?;
         let bar = bars.get_mut(i)?;
         bar.last_inside = std::time::Instant::now();
-        bar.reveal();
+        bar.reveal_for("a Windows key shortcut");
         Some(bar.hwnd)
     });
     let Some(hwnd) = hwnd else {
