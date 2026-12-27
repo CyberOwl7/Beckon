@@ -71,13 +71,13 @@ fn record(line: &str) {
             "{} pid={} version={} {line}",
             utc_now(),
             std::process::id(),
-            env!("CARGO_PKG_VERSION"),
+            crate::report::BUILD,
         );
     }
 }
 
 /// "2026-12-19T02:10:00Z".
-fn utc_now() -> String {
+pub fn utc_now() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",

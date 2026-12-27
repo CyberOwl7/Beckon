@@ -288,8 +288,61 @@ fn decides(w: Seen) -> Option<bool> {
     }
 }
 
+fn see(hwnd: HWND, monitor: HMONITOR, focused: HWND) -> Seen {
+    unsafe {
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        Seen {
+            covers: full_screen_look(IsZoomed(hwnd).as_bool(), style) && covers(hwnd, monitor),
+            here: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == monitor,
+            focused: hwnd == focused,
+            topmost: ex.contains(WS_EX_TOPMOST),
+            layered: ex.contains(WS_EX_LAYERED),
+        }
+    }
+}
+
+/// What the full-screen check makes of a window on `monitor`, in words for a
+/// problem report.
+pub fn explain(hwnd: HWND, monitor: HMONITOR) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    unsafe {
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let seen = see(hwnd, monitor, GetForegroundWindow());
+        for (is, word) in [
+            (IsZoomed(hwnd).as_bool(), "maximized"),
+            (style.contains(WS_CAPTION), "title bar"),
+            (style.contains(WS_THICKFRAME), "frame"),
+            (seen.topmost, "topmost"),
+            (seen.layered, "layered"),
+            (ex.contains(WS_EX_TRANSPARENT), "clicks go through"),
+            (covers(hwnd, monitor), "covers the monitor"),
+        ] {
+            if is {
+                out.push(word);
+            }
+        }
+        out.push(
+            if !crate::winlist::is_task_window(hwnd)
+                || is_desktop(hwnd)
+                || ex.contains(WS_EX_TRANSPARENT)
+            {
+                "ignored"
+            } else {
+                match decides(seen) {
+                    Some(true) => "FULL SCREEN",
+                    Some(false) => "ordinary",
+                    None => "looked past",
+                }
+            },
+        );
+    }
+    out
+}
+
 /// Whether the front app window on `monitor` is full screen.
-fn covered(monitor: HMONITOR) -> bool {
+pub fn covered(monitor: HMONITOR) -> bool {
     struct Look {
         monitor: HMONITOR,
         focused: HWND,
@@ -311,14 +364,7 @@ fn covered(monitor: HMONITOR) -> bool {
         if ex.contains(WS_EX_TRANSPARENT) {
             return true.into(); // clicks go through it: an overlay
         }
-        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
-        let verdict = decides(Seen {
-            covers: full_screen_look(IsZoomed(hwnd).as_bool(), style) && covers(hwnd, look.monitor),
-            here: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == look.monitor,
-            focused: hwnd == look.focused,
-            topmost: ex.contains(WS_EX_TOPMOST),
-            layered: ex.contains(WS_EX_LAYERED),
-        });
+        let verdict = decides(see(hwnd, look.monitor, look.focused));
         look.found = verdict == Some(true);
         verdict.is_none().into()
     }

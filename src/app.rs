@@ -28,6 +28,8 @@ pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
 /// WPARAM of WM_BECKON_QUIT from the updater: exit for the new version, even
 /// as the shell (no hand-back to Explorer; the updater starts the new Beckon).
 pub const QUIT_FOR_UPDATE: usize = 2;
+/// Another process asks for a problem report (see `report::from_outside`).
+pub const WM_BECKON_REPORT: u32 = WM_APP + 81;
 const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
@@ -1019,6 +1021,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         crate::desktop::WM_BECKON_DESKTOP_GONE => {
             crate::desktop::gone(wparam.0 as u32, hwnd);
+            LRESULT(0)
+        }
+        WM_BECKON_REPORT => {
+            crate::report::on_request(wparam);
             LRESULT(0)
         }
         crate::shell::WM_BECKON_SHELL_EXIT => {

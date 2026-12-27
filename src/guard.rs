@@ -205,7 +205,8 @@ fn recover(may_restart: bool) {
     if count >= MAX_CRASHES {
         let log = crate::paths::log_dir();
         let text = util::wide(&format!(
-            "Beckon crashed {count} times in 5 minutes, so the Windows taskbar is back and Beckon will stay off.\n\nLogs: {}",
+            "Beckon crashed {count} times in 5 minutes, so the Windows taskbar is back and Beckon will stay off.\n\nTo report this, press Win+R, enter\n\"{}\" --report\nand send the file it makes.\n\nLogs: {}",
+            std::env::current_exe().unwrap_or_default().display(),
             log.display()
         ));
         unsafe {
@@ -255,7 +256,8 @@ fn recover_shell(may_restart: bool) {
     if count >= MAX_CRASHES {
         let log = crate::paths::log_dir();
         let text = util::wide(&format!(
-            "Beckon crashed {count} times in 5 minutes, so Explorer is your shell again.\n\nLogs: {}",
+            "Beckon crashed {count} times in 5 minutes, so Explorer is your shell again.\n\nTo report this, press Win+R, enter\n\"{}\" --report\nand send the file it makes.\n\nLogs: {}",
+            std::env::current_exe().unwrap_or_default().display(),
             log.display()
         ));
         unsafe {

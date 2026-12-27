@@ -713,3 +713,13 @@ Explorer keeps running the whole time. Beckon only hides its taskbar windows and
 - **Startup:** if the state file says the taskbar was left hidden (for example after a power cut), Beckon restores it before taking over.
 
 Logs are in `%LOCALAPPDATA%\Beckon\logs`. Set `BECKON_LOG=debug` for more detail.
+
+## Report a problem
+
+`beckon --report` writes one text file (`beckon-report.txt` in your user folder, or `beckon --report <file>`) that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, then send it yourself. It works while Beckon runs, and also when Beckon is frozen or won't start, with a little less in it.
+
+It holds the exact build, the Windows version, graphics driver and monitors, the settings that differ from the defaults, each monitor's windows from front to back as the full-screen check sees them (program, position, style), recent crashes and log lines, and the memory and CPU counters.
+
+It never holds window titles, notes, snippets, clipboard, searches, notification text, calendar entries, your weather city, media titles, or the names of your Wi-Fi, Bluetooth devices and profiles. Your user name and the PC's name are replaced, paths are cut down to a program's file name, and pins, folders and lists only count. Log fields that aren't known to be harmless are left out. Program names do show; `--hide-apps` numbers them instead. Crash memory dumps are never included.
+
+For whoever reads it: `update.cmd` keeps the symbol files of the 5 newest builds in `%LOCALAPPDATA%\Beckon\symbols`, named by commit, to turn a crash address like `beckon.exe+0x1a2b3c` into a line of code.
