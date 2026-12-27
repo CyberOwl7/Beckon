@@ -20,6 +20,7 @@ use crate::util;
 use clean::Cleaner;
 
 pub mod clean;
+pub mod window;
 
 /// This build: version, commit and its date.
 pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BECKON_COMMIT"), ")");
@@ -62,7 +63,7 @@ fn write_report(o: &Options, side: Side) -> String {
     let mut s = String::from("Beckon problem report\n");
     let _ = writeln!(s, "Made {}, Beckon {BUILD}", crate::crash::utc_now());
     s.push_str(
-        "Window titles, notes, searches and notification text are never in here. \
+        "Window titles, notes, searches and notification text are never in here.\n\
          <left out>, <path>, <user> and <pc> stand for something that was removed.\n",
     );
     if let Side::Outside(why) = side {

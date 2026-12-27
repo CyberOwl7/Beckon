@@ -5365,6 +5365,7 @@ fn beckon_menu(bar: HWND) {
     const UPDATE: usize = 6;
     const PROFILE_SAVE: usize = 7;
     const PROFILE_MANAGE: usize = 8;
+    const REPORT: usize = 9;
     const PROFILE: usize = 100;
     let profiles = crate::profiles::list();
     let active = crate::profiles::active();
@@ -5394,6 +5395,7 @@ fn beckon_menu(bar: HWND) {
     items.push(Item::new(SETTINGS, "Beckon settings").icon(crate::gear::GLYPH));
     items.push(Item::new(MENU, "Open the cursor menu").icon(icons::MENU));
     items.push(Item::new(PINS, "Edit pins").icon(icons::EDIT));
+    items.push(Item::new(REPORT, "Report a problem…").icon(icons::REPORT));
     match run_popup(bar, items) {
         Some(SETTINGS) => crate::app::open_settings(shared(|s| s.main).unwrap_or_default()),
         Some(UPDATE) => {
@@ -5401,6 +5403,7 @@ fn beckon_menu(bar: HWND) {
                 crate::update::install(u);
             }
         }
+        Some(REPORT) => crate::report::window::open(),
         Some(MENU) => post_action(Action::Menu(MenuSection::Full)),
         Some(PROFILE_SAVE) => {
             crate::profiles::save_current(None);
