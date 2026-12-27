@@ -871,10 +871,10 @@ fn pick_running_app(cfg: &Config, listed: &[String]) -> Option<String> {
 
 /// The startup apps that are on. Read again after half a minute at most: the
 /// settings search asks on every key typed.
-fn startup_programs() -> Vec<String> {
+fn startup_programs() -> Vec<crate::startup::Program> {
     use std::time::{Duration, Instant};
     thread_local! {
-        static LAST: RefCell<Option<(Instant, Vec<String>)>> = const { RefCell::new(None) };
+        static LAST: RefCell<Option<(Instant, Vec<crate::startup::Program>)>> = const { RefCell::new(None) };
     }
     LAST.with(|l| {
         let mut l = l.borrow_mut();
@@ -2480,7 +2480,13 @@ impl Settings {
             Act::None,
         ));
         let seen = crate::startwin::last_sign_in();
-        let mut apps: Vec<String> = startup_programs();
+        let programs = startup_programs();
+        let held = |k: &str| {
+            programs
+                .iter()
+                .any(|p| p.held && crate::quiet::key(&p.exe) == k)
+        };
+        let mut apps: Vec<String> = programs.iter().map(|p| p.exe.clone()).collect();
         for exe in seen.iter().map(|s| &s.exe).chain(rules.keys()) {
             if !apps
                 .iter()
@@ -2502,10 +2508,14 @@ impl Settings {
         }
         for exe in &apps {
             let k = crate::quiet::key(exe);
-            let desc = seen.iter().find(|s| s.exe == k).map_or_else(
-                || "No window at the last sign-in".to_string(),
-                |s| s.describe(),
-            );
+            let desc = match seen.iter().find(|s| s.exe == k) {
+                Some(s) => s.describe(),
+                None if held(&k) => {
+                    "Not started: you haven't opened it yet. Once you do, it starts at sign-in"
+                        .into()
+                }
+                None => "No window at the last sign-in".into(),
+            };
             // Keep the spelling a hand-written entry has, so it is changed
             // rather than doubled.
             let entry = rules
@@ -3494,7 +3504,8 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::StartupAdd, _) => {
             let picked = if part == 0 {
-                let mut listed = startup_programs();
+                let mut listed: Vec<String> =
+                    startup_programs().into_iter().map(|p| p.exe).collect();
                 listed.extend(cfg.startup.apps.keys().cloned());
                 listed.extend(crate::startwin::last_sign_in().into_iter().map(|s| s.exe));
                 pick_running_app(cfg, &listed)
