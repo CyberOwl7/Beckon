@@ -76,6 +76,11 @@ pub const RELEASE_MS: u32 = 150;
 pub const SCROLL_MS: u32 = 120;
 /// Button names, and the Alt+Tab switcher coming up.
 pub const TIP_MS: u32 = 80;
+/// Window zones coming up and going away.
+pub const ZONES_IN_MS: u32 = 160;
+pub const ZONES_OUT_MS: u32 = 140;
+/// The highlight gliding from zone to zone.
+pub const ZONE_GLIDE_MS: u32 = 180;
 
 // ---------- Curves ----------
 

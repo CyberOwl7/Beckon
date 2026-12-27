@@ -1,9 +1,10 @@
 //! Zone overlays:
-//! - the drag overlay, shown while a window is being dragged ,
-//!   which highlights the zone under the pointer (`drag` runs it);
+//! - the drag overlay, shown while a window is being dragged, where a
+//!   highlight glides to the zone under the pointer (`drag` runs it);
 //! - the zone editor, a full-screen editor for one monitor's layout.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,6 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::anim::{self, Curve, Run};
 use crate::layout::Frac;
 use crate::monitors::Monitor;
 use crate::render::{RectF, Rgba, Surface};
@@ -21,6 +23,8 @@ use crate::{util, winlist};
 
 const CLASS: &str = "Beckon.Zones";
 const TIMER_MESSAGE: usize = 1;
+/// An overlay that was closed has faded out.
+const TIMER_GONE: usize = 2;
 /// How close a line in the editor comes to a good place before it takes it,
 /// in DIPs.
 const SNAP: f32 = 12.0;
@@ -52,6 +56,9 @@ struct Overlay {
     anchor: Option<usize>,
     selection: Vec<usize>,
     target_rect: Option<RECT>,
+    glow: Glow,
+    /// Since when the pointer is close to a line between zones.
+    near_line: Option<Instant>,
     // Editor mode.
     cursor: POINT,
     shift: bool,
@@ -65,6 +72,81 @@ struct Overlay {
     undo: Vec<Edited>,
     /// The monitor's layout when the editor opened.
     base: Vec<Frac>,
+    /// How much each zone shows that the pointer is on it, 0 to 1.
+    warm: Vec<Run>,
+    /// The window that had the focus before the editor.
+    back: HWND,
+}
+
+/// The highlight on the zones a dragged window goes to, in DIPs: it glides
+/// from one place to the next.
+struct Glow {
+    from: RectF,
+    to: RectF,
+    way: Run,
+    seen: Run,
+}
+
+/// A value that is where it stays.
+fn still(v: f32) -> Run {
+    Run::new(v, v, 0, Curve::Out)
+}
+
+fn run(from: f32, to: f32, ms: u32) -> Run {
+    Run::new(from, to, if anim::enabled() { ms } else { 0 }, Curve::Out)
+}
+
+fn between(a: f32, b: f32, k: f32) -> f32 {
+    a + (b - a) * k
+}
+
+impl Glow {
+    fn new() -> Glow {
+        Glow {
+            from: RectF::default(),
+            to: RectF::default(),
+            way: still(1.0),
+            seen: still(0.0),
+        }
+    }
+
+    /// Sends it to `to`, or away. `first`: the overlay isn't up yet, and
+    /// fades in with the highlight in place.
+    fn aim(&mut self, to: Option<RectF>, first: bool) {
+        let shown = self.seen.now();
+        let Some(to) = to else {
+            if self.seen.end() != 0.0 {
+                self.seen = run(shown, 0.0, anim::ZONE_GLIDE_MS);
+            }
+            return;
+        };
+        if first || shown == 0.0 {
+            (self.from, self.to, self.way) = (to, to, still(1.0));
+        } else if to != self.to {
+            self.from = self.now();
+            self.to = to;
+            self.way = run(0.0, 1.0, anim::ZONE_GLIDE_MS);
+        }
+        if first {
+            self.seen = still(1.0);
+        } else if self.seen.end() != 1.0 {
+            self.seen = run(shown, 1.0, anim::ZONE_GLIDE_MS);
+        }
+    }
+
+    fn now(&self) -> RectF {
+        let (a, b, k) = (self.from, self.to, self.way.now());
+        RectF::new(
+            between(a.x, b.x, k),
+            between(a.y, b.y, k),
+            between(a.w, b.w, k),
+            between(a.h, b.h, k),
+        )
+    }
+
+    fn done(&self) -> bool {
+        self.way.done() && self.seen.done()
+    }
 }
 
 /// Zones in the editor, and the preset they are, if any.
@@ -80,11 +162,24 @@ struct Draft {
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+    /// Closed, and fading out.
+    static LEAVING: RefCell<Vec<Overlay>> = const { RefCell::new(Vec::new()) };
     static DRAFT: RefCell<Option<Draft>> = const { RefCell::new(None) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
     OVERLAY.with(|o| o.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Runs `f` on the overlay in this window, also if it is fading out.
+fn of<R>(hwnd: HWND, f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
+    if with(|o| o.hwnd == hwnd) == Some(true) {
+        return with(f);
+    }
+    LEAVING.with(|l| {
+        let mut l = l.try_borrow_mut().ok()?;
+        l.iter_mut().find(|o| o.hwnd == hwnd).map(f)
+    })
 }
 
 fn monitor_at(p: POINT) -> Option<Monitor> {
@@ -129,12 +224,14 @@ pub fn drag_target() -> Option<RECT> {
 pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
     close();
     let Some(m) = monitor_at(at) else { return };
+    let back = unsafe { GetForegroundWindow() };
     if let Some(h) = open(Mode::Editor, m, theme, gap) {
         with(|o| {
             o.cursor = cursor();
+            o.back = back;
             o.take_draft();
         });
-        paint();
+        paint(h);
         fade_in(h, SW_SHOW);
         unsafe {
             let _ = SetForegroundWindow(h);
@@ -147,7 +244,7 @@ pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
 /// Shows the overlay, once it has been drawn.
 fn fade_in(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     let motion = with(|o| o.surface.as_ref().map(Surface::motion)).flatten();
-    crate::panel::show(hwnd, cmd, motion, 0.0, crate::anim::TIP_MS);
+    crate::panel::show(hwnd, cmd, motion, 0.0, anim::ZONES_IN_MS);
 }
 
 fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
@@ -172,6 +269,8 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
         anchor: None,
         selection: Vec::new(),
         target_rect: None,
+        glow: Glow::new(),
+        near_line: None,
         cursor: POINT::default(),
         shift: false,
         drag_div: None,
@@ -180,6 +279,8 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
         free: false,
         undo: Vec::new(),
         base: Vec::new(),
+        warm: Vec::new(),
+        back: HWND::default(),
     };
     o.base = o.zones.clone();
     o.update_rects();
@@ -188,22 +289,69 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
 }
 
 pub fn close() {
-    let o = OVERLAY.with(|s| s.borrow_mut().take());
+    let Some(mut o) = OVERLAY.with(|s| s.borrow_mut().take()) else {
+        return;
+    };
+    if !o.undo.is_empty() {
+        DRAFT.with(|d| {
+            *d.borrow_mut() = Some(Draft {
+                monitor: o.monitor.rect,
+                base: std::mem::take(&mut o.base),
+                now: (o.zones.clone(), o.preset),
+                undo: std::mem::take(&mut o.undo),
+            })
+        });
+    }
+    if o.mode == Mode::Editor && unsafe { GetForegroundWindow() } == o.hwnd {
+        // Keys must not go to an editor that is fading out. Without a window
+        // to give the focus to, Windows finds one when the editor is gone.
+        if !can_take_focus(o.back) {
+            return destroy(o);
+        }
+        winlist::activate(o.back);
+    }
+    leave(o);
+}
+
+fn can_take_focus(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && winlist::is_task_window(hwnd)
+    }
+}
+
+/// Fades the overlay out. Its window goes once that is done.
+fn leave(o: Overlay) {
+    let motion = o.surface.as_ref().map(Surface::motion);
+    match motion {
+        Some(m) if anim::enabled() && unsafe { IsWindowVisible(o.hwnd) }.as_bool() => {
+            let ms = anim::ZONES_OUT_MS;
+            m.fade_out(ms);
+            if unsafe { SetTimer(Some(o.hwnd), TIMER_GONE, ms + 20, None) } == 0 {
+                return destroy(o);
+            }
+            LEAVING.with(|l| l.borrow_mut().push(o));
+        }
+        _ => destroy(o),
+    }
+}
+
+fn destroy(o: Overlay) {
+    unsafe {
+        let _ = DestroyWindow(o.hwnd);
+    }
+}
+
+/// It has faded out.
+fn gone(hwnd: HWND) {
+    let o = LEAVING.with(|l| {
+        let mut l = l.borrow_mut();
+        let i = l.iter().position(|o| o.hwnd == hwnd)?;
+        Some(l.remove(i))
+    });
     if let Some(o) = o {
-        let h = o.hwnd;
-        if !o.undo.is_empty() {
-            DRAFT.with(|d| {
-                *d.borrow_mut() = Some(Draft {
-                    monitor: o.monitor.rect,
-                    base: o.base,
-                    now: (o.zones, o.preset),
-                    undo: o.undo,
-                })
-            });
-        }
-        unsafe {
-            let _ = DestroyWindow(h);
-        }
+        destroy(o);
     }
 }
 
@@ -333,6 +481,38 @@ impl Overlay {
             .position(|z| fx >= z.0 && fx < z.0 + z.2 && fy >= z.1 && fy < z.1 + z.3)
     }
 
+    /// Editor: the zone under the pointer, unless a line is being dragged.
+    fn pointed(&self) -> Option<usize> {
+        match self.drag_div {
+            Some(_) => None,
+            None => self.zone_at_frac(self.cursor),
+        }
+    }
+
+    /// Editor: lets the zone under the pointer light up, and the last one
+    /// go out.
+    fn warm_up(&mut self) {
+        let on = self.pointed();
+        let goal = |i: usize| if on == Some(i) { 1.0 } else { 0.0 };
+        if self.warm.len() != self.zones.len() {
+            // Other zones: nothing to fade from.
+            self.warm = (0..self.zones.len()).map(|i| still(goal(i))).collect();
+        }
+        for (i, w) in self.warm.iter_mut().enumerate() {
+            if w.end() != goal(i) {
+                *w = run(w.now(), goal(i), anim::ZONE_GLIDE_MS);
+            }
+        }
+    }
+
+    /// Whether something on it is still moving or fading.
+    fn busy(&self) -> bool {
+        match self.mode {
+            Mode::Drag => !self.glow.done(),
+            Mode::Editor => self.warm.iter().any(|w| !w.done()),
+        }
+    }
+
     fn render(&mut self) -> bool {
         let w_px = (self.monitor.rect.right - self.monitor.rect.left) as u32;
         let h_px = (self.monitor.rect.bottom - self.monitor.rect.top) as u32;
@@ -347,6 +527,9 @@ impl Overlay {
         } else if let Some(s) = self.surface.as_mut() {
             let _ = s.resize(w_px, h_px);
         }
+        if self.mode == Mode::Editor {
+            self.warm_up();
+        }
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
@@ -356,29 +539,21 @@ impl Overlay {
         let dpi = self.monitor.dpi as f32;
         match self.mode {
             Mode::Drag => {
-                let sel = &self.selection;
-                let span = self.target_rect.map(|r| self.local(&r));
+                // Outlines of zones side by side don't touch.
+                let inset = (4.0 - self.gap as f32 / 2.0 / self.scale()).max(0.0);
+                let glow = self.glow.now().inset(inset, inset);
+                let seen = self.glow.seen.now();
                 surface.draw(dpi, |p| {
+                    // Mid grey shows on dark and on light windows.
                     for (i, r) in rects.iter().enumerate() {
-                        let on = sel.contains(&i);
-                        p.fill_round_rect(*r, 8.0, accent.with_alpha(if on { 0.40 } else { 0.10 }));
-                        p.stroke_round_rect(
-                            *r,
-                            8.0,
-                            accent.with_alpha(if on { 0.95 } else { 0.5 }),
-                            2.0,
-                        );
-                        p.text(
-                            &(i + 1).to_string(),
-                            *r,
-                            40.0,
-                            600,
-                            true,
-                            Rgba::hex(0xFFFFFF, if on { 0.9 } else { 0.5 }),
-                        );
+                        let r = r.inset(inset, inset);
+                        p.stroke_round_rect(r, 8.0, Rgba::hex(0x808080, 0.32), 1.0);
+                        let number = Rgba::hex(0x999999, 0.62);
+                        p.text(&(i + 1).to_string(), r, 20.0, 600, true, number);
                     }
-                    if let Some(s) = span.filter(|_| sel.len() > 1) {
-                        p.stroke_round_rect(s, 8.0, Rgba::hex(0xFFFFFF, 0.9), 3.0);
+                    if seen > 0.0 {
+                        p.fill_round_rect(glow, 8.0, accent.with_alpha(0.20 * seen));
+                        p.stroke_round_rect(glow, 8.0, accent.with_alpha(0.70 * seen), 2.0);
                     }
                 })
             }
@@ -390,15 +565,12 @@ impl Overlay {
                     h_px as f32 / self.scale(),
                 );
                 let panel = if theme.dark {
-                    Rgba::hex(0x2B2B2B, 0.92)
+                    Rgba::hex(0x141414, 0.94)
                 } else {
                     Rgba::hex(0xF3F3F3, 0.94)
                 };
-                let hover_zone = if self.drag_div.is_some() {
-                    None
-                } else {
-                    self.zone_at_frac(self.cursor)
-                };
+                let hover_zone = self.pointed();
+                let warm: Vec<f32> = self.warm.iter().map(Run::now).collect();
                 let div = self.drag_div.or_else(|| self.divider_at(self.cursor));
                 let split_preview = match (div, hover_zone) {
                     (None, Some(i)) => {
@@ -457,18 +629,10 @@ impl Overlay {
                 surface.draw(dpi, |p| {
                     p.fill_round_rect(full, 0.0, Rgba::hex(0x000000, 0.45));
                     for (i, r) in rects.iter().enumerate() {
-                        let hot = hover_zone == Some(i);
-                        p.fill_round_rect(
-                            *r,
-                            8.0,
-                            if hot { panel.with_alpha(0.98) } else { panel },
-                        );
-                        p.stroke_round_rect(
-                            *r,
-                            8.0,
-                            if hot { accent } else { theme.bar_border },
-                            if hot { 2.0 } else { 1.0 },
-                        );
+                        let k = warm[i];
+                        p.fill_round_rect(*r, 8.0, panel.with_alpha(between(panel.3, 0.98, k)));
+                        p.stroke_round_rect(*r, 8.0, theme.bar_border.fade(1.0 - k), 1.0);
+                        p.stroke_round_rect(*r, 8.0, accent.with_alpha(0.70 * k), 2.0);
                         let mid = RectF::new(r.x, r.y + r.h / 2.0 - 40.0, r.w, 56.0);
                         p.text(&(i + 1).to_string(), mid, 44.0, 600, true, theme.text);
                         let sub = RectF::new(r.x, r.y + r.h / 2.0 + 16.0, r.w, 24.0);
@@ -482,12 +646,8 @@ impl Overlay {
                     }
                     // Help card at the top.
                     let cw = 860.0f32.min(full.w - 40.0);
-                    let card = RectF::new(
-                        (full.w - cw) / 2.0,
-                        24.0,
-                        cw,
-                        if message.is_empty() { 86.0 } else { 110.0 },
-                    );
+                    // With room for a message, so that it stays the same size.
+                    let card = RectF::new((full.w - cw) / 2.0, 24.0, cw, 110.0);
                     p.fill_round_rect(card, 10.0, panel.with_alpha(0.98));
                     p.stroke_round_rect(card, 10.0, theme.bar_border, 1.0);
                     p.text(
@@ -530,38 +690,42 @@ impl Overlay {
     }
 }
 
-fn paint() {
-    let ok = with(|o| o.render());
-    if ok == Some(false) {
-        crate::render::reset_gfx();
-        with(|o| o.surface = None);
+fn paint(hwnd: HWND) {
+    let done = of(hwnd, |o| {
+        // Asked first: what ends while it is drawn still needs its last frame.
+        let busy = o.busy();
+        (o.render(), busy || o.busy())
+    });
+    match done {
+        Some((false, _)) => {
+            crate::render::reset_gfx();
+            of(hwnd, |o| o.surface = None);
+        }
+        Some((true, true)) => anim::next_frame(hwnd),
+        _ => {}
     }
 }
 
 /// How close to a line between zones covers both of them, in DIPs.
 const LINE_REACH: f32 = 24.0;
+/// How long the pointer stays there before it covers both. Moving across a
+/// line goes straight from one zone to the other.
+const LINE_REST: Duration = Duration::from_millis(100);
 
 /// Drag mode: follow the pointer, switch monitors, and update the highlighted zones.
 pub fn follow(p: POINT) {
-    // On another monitor its overlay comes up first, in full, and then this
-    // one goes: nothing blinks.
+    // On another monitor its overlay fades in while this one fades out.
     let switch = with(|o| {
         let h = unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
-        (o.mode == Mode::Drag && h != o.monitor.handle).then_some((
-            o.hwnd,
-            o.theme,
-            o.gap as u32,
-            o.surface.is_some(),
-        ))
+        (o.mode == Mode::Drag && h != o.monitor.handle).then_some((o.theme, o.gap as u32))
     })
     .flatten();
-    let mut old = None;
-    if let Some((hwnd, theme, gap, shown)) = switch {
-        if monitor_at(p)
-            .and_then(|m| open(Mode::Drag, m, theme, gap))
-            .is_some()
-        {
-            old = Some((hwnd, shown));
+    if let Some((theme, gap)) = switch {
+        let old = OVERLAY.with(|s| s.borrow_mut().take());
+        let new = monitor_at(p).and_then(|m| open(Mode::Drag, m, theme, gap));
+        match old {
+            Some(old) if new.is_some() => leave(old),
+            old => OVERLAY.with(|s| *s.borrow_mut() = old),
         }
     }
     let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -578,40 +742,37 @@ pub fn follow(p: POINT) {
             (Some(a), Some(b)) => Some(zones::span(&o.rects, a, b)),
             (None, Some(_)) => {
                 let reach = (LINE_REACH * o.scale()) as i32 + o.gap / 2;
-                zones::span_all(&o.rects, &zones::zones_at(&o.rects, p.x, p.y, reach))
+                let mut near = zones::zones_at(&o.rects, p.x, p.y, reach);
+                if near.len() < 2 {
+                    o.near_line = None;
+                } else if o.near_line.get_or_insert_with(Instant::now).elapsed() < LINE_REST {
+                    near = hover.into_iter().collect();
+                }
+                zones::span_all(&o.rects, &near)
             }
             _ => None,
         };
         let (sel, rect) = picked.map_or((Vec::new(), None), |(s, r)| (s, Some(r)));
         o.hover = hover;
-        let changed = sel != o.selection || o.surface.is_none();
+        let first = o.surface.is_none();
+        let changed = sel != o.selection || first;
         o.selection = sel;
         o.target_rect = rect;
-        changed.then_some((o.hwnd, o.surface.is_none()))
+        if changed {
+            let to = rect.map(|r| o.local(&r));
+            o.glow.aim(to, first);
+        }
+        changed.then_some((o.hwnd, first))
     });
     if let Some((hwnd, first)) = changed.flatten() {
-        paint();
-        match old {
-            Some((_, true)) if first => {
-                if let Some(m) = with(|o| o.surface.as_ref().map(Surface::motion)).flatten() {
-                    m.set(1.0, 0.0);
-                }
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                }
-            }
-            _ if first => fade_in(hwnd, SW_SHOWNOACTIVATE),
-            _ => {}
-        }
-    }
-    if let Some((h, _)) = old {
-        unsafe {
-            let _ = DestroyWindow(h);
+        paint(hwnd);
+        if first {
+            fade_in(hwnd, SW_SHOWNOACTIVATE);
         }
     }
 }
 
-fn editor_key(vk: VIRTUAL_KEY) -> bool {
+fn editor_key(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     match vk {
         VK_ESCAPE => {
             with(|o| o.undo.clear());
@@ -639,19 +800,19 @@ fn editor_key(vk: VIRTUAL_KEY) -> bool {
                 o.update_rects();
                 o.flash("Cleared: click to split");
             });
-            paint();
+            paint(hwnd);
         }
         VK_SHIFT => {
             with(|o| o.shift = true);
-            paint();
+            paint(hwnd);
         }
         VK_MENU => {
             with(|o| o.free = true);
-            paint();
+            paint(hwnd);
         }
         VK_Z if crate::winkey::key_held(VK_CONTROL) => {
             with(|o| o.undo());
-            paint();
+            paint(hwnd);
         }
         k if (0x31..=0x37).contains(&k.0) => {
             let idx = (k.0 - 0x31) as usize;
@@ -665,7 +826,7 @@ fn editor_key(vk: VIRTUAL_KEY) -> bool {
                     o.flash(&format!("Preset: {label}"));
                 }
             });
-            paint();
+            paint(hwnd);
         }
         _ => return false,
     }
@@ -681,14 +842,27 @@ fn screen_point(hwnd: HWND, lparam: LPARAM) -> POINT {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let mode = with(|o| o.mode);
+    // One that is fading out lets the mouse through, like the drag overlay.
+    let mode = match with(|o| (o.hwnd == hwnd).then_some(o.mode)).flatten() {
+        None => of(hwnd, |_| Mode::Drag),
+        mode => mode,
+    };
     match (msg, mode) {
+        (anim::WM_FRAME, _) => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        (WM_TIMER, _) if wparam.0 == TIMER_GONE => {
+            let _ = KillTimer(Some(hwnd), TIMER_GONE);
+            gone(hwnd);
+            LRESULT(0)
+        }
         (WM_NCHITTEST, Some(Mode::Drag)) => LRESULT(HTTRANSPARENT as isize),
         (WM_MOUSEACTIVATE, Some(Mode::Drag)) => LRESULT(MA_NOACTIVATE as isize),
         (WM_TIMER, _) if wparam.0 == TIMER_MESSAGE => {
             let _ = KillTimer(Some(hwnd), TIMER_MESSAGE);
-            with(|o| o.message.clear());
-            paint();
+            of(hwnd, |o| o.message.clear());
+            paint(hwnd);
             LRESULT(0)
         }
         (WM_ACTIVATE, Some(Mode::Editor)) => {
@@ -705,7 +879,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         (WM_KEYDOWN | WM_SYSKEYDOWN, Some(Mode::Editor)) => {
-            if editor_key(VIRTUAL_KEY(wparam.0 as u16)) {
+            if editor_key(hwnd, VIRTUAL_KEY(wparam.0 as u16)) {
                 LRESULT(0)
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -714,13 +888,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // A "system" key while Alt is still down, as after Alt+Shift+Z.
         (WM_KEYUP | WM_SYSKEYUP, Some(Mode::Editor)) if wparam.0 as u16 == VK_SHIFT.0 => {
             with(|o| o.shift = false);
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         // Not passed on: Windows would open the window's (missing) menu.
         (WM_KEYUP | WM_SYSKEYUP, Some(Mode::Editor)) if wparam.0 as u16 == VK_MENU.0 => {
             with(|o| o.free = false);
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         (WM_SETCURSOR, Some(Mode::Editor)) => {
@@ -749,7 +923,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     o.update_rects();
                 }
             });
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         (WM_LBUTTONDOWN, Some(Mode::Editor)) => {
@@ -778,7 +952,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if capture == Some(true) {
                 SetCapture(hwnd);
             }
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         (WM_LBUTTONUP, Some(Mode::Editor)) => {
@@ -792,7 +966,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             });
             let _ = ReleaseCapture();
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         (WM_RBUTTONUP, Some(Mode::Editor)) => {
@@ -810,7 +984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 None => o.flash("Right-click a line between two zones to merge them"),
             });
-            paint();
+            paint(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -828,4 +1002,41 @@ pub fn zones_for_window(hwnd: HWND, gap: u32) -> Option<(Vec<Frac>, Vec<RECT>)> 
         .map(|f| zones::zone_rect(m.work, *f, gap.min(64) as i32))
         .collect();
     Some((fr, rects))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT: RectF = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 100.0,
+        h: 50.0,
+    };
+    const RIGHT: RectF = RectF { x: 100.0, ..LEFT };
+
+    #[test]
+    fn the_highlight_glides_from_where_it_is() {
+        let mut g = Glow::new();
+        assert_eq!(g.seen.now(), 0.0);
+        // The overlay fades in with it in place.
+        g.aim(Some(LEFT), true);
+        assert_eq!((g.now(), g.seen.now()), (LEFT, 1.0));
+        assert!(g.done());
+        g.aim(Some(RIGHT), false);
+        assert!(g.now().x < 50.0 && !g.done());
+        // Halfway, and back.
+        g.way = still(0.5);
+        g.aim(Some(LEFT), false);
+        assert_eq!((g.from.x, g.to), (50.0, LEFT));
+        // Away from all zones it fades where it is.
+        g.way = still(1.0);
+        g.aim(None, false);
+        assert_eq!((g.now(), g.seen.end()), (LEFT, 0.0));
+        // Once it is gone it comes back in place, without a glide.
+        g.seen = still(0.0);
+        g.aim(Some(RIGHT), false);
+        assert_eq!((g.now(), g.seen.end()), (RIGHT, 1.0));
+    }
 }
