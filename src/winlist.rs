@@ -393,6 +393,7 @@ unsafe extern "system" fn event_proc(
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         crate::snapshot::on_foreground(hwnd);
+        crate::trail::focus(hwnd);
         follow_focus(hwnd);
         fullscreen_check();
         crate::bar::focus_changed();
@@ -550,6 +551,7 @@ fn fullscreen_check() {
     crate::gamemode::invalidate();
     let now = crate::gamemode::fullscreen_now();
     if FULLSCREEN.with(|c| c.replace(now)) != now {
+        crate::trail::note(format!("a full-screen app has the focus={now}"));
         crate::quiet::fullscreen_changed(now);
         if crate::shell::active() {
             crate::appbars::tick();

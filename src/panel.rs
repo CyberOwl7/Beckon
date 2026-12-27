@@ -119,6 +119,7 @@ pub fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, motion: Option<Motion>, rise: f32,
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_GONE);
     }
+    crate::trail::panel(hwnd, true);
     let was_up = unsafe { IsWindowVisible(hwnd) }.as_bool();
     let rise = if was_up { 0.0 } else { rise };
     let motion = motion.filter(|m| !was_up || m.leaving()).filter(|m| {
@@ -142,6 +143,7 @@ pub fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, motion: Option<Motion>, rise: f32,
 
 /// Hides a window at once.
 pub fn hide(hwnd: HWND, motion: Option<Motion>) {
+    crate::trail::panel(hwnd, false);
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_GONE);
         let _ = ShowWindow(hwnd, SW_HIDE);

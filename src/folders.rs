@@ -232,6 +232,7 @@ pub fn close_all() {
     OPEN_PIN.with(|c| c.set(None));
     for l in levels {
         unsafe {
+            crate::trail::panel(l.hwnd, false);
             let _ = DestroyWindow(l.hwnd);
         }
     }
@@ -248,6 +249,7 @@ fn close_from(depth: usize) {
     });
     for l in gone {
         unsafe {
+            crate::trail::panel(l.hwnd, false);
             let _ = DestroyWindow(l.hwnd);
         }
     }

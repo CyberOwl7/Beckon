@@ -590,6 +590,7 @@ impl App {
             front = util::front_exe().unwrap_or_default(),
             "the input hooks saw nothing while there was input; installing them again"
         );
+        crate::trail::note("input was missed: the hooks are installed again");
         crate::hooks::renew_mouse();
         self.register_hooks();
         self.hook_seen = None;
@@ -660,6 +661,7 @@ impl App {
                     let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
                     if !same {
                         tracing::info!("config reloaded");
+                        crate::trail::note("settings changed");
                         self.config = cfg;
                         crate::install::apply_autostart(self.config.general.start_with_windows);
                         crate::settings::on_config_changed();
@@ -683,6 +685,12 @@ impl App {
             return;
         }
         let at = at.unwrap_or_else(cursor_pos);
+        if !matches!(
+            action,
+            Action::None | Action::ZonedPress | Action::DragStarted | Action::DragEnded
+        ) {
+            crate::trail::note(format!("asked for {action:?}"));
+        }
         match action {
             Action::None => {}
             Action::Profile(i) => {
@@ -784,6 +792,7 @@ impl App {
         }
         self.paused = !self.paused;
         tracing::info!(paused = self.paused, "pause toggled");
+        crate::trail::note(format!("pause toggled paused={}", self.paused));
         self.register_inputs();
         self.apply_all();
     }
@@ -1350,6 +1359,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_BECKON_REBUILD | WM_DISPLAYCHANGE => {
+            crate::trail::note("monitors, scale or graphics changed");
             // Monitors or DPI changed, or the GPU was reset. Several of these can
             // arrive together; rebuild once things settle.
             let _ = SetTimer(Some(hwnd), TIMER_REBUILD_DEBOUNCE, 300, None);
@@ -1402,6 +1412,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_BECKON_TASKBAR_SHOWN => {
+            crate::trail::note("the Windows taskbar showed itself");
             if with_app(|a| a.wants_taskbar_hidden() && a.state.taskbar_hidden).unwrap_or(false) {
                 taskbar::rehide();
             }
@@ -1445,6 +1456,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // Unlocked, or awake again: key releases on the lock screen never
         // reached the keyboard hook.
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
+            crate::trail::note("PC unlocked");
             crate::hooks::forget_keys();
             with_app(|a| {
                 a.hook_seen = None;
@@ -1458,6 +1470,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
             ) =>
         {
+            crate::trail::note("PC woke up");
             crate::hooks::forget_keys();
             with_app(|a| {
                 a.hook_seen = None;

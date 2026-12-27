@@ -458,6 +458,7 @@ pub fn open(main: HWND) {
             with_settings(|s| s.rebuild());
             paint();
             unsafe {
+                crate::trail::panel(hwnd, true);
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
             crate::winlist::activate(hwnd);
@@ -4054,6 +4055,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::trail::note("Settings closes");
             SETTINGS.with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {
                     *s = None;
