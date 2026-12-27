@@ -79,6 +79,9 @@ pub const TIP_MS: u32 = 80;
 /// Window zones coming up and going away.
 pub const ZONES_IN_MS: u32 = 160;
 pub const ZONES_OUT_MS: u32 = 140;
+/// A window let go over a zone goes there this much later, once hardly
+/// anything is left of the fading zones.
+pub const ZONE_LAND_MS: u32 = 70;
 /// The highlight gliding from zone to zone.
 pub const ZONE_GLIDE_MS: u32 = 180;
 
