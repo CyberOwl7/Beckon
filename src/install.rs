@@ -726,6 +726,45 @@ pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Names what Beckon will start at sign-in, before it does so for the first time.
+fn offer_startup_list() {
+    let done = "Done. Beckon is your shell from your next sign-in.";
+    let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+    let apps = crate::startup::starting(&off);
+    let running = crate::app::find_running();
+    let (true, Some(beckon)) = (!apps.is_empty(), running) else {
+        message(done, MB_OK | MB_ICONINFORMATION);
+        return;
+    };
+    if message(
+        &format!(
+            "{done}\n\nIt will then start these apps:\n{}\n\nDo you want to turn any of them off now? You can also do it later in Settings > Startup apps.",
+            name_some(&apps, 20)
+        ),
+        MB_YESNO | MB_ICONQUESTION,
+    ) {
+        unsafe {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = PostMessageW(
+                Some(beckon),
+                crate::app::WM_BECKON_STARTUP_APPS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// "a, b and 3 more".
+fn name_some(names: &[String], most: usize) -> String {
+    match names.len().saturating_sub(most) {
+        0 => names.join(", "),
+        more => format!("{} and {more} more", names[..most].join(", ")),
+    }
+}
+
 /// `beckon --shell-on` / `--shell-off`, and the Settings button: asks first.
 pub fn toggle_shell_at_sign_in(on: bool) {
     let text = if on {
@@ -742,13 +781,12 @@ pub fn toggle_shell_at_sign_in(on: bool) {
         return;
     }
     match set_shell_at_sign_in(on) {
+        Ok(()) if on => offer_startup_list(),
         Ok(()) => {
-            let done = if on {
-                "Done. Beckon is your shell from your next sign-in."
-            } else {
-                "Done. Explorer is your shell from your next sign-in."
-            };
-            message(done, MB_OK | MB_ICONINFORMATION);
+            message(
+                "Done. Explorer is your shell from your next sign-in.",
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
         Err(e) => show_message(&e),
     }

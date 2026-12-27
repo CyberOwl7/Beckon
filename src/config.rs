@@ -46,14 +46,16 @@ impl DesktopCfg {
     }
 }
 
-/// What happens to the windows of startup apps after sign-in (when Beckon is
-/// the shell).
+/// Startup apps (when Beckon is the shell): which ones stay off, and what
+/// happens to the windows of the others.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StartupCfg {
     /// Program file name = "normal", "minimized" or "tray" (close its first
     /// window; apps with a tray icon keep running there).
     pub apps: std::collections::BTreeMap<String, String>,
+    /// Program file names Beckon never starts, whatever Windows' switch says.
+    pub off: Vec<String>,
 }
 
 /// Do not disturb on a schedule and during full-screen apps.
