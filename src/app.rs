@@ -34,6 +34,8 @@ pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
 pub const QUIT_FOR_UPDATE: usize = 2;
 /// Another process asks for a problem report (see `report::from_outside`).
 pub const WM_BECKON_REPORT: u32 = WM_APP + 81;
+/// Another process asks to show Settings > Startup apps.
+pub const WM_BECKON_STARTUP_APPS: u32 = WM_APP + 82;
 const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
@@ -1042,6 +1044,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             crate::desktop::gone(wparam.0 as u32, hwnd);
             LRESULT(0)
         }
+        WM_BECKON_STARTUP_APPS => {
+            crate::settings::open_startup();
+            LRESULT(0)
+        }
         WM_BECKON_REPORT => {
             crate::report::on_request(wparam, lparam);
             LRESULT(0)
@@ -1834,6 +1840,9 @@ pub fn run() -> Result<(), String> {
             if crate::shell::run_startup() {
                 crate::startup::run_once_per_sign_in();
             }
+        }
+        if !crate::shell::run_startup() {
+            crate::startup::remember_later();
         }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let bill = crate::stats::message_got(&msg);

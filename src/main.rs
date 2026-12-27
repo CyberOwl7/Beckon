@@ -43,6 +43,7 @@ mod icons;
 mod install;
 mod joint;
 mod jumplist;
+mod launchedby;
 mod layout;
 mod learn;
 mod logging;

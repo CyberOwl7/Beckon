@@ -119,6 +119,8 @@ enum Act {
     QuietAdd,
     /// Add a program to the Startup apps page, the same way.
     StartupAdd,
+    /// Whether this program starts at sign-in.
+    StartupApp(String),
     /// A profile's buttons (Switch, Update, Rename, Delete), by name.
     Profile(String),
     ProfileSave,
@@ -496,6 +498,12 @@ pub fn open_pins(main: HWND) {
     paint();
 }
 
+pub fn open_startup() {
+    open(crate::app::main_hwnd());
+    with_settings(|s| s.set_page(Page::Startup));
+    paint();
+}
+
 /// Re-reads the config and repaints (it changed on disk, maybe by hand).
 pub fn on_config_changed() {
     let open = with_settings(|s| {
@@ -869,14 +877,16 @@ fn pick_running_app(cfg: &Config, listed: &[String]) -> Option<String> {
     names.get(i.checked_sub(1)?).cloned()
 }
 
-/// The startup apps that are on. Read again after half a minute at most: the
+type StartupList = Option<(std::time::Instant, Vec<crate::startup::Program>)>;
+thread_local! {
+    static STARTUP_LIST: RefCell<StartupList> = const { RefCell::new(None) };
+}
+
+/// The startup apps, on or off. Read again after half a minute at most: the
 /// settings search asks on every key typed.
 fn startup_programs() -> Vec<crate::startup::Program> {
     use std::time::{Duration, Instant};
-    thread_local! {
-        static LAST: RefCell<Option<(Instant, Vec<crate::startup::Program>)>> = const { RefCell::new(None) };
-    }
-    LAST.with(|l| {
+    STARTUP_LIST.with(|l| {
         let mut l = l.borrow_mut();
         match &*l {
             Some((at, list)) if at.elapsed() < Duration::from_secs(30) => list.clone(),
@@ -2471,7 +2481,49 @@ impl Settings {
     /// Every startup app, plus the ones with a choice or a window at the last
     /// sign-in, each with what happens to its window.
     fn startup_rows(&self, r: &mut Vec<Row>) {
+        use crate::startup::Start;
         use crate::startwin::Rule;
+        let programs = startup_programs();
+        r.push(header("Apps that start at sign-in"));
+        r.push(row(
+            "Off always wins when Beckon is your shell",
+            "Apps you turn off here stay off, even if they add themselves again. Windows' own switch is set too, except for apps installed for all users",
+            Ctl::Note,
+            Act::None,
+        ));
+        for p in &programs {
+            let k = p.name.to_lowercase();
+            let off_here = self
+                .cfg
+                .startup
+                .off
+                .iter()
+                .any(|o| o.trim().to_lowercase() == k);
+            let on = !off_here && matches!(p.start, Start::Yes(_));
+            let desc = match p.start {
+                _ if off_here => "Off".to_string(),
+                Start::Yes(_) => "Starts at sign-in".into(),
+                Start::Held => "Not started: you haven't opened it yet".into(),
+                Start::No(why) => {
+                    let mut why = why.chars();
+                    let first = why.next().map(|c| c.to_ascii_uppercase());
+                    first.into_iter().chain(why).collect()
+                }
+            };
+            r.push(row(&p.name, &desc, Ctl::Toggle(on), Act::StartupApp(k)));
+        }
+        if programs.is_empty() {
+            r.push(row("No startup apps found", "", Ctl::Note, Act::None));
+        }
+        let off = |exe: &str| {
+            let k = crate::quiet::key(exe);
+            self.cfg
+                .startup
+                .off
+                .iter()
+                .any(|o| crate::quiet::key(o) == k)
+        };
+        r.push(header("Their windows"));
         let rules = &self.cfg.startup.apps;
         r.push(row(
             "Windows that open at sign-in",
@@ -2480,13 +2532,12 @@ impl Settings {
             Act::None,
         ));
         let seen = crate::startwin::last_sign_in();
-        let programs = startup_programs();
-        let held = |k: &str| {
-            programs
-                .iter()
-                .any(|p| p.held && crate::quiet::key(&p.exe) == k)
-        };
-        let mut apps: Vec<String> = programs.iter().map(|p| p.exe.clone()).collect();
+        let mut apps: Vec<String> = programs
+            .iter()
+            .filter(|p| matches!(p.start, Start::Yes(_)) && !off(&p.name))
+            .map(|p| p.name.clone())
+            .filter(|n| crate::quiet::allowed(n))
+            .collect();
         for exe in seen.iter().map(|s| &s.exe).chain(rules.keys()) {
             if !apps
                 .iter()
@@ -2503,17 +2554,10 @@ impl Settings {
                 k,
             )
         });
-        if apps.is_empty() {
-            r.push(row("No startup apps found", "", Ctl::Note, Act::None));
-        }
         for exe in &apps {
             let k = crate::quiet::key(exe);
             let desc = match seen.iter().find(|s| s.exe == k) {
                 Some(s) => s.describe(),
-                None if held(&k) => {
-                    "Not started: you haven't opened it yet. Once you do, it starts at sign-in"
-                        .into()
-                }
                 None => "No window at the last sign-in".into(),
             };
             // Keep the spelling a hand-written entry has, so it is changed
@@ -3502,10 +3546,27 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
             }
         }
+        (Act::StartupApp(app), Ctl::Toggle(on)) => {
+            let turn_on = !on;
+            let mut off = cfg.startup.off.clone();
+            off.retain(|o| o.trim().to_lowercase() != *app);
+            if !turn_on {
+                off.push(app.clone());
+            }
+            tracing::info!(app = %app, on = turn_on, "startup app switched");
+            let left = crate::startup::set_in_windows(app, turn_on);
+            if off != cfg.startup.off {
+                write_value(&path(&["startup", "off"]), Some(str_array(&off)));
+            }
+            STARTUP_LIST.with(|l| l.borrow_mut().take());
+            if let Some(text) = left {
+                crate::install::show_message(text);
+            }
+        }
         (Act::StartupAdd, _) => {
             let picked = if part == 0 {
                 let mut listed: Vec<String> =
-                    startup_programs().into_iter().map(|p| p.exe).collect();
+                    startup_programs().into_iter().map(|p| p.name).collect();
                 listed.extend(cfg.startup.apps.keys().cloned());
                 listed.extend(crate::startwin::last_sign_in().into_iter().map(|s| s.exe));
                 pick_running_app(cfg, &listed)
