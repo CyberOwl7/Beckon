@@ -600,6 +600,7 @@ pub fn close_flyout() {
     stop_watch();
     if let Some(f) = FLY.with(|f| f.borrow_mut().take()) {
         unsafe {
+            crate::trail::panel(f.popup.hwnd, false);
             let _ = DestroyWindow(f.popup.hwnd);
         }
     }

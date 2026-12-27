@@ -343,6 +343,7 @@ fn open(theme: Theme) {
         if loaded.dirty {
             save();
         }
+        crate::trail::panel(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(edit));
@@ -435,6 +436,7 @@ pub fn close() {
     let st = STATE.with(|s| s.borrow_mut().take());
     if let Some(st) = st {
         unsafe {
+            crate::trail::panel(st.hwnd, false);
             let _ = DestroyWindow(st.hwnd);
             let _ = DeleteObject(st.font.into());
             let _ = DeleteObject(st.title_font.into());

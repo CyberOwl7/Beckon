@@ -87,6 +87,7 @@ mod theme;
 mod thumbbar;
 mod toasts;
 mod toggles;
+mod trail;
 mod tray;
 mod trayui;
 mod update;

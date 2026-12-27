@@ -80,9 +80,13 @@ fn write_report(o: &Options, side: Side) -> String {
     section("Setup", setup());
     if matches!(side, Side::Inside) {
         section("Beckon now", inside());
+        section("Bars", crate::bar::explain());
     }
     section("Settings that are not the default", settings());
     section("Screens and windows", screens(&mut c));
+    if matches!(side, Side::Inside) {
+        section("What happened last (UTC)", trail(&mut c));
+    }
     section("Crashes", crashes(&mut c));
     section("Log", logs(&mut c));
     if matches!(side, Side::Inside) {
@@ -400,6 +404,13 @@ fn window(h: HWND, monitor: HMONITOR, front: HWND, c: &mut Cleaner) -> String {
     s
 }
 
+fn trail(c: &mut Cleaner) -> String {
+    crate::trail::entries()
+        .iter()
+        .map(|(at, text, more)| format!("{at} {}{more}\n", c.entry(text)))
+        .collect()
+}
+
 // ---------- Logs ----------
 
 /// The last lines of a file, however big it is.
@@ -698,8 +709,16 @@ mod tests {
     #[test]
     #[ignore]
     fn the_running_beckon_adds_its_own_state() {
+        crate::trail::note("focus app=game.exe looks=maximized, FULL SCREEN");
+        crate::trail::note("asked for Menu(Full)");
         let s = build(&Options::default());
-        for part in ["== Beckon now ==", "Mouse hook: no", "== Counters =="] {
+        for part in [
+            "== Beckon now ==",
+            " focus app=game.exe looks=maximized, FULL SCREEN\n",
+            " asked for Menu(Full)\n",
+            "Mouse hook: no",
+            "== Counters ==",
+        ] {
             assert!(s.contains(part), "{part} is missing in:\n{s}");
         }
     }

@@ -720,6 +720,8 @@ Logs are in `%LOCALAPPDATA%\Beckon\logs`. Set `BECKON_LOG=debug` for more detail
 
 It holds the exact build, the Windows version, graphics driver and monitors, the settings that differ from the defaults, each monitor's windows from front to back as the full-screen check sees them (program, position, style), recent crashes and log lines, and the memory and CPU counters.
 
+From a running Beckon it also says for each bar whether it is up, why it last came or went and what holds it, and lists the last 500 things Beckon noticed or did: focus changes, bars coming and going with the reason, panels opening and closing, full-screen apps, monitor changes. That list is kept in memory only.
+
 It never holds window titles, notes, snippets, clipboard, searches, notification text, calendar entries, your weather city, media titles, or the names of your Wi-Fi, Bluetooth devices and profiles. Your user name and the PC's name are replaced, paths are cut down to a program's file name, and pins, folders and lists only count. Log fields that aren't known to be harmless are left out. Program names do show; `--hide-apps` numbers them instead. Crash memory dumps are never included.
 
 For whoever reads it: `update.cmd` keeps the symbol files of the 5 newest builds in `%LOCALAPPDATA%\Beckon\symbols`, named by commit, to turn a crash address like `beckon.exe+0x1a2b3c` into a line of code.
