@@ -288,9 +288,10 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
     Some(hwnd)
 }
 
-pub fn close() {
+/// Takes the overlay away. True if it is up for a moment longer, fading out.
+pub fn close() -> bool {
     let Some(mut o) = OVERLAY.with(|s| s.borrow_mut().take()) else {
-        return;
+        return false;
     };
     if !o.undo.is_empty() {
         DRAFT.with(|d| {
@@ -306,11 +307,12 @@ pub fn close() {
         // Keys must not go to an editor that is fading out. Without a window
         // to give the focus to, Windows finds one when the editor is gone.
         if !can_take_focus(o.back) {
-            return destroy(o);
+            destroy(o);
+            return false;
         }
         winlist::activate(o.back);
     }
-    leave(o);
+    leave(o)
 }
 
 fn can_take_focus(hwnd: HWND) -> bool {
@@ -321,19 +323,39 @@ fn can_take_focus(hwnd: HWND) -> bool {
     }
 }
 
-/// Fades the overlay out. Its window goes once that is done.
-fn leave(o: Overlay) {
+/// Fades the overlay out, or takes it away at once (false). Its window goes
+/// once that is done.
+fn leave(o: Overlay) -> bool {
     let motion = o.surface.as_ref().map(Surface::motion);
     match motion {
         Some(m) if anim::enabled() && unsafe { IsWindowVisible(o.hwnd) }.as_bool() => {
             let ms = anim::ZONES_OUT_MS;
             m.fade_out(ms);
             if unsafe { SetTimer(Some(o.hwnd), TIMER_GONE, ms + 20, None) } == 0 {
-                return destroy(o);
+                destroy(o);
+                return false;
             }
+            let_clicks_through(o.hwnd);
             LEAVING.with(|l| l.borrow_mut().push(o));
+            true
         }
-        _ => destroy(o),
+        _ => {
+            destroy(o);
+            false
+        }
+    }
+}
+
+/// Clicks go to what is behind the window, also in other programs. Windows
+/// does that only for layered windows. An overlay becomes one when it leaves
+/// and not earlier: should that ever keep it from being shown, only its fade
+/// is lost.
+fn let_clicks_through(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let more = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | more);
+        let _ = SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA);
     }
 }
 
@@ -724,7 +746,9 @@ pub fn follow(p: POINT) {
         let old = OVERLAY.with(|s| s.borrow_mut().take());
         let new = monitor_at(p).and_then(|m| open(Mode::Drag, m, theme, gap));
         match old {
-            Some(old) if new.is_some() => leave(old),
+            Some(old) if new.is_some() => {
+                leave(old);
+            }
             old => OVERLAY.with(|s| *s.borrow_mut() = old),
         }
     }

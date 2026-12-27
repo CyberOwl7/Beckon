@@ -12,7 +12,7 @@ use crate::config::ZoneTrigger;
 use crate::joint::Joint;
 use crate::theme::Theme;
 use crate::zoned::{self, Size};
-use crate::{layout, monitors, mouse, overlay, util, winlist};
+use crate::{anim, layout, monitors, mouse, overlay, util, winlist};
 
 const TICK_MS: u32 = 15;
 const HELD_MS: u32 = 150;
@@ -60,7 +60,16 @@ struct Held {
     timer: usize,
 }
 
+/// A window let go over a zone, about to go there.
+struct Landing {
+    hwnd: HWND,
+    to: RECT,
+    before: Option<Size>,
+    timer: usize,
+}
+
 thread_local! {
+    static LANDING: RefCell<Vec<Landing>> = const { RefCell::new(Vec::new()) };
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
@@ -302,7 +311,9 @@ fn tick() {
     match (show, overlay::drag_active()) {
         (true, true) => overlay::follow(p),
         (true, false) => overlay::show_drag(p, o.theme, o.gap),
-        (false, true) => overlay::close(),
+        (false, true) => {
+            overlay::close();
+        }
         (false, false) => {}
     }
 }
@@ -328,6 +339,42 @@ fn same_size(a: &RECT, w: i32, h: i32) -> bool {
     (a.right - a.left - w).abs() <= 2 && (a.bottom - a.top - h).abs() <= 2
 }
 
+impl Landing {
+    fn land(self) {
+        match self.before {
+            Some(b) => zoned::place_from(self.hwnd, self.to, Some(b)),
+            None => zoned::place(self.hwnd, self.to),
+        }
+        winlist::activate(self.hwnd);
+    }
+
+    /// Lands once the zones have nearly faded out. In the part a window grows
+    /// by, Windows shows a copy of the screen until the window has drawn
+    /// itself: with the zones still in it, they lit up for a frame.
+    fn soon(mut self) {
+        self.timer = unsafe { SetTimer(None, 0, anim::ZONE_LAND_MS, Some(on_land)) };
+        if self.timer == 0 {
+            return self.land();
+        }
+        LANDING.with(|l| l.borrow_mut().push(self));
+    }
+}
+
+unsafe extern "system" fn on_land(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let due = LANDING.with(|l| {
+        let mut l = l.borrow_mut();
+        let i = l.iter().position(|w| w.timer == id)?;
+        Some(l.remove(i))
+    });
+    // One that is being dragged again stays with the pointer.
+    if let Some(w) = due {
+        if IsWindow(Some(w.hwnd)).as_bool() && mouse::moving_window() != Some(w.hwnd) {
+            w.land();
+        }
+    }
+}
+
 /// The button was let go at `p` (or Esc ended the drag).
 pub fn ended(p: POINT) {
     let Some(mut d) = stop() else {
@@ -339,11 +386,12 @@ pub fn ended(p: POINT) {
     mouse::set_resizing(false);
     let cancelled = mouse::drag_cancelled();
     let mut target = None;
+    let mut fading = false;
     if overlay::drag_active() {
         // The last look at the pointer was a moment ago.
         overlay::follow(p);
         target = overlay::drag_target();
-        overlay::close();
+        fading = overlay::close();
     }
     if d.resizing {
         let mut all = vec![d.hwnd];
@@ -367,11 +415,17 @@ pub fn ended(p: POINT) {
         return;
     }
     if let Some(r) = target {
-        match d.before {
-            Some(b) => zoned::place_from(d.hwnd, r, Some(b)),
-            None => zoned::place(d.hwnd, r),
+        let w = Landing {
+            hwnd: d.hwnd,
+            to: r,
+            before: d.before,
+            timer: 0,
+        };
+        if fading {
+            w.soon();
+        } else {
+            w.land();
         }
-        winlist::activate(d.hwnd);
         return;
     }
     let now = outer(d.hwnd);
@@ -492,6 +546,29 @@ mod tests {
         assert_eq!(outer(h), rect(200, 100, 500, 300));
         assert!(zoned::size_before(h).is_none());
         close(h);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_window_lands_once_the_zones_have_faded() {
+        use crate::zoned::test_window::{close, open, pump, rect};
+        let h = open(WS_OVERLAPPEDWINDOW, rect(50, 50, 350, 250));
+        let landing = || Landing {
+            hwnd: h,
+            to: rect(0, 0, 500, 500),
+            before: None,
+            timer: 0,
+        };
+        landing().soon();
+        assert_eq!(outer(h), rect(50, 50, 350, 250));
+        pump(300);
+        assert_eq!(layout::visible_frame(h), rect(0, 0, 500, 500));
+        assert!(zoned::size_before(h).is_some());
+        // Gone in the meantime: nothing to do.
+        landing().soon();
+        close(h);
+        pump(300);
+        assert!(LANDING.with(|l| l.borrow().is_empty()));
     }
 
     #[test]
