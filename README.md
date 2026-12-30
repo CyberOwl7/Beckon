@@ -730,6 +730,10 @@ Explorer keeps running the whole time. Beckon only hides its taskbar windows and
 
 Logs are in `%LOCALAPPDATA%\Beckon\logs`. Set `BECKON_LOG=debug` for more detail.
 
+## Overlays from other programs
+
+Overlays such as RivaTuner's frame counter draw in programs that use Direct3D, which Beckon does too. Beckon asks RivaTuner to leave it alone, so nothing needs setting up. If RivaTuner still draws on the bar, add `beckon.exe` in RivaTuner Statistics Server and set **Application detection level** to **None** (and check that `ForceHooking` isn't on in its profile). For any other overlay, exclude `beckon.exe` or turn the overlay off for it in that program's own settings. A problem report made while Beckon runs names the known overlays loaded into it.
+
 ## Report a problem
 
 **Report a problem** (Settings > General and about, or right-click the Beckon button) makes one text file that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, delete what you don't want to share, then save or copy it and send it yourself.

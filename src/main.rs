@@ -37,6 +37,7 @@ mod gamemode;
 mod gear;
 mod glide;
 mod guard;
+mod hooked;
 mod hooks;
 mod hotkey;
 mod icons;
