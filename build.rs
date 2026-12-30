@@ -27,6 +27,7 @@ fn commit() -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=packaging/beckon.exe.manifest");
+    println!("cargo:rerun-if-changed=packaging/beckon.def");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     // Changes with every commit and checkout.
@@ -48,5 +49,12 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
             manifest.display()
         );
+        // Keeps RivaTuner's overlay out of Beckon: see src/hooked.rs.
+        println!("cargo:rustc-link-arg-bins=/EXPORT:RTSSHooksCompatibility,DATA");
+        println!("cargo:rustc-link-arg-bins=/NOIMPLIB");
+    } else if target.contains("windows-gnu") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let def = Path::new(&dir).join("packaging").join("beckon.def");
+        println!("cargo:rustc-link-arg-bins={}", def.display());
     }
 }
