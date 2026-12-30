@@ -95,6 +95,7 @@ Command line:
 | `beckon --quit` | Quit a running Beckon cleanly (the taskbar comes back) |
 | `beckon --install` | Install or update Beckon for your account and start it |
 | `beckon --update` | Same as `--install` without the confirmation box (used by Update) |
+| `beckon --version` | Print the version |
 | `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
 | `beckon --shell-now` | Close Explorer and run Beckon as your shell until you sign out |
 | `beckon --explorer` | Bring Explorer back as your shell |
@@ -622,7 +623,7 @@ confirm_presses = 3         # presses for lock, sign out, restart, shut down and
 density = "normal"          # "compact" or "large": row heights in the menus
 text_scale = 100            # percent, 80 to 150
 animations = "on"           # bars slide, panels fade; "windows" follows Windows' switch, "off" jumps
-check_updates = true        # look for a newer release once a day (never installs by itself)
+updates = "tell"            # newer releases: "auto" installs them, "tell" shows a dot, "off" doesn't look
 
 [footer]                    # small icons at the bottom of the menus, in order
 items = ["lock", "sleep", "sign_out", "restart", "shut_down", "settings", "quit"]
@@ -716,7 +717,22 @@ With `hide_while_typing` (on by default, "Hide while typing" on the Bar page), t
 
 **Export and import:** Settings > General and about > Back up or move your settings. Export saves `beckon-settings.zip` with your config, pins and zones. Import on another PC (or after a reinstall) replaces them and keeps the old files next to them as `*.before-import`.
 
-**Updates:** once a day Beckon asks GitHub whether a newer release of [CyberOwl7/Beckon](https://github.com/CyberOwl7/Beckon/releases) is out. It never installs anything by itself. When there is one, the Beckon button shows a small dot, and both its right-click menu and the About page offer **Update**, which downloads the release's `.exe` and runs it with `--update` (replacing the installed copy and restarting Beckon). Turn the check off with `check_updates = false` under `[general]`.
+**Updates:** once a day Beckon asks GitHub whether a newer release of [CyberOwl7/Beckon](https://github.com/CyberOwl7/Beckon/releases) is out. A little after its first start the installed Beckon asks, once, whether to install updates automatically; closing the question counts as no. Settings > General and about > Updates has the same choice:
+
+- **Install automatically** (`updates = "auto"` under `[general]`): Beckon downloads the new version in the background and installs it when nobody has touched the PC for five minutes, nothing is in full screen and no Beckon window is open, or at the next sign-in. The bar is gone for a moment while Beckon restarts, and the clipboard history starts empty again.
+- **Tell me** (`"tell"`, also as long as nothing was chosen): the Beckon button shows a small dot, and its right-click menu and the About page offer **Update**.
+- **Off** (`"off"`): Beckon doesn't look. The older `check_updates = false` still means this.
+
+Beckon only installs a release that is signed with the publisher's key (its public half is `packaging/update-key.txt`) and whose program starts and reports the right version. The version before stays next to the new one until that has run for 30 seconds. If the new one crashes, hangs or doesn't come up, the old one is put back and started again, Beckon says so, and it doesn't install that version by itself again. A copy of your settings from before each update is in `%LOCALAPPDATA%\Beckon\backups`.
+
+## Publish a release
+
+The scripts in `scripts/` can be double-clicked, or run from RepoDeck, which lists them as tasks:
+
+- **Build Beckon** gets the latest pull and makes a release build. **Test Beckon** runs the unit tests.
+- **Publish release** suggests the next version, then tests, builds and signs Beckon on this PC, commits the version to `main`, pushes the tag `vX.Y.Z` and publishes `beckon.exe` and its signature as a GitHub release with `gh`. It needs a clean checkout of `main`. If it stops halfway, run it again to finish. `-DryRun` only checks; `-Version 1.2.0` and `-Yes` skip the questions.
+
+The first run makes the signing key, `%USERPROFILE%\.beckon\update-signing-key.json`. Keep a copy of it somewhere safe and never share it: without it, everyone has to install the next version by hand.
 
 ## Crash safety
 

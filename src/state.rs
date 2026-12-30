@@ -29,6 +29,16 @@ pub struct State {
     pub package_manifest: Option<String>,
     /// Sign-ins in a row where Beckon, started as the shell, never got ready.
     pub shell_unready_starts: u32,
+    /// The question about automatic updates was on the screen: never again.
+    pub asked_updates: bool,
+    /// The newer version that is downloaded and waits to be installed.
+    pub staged_update: Option<String>,
+    /// A version that didn't start properly here; not installed by itself again.
+    pub skipped_update: Option<String>,
+    /// Beckon went back from `skipped_update` and hasn't said so yet.
+    pub tell_step_back: bool,
+    /// The version installed last, until it has shown that it works.
+    pub trial: Option<crate::trial::Trial>,
 }
 
 /// Held while the file is read, changed and written back, so that two threads
