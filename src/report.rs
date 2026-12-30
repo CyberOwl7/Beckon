@@ -86,6 +86,7 @@ fn write_report(o: &Options, side: Side) -> String {
     section("Setup", setup(side != Side::NotRunning));
     if matches!(side, Side::Inside) {
         section("Beckon now", inside());
+        section("Overlays", crate::hooked::explain(o.hide_apps));
         section("Bars", crate::bar::explain());
     }
     section("Settings that are not the default", settings());
@@ -758,6 +759,7 @@ mod tests {
         let s = build(&Options::default());
         for part in [
             "== Beckon now ==",
+            "== Overlays ==",
             " focus app=game.exe looks=maximized, FULL SCREEN\n",
             " asked for Menu(Full)\n",
             "Mouse hook: no",
