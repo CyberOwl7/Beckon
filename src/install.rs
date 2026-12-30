@@ -322,8 +322,19 @@ fn register_and_start(dir: &Path, exe: &Path, args: &[&str]) -> bool {
         format!(" -ArgumentList {}", quoted.join(","))
     };
     let full = format!(
-        "Start-Sleep -Milliseconds 500; {script}; Start-Process -FilePath {}{arg_list}",
-        ps_quote(exe)
+        "Start-Sleep -Milliseconds 500; {script}; Start-Process -FilePath {}{arg_list}{}",
+        ps_quote(exe),
+        // Registering ends whatever runs with the package's identity, so the
+        // one that watches a new version starts after it too.
+        if crate::state::State::load().trial.is_some() {
+            format!(
+                "; Start-Process -FilePath {} -ArgumentList '{}'",
+                ps_quote(&crate::trial::previous_exe()),
+                crate::trial::WATCH_ARG
+            )
+        } else {
+            String::new()
+        }
     );
     let mut state = crate::state::State::load();
     state.package_dir = Some(dir.display().to_string());
@@ -397,6 +408,38 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
     autostart
 }
 
+/// The version of the installed copy, as Apps & features shows it.
+pub fn installed_version() -> Option<String> {
+    get_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayVersion")
+}
+
+pub fn set_installed_version(version: &str) {
+    if !version.is_empty() {
+        set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayVersion", version);
+    }
+}
+
+/// Puts a copy of `new` in the place of `exe`, also while that one runs: a
+/// running exe can't be overwritten, but it can be renamed. The one moved
+/// aside is deleted at a later start.
+pub fn swap_exe(new: &Path, exe: &Path) -> Result<(), String> {
+    let old = exe.with_file_name(format!("beckon.old-{}.exe", std::process::id()));
+    let moved = exe.exists();
+    if moved {
+        std::fs::rename(exe, &old)
+            .map_err(|e| format!("could not move the running Beckon aside: {e}"))?;
+    }
+    if let Err(e) = std::fs::copy(new, exe) {
+        // A copy that stopped halfway is in the way of the old one.
+        let _ = std::fs::remove_file(exe);
+        if moved {
+            let _ = std::fs::rename(&old, exe);
+        }
+        return Err(format!("could not copy Beckon to {}: {e}", exe.display()));
+    }
+    Ok(())
+}
+
 /// The update while Beckon is the shell. The running exe can't be overwritten,
 /// and Windows may restart the shell (from the same path) the moment it exits,
 /// so: move the running exe aside (allowed for a running exe), put the new one
@@ -408,18 +451,7 @@ fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
     tracing::info!("updating while Beckon is the shell");
     // Beckon may be running from somewhere else, with nothing installed yet.
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let old = dir.join(format!("beckon.old-{}.exe", std::process::id()));
-    let moved = exe.exists();
-    if moved {
-        std::fs::rename(exe, &old)
-            .map_err(|e| format!("could not move the running Beckon aside: {e}"))?;
-    }
-    if let Err(e) = std::fs::copy(me, exe) {
-        if moved {
-            let _ = std::fs::rename(&old, exe);
-        }
-        return Err(format!("could not copy Beckon to {}: {e}", exe.display()));
-    }
+    swap_exe(me, exe)?;
     register_entries(dir, exe);
 
     wait_stopped(crate::app::request_quit_for_update());
@@ -459,14 +491,17 @@ fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Deletes copies an update moved aside while Beckon was the shell.
+/// Deletes copies an update moved aside while Beckon was the shell, and the
+/// previous version once the new one is there to stay.
 pub fn remove_old_copies() {
+    let on_trial = crate::state::State::load().trial.is_some();
     let Ok(entries) = std::fs::read_dir(install_dir()) else {
         return;
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with("beckon.old-") && name.ends_with(".exe") {
+        let previous = name == "beckon.previous.exe" && !on_trial;
+        if previous || (name.starts_with("beckon.old-") && name.ends_with(".exe")) {
             match std::fs::remove_file(e.path()) {
                 Ok(()) => tracing::info!(file = %name, "removed the pre-update copy"),
                 Err(err) => tracing::debug!(file = %name, "pre-update copy still in use: {err}"),
@@ -477,9 +512,90 @@ pub fn remove_old_copies() {
 
 // ---------- Install / uninstall ----------
 
+/// `beckon --update --checked [--at-start shell|taskbar]`: Beckon updates
+/// itself to this exe. Like [`install`], but the version before stays until
+/// this one has shown that it works (see `trial`).
+///
+/// `at_start` is for an installed Beckon that has just been started and waits
+/// for this to finish instead of coming up: whether it is the shell.
+pub fn self_update(at_start: Option<bool>) -> Result<(), String> {
+    let shell = at_start.unwrap_or_else(|| {
+        crate::app::find_running().is_some() && crate::taskbar::explorer_primary().is_none()
+    });
+    crate::trial::begin(shell)?;
+    let done = match at_start {
+        Some(shell) => install_at_start(shell),
+        None => put_in_place(true),
+    };
+    if done.is_ok()
+        || same_file(
+            &std::env::current_exe().unwrap_or_default(),
+            &installed_exe(),
+        )
+    {
+        // Once the exe is replaced, the trial goes on whatever else failed.
+        crate::trial::start_watch();
+        return done;
+    }
+    // The version before goes on, also if the copy stopped halfway.
+    let previous = crate::trial::previous_exe();
+    if previous.exists() && !same_file(&previous, &installed_exe()) {
+        if let Err(e) = swap_exe(&previous, &installed_exe()) {
+            tracing::error!("could not put the previous version back: {e}");
+        }
+    }
+    crate::trial::cancel();
+    if at_start.is_none() && crate::app::find_running().is_none() {
+        let args: &[&str] = if shell {
+            &["--shell", "--session"]
+        } else {
+            &[]
+        };
+        let _ = std::process::Command::new(installed_exe())
+            .args(args)
+            .spawn();
+    }
+    done
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let a = std::fs::read(a).ok();
+    a.is_some() && a == std::fs::read(b).ok()
+}
+
+/// Nothing runs yet but the Beckon that waits for this one.
+fn install_at_start(shell: bool) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (dir, exe) = (install_dir(), installed_exe());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    swap_exe(&me, &exe)?;
+    register_entries(&dir, &exe);
+    // As Windows started the one that waits, so that the startup apps start.
+    let args: &[&str] = if shell { &["--shell"] } else { &[] };
+    // Only what the state says: asking Windows takes seconds during sign-in.
+    let state = crate::state::State::load();
+    let same = state.package_manifest.as_deref() == Some(&*manifest_hash());
+    if developer_mode() && !same && register_and_start(&dir, &exe, args) {
+        return Ok(());
+    }
+    std::process::Command::new(&exe)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("updated, but could not start Beckon: {e}"))
+}
+
 /// Installs (or updates) this exe for the current user and starts it.
 /// `quiet` skips the closing message (the first-run offer already asked).
 pub fn install(quiet: bool) -> Result<(), String> {
+    // Installed by hand: nothing to go back to by itself.
+    crate::trial::cancel();
+    put_in_place(quiet)
+}
+
+fn put_in_place(quiet: bool) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = install_dir();
     let exe = installed_exe();

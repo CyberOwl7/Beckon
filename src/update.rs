@@ -1,18 +1,31 @@
 //! Checks GitHub for a newer Beckon release, once a day.
 //!
-//! It only tells you: the Beckon button gets a small dot, and its right-click
-//! menu and the Settings About page offer "Update". Clicking Update downloads
-//! the release's .exe and runs it with `--update`, which replaces the
-//! installed copy and restarts Beckon. Nothing installs on its own.
+//! What happens with one is up to the "Updates" setting (Beckon asks once).
+//! "Tell me": the Beckon button gets a small dot, and its right-click menu and
+//! the Settings About page offer "Update". "Install automatically": Beckon
+//! downloads it, and installs it when nobody has used the PC for a while or at
+//! the next start.
+//!
+//! A release is Beckon's exe and a signature of it, made on the publisher's PC
+//! by scripts/_publish.ps1. Beckon only installs what fits the public key in
+//! packaging/update-key.txt. The new exe then runs with `--update --checked`,
+//! which replaces the installed copy and restarts Beckon (see `install` and
+//! `trial`).
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
+
+use crate::config::Updates;
+use crate::state::State;
 
 pub const REPO: &str = "CyberOwl7/Beckon";
 /// Posted to the main window when a check finds something new (or fails, when asked).
@@ -24,9 +37,27 @@ pub struct Release {
     pub version: String,
     pub url: String,
     pub exe_url: Option<String>,
-    /// The asset's SHA-256 as GitHub publishes it ("sha256:<hex>"), lowercase hex.
-    pub exe_sha256: Option<String>,
+    /// Where the signature of the exe is.
+    pub sig_url: Option<String>,
 }
+
+impl Release {
+    /// "1.2.3", without the tag's v.
+    fn number(&self) -> &str {
+        self.version.trim_start_matches(['v', 'V'])
+    }
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const KEY_FILE: &str = include_str!("../packaging/update-key.txt");
+/// WM_BECKON_UPDATE's wParam: only show it, don't go on by yourself. Sent
+/// after a download failed, which is tried again after the next check.
+const SHOW_ONLY: usize = 2;
+/// How long nobody used the PC before an update may restart Beckon.
+const AWAY_MS: u32 = 5 * 60 * 1000;
+/// How often to look whether that is so, once an update waits.
+const LOOK_AGAIN_MS: u32 = 60_000;
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 static AVAILABLE: Mutex<Option<Release>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -48,7 +79,7 @@ fn now() -> u64 {
 
 /// Checks if the last check is a day old (or `force`), on a background thread.
 pub fn check(notify: HWND, force: bool) {
-    let state = crate::state::State::load();
+    let state = State::load();
     if !force && now().saturating_sub(state.last_update_check) < DAY {
         return;
     }
@@ -60,11 +91,11 @@ pub fn check(notify: HWND, force: bool) {
             let found = match result {
                 Ok(r) => {
                     // Only now: a failed check is tried again at the next chance.
-                    crate::state::State::change(|s| s.last_update_check = now());
+                    State::change(|s| s.last_update_check = now());
                     if let Ok(mut e) = LAST_ERROR.lock() {
                         *e = None;
                     }
-                    let newer = is_newer(&r.version, env!("CARGO_PKG_VERSION"));
+                    let newer = is_newer(&r.version, VERSION);
                     tracing::info!(latest = %r.version, newer, "update check");
                     if let Ok(mut a) = AVAILABLE.lock() {
                         *a = newer.then_some(r);
@@ -84,7 +115,7 @@ pub fn check(notify: HWND, force: bool) {
                     let _ = PostMessageW(
                         Some(crate::util::isize_to_hwnd(notify)),
                         WM_BECKON_UPDATE,
-                        WPARAM(force as usize),
+                        WPARAM(0),
                         LPARAM(0),
                     );
                 }
@@ -125,24 +156,23 @@ fn latest() -> Result<Release, String> {
     }
     let url = v["html_url"].as_str().unwrap_or_default().to_string();
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let exe = assets
-        .iter()
-        .filter_map(|a| {
-            let name = a["name"].as_str()?.to_lowercase();
-            let link = a["browser_download_url"].as_str()?;
-            let digest = a["digest"]
-                .as_str()
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .map(|d| d.to_ascii_lowercase());
-            name.ends_with(".exe")
-                .then(|| (name.contains("beckon"), link.to_string(), digest))
-        })
-        .max_by_key(|(named, _, _)| *named);
+    let link = |end: &str| {
+        assets
+            .iter()
+            .filter_map(|a| {
+                let name = a["name"].as_str()?.to_lowercase();
+                let link = a["browser_download_url"].as_str()?;
+                name.ends_with(end)
+                    .then(|| (name.starts_with("beckon"), link.to_string()))
+            })
+            .max_by_key(|(named, _)| *named)
+            .map(|(_, link)| link)
+    };
     Ok(Release {
+        exe_url: link(".exe"),
+        sig_url: link(".exe.sig"),
         version,
         url,
-        exe_url: exe.as_ref().map(|(_, l, _)| l.clone()),
-        exe_sha256: exe.and_then(|(_, _, d)| d),
     })
 }
 
@@ -250,15 +280,62 @@ fn sha256_hex(bytes: &[u8]) -> Option<String> {
         .then(|| out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Checks a downloaded update against the release's published checksum.
-fn verify(bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
+/// The first line of `text` that is `bytes` bytes in hex.
+fn hex_line(text: &str, bytes: usize) -> Option<Vec<u8>> {
+    text.lines().map(str::trim).find_map(|l| {
+        if l.len() != bytes * 2 || !l.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..bytes)
+            .map(|i| u8::from_str_radix(&l[i * 2..i * 2 + 2], 16).ok())
+            .collect()
+    })
+}
+
+/// What the publisher signs: the version is in it, so that an older release
+/// can't be passed off as a new one. Keep in step with scripts/_publish.ps1.
+fn signed_text(version: &str, sha256: &str) -> String {
+    format!("Beckon {version} {sha256}")
+}
+
+/// Checks an ECDSA P-256 signature (r and s) of `text` with the public key (x and y).
+fn signature_fits(key: &[u8], text: &str, signature: &[u8]) -> bool {
+    use windows::Win32::Security::Cryptography::*;
+    // BCRYPT_ECCKEY_BLOB: "ECS1", the size of x and y, then both.
+    let mut blob = BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes().to_vec();
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(key);
+    let mut hash = [0u8; 32];
+    unsafe {
+        let hashed = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, text.as_bytes(), &mut hash);
+        let mut h = BCRYPT_KEY_HANDLE::default();
+        let read = BCryptImportKeyPair(
+            BCRYPT_ECDSA_P256_ALG_HANDLE,
+            None,
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut h,
+            &blob,
+            0,
+        );
+        if hashed.is_err() || read.is_err() {
+            return false;
+        }
+        let fits = BCryptVerifySignature(h, None, &hash, signature, BCRYPT_FLAGS(0)).is_ok();
+        let _ = BCryptDestroyKey(h);
+        fits
+    }
+}
+
+/// Checks a downloaded update against its signature.
+fn verify(bytes: &[u8], version: &str, signature: &str, key_file: &str) -> Result<(), String> {
     if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
         return Err("the download isn't a Windows program".into());
     }
-    let expected = expected.ok_or("the release has no checksum, so it can't be checked")?;
-    let actual = sha256_hex(bytes).ok_or("could not compute the download's checksum")?;
-    if actual != expected {
-        return Err("the download doesn't match the release's checksum".into());
+    let key = hex_line(key_file, 64).ok_or("this build has no key to check updates with")?;
+    let signature = hex_line(signature, 64).ok_or("the release's signature can't be read")?;
+    let hash = sha256_hex(bytes).ok_or("could not compute the download's checksum")?;
+    if !signature_fits(&key, &signed_text(version, &hash), &signature) {
+        return Err("the download doesn't fit its signature, so it wasn't installed".into());
     }
     Ok(())
 }
@@ -270,38 +347,356 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((host.to_string(), format!("/{path}")))
 }
 
-/// Downloads the release and starts it with `--update`. Runs on a background
-/// thread; shows an error box if something goes wrong.
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    let (host, path) = split_url(url).ok_or("bad download link")?;
+    if !DOWNLOAD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+        return Err(format!("the download link points outside GitHub ({host})"));
+    }
+    https_get(&path, &host)
+}
+
+fn staged_exe() -> PathBuf {
+    crate::paths::data_dir().join("update").join("beckon.exe")
+}
+
+fn staged_sig() -> PathBuf {
+    staged_exe().with_extension("exe.sig")
+}
+
+/// The version that is downloaded and waits, if it is newer than this one.
+fn staged() -> Option<String> {
+    State::load()
+        .staged_update
+        .filter(|v| is_newer(v, VERSION) && staged_exe().exists())
+}
+
+/// Checks the downloaded files again: they were on the disk for a while.
+fn staged_is_good(version: &str) -> Result<(), String> {
+    let exe = std::fs::read(staged_exe()).map_err(|e| e.to_string())?;
+    let sig = std::fs::read_to_string(staged_sig()).map_err(|e| e.to_string())?;
+    verify(&exe, version, &sig, KEY_FILE)
+}
+
+/// Whether the new exe starts at all on this PC, and is the version it says.
+fn starts(exe: &Path, version: &str) -> Result<(), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new(exe)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("the new version doesn't start: {e}"))?;
+    let begun = Instant::now();
+    while !matches!(child.try_wait(), Ok(Some(_))) {
+        if begun.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            return Err("the new version doesn't start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    if said.split_whitespace().nth(1) != Some(version) {
+        return Err(format!(
+            "the new version doesn't start properly (it says {said:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads a release and checks it. It then waits in `staged_exe`.
+fn fetch(r: &Release) -> Result<(), String> {
+    let (Some(exe), Some(sig)) = (&r.exe_url, &r.sig_url) else {
+        return Err("the release has no signed program to download".into());
+    };
+    let bytes = download(exe)?;
+    let sig = String::from_utf8_lossy(&download(sig)?).into_owned();
+    verify(&bytes, r.number(), &sig, KEY_FILE)?;
+    if let Some(dir) = staged_exe().parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    State::change(|s| s.staged_update = None);
+    std::fs::write(staged_exe(), &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(staged_sig(), sig).map_err(|e| e.to_string())?;
+    starts(&staged_exe(), r.number())?;
+    tracing::info!(version = r.number(), "update downloaded and checked");
+    State::change(|s| s.staged_update = Some(r.number().into()));
+    Ok(())
+}
+
+fn run_staged(args: &[&str]) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(staged_exe())
+        .args(["--update", "--checked"])
+        .args(args)
+        .spawn()
+}
+
+/// Installs the downloaded version now: it ends this Beckon.
+fn install_staged(quiet: bool) -> Result<(), String> {
+    let version = staged().ok_or("the downloaded update is gone")?;
+    if let Err(e) = staged_is_good(&version) {
+        State::change(|s| s.staged_update = None);
+        return Err(e);
+    }
+    tracing::info!(%version, "installing the update");
+    let args: &[&str] = if quiet { &["--quiet"] } else { &[] };
+    run_staged(args).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The user asked for it: downloads the release unless that is done, and
+/// installs it. Runs on a background thread; shows an error box if something
+/// goes wrong.
 pub fn install(r: Release) {
     let _ = std::thread::Builder::new()
         .name("beckon-update-install".into())
         .spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let Some(url) = r.exe_url.clone() else {
-                    // Already on a background thread.
-                    return crate::apps::open_now(&r.url).map_err(|e| e.to_string());
-                };
-                let (host, path) = split_url(&url).ok_or("bad download link")?;
-                if !DOWNLOAD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
-                    return Err(format!("the download link points outside GitHub ({host})"));
-                }
-                let bytes = https_get(&path, &host)?;
-                verify(&bytes, r.exe_sha256.as_deref())?;
-                let dir = crate::paths::data_dir().join("update");
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let exe = dir.join("beckon.exe");
-                std::fs::write(&exe, &bytes).map_err(|e| e.to_string())?;
-                std::process::Command::new(&exe)
-                    .arg("--update")
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })();
+            if r.exe_url.is_none() {
+                // Nothing to download there: the page says what it is.
+                crate::apps::open(&r.url);
+                return;
+            }
+            if DOWNLOADING.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let ready = staged().as_deref() == Some(r.number());
+            let result =
+                if ready { Ok(()) } else { fetch(&r) }.and_then(|()| install_staged(false));
+            DOWNLOADING.store(false, Ordering::Relaxed);
             if let Err(e) = result {
                 tracing::error!("update failed: {e}");
                 crate::install::show_message(&format!("Beckon could not update: {e}"));
             }
         });
+}
+
+/// The same with what is downloaded already.
+pub fn install_downloaded() {
+    if let Err(e) = install_staged(false) {
+        tracing::error!("update failed: {e}");
+        crate::install::show_message(&format!("Beckon could not update: {e}"));
+    }
+}
+
+/// The next step of an automatic update: download it, or install it if nobody
+/// is there. Called after a check or a download, when the settings change and,
+/// while an update waits, on `timer`.
+pub fn go_on(hwnd: HWND, updates: Updates, wparam: WPARAM, timer: usize) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), timer);
+    }
+    if updates != Updates::Auto || wparam.0 == SHOW_ONLY || !crate::install::running_installed() {
+        return;
+    }
+    let skipped = State::load().skipped_update;
+    let skipped = |v: &str| skipped.as_deref() == Some(v);
+    let waiting = staged().filter(|v| !skipped(v));
+    let newer = available().filter(|r| {
+        !skipped(r.number()) && waiting.as_ref().is_none_or(|v| is_newer(r.number(), v))
+    });
+    if let Some(r) = newer {
+        fetch_in_background(hwnd, r);
+        return;
+    }
+    if waiting.is_none() {
+        return;
+    }
+    if nobody_there() {
+        match install_staged(true) {
+            Ok(()) => return,
+            Err(e) => tracing::error!("update not installed: {e}"),
+        }
+    }
+    unsafe {
+        SetTimer(Some(hwnd), timer, LOOK_AGAIN_MS, None);
+    }
+}
+
+fn fetch_in_background(notify: HWND, r: Release) {
+    if DOWNLOADING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let notify = notify.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("beckon-update-fetch".into())
+        .spawn(move || {
+            let result = fetch(&r);
+            DOWNLOADING.store(false, Ordering::Relaxed);
+            let failed = result.is_err();
+            if let Err(e) = result {
+                tracing::warn!("update not downloaded: {e}");
+                // The next look (in a few hours) tries again.
+                State::change(|s| s.last_update_check = 0);
+                if let Ok(mut le) = LAST_ERROR.lock() {
+                    *le = Some(e);
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(crate::util::isize_to_hwnd(notify)),
+                    WM_BECKON_UPDATE,
+                    WPARAM(if failed { SHOW_ONLY } else { 0 }),
+                    LPARAM(0),
+                );
+            }
+        });
+    if spawned.is_err() {
+        DOWNLOADING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Milliseconds since the last key press or mouse move.
+fn idle_ms() -> u32 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if !GetLastInputInfo(&mut li).as_bool() {
+            return 0;
+        }
+        // Both are the low half of the same clock.
+        (GetTickCount64() as u32).wrapping_sub(li.dwTime)
+    }
+}
+
+/// A restart of Beckon would bother nobody now.
+fn nobody_there() -> bool {
+    idle_ms() >= AWAY_MS && !crate::gamemode::fullscreen_now() && !crate::app::something_open()
+}
+
+/// The installed Beckon was just started: installs a downloaded update before
+/// it comes up. True when the new version is running instead of this one.
+pub fn install_at_start(shell: bool) -> bool {
+    let Some(version) = staged() else {
+        return false;
+    };
+    let state = State::load();
+    let auto = crate::config::Config::load().is_ok_and(|c| c.general.updates() == Updates::Auto);
+    if !auto
+        || state.trial.is_some()
+        || state.skipped_update.as_deref() == Some(&*version)
+        || crate::app::find_running().is_some()
+    {
+        return false;
+    }
+    if let Err(e) = staged_is_good(&version) {
+        tracing::error!("downloaded update not installed: {e}");
+        State::change(|s| s.staged_update = None);
+        return false;
+    }
+    tracing::info!(%version, "installing the update before starting");
+    let what = if shell { "shell" } else { "taskbar" };
+    let mut child = match run_staged(&["--quiet", "--at-start", what]) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("could not start the update: {e}");
+            return false;
+        }
+    };
+    let begun = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return true,
+            Ok(None) if begun.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Come up as the old version rather than leave the screen empty.
+            _ => {
+                let _ = child.kill();
+                tracing::error!("the update did not work; starting without it");
+                // Not at every start: it is downloaded again another day.
+                State::change(|s| s.staged_update = None);
+                return false;
+            }
+        }
+    }
+}
+
+/// The About page's row: title, description and the button.
+pub fn about() -> (String, String, &'static str) {
+    if let Some(v) = staged() {
+        return (
+            format!("Beckon {VERSION} — {v} is ready"),
+            "Installing it restarts Beckon".into(),
+            "Restart Beckon",
+        );
+    }
+    let went_back = State::load().skipped_update;
+    if let Some(u) = available() {
+        let desc = if DOWNLOADING.load(Ordering::Relaxed) {
+            "Downloading it from GitHub…".into()
+        } else if went_back.as_deref() == Some(u.number()) {
+            "It didn't start properly on this PC, so Beckon went back. Update tries it again".into()
+        } else {
+            match last_error() {
+                Some(e) => format!("Couldn't download it: {e}"),
+                None => "Update downloads it from GitHub and restarts Beckon".into(),
+            }
+        };
+        return (
+            format!("Beckon {VERSION} — {} is available", u.version),
+            desc,
+            "Update",
+        );
+    }
+    let desc = match last_error() {
+        Some(e) => format!("Couldn't check for updates: {e}"),
+        None => "A taskbar for Windows 11".into(),
+    };
+    (
+        format!("Beckon {}", crate::report::BUILD),
+        desc,
+        "Check for updates",
+    )
+}
+
+// ---------- The question and the news, on a card ----------
+
+/// Whether something is left to say or ask: then `talk` is called now and then.
+pub fn has_to_talk(undecided: bool) -> bool {
+    let s = State::load();
+    crate::install::running_installed() && (s.tell_step_back || (undecided && !s.asked_updates))
+}
+
+/// Says that Beckon went back to this version, or asks whether to install
+/// updates automatically. Only while someone is there to see it, and the
+/// question only once ever, whatever the answer. True when a card is up.
+pub fn talk() -> bool {
+    if idle_ms() > 20_000 || crate::gamemode::fullscreen_now() || crate::app::something_open() {
+        return false;
+    }
+    let state = State::load();
+    if state.tell_step_back {
+        let bad = state.skipped_update.unwrap_or_default();
+        let shown = crate::card::show(
+            "Beckon went back to the version before",
+            &format!(
+                "Beckon {bad} didn't start properly on this PC, so {VERSION} is running again."
+            ),
+            &["OK"],
+            |_| {},
+        );
+        if shown {
+            State::change(|s| s.tell_step_back = false);
+        }
+        return shown;
+    }
+    let shown = crate::card::show(
+        "Install updates automatically?",
+        "Beckon would download new versions from GitHub and install them while you're away from the PC. You can change this in Settings > General and about.",
+        &["Yes", "No, just tell me"],
+        |which| {
+            let auto = which == Some(0);
+            tracing::info!(auto, "answer: install updates automatically");
+            crate::settings::set_updates(if auto { "auto" } else { "tell" });
+        },
+    );
+    if shown {
+        State::change(|s| s.asked_updates = true);
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -314,14 +709,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn verify_needs_a_matching_checksum() {
+    // Made with .NET as in scripts/_publish.ps1, for "Beckon 1.2.3 <hash>" of
+    // the file in `exe`.
+    const KEY: &str = "da648ec64786972cfe8f1151450b64b603b299e267c79f7e20e84263691943f1a70fa83ac4b067864991dac0494a6cd3b063aa6bb9ec660dac8fc618d559f6f7";
+    const SIG: &str = "be85ec79c35f5d5c99301d5d235071df8b1982e9fe88cdbb0c2d2c97bad5fbb8ce619a2e246b00f202319cd7278abf33ef42cef924f9c6d7d2ee38613a99a2dc";
+
+    fn exe() -> Vec<u8> {
         let mut exe = vec![0u8; 100_000];
         exe[..2].copy_from_slice(b"MZ");
-        let good = super::sha256_hex(&exe).unwrap();
-        assert!(super::verify(&exe, Some(&good)).is_ok());
-        assert!(super::verify(&exe, None).is_err());
-        assert!(super::verify(&exe, Some(&"0".repeat(64))).is_err());
-        assert!(super::verify(b"MZ", Some(&good)).is_err());
+        exe
+    }
+
+    #[test]
+    fn verify_needs_a_fitting_signature() {
+        let good =
+            |bytes: &[u8], v: &str, sig: &str, key: &str| super::verify(bytes, v, sig, key).is_ok();
+        assert!(good(&exe(), "1.2.3", SIG, KEY));
+        assert!(good(
+            &exe(),
+            "1.2.3",
+            &format!("{SIG}\r\n"),
+            &format!("Key:\r\n{KEY}\r\n")
+        ));
+        // An old release under a new number, a changed file, other signatures.
+        assert!(!good(&exe(), "1.2.4", SIG, KEY));
+        let mut changed = exe();
+        changed[5000] = 1;
+        assert!(!good(&changed, "1.2.3", SIG, KEY));
+        assert!(!good(&exe(), "1.2.3", &"0".repeat(128), KEY));
+        assert!(!good(&exe(), "1.2.3", "", KEY));
+        assert!(!good(&exe(), "1.2.3", SIG, "No key yet."));
+        assert!(!good(b"MZ", "1.2.3", SIG, KEY));
+    }
+
+    #[test]
+    fn the_key_file_has_a_key_or_says_there_is_none() {
+        let key = super::hex_line(super::KEY_FILE, 64);
+        assert!(key.is_some() || super::KEY_FILE.starts_with("No key yet"));
     }
 }

@@ -23,6 +23,7 @@ mod battery;
 mod bt;
 mod calc;
 mod calendar;
+mod card;
 mod clipboard;
 mod config;
 mod cpltasks;
@@ -93,6 +94,7 @@ mod toggles;
 mod trail;
 mod tray;
 mod trayui;
+mod trial;
 mod update;
 mod user;
 mod util;
@@ -130,6 +132,13 @@ enum Mode {
     Quit,
     Install,
     Update,
+    SelfUpdate {
+        quiet: bool,
+        /// Started in place of an installed Beckon that waits; true: the shell.
+        at_start: Option<bool>,
+    },
+    UpdateWatch,
+    Version,
     Uninstall,
     Apps {
         out: Option<String>,
@@ -181,7 +190,16 @@ fn parse_args() -> Result<Mode, String> {
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
         Some("--install") => Ok(Mode::Install),
+        Some("--update") if args[1..].iter().any(|a| a == "--checked") => Ok(Mode::SelfUpdate {
+            quiet: args.iter().any(|a| a == "--quiet"),
+            at_start: args
+                .iter()
+                .position(|a| a == "--at-start")
+                .map(|i| args.get(i + 1).is_some_and(|a| a == "shell")),
+        }),
         Some("--update") => Ok(Mode::Update),
+        Some(trial::WATCH_ARG) => Ok(Mode::UpdateWatch),
+        Some("--version") => Ok(Mode::Version),
         Some("--uninstall") => Ok(Mode::Uninstall),
         Some("--apps") => Ok(Mode::Apps {
             out: args.get(1).cloned(),
@@ -203,6 +221,7 @@ USAGE:
   beckon --quit      Quit a running Beckon cleanly
   beckon --install   Install (or update) Beckon for this account and start it
   beckon --update    Like --install, without the confirmation message
+  beckon --version   Print the version
   beckon --uninstall Remove Beckon, bring the Windows taskbar back
   beckon --shell-now Close Explorer and run Beckon as the shell until sign-out
   beckon --explorer  Bring Explorer back as the shell
@@ -319,6 +338,28 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Mode::SelfUpdate { quiet, at_start } => {
+            let _log = logging::init("install");
+            match install::self_update(at_start) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!("update failed: {e}");
+                    if !quiet {
+                        install::show_message(&format!("Beckon could not update: {e}"));
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Mode::UpdateWatch => {
+            let _log = logging::init("install");
+            trial::watch();
+            ExitCode::SUCCESS
+        }
+        Mode::Version => {
+            println!("Beckon {}", report::BUILD);
+            ExitCode::SUCCESS
+        }
         Mode::Uninstall => {
             let _log = logging::init("install");
             install::uninstall();
@@ -347,7 +388,17 @@ fn main() -> ExitCode {
         Mode::Normal | Mode::Shell { .. } => {
             let _log = logging::init("beckon");
             if install::running_installed() {
+                let (shell, session) = match mode {
+                    Mode::Shell { session } => (true, session),
+                    _ => (false, false),
+                };
+                if trial::on_start(shell) {
+                    return ExitCode::SUCCESS; // the previous version runs instead
+                }
                 install::remove_old_copies();
+                if !session && update::install_at_start(shell) {
+                    return ExitCode::SUCCESS; // the new version runs instead
+                }
             }
             if let Mode::Shell { session } = mode {
                 tracing::info!(session, "starting as the shell");

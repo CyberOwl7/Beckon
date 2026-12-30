@@ -180,8 +180,14 @@ pub fn run(pid: u32, hwnd: isize) {
 
 /// Puts the stock taskbar back, then restarts Beckon unless it keeps crashing.
 fn recover(may_restart: bool) {
+    // A new version that crashes or hangs before it has shown that it works:
+    // the one before it is put back, and started below.
+    let stepped_back = may_restart
+        && crate::trial::active()
+        && crate::install::running_installed()
+        && crate::trial::go_back("it crashed or hung", false);
     if crate::shell::active() {
-        recover_shell(may_restart);
+        recover_shell(may_restart, stepped_back);
         return;
     }
     let mut st = State::load();
@@ -197,8 +203,8 @@ fn recover(may_restart: bool) {
     st.save();
     tracing::warn!(count, "Beckon crashed; stock taskbar restored");
 
-    let allow_restart =
-        crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
+    let allow_restart = stepped_back
+        || crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
     if !allow_restart {
         return;
     }
@@ -227,10 +233,11 @@ fn recover(may_restart: bool) {
 
 /// Beckon was the shell and crashed: restart it as the shell, or after too many
 /// crashes give the shell back to Explorer so the PC stays usable.
-fn recover_shell(may_restart: bool) {
+fn recover_shell(may_restart: bool, stepped_back: bool) {
     let mut st = State::load();
     let allow_restart = may_restart
-        && crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
+        && (stepped_back
+            || crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash));
     let count = if may_restart {
         let n = st.record_crash(util::now_secs(), CRASH_WINDOW_SECS);
         st.save();

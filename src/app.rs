@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFIN
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::Config;
+use crate::config::{Config, Updates};
 use crate::hotkey::Hotkeys;
 use crate::state::State;
 use crate::{taskbar, util};
@@ -58,6 +58,12 @@ const TIMER_TRIM: usize = 20;
 const TIMER_HOOK_WATCH: usize = 21;
 /// Icons read in the background are waiting to be shown (one shot).
 const TIMER_ICONS: usize = 22;
+/// A downloaded update waits for a good moment.
+const TIMER_UPDATE_WAITS: usize = 23;
+/// The question about updates, or news about one, waits for someone to be there.
+const TIMER_UPDATE_TALK: usize = 24;
+/// This version has run long enough to be kept (see `trial`).
+const TIMER_TRIAL: usize = 25;
 const HOOK_WATCH_MS: u32 = 10_000;
 
 thread_local! {
@@ -677,6 +683,10 @@ impl App {
                         self.config = cfg;
                         crate::install::apply_autostart(self.config.general.start_with_windows);
                         crate::settings::on_config_changed();
+                        unsafe {
+                            // "Install automatically" may have been chosen now.
+                            let _ = SetTimer(Some(self.hwnd), TIMER_UPDATE_WAITS, 1000, None);
+                        }
                         self.register_inputs();
                         self.apply_all();
                         hotkeys_done = true;
@@ -810,6 +820,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        crate::trial::on_quit();
         crate::quiet::restore_all();
         crate::trayui::close_flyout();
         crate::tray::stop();
@@ -978,18 +989,33 @@ pub fn unpack_point(l: LPARAM) -> POINT {
 }
 
 /// Opens a menu requested during the last app-state borrow.
-/// Closes every Beckon panel and menu that is open (start menu, cursor menu,
-/// mixer, notifications, folder lists, tray, right-click menus) and lets the
-/// bars they held up slide away. False if nothing was open.
-fn close_panels() -> bool {
-    let any = crate::start::is_visible()
+fn panel_open() -> bool {
+    crate::start::is_visible()
         || crate::menu::is_visible()
         || crate::mixer::is_open()
         || crate::notes::is_open()
         || crate::folders::is_open()
         || crate::trayui::flyout_open()
-        || crate::popup::is_open();
-    if !any {
+        || crate::popup::is_open()
+}
+
+/// A panel or window of Beckon that someone may be using.
+pub fn something_open() -> bool {
+    panel_open()
+        || crate::settings::is_open()
+        || crate::qnotes::is_open()
+        || crate::report::window::is_open()
+}
+
+fn updates() -> Updates {
+    with_app(|a| a.config.general.updates()).unwrap_or(Updates::Off)
+}
+
+/// Closes every Beckon panel and menu that is open (start menu, cursor menu,
+/// mixer, notifications, folder lists, tray, right-click menus) and lets the
+/// bars they held up slide away. False if nothing was open.
+fn close_panels() -> bool {
+    if !panel_open() {
         return false;
     }
     tracing::debug!("Windows key: closing Beckon panels");
@@ -1235,7 +1261,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE_CHECK => {
-            if with_app(|a| a.config.general.check_updates) == Some(true) {
+            if updates() != Updates::Off {
                 crate::update::check(hwnd, false);
             }
             LRESULT(0)
@@ -1243,6 +1269,30 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         crate::update::WM_BECKON_UPDATE => {
             crate::bar::repaint_all();
             crate::settings::on_config_changed();
+            crate::update::go_on(hwnd, updates(), wparam, TIMER_UPDATE_WAITS);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_UPDATE_WAITS => {
+            crate::update::go_on(hwnd, updates(), WPARAM(0), TIMER_UPDATE_WAITS);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_UPDATE_TALK => {
+            let undecided = || with_app(|a| a.config.general.updates_undecided()) == Some(true);
+            // The question may follow the news, once that is read.
+            let more = crate::update::has_to_talk(undecided()) && {
+                crate::update::talk();
+                crate::update::has_to_talk(undecided())
+            };
+            if more {
+                let _ = SetTimer(Some(hwnd), TIMER_UPDATE_TALK, 15_000, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_UPDATE_TALK);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TRIAL => {
+            let _ = KillTimer(Some(hwnd), TIMER_TRIAL);
+            crate::trial::passed();
             LRESULT(0)
         }
         crate::bt::WM_BECKON_BATTERIES => {
@@ -1813,10 +1863,17 @@ pub fn run() -> Result<(), String> {
     APP.with(|a| *a.borrow_mut() = Some(app));
     crate::winlist::start(hwnd);
     crate::media::start(hwnd);
-    if with_app(|a| a.config.general.check_updates) == Some(true) {
+    if updates() != Updates::Off {
         crate::update::check(hwnd, false);
     }
     unsafe {
+        if crate::trial::active() {
+            SetTimer(Some(hwnd), TIMER_TRIAL, crate::trial::PASS_MS, None);
+        }
+        // Not in the middle of starting up. Also picks up an update that was
+        // downloaded before and couldn't be installed at the start.
+        SetTimer(Some(hwnd), TIMER_UPDATE_TALK, 20_000, None);
+        SetTimer(Some(hwnd), TIMER_UPDATE_WAITS, 60_000, None);
         // Re-check a few times a day; `check` skips it if the last one was under a day ago.
         SetTimer(Some(hwnd), TIMER_UPDATE_CHECK, 6 * 60 * 60 * 1000, None);
     }
@@ -1953,6 +2010,7 @@ fn trim_memory() {
     crate::preview::trim();
     crate::osd::trim();
     crate::toasts::trim();
+    crate::card::trim();
     crate::trayui::trim_tip();
     crate::snapshot::prune();
     unsafe {

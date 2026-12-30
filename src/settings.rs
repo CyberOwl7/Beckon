@@ -434,6 +434,10 @@ fn set_icon(hwnd: HWND, color: crate::render::Rgba) {
     drop(ICON.with(|i| i.replace(Some(new))));
 }
 
+pub fn is_open() -> bool {
+    with_settings(|_| ()).is_some()
+}
+
 /// True while Settings is open with its "Show bar" switch on: the bars stay
 /// visible so changes to their look can be seen as they are made.
 pub fn keeps_bar() -> bool {
@@ -616,6 +620,11 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
 /// everything else in the file as it is.
 fn write_value(path: &[String], value: Option<toml_edit::Value>) {
     write_values(vec![(path.to_vec(), value)]);
+}
+
+/// The answer to the question about updates ("auto" or "tell").
+pub fn set_updates(what: &str) {
+    write_value(&path(&["general", "updates"]), Some(what.into()));
 }
 
 /// Sets (or, with None, removes) several settings in config.toml in one
@@ -2435,37 +2444,27 @@ impl Settings {
                     Act::About(AboutAct::Backup),
                 ));
                 r.push(header("Beckon"));
-                let (title, desc, buttons): (String, String, Vec<String>) =
-                    match crate::update::available() {
-                        Some(u) => (
-                            format!(
-                                "Beckon {} — {} is available",
-                                env!("CARGO_PKG_VERSION"),
-                                u.version
-                            ),
-                            "Update downloads it from GitHub and restarts Beckon".into(),
-                            vec!["Update".into(), "What's new".into()],
-                        ),
-                        None => (
-                            format!("Beckon {}", crate::report::BUILD),
-                            match crate::update::last_error() {
-                                Some(e) => format!("Couldn't check for updates: {e}"),
-                                None => "A taskbar for Windows 11".into(),
-                            },
-                            vec!["Check for updates".into()],
-                        ),
-                    };
+                let (title, desc, button) = crate::update::about();
+                let mut buttons = vec![button.to_string()];
+                if crate::update::available().is_some() {
+                    buttons.push("What's new".into());
+                }
                 r.push(row(
                     &title,
                     &desc,
                     Ctl::Buttons(buttons),
                     Act::About(AboutAct::Update),
                 ));
-                r.push(toggle(
-                    "Check for updates every day",
-                    "Only tells you; nothing installs until you click Update",
-                    c.general.check_updates,
-                    &["general", "check_updates"],
+                r.push(choice(
+                    "Updates",
+                    "Beckon looks for a new version once a day. Installing it waits until you're away for a few minutes, or for the next sign-in",
+                    &[
+                        ("auto", "Install automatically"),
+                        ("tell", "Tell me"),
+                        ("off", "Off"),
+                    ],
+                    &name_of(&c.general.updates()),
+                    &["general", "updates"],
                 ));
                 r.push(row(
                     "Pause Beckon",
@@ -3610,6 +3609,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 crate::update::available(),
             ) {
                 (Some("Update"), Some(u)) => crate::update::install(u),
+                (Some("Restart Beckon"), _) => crate::update::install_downloaded(),
                 (Some("What's new"), Some(u)) => crate::apps::open(&u.url),
                 _ => crate::update::check(main, true),
             }
