@@ -120,6 +120,10 @@ fn fonts(dpi: u32) -> [HFONT; 3] {
     ]
 }
 
+pub fn is_open() -> bool {
+    window().is_some()
+}
+
 /// Opens the window, or brings it to the front.
 pub fn open() {
     if let Some(h) = window() {

@@ -374,8 +374,14 @@ pub struct General {
     pub restart_after_crash: bool,
     /// Start the installed Beckon when you sign in.
     pub start_with_windows: bool,
-    /// Check GitHub for a newer release once a day (it only tells you).
-    pub check_updates: bool,
+    /// What to do about newer releases on GitHub: "auto" installs them, "tell"
+    /// shows a dot, "off" doesn't look. Unset (Beckon asks once) works like
+    /// "tell", or "off" if the older `check_updates` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Updates>,
+    /// Older key, still read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
     /// Presses needed for lock, sign out, restart, shut down and quit (3 = two confirmations).
     pub confirm_presses: u32,
     /// Row height in menus and lists: "compact", "normal" or "large".
@@ -397,6 +403,29 @@ pub struct General {
     pub quiet_apps: Vec<String>,
     /// Idle priority (like Task Manager's efficiency mode) instead of Below normal.
     pub quiet_strong: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Updates {
+    Auto,
+    Tell,
+    Off,
+}
+
+impl General {
+    pub fn updates(&self) -> Updates {
+        match (self.updates, self.check_updates) {
+            (Some(u), _) => u,
+            (None, Some(false)) => Updates::Off,
+            (None, _) => Updates::Tell,
+        }
+    }
+
+    /// Nobody chose yet what to do about updates.
+    pub fn updates_undecided(&self) -> bool {
+        self.updates.is_none() && self.check_updates != Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -825,7 +854,8 @@ impl Default for General {
             replace_taskbar: true,
             restart_after_crash: true,
             start_with_windows: true,
-            check_updates: true,
+            updates: None,
+            check_updates: None,
             confirm_presses: 3,
             density: Density::Normal,
             text_scale: 100,
@@ -961,6 +991,24 @@ mod tests {
             m("[mouse]\nzone_right_click = false\nzone_trigger = \"shift\"\n"),
             ZoneTrigger::Shift
         );
+    }
+
+    #[test]
+    fn updates_follow_the_old_switch() {
+        let g = |t: &str| toml::from_str::<Config>(t).unwrap().general;
+        assert_eq!(g("").updates(), Updates::Tell);
+        assert!(g("").updates_undecided());
+        // Every config written so far has the old default in it.
+        let old = g("[general]\ncheck_updates = true\n");
+        assert_eq!(old.updates(), Updates::Tell);
+        assert!(old.updates_undecided());
+        // Turned off stays off, without a question.
+        let off = g("[general]\ncheck_updates = false\n");
+        assert_eq!(off.updates(), Updates::Off);
+        assert!(!off.updates_undecided());
+        let auto = g("[general]\ncheck_updates = false\nupdates = \"auto\"\n");
+        assert_eq!(auto.updates(), Updates::Auto);
+        assert!(!auto.updates_undecided());
     }
 
     #[test]

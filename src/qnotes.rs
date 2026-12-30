@@ -172,6 +172,10 @@ fn colorref(c: crate::render::Rgba) -> COLORREF {
 }
 
 /// Opens the note at the pointer, or closes it when it is already open.
+pub fn is_open() -> bool {
+    STATE.with(|s| s.try_borrow().map_or(true, |s| s.is_some()))
+}
+
 pub fn toggle(theme: Theme) {
     if STATE.with(|s| s.borrow().is_some()) {
         close();
