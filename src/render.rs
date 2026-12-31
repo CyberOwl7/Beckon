@@ -110,19 +110,28 @@ fn create_d3d(kind: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
     device.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
 }
 
+/// For a bitmap that is drawn on.
+const OPTIONS_TARGET: D2D1_BITMAP_OPTIONS =
+    D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_TARGET.0 | D2D1_BITMAP_OPTIONS_CANNOT_DRAW.0);
+
+/// The properties of a bitmap with premultiplied BGRA pixels.
+fn bitmap_props(dpi: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: options,
+        ..Default::default()
+    }
+}
+
 impl Gfx {
     /// A bitmap from premultiplied BGRA pixels, rows top to bottom.
     pub fn bitmap_from_bgra(&self, width: u32, height: u32, pixels: &[u8]) -> Option<ID2D1Bitmap> {
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
-        };
+        let props = bitmap_props(96.0, D2D1_BITMAP_OPTIONS_NONE);
         unsafe {
             self.dc
                 .CreateBitmap(
@@ -537,12 +546,7 @@ impl Surface {
             let content = gfx.dcomp.CreateVisual()?;
             content.SetContent(&swap)?;
             root.AddVisual(&content, true, None)?;
-            root.SetClip2(&D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: width as f32,
-                bottom: height as f32,
-            })?;
+            root.SetClip2(&RectF::new(0.0, 0.0, width as f32, height as f32).d2d())?;
             target.SetRoot(&root)?;
             let fade = std::rc::Rc::new(Fade::default());
             let motion = Motion {
@@ -576,6 +580,27 @@ impl Surface {
         }
     }
 
+    /// Makes the surface in `slot`, or resizes it.
+    pub fn fit(
+        slot: &mut Option<Surface>,
+        hwnd: HWND,
+        (width, height): (i32, i32),
+    ) -> windows::core::Result<()> {
+        let (width, height) = (width as u32, height as u32);
+        match slot {
+            Some(s) => s.resize(width, height),
+            None => Surface::panel(hwnd, width, height).map(|s| *slot = Some(s)),
+        }
+    }
+
+    /// Shrinks the drawing buffers of a hidden window to 1x1 (memory back to
+    /// the system); `fit` grows them again for the next paint.
+    pub fn trim(slot: &mut Option<Surface>, hwnd: HWND) {
+        if let (Some(s), false) = (slot, unsafe { IsWindowVisible(hwnd).as_bool() }) {
+            let _ = s.resize(1, 1);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> windows::core::Result<()> {
         let (width, height) = (width.max(1), height.max(1));
         if (width, height) == (self.width, self.height) {
@@ -597,12 +622,8 @@ impl Surface {
         self.width = width;
         self.height = height;
         unsafe {
-            self.root.SetClip2(&D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: width as f32,
-                bottom: height as f32,
-            })?;
+            self.root
+                .SetClip2(&RectF::new(0.0, 0.0, width as f32, height as f32).d2d())?;
         }
         // Takes effect together with the first frame of the new size: the
         // old frame must not be cut to it.
@@ -704,16 +725,7 @@ impl Surface {
                             return false;
                         }
                     };
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: dpi,
-                        dpiY: dpi,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                        colorContext: std::mem::ManuallyDrop::new(None),
-                    };
+                    let props = bitmap_props(dpi, OPTIONS_TARGET);
                     match dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
                         Ok(b) => {
                             *self.target.borrow_mut() = Some((b.clone(), dpi.to_bits()));
@@ -1089,12 +1101,16 @@ impl Painter<'_> {
         };
         let w: Vec<u16> = s.encode_utf16().collect();
         let r = line_box(r, size * text_scale());
+        self.draw_text(&w, &fmt, r, &b);
+    }
+
+    fn draw_text(&self, w: &[u16], fmt: &IDWriteTextFormat, r: RectF, b: &ID2D1SolidColorBrush) {
         unsafe {
             self.gfx.dc.DrawText(
-                &w,
-                &fmt,
+                w,
+                fmt,
                 &r.d2d(),
-                &b,
+                b,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
@@ -1116,16 +1132,7 @@ impl Painter<'_> {
         };
         let mut buf = [0u16; 2];
         let w = ch.encode_utf16(&mut buf);
-        unsafe {
-            self.gfx.dc.DrawText(
-                w,
-                &fmt,
-                &r.d2d(),
-                &b,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
+        self.draw_text(w, &fmt, r, &b);
     }
 
     /// Device pixels per DIP on the target being drawn.

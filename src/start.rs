@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::pins::{self, Pin, Pins};
@@ -167,9 +167,7 @@ struct Start {
     /// Files, tabs and Settings pages for the current results.
     found: Vec<crate::find::Found>,
     /// The worker's latest files and tabs, the request they answer, and its query.
-    found_extra: Vec<(u32, crate::find::Found)>,
-    found_gen: u64,
-    found_query: String,
+    late: crate::find::Late,
     /// The order of the now-playing rows while the menu is open.
     media: crate::media::Order,
     search: crate::config::Search,
@@ -325,8 +323,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.opts = cfg.start.clone();
         m.search = cfg.search.clone();
         m.found.clear();
-        m.found_extra.clear();
-        m.found_query.clear();
+        m.late.clear();
         m.media = crate::media::Order::now();
         m.rename = None;
         m.hover = None;
@@ -343,7 +340,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     paint();
     let (motion, dpi) = with_start(|m| {
         m.visible = true;
-        m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        m.opened_at = util::now_ms();
         (m.surface.as_ref().map(Surface::motion), m.dpi)
     })
     .unwrap_or((None, 96));
@@ -412,9 +409,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             query: Default::default(),
             results: Vec::new(),
             found: Vec::new(),
-            found_extra: Vec::new(),
-            found_gen: 0,
-            found_query: String::new(),
+            late: Default::default(),
             media: Default::default(),
             search: crate::config::Search::default(),
             selected: 0,
@@ -539,6 +534,11 @@ impl Start {
         }
     }
 
+    /// Whether the menu has a section, without anything typed.
+    fn shows(&self, section: &str) -> bool {
+        self.opts.sections.iter().any(|x| x == section)
+    }
+
     fn size_dips(&self) -> (f32, f32) {
         let s = self.scale();
         (self.size_px.0 as f32 / s, self.size_px.1 as f32 / s)
@@ -575,12 +575,7 @@ impl Start {
         self.found.clear();
         self.selected = 0;
         self.first_result = 0;
-        if q != self.found_query {
-            self.found_query.clone_from(&q);
-            crate::find::keep_matching(&mut self.found_extra, &q);
-            self.found_gen =
-                crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
-        }
+        self.late.ask(&q, self.hwnd, &self.search);
         if q.is_empty() {
             return;
         }
@@ -629,7 +624,7 @@ impl Start {
             Vec::new()
         };
         found.extend(crate::find::answer(&q));
-        found.extend(self.found_extra.iter().cloned());
+        found.extend(self.late.found.iter().cloned());
         for (sc, f) in found {
             let kind = match &f {
                 crate::find::Found::File { folder: true, .. } => "Folder",
@@ -681,7 +676,7 @@ impl Start {
         } else {
             0
         };
-        let has_apps = self.opts.sections.iter().any(|x| x == "all_apps");
+        let has_apps = self.shows("all_apps");
         let apps = if has_apps { self.apps.len() } else { 0 };
         let page = ((self.rects.list.h / row_h()) as isize - 1).max(1);
         let first = if pins > 0 { Hit::Pin(0) } else { Hit::App(0) };
@@ -962,18 +957,10 @@ impl Start {
     }
 
     fn render(&mut self) -> bool {
-        let (wp, hp) = self.size_px;
-        if self.surface.is_none() {
-            match Surface::panel(self.hwnd, wp as u32, hp as u32) {
-                Ok(s) => self.surface = Some(s),
-                Err(e) => {
-                    tracing::error!("start surface failed: {e}");
-                    return true;
-                }
-            }
-        } else if let Some(s) = self.surface.as_mut() {
-            if let Err(e) = s.resize(wp as u32, hp as u32) {
-                tracing::error!("start resize failed: {e}");
+        if let Err(e) = Surface::fit(&mut self.surface, self.hwnd, self.size_px) {
+            tracing::error!("start surface failed: {e}");
+            if self.surface.is_none() {
+                return true;
             }
         }
         let (w, h) = self.size_dips();
@@ -1173,8 +1160,8 @@ impl Start {
                 );
             } else {
                 // Pinned grid.
-                let show_pinned = self.opts.sections.iter().any(|x| x == "pinned");
-                let show_apps = self.opts.sections.iter().any(|x| x == "all_apps");
+                let show_pinned = self.shows("pinned");
+                let show_apps = self.shows("all_apps");
                 if show_pinned {
                     p.text("Pinned", RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H), 13.0, 600, false, theme.text);
                 }
@@ -1615,24 +1602,13 @@ fn popup_menu() -> Option<crate::footer::Item> {
         Some((m.hwnd, m.theme, m.popup.clone(), r, m.scale()))
     })
     .flatten()?;
-    let mut wr = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(hwnd, &mut wr);
-    }
-    let at = POINT {
-        x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
-        y: wr.top + (r.y * s) as i32,
-    };
+    let at = crate::panel::top_center(hwnd, r, s);
     let picked = crate::footer::popup(&items, theme, at);
     // The pop-up took focus from the start menu: give it back, or close the
     // start menu too if the pop-up was dismissed by clicking another app.
-    if crate::popup::lost_focus() {
+    if !crate::popup::give_back(hwnd) {
         hide();
         return None;
-    }
-    unsafe {
-        crate::winlist::activate(hwnd);
-        let _ = SetFocus(Some(hwnd));
     }
     paint();
     picked
@@ -1677,31 +1653,21 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     const PIN_BAR: usize = 8;
     const UNPIN_BAR: usize = 9;
     let info = with_start(|m| {
-        let pin_index = |target: &str| {
-            m.pins
-                .start
-                .iter()
-                .position(|p| p.target.eq_ignore_ascii_case(target))
+        // With its place, if it is pinned.
+        let known = |p: Pin| {
+            let mut pins = m.pins.start.iter();
+            let at = pins.position(|x| x.target.eq_ignore_ascii_case(&p.target));
+            (p, at)
         };
         match hit {
             Hit::Pin(i) => m.pins.start.get(i).map(|p| (p.clone(), Some(i))),
-            Hit::App(i) => m.apps.get(i).map(|a| {
-                let p = pins::for_app(a);
-                let at = pin_index(&p.target);
-                (p, at)
-            }),
+            Hit::App(i) => m.apps.get(i).map(|a| known(pins::for_app(a))),
             Hit::Result(i) => match m.results.get(i).map(|l| &l.res) {
                 Some(Res::Pin(j)) => m.pins.start.get(*j).map(|p| (p.clone(), Some(*j))),
-                Some(Res::App(j)) => m.apps.get(*j).map(|a| {
-                    let p = pins::for_app(a);
-                    let at = pin_index(&p.target);
-                    (p, at)
-                }),
+                Some(Res::App(j)) => m.apps.get(*j).map(|a| known(pins::for_app(a))),
                 Some(Res::Found(j)) => match m.found.get(*j) {
                     Some(crate::find::Found::File { path, .. }) => {
-                        let p = pins::for_path(path);
-                        let at = pin_index(&p.target);
-                        Some((p, at))
+                        Some(known(pins::for_path(path)))
                     }
                     _ => None,
                 },
@@ -1757,13 +1723,9 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     let cmd = crate::popup::show(items, theme);
     // The menu took focus from the start menu: give it back, or close the
     // start menu too if the menu was dismissed by clicking another app.
-    if crate::popup::lost_focus() {
+    if !crate::popup::give_back(hwnd) {
         hide();
         return;
-    }
-    unsafe {
-        crate::winlist::activate(hwnd);
-        let _ = SetFocus(Some(hwnd));
     }
     let cmd = cmd.unwrap_or(0);
     match cmd {
@@ -1885,13 +1847,9 @@ fn folder_item_menu(hwnd: HWND, j: usize) {
         Item::new(REMOVE, "Unpin").icon(icons::UNPIN),
     ];
     let cmd = crate::popup::show(items, theme);
-    if crate::popup::lost_focus() {
+    if !crate::popup::give_back(hwnd) {
         hide();
         return;
-    }
-    unsafe {
-        crate::winlist::activate(hwnd);
-        let _ = SetFocus(Some(hwnd));
     }
     match cmd {
         Some(OPEN) => activate(Hit::FolderItem(j)),
@@ -1918,17 +1876,8 @@ fn folder_item_menu(hwnd: HWND, j: usize) {
 
 /// Files dropped on the menu become pins.
 fn on_drop(hdrop: HDROP) {
-    let mut paths = Vec::new();
-    unsafe {
-        let n = DragQueryFileW(hdrop, u32::MAX, None);
-        for i in 0..n {
-            let len = DragQueryFileW(hdrop, i, None) as usize;
-            let mut buf = vec![0u16; len + 1];
-            DragQueryFileW(hdrop, i, Some(&mut buf));
-            paths.push(String::from_utf16_lossy(&buf[..len]));
-        }
-        DragFinish(hdrop);
-    }
+    let paths = util::dropped_files(hdrop);
+    unsafe { DragFinish(hdrop) };
     if pins::pin_paths_to_start(&paths) > 0 {
         with_start(|m| m.pins = Pins::load());
         paint();
@@ -1938,12 +1887,8 @@ fn on_drop(hdrop: HDROP) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE => {
-            let settling = with_start(|m| {
-                windows::Win32::System::SystemInformation::GetTickCount64()
-                    .saturating_sub(m.opened_at)
-                    < 400
-            })
-            .unwrap_or(false);
+            let settling =
+                with_start(|m| util::now_ms().saturating_sub(m.opened_at) < 400).unwrap_or(false);
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
                 if crate::popup::is_open() {
                     // A right-click menu of ours took focus; it hands it back.
@@ -1957,8 +1902,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         crate::find::WM_BECKON_FOUND => {
             let got = with_start(|m| {
-                let ours = m.visible && wparam.0 as u64 == m.found_gen;
-                if !ours || !crate::find::take_results(m.found_gen, &mut m.found_extra) {
+                if !m.visible || !m.late.take(wparam) {
                     return false;
                 }
                 // Keep the highlighted result where it went: late file
@@ -2420,14 +2364,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// Frees the hidden panel's drawing buffers (see `app::schedule_trim`); the
 /// next paint grows them back.
 pub fn trim() {
-    with_start(|m| {
-        if unsafe { IsWindowVisible(m.hwnd).as_bool() } {
-            return;
-        }
-        if let Some(s) = m.surface.as_mut() {
-            let _ = s.resize(1, 1);
-        }
-    });
+    with_start(|m| Surface::trim(&mut m.surface, m.hwnd));
 }
 
 #[cfg(test)]

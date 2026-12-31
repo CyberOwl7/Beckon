@@ -454,6 +454,19 @@ pub fn with_process<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
     }
 }
 
+/// The paths of the files dropped on a window.
+pub fn dropped_files(hdrop: windows::Win32::UI::Shell::HDROP) -> Vec<String> {
+    use windows::Win32::UI::Shell::DragQueryFileW;
+    let read = |i| {
+        let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+        let mut buf = vec![0u16; len + 1];
+        unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+        String::from_utf16_lossy(&buf[..len])
+    };
+    let n = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    (0..n).map(read).collect()
+}
+
 /// The header of a 32-bit picture whose rows go from the top down.
 pub fn top_down_bgra(width: i32, height: i32) -> windows::Win32::Graphics::Gdi::BITMAPINFO {
     use windows::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB};

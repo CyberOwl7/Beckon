@@ -2,7 +2,7 @@
 //! they come up and go away.
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
@@ -10,9 +10,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES,
     DWM_TNP_OPACITY,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SHOW_WINDOW_CMD, SW_HIDE,
+    CreateWindowExW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, ShowWindow,
+    SHOW_WINDOW_CMD, SW_HIDE, WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{self, Curve};
@@ -54,6 +57,44 @@ pub fn dark_frame(hwnd: HWND, dark: bool) {
 pub fn round(hwnd: HWND) {
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
     set(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+}
+
+/// The screen point at the top centre of `r` in a window, for what opens
+/// above it.
+pub fn top_center(hwnd: HWND, r: crate::render::RectF, scale: f32) -> POINT {
+    let mut wr = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+    POINT {
+        x: wr.left + ((r.x + r.w / 2.0) * scale) as i32,
+        y: wr.top + (r.y * scale) as i32,
+    }
+}
+
+/// Creates the hidden window of a list or menu; false `focus` keeps it from
+/// ever taking the focus.
+pub fn list_window(class: &str, focus: bool, at: POINT, (w, h): (i32, i32)) -> Option<HWND> {
+    let ex = if focus {
+        WINDOW_EX_STYLE(0)
+    } else {
+        WS_EX_NOACTIVATE
+    };
+    unsafe {
+        CreateWindowExW(
+            ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            &windows::core::HSTRING::from(class),
+            windows::core::w!("Beckon"),
+            WS_POPUP,
+            at.x,
+            at.y,
+            w,
+            h,
+            None,
+            None,
+            GetModuleHandleW(None).ok().map(|m| m.into()),
+            None,
+        )
+        .ok()
+    }
 }
 
 /// The look of a panel that takes the focus: like `round`, with the Windows 11

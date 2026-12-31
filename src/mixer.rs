@@ -817,15 +817,10 @@ fn row_menu(row: Row) {
     };
     let picked = crate::popup::show(items, theme);
     // The menu took focus; give it back unless another app was clicked.
-    if crate::popup::lost_focus() {
+    let hwnd = with(|m| m.hwnd);
+    if !hwnd.map_or_else(|| !crate::popup::lost_focus(), crate::popup::give_back) {
         close();
         return;
-    }
-    if let Some(h) = with(|m| m.hwnd) {
-        crate::winlist::activate(h);
-        unsafe {
-            let _ = SetFocus(Some(h));
-        }
     }
     match picked {
         Some(DEFAULT) => {

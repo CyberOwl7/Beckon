@@ -77,12 +77,9 @@ const PIN_CELL: f32 = 44.0;
 /// Rows of pins shown at once; more scroll.
 const PIN_ROWS: usize = 2;
 
-/// Height of the icon row at the bottom (none when it has no icons).
-/// The bottom row: the commands button and the footer icons. Always shown,
-/// because the commands button lives there.
-fn footer_h(_n: usize) -> f32 {
-    44.0
-}
+/// Height of the bottom row: the commands button and the footer icons. Always
+/// shown, because the commands button lives there.
+const FOOTER_H: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -393,7 +390,6 @@ struct Menu {
     /// Selected tile within a tiles row.
     col: usize,
     hover: Option<(usize, usize)>,
-    /// The tile waiting for a confirming second press.
     /// Presses on risky footer icons and commands.
     confirm: crate::footer::Confirm,
     footer: Vec<crate::footer::Item>,
@@ -419,9 +415,7 @@ struct Menu {
     /// Show app volume sliders in quick settings.
     quick_apps: bool,
     /// Files and tabs from the search worker, the request they answer, and its query.
-    found_extra: Vec<(u32, crate::find::Found)>,
-    found_gen: u64,
-    found_query: String,
+    late: crate::find::Late,
     search: crate::config::Search,
     /// What the left button went down on: only that is clicked.
     down: Option<Target>,
@@ -511,30 +505,34 @@ pub fn pointer_pressed(pt: POINT) {
 /// Called when monitor brightness values arrive from the worker thread.
 pub fn on_brightness() {
     system::take_brightness();
-    let shown = with_menu(|m| {
-        if m.visible && m.section == MenuSection::QuickSettings {
-            m.rebuild_keep_selection();
-            true
-        } else {
-            false
-        }
-    });
-    if shown == Some(true) {
+    refresh_quick();
+}
+
+/// Rebuilds what the menu shows and repaints it, if it is open and `rebuild`
+/// says that something changed.
+fn rebuilt(rebuild: impl FnOnce(&mut Menu) -> bool) {
+    if with_menu(|m| m.visible && rebuild(m)) == Some(true) {
         layout_and_paint();
     }
 }
 
-/// Repaints with the new song when the menu is open.
-pub fn on_media() {
-    let shown = with_menu(|m| {
-        if m.visible {
+/// Something in the quick settings changed.
+fn refresh_quick() {
+    rebuilt(|m| {
+        let quick = m.section == MenuSection::QuickSettings;
+        if quick {
             m.rebuild_keep_selection();
         }
-        m.visible
+        quick
     });
-    if shown == Some(true) {
-        layout_and_paint();
-    }
+}
+
+/// Repaints with the new song when the menu is open.
+pub fn on_media() {
+    rebuilt(|m| {
+        m.rebuild_keep_selection();
+        true
+    });
 }
 
 /// Batteries came, went or changed: the full menu and quick settings have
@@ -552,22 +550,15 @@ pub fn on_batteries() {
 /// Called when the app list finished loading.
 pub fn on_apps_ready() {
     apps::take_ready();
-    let hwnd = with_menu(|m| {
-        if !m.visible {
-            return None;
-        }
+    rebuilt(|m| {
         // With something typed, the best match may be one of them.
         if m.query.trim().is_empty() {
             m.rebuild_keep_selection();
         } else {
             m.rebuild_rows();
         }
-        Some(m.hwnd)
-    })
-    .flatten();
-    if hwnd.is_some() {
-        layout_and_paint();
-    }
+        true
+    });
 }
 
 /// Windows opened or closed: the rows of those that are gone go too. New ones
@@ -670,8 +661,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         // Silent apps stay only while the menu is open.
         QUICK_APPS.with(|q| q.borrow_mut().clear());
         m.search = cfg.search.clone();
-        m.found_extra.clear();
-        m.found_query.clear();
+        m.late.clear();
         m.down = None;
         m.dragging = None;
         m.coast.stop();
@@ -693,7 +683,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     layout_and_paint();
     let (motion, dpi) = with_menu(|m| {
         m.visible = true;
-        m.opened_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        m.opened_at = crate::util::now_ms();
         (m.surface.as_ref().map(Surface::motion), m.dpi)
     })
     .unwrap_or((None, 96));
@@ -712,15 +702,10 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
 /// The clipboard history changed: rows point into it by index, so rebuild
 /// them. A closed menu is left alone: it is rebuilt whenever it opens.
 pub fn history_changed() {
-    let shown = with_menu(|m| {
-        if m.visible {
-            m.rebuild_rows();
-        }
-        m.visible
+    rebuilt(|m| {
+        m.rebuild_rows();
+        true
     });
-    if shown == Some(true) {
-        layout_and_paint();
-    }
 }
 
 pub fn hide() {
@@ -789,9 +774,7 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             cmd_rect: None,
             cmd_hover: false,
             quick_apps: true,
-            found_extra: Vec::new(),
-            found_gen: 0,
-            found_query: String::new(),
+            late: Default::default(),
             search: crate::config::Search::default(),
             down: None,
             dragging: None,
@@ -839,7 +822,6 @@ impl Menu {
         let mut rows: Vec<Row> = Vec::new();
         let show_windows = matches!(self.section, MenuSection::Full | MenuSection::Windows);
         let show_apps = matches!(self.section, MenuSection::Full | MenuSection::Apps);
-        let show_commands = matches!(self.section, MenuSection::Full | MenuSection::Apps);
 
         let push_group = |rows: &mut Vec<Row>, header: &'static str, mut group: Vec<Row>| {
             if let Some(first) = group.first_mut() {
@@ -858,12 +840,9 @@ impl Menu {
             let group: Vec<Row> = found
                 .into_iter()
                 .take(limit)
-                .map(|w| Row {
-                    kind: Kind::Window(w.info.hwnd.0 as isize),
-                    title: w.info.title,
-                    subtitle: w.app,
-                    header: None,
-                    score: w.score,
+                .map(|w| {
+                    Row::new(Kind::Window(w.info.hwnd.0 as isize), w.info.title, w.app)
+                        .scored(w.score)
                 })
                 .collect();
             push_group(&mut rows, "Windows", group);
@@ -880,58 +859,33 @@ impl Menu {
             }
         }
 
-        if show_apps {
-            let all = apps::all();
-            // With nothing typed, the bar's pins show in the strip at the bottom.
-            let group: Vec<Row> = if q.is_empty() {
-                Vec::new()
-            } else {
+        // With nothing typed, the bar's pins show in the strip at the bottom.
+        if show_apps && !q.is_empty() {
+            let (loaded, group) = apps::with(|all| {
                 let mut scored: Vec<(u32, &apps::App)> = all
                     .iter()
                     .filter_map(|a| Some((rank::app(&q, a)?, a)))
                     .collect();
                 scored.sort_by_key(|x| std::cmp::Reverse(x.0));
-                scored
-                    .into_iter()
-                    .take(8)
-                    .map(|(score, a)| Row {
-                        kind: Kind::App(a.clone()),
-                        title: a.name.clone(),
-                        subtitle: "App".into(),
-                        header: None,
-                        score,
-                    })
-                    .collect()
-            };
-            let header = if q.is_empty() { "Pinned" } else { "Apps" };
-            push_group(&mut rows, header, group);
-            if !q.is_empty() && all.is_empty() {
-                push_group(
-                    &mut rows,
-                    "Apps",
-                    vec![Row {
-                        kind: Kind::Note,
-                        title: "Loading apps…".into(),
-                        subtitle: String::new(),
-                        header: None,
-                        score: 0,
-                    }],
-                );
+                let row = |(score, a): (u32, &apps::App)| {
+                    Row::new(Kind::App(a.clone()), &a.name, "App").scored(score)
+                };
+                let group: Vec<Row> = scored.into_iter().take(8).map(row).collect();
+                (!all.is_empty(), group)
+            });
+            push_group(&mut rows, "Apps", group);
+            if !loaded {
+                push_group(&mut rows, "Apps", vec![Row::note("Loading apps…")]);
             }
         }
 
         // Commands live behind the footer's commands button; typing finds them.
-        if show_commands && !q.is_empty() {
+        if show_apps && !q.is_empty() {
             let mut group: Vec<Row> = COMMANDS
                 .iter()
                 .filter_map(|(c, title, sub)| {
-                    Some(Row {
-                        kind: Kind::Command(*c),
-                        title: (*title).into(),
-                        subtitle: (*sub).into(),
-                        header: None,
-                        score: rank::command(&q, title)?,
-                    })
+                    let score = rank::command(&q, title)?;
+                    Some(Row::new(Kind::Command(*c), *title, *sub).scored(score))
                 })
                 .collect();
             group.sort_by_key(|r| std::cmp::Reverse(r.score));
@@ -942,18 +896,10 @@ impl Menu {
         if show_apps && self.sections.iter().any(|s| s == "search")
             || self.section == MenuSection::Apps
         {
-            if q != self.found_query {
-                self.found_query.clone_from(&q);
-                crate::find::keep_matching(&mut self.found_extra, &q);
-                self.found_gen =
-                    crate::find::request(&q, self.hwnd, self.search.files, self.search.tabs);
-            }
-            let row_of = |(score, f): (u32, crate::find::Found)| Row {
-                title: f.title().to_string(),
-                subtitle: f.subtitle(),
-                kind: Kind::Found(f),
-                header: None,
-                score,
+            self.late.ask(&q, self.hwnd, &self.search);
+            let row_of = |(score, f): (u32, crate::find::Found)| {
+                let (title, subtitle) = (f.title().to_string(), f.subtitle());
+                Row::new(Kind::Found(f), title, subtitle).scored(score)
             };
             if let Some(answer) = crate::find::answer(&q) {
                 push_group(&mut rows, ANSWER, vec![row_of(answer)]);
@@ -966,21 +912,14 @@ impl Menu {
                     .collect();
                 push_group(&mut rows, "Settings", group);
             }
-            let tabs = self
-                .found_extra
-                .iter()
-                .filter(|(_, f)| matches!(f, crate::find::Found::Tab { .. }))
-                .cloned()
-                .collect();
-            let tabs: Vec<Row> = by_habit(tabs).into_iter().take(5).map(row_of).collect();
+            let late = |keep: fn(&crate::find::Found) -> bool, most: usize| -> Vec<Row> {
+                let found = self.late.found.iter().filter(|(_, f)| keep(f)).cloned();
+                let best = by_habit(found.collect()).into_iter();
+                best.take(most).map(row_of).collect()
+            };
+            let tabs = late(|f| matches!(f, crate::find::Found::Tab { .. }), 5);
             push_group(&mut rows, "Browser tabs", tabs);
-            let files = self
-                .found_extra
-                .iter()
-                .filter(|(_, f)| matches!(f, crate::find::Found::File { .. }))
-                .cloned()
-                .collect();
-            let files: Vec<Row> = by_habit(files).into_iter().take(6).map(row_of).collect();
+            let files = late(|f| matches!(f, crate::find::Found::File { .. }), 6);
             push_group(&mut rows, "Files", files);
         }
 
@@ -1170,13 +1109,7 @@ impl Menu {
                     .filter_map(|(i, s)| {
                         let clip = crate::clipboard::Clip::Text(s.text.clone());
                         search::score(&q, &s.text)?;
-                        Some(Row {
-                            kind: Kind::Snippet(i),
-                            title: clip.label(),
-                            subtitle: String::new(),
-                            header: None,
-                            score: 0,
-                        })
+                        Some(Row::new(Kind::Snippet(i), clip.label(), ""))
                     })
                     .collect();
                 push_group(&mut rows, "Snippets", snippets);
@@ -1189,13 +1122,7 @@ impl Menu {
                             Some(t) => search::score(&q, t)?,
                             None => search::score(&q, &label)?,
                         };
-                        Some(Row {
-                            kind: Kind::Clip(i),
-                            title: label,
-                            subtitle: String::new(),
-                            header: None,
-                            score: 0,
-                        })
+                        Some(Row::new(Kind::Clip(i), label, ""))
                     })
                     .collect();
                 if recent.is_empty() && q.is_empty() {
@@ -1220,13 +1147,7 @@ impl Menu {
         }
 
         if rows.is_empty() {
-            rows.push(Row {
-                kind: Kind::Note,
-                title: "No matches".into(),
-                subtitle: String::new(),
-                header: None,
-                score: 0,
-            });
+            rows.push(Row::note("No matches"));
         }
         self.rows = rows;
         self.selected = self.first_selectable_from(0, 1);
@@ -1422,13 +1343,7 @@ impl Menu {
     fn content_height(&self) -> f32 {
         let headers = self.rows.iter().filter(|r| r.header.is_some()).count() as f32;
         let rows: f32 = self.rows.iter().map(|r| r.kind.height()).sum();
-        PAD + SEARCH_H
-            + PAD
-            + headers * HEADER_H
-            + rows
-            + PAD
-            + self.pins_h()
-            + footer_h(self.footer.len())
+        PAD + SEARCH_H + PAD + headers * HEADER_H + rows + PAD + self.pins_h() + FOOTER_H
     }
 
     /// The pin strip shows in the full and apps menus while nothing is typed.
@@ -1457,7 +1372,7 @@ impl Menu {
     /// How much of the rows fits, and how far they can scroll.
     fn rows_view(&self) -> (f32, f32) {
         let h = self.size_px.1 as f32 / self.scale();
-        let view = (h - footer_h(self.footer.len()) - self.pins_h() - ROWS_TOP).max(0.0);
+        let view = (h - FOOTER_H - self.pins_h() - ROWS_TOP).max(0.0);
         let over = self.content_height() - h;
         // Less than a pixel over is rounding, not a hidden row.
         (view, if over < 1.0 { 0.0 } else { over })
@@ -1580,17 +1495,10 @@ impl Menu {
         self.settle_scroll();
         let (scroll, (rows_view, rows_max)) = (self.scroll, self.rows_view());
         let (wp, hp) = self.size_px;
-        if self.surface.is_none() {
-            match Surface::panel(self.hwnd, wp as u32, hp as u32) {
-                Ok(s) => self.surface = Some(s),
-                Err(e) => {
-                    tracing::error!("menu surface failed: {e}");
-                    return true;
-                }
-            }
-        } else if let Some(s) = self.surface.as_mut() {
-            if let Err(e) = s.resize(wp as u32, hp as u32) {
-                tracing::error!("menu resize failed: {e}");
+        if let Err(e) = Surface::fit(&mut self.surface, self.hwnd, self.size_px) {
+            tracing::error!("menu surface failed: {e}");
+            if self.surface.is_none() {
+                return true;
             }
         }
         let s = self.scale();
@@ -1622,7 +1530,7 @@ impl Menu {
         );
         let (footer, footer_hover, confirm) = (&self.footer, self.footer_hover, &self.confirm);
         let has_popup = !self.popup.is_empty();
-        let fh = footer_h(footer.len());
+        let fh = FOOTER_H;
         let ph = self.pins_h();
         let pins_shown = self.pins_shown();
         let (bar_pins, pin_cols, pin_scroll, pin_hover, cmd_hover) = (
@@ -1762,16 +1670,14 @@ impl Menu {
                         }
                         continue;
                     }
-                    Kind::Tiles(tiles) => {
+                    Kind::Tiles(tiles) | Kind::Sound(tiles) => {
                         let sel = (i == selected).then_some(col);
                         let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
-                        draw_tiles(p, &theme, r, tiles, sel, hov);
-                        continue;
-                    }
-                    Kind::Sound(tiles) => {
-                        let sel = (i == selected).then_some(col);
-                        let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
-                        draw_sound(p, &theme, r, tiles, sel, hov);
+                        if matches!(row.kind, Kind::Sound(_)) {
+                            draw_sound(p, &theme, r, tiles, sel, hov);
+                        } else {
+                            draw_tiles(p, &theme, r, tiles, sel, hov);
+                        }
                         continue;
                     }
                     _ => {}
@@ -1950,41 +1856,17 @@ impl Menu {
                     if !running.is_empty() {
                         crate::badges::draw(p, ir, running, panel);
                         // Window dots under the icon, as on the bar.
-                        let n = running.len();
-                        let color = if in_front {
-                            theme.accent
-                        } else {
-                            theme.text_dim
-                        };
-                        let (dot, gap) = (3.0f32, 2.5f32);
-                        if n == 1 {
-                            let pw = if in_front { 12.0 } else { 6.0 };
-                            p.fill_round_rect(
-                                RectF::new(r.x + (r.w - pw) / 2.0, r.y + r.h - 4.0, pw, 3.0),
-                                1.5,
-                                color,
-                            );
-                        } else {
-                            let dots = n.min(4);
-                            let extra = if n > 4 { gap + 6.0 } else { 0.0 };
-                            let total = dots as f32 * dot + (dots - 1) as f32 * gap + extra;
-                            let mut x = r.x + (r.w - total) / 2.0;
-                            for _ in 0..dots {
-                                p.fill_round_rect(
-                                    RectF::new(x, r.y + r.h - 4.0, dot, dot),
-                                    dot / 2.0,
-                                    color,
-                                );
-                                x += dot + gap;
-                            }
-                            if n > 4 {
-                                p.fill_round_rect(
-                                    RectF::new(x, r.y + r.h - 4.0, 6.0, dot),
-                                    dot / 2.0,
-                                    color,
-                                );
-                            }
-                        }
+                        let py = r.y + r.h - 4.0;
+                        crate::bar::draw_running(
+                            p,
+                            r,
+                            py,
+                            running.len(),
+                            in_front,
+                            12.0,
+                            6.0,
+                            &theme,
+                        );
                     }
                     prects.push((r, i));
                 }
@@ -2064,9 +1946,7 @@ impl Menu {
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
         if self.footer_at(x, y).is_some()
             || y < ROWS_TOP
-            || y >= self.size_px.1 as f32 / self.scale()
-                - footer_h(self.footer.len())
-                - self.pins_h()
+            || y >= self.size_px.1 as f32 / self.scale() - FOOTER_H - self.pins_h()
         {
             return None;
         }
@@ -2181,48 +2061,39 @@ fn battery_rows() -> Vec<Row> {
 }
 
 impl Row {
-    fn note(text: &str) -> Row {
+    fn new(kind: Kind, title: impl Into<String>, subtitle: impl Into<String>) -> Row {
         Row {
-            kind: Kind::Note,
-            title: text.into(),
-            subtitle: String::new(),
+            kind,
+            title: title.into(),
+            subtitle: subtitle.into(),
             header: None,
             score: 0,
         }
+    }
+
+    fn scored(self, score: u32) -> Row {
+        Row { score, ..self }
+    }
+
+    fn note(text: &str) -> Row {
+        Row::new(Kind::Note, text, "")
     }
 
     /// A slider row, or a note when the value cannot be read.
     fn slider(id: SliderId, label: &str, value: Option<u32>) -> Row {
         match value {
-            Some(v) => Row {
-                kind: Kind::Slider(id, v),
-                title: label.into(),
-                subtitle: String::new(),
-                header: None,
-                score: 0,
-            },
+            Some(v) => Row::new(Kind::Slider(id, v), label, ""),
             None => Row::note(&format!("{label}: not available")),
         }
     }
 
     fn now_playing(np: crate::media::NowPlaying) -> Row {
-        Row {
-            title: np.title.clone(),
-            subtitle: np.artist.clone(),
-            kind: Kind::NowPlaying(np),
-            header: None,
-            score: 0,
-        }
+        let (title, artist) = (np.title.clone(), np.artist.clone());
+        Row::new(Kind::NowPlaying(np), title, artist)
     }
 
     fn tiles(tiles: Vec<Tile>) -> Row {
-        Row {
-            kind: Kind::Tiles(tiles),
-            title: String::new(),
-            subtitle: String::new(),
-            header: None,
-            score: 0,
-        }
+        Row::new(Kind::Tiles(tiles), "", "")
     }
 }
 
@@ -2239,10 +2110,7 @@ fn sound_rows(media: Vec<crate::media::NowPlaying>) -> Vec<Row> {
     }
     tiles.push(tile(TileId::Mixer, "Mixer", false));
     let mut rows: Vec<Row> = media.into_iter().map(Row::now_playing).collect();
-    rows.push(Row {
-        kind: Kind::Sound(tiles),
-        ..Row::tiles(Vec::new())
-    });
+    rows.push(Row::new(Kind::Sound(tiles), "", ""));
     rows
 }
 
@@ -2298,7 +2166,7 @@ fn order_groups(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
     let key = |h: &str| match h {
         "Windows" => "windows",
         "Quick settings" => "quick",
-        "Pinned" | "Apps" => "apps",
+        "Apps" => "apps",
         "Commands" => "commands",
         "Settings" | "Browser tabs" | "Files" => "search",
         "Desktops" => "desktops",
@@ -2720,17 +2588,22 @@ fn run_tile(id: TileId) {
         });
         paint();
     };
+    // Where Beckon can't switch it, its page in Windows' settings opens.
+    let done = |worked: bool, page: &str| {
+        if worked {
+            refresh();
+        } else {
+            hide();
+            apps::open(page);
+        }
+    };
     match id {
         TileId::Mute => {
             crate::audio::toggle_master_mute();
             refresh();
         }
         TileId::Mixer => {
-            let main = with_menu(|m| m.main);
-            hide();
-            if let Some(main) = main {
-                crate::footer::Item::Mixer.run(main);
-            }
+            hide_and_run(crate::footer::Item::Mixer);
         }
         TileId::Previous => crate::media::command(crate::media::Cmd::Previous),
         TileId::PlayPause => crate::media::command(crate::media::Cmd::PlayPause),
@@ -2747,40 +2620,23 @@ fn run_tile(id: TileId) {
             refresh();
         }
         TileId::WiFi | TileId::Bluetooth => {
-            let rid = if id == TileId::WiFi {
-                crate::toggles::RadioId::WiFi
+            let (radio, page) = if id == TileId::WiFi {
+                (crate::toggles::RadioId::WiFi, "ms-settings:network-wifi")
             } else {
-                crate::toggles::RadioId::Bluetooth
+                (crate::toggles::RadioId::Bluetooth, "ms-settings:bluetooth")
             };
-            if crate::toggles::radio(rid).is_some() {
-                crate::toggles::toggle_radio(rid, post_radios_changed);
-                refresh();
-            } else {
-                // No radio of that kind, or not readable: open its Settings page.
-                hide();
-                apps::open(if id == TileId::WiFi {
-                    "ms-settings:network-wifi"
-                } else {
-                    "ms-settings:bluetooth"
-                });
+            // No radio of that kind, or not readable: open its Settings page.
+            let there = crate::toggles::radio(radio).is_some();
+            if there {
+                crate::toggles::toggle_radio(radio, post_radios_changed);
             }
+            done(there, page);
         }
-        TileId::NightLight => {
-            if crate::toggles::toggle_night_light() {
-                refresh();
-            } else {
-                hide();
-                apps::open("ms-settings:nightlight");
-            }
-        }
-        TileId::Dnd => {
-            if crate::toggles::toggle_dnd() {
-                refresh();
-            } else {
-                hide();
-                apps::open("ms-settings:notifications");
-            }
-        }
+        TileId::NightLight => done(
+            crate::toggles::toggle_night_light(),
+            "ms-settings:nightlight",
+        ),
+        TileId::Dnd => done(crate::toggles::toggle_dnd(), "ms-settings:notifications"),
         TileId::Profile(i) => {
             if let Some(p) = crate::profiles::list().get(i) {
                 crate::profiles::apply(&p.name);
@@ -2789,14 +2645,8 @@ fn run_tile(id: TileId) {
         }
         TileId::Hdr(i) => {
             let d = crate::toggles::hdr_displays().into_iter().nth(i);
-            if d.as_ref()
-                .is_some_and(|d| crate::toggles::set_hdr(d, !d.on))
-            {
-                refresh();
-            } else {
-                hide();
-                apps::open("ms-settings:display-hdr");
-            }
+            let set = d.is_some_and(|d| crate::toggles::set_hdr(&d, !d.on));
+            done(set, "ms-settings:display-hdr");
         }
         TileId::Zone(i) => {
             let target = with_menu(|m| m.layout_target().map(|h| (h, m.gap))).flatten();
@@ -2848,28 +2698,20 @@ fn dip_point(lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         crate::find::WM_BECKON_FOUND => {
-            let got = with_menu(|m| {
-                let ours = m.visible && wparam.0 as u64 == m.found_gen;
-                if !ours || !crate::find::take_results(m.found_gen, &mut m.found_extra) {
-                    return false;
+            rebuilt(|m| {
+                let ours = m.late.take(wparam);
+                if ours {
+                    m.rebuild_keep_selection();
                 }
-                m.rebuild_keep_selection();
-                true
+                ours
             });
-            if got == Some(true) {
-                layout_and_paint();
-            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             // Clicking anywhere else closes the menu. Focus can bounce while the
             // menu is being brought to the front; that is not a click-away.
-            let settling = with_menu(|m| {
-                windows::Win32::System::SystemInformation::GetTickCount64()
-                    .saturating_sub(m.opened_at)
-                    < 400
-            })
-            .unwrap_or(false);
+            let settling = with_menu(|m| crate::util::now_ms().saturating_sub(m.opened_at) < 400)
+                .unwrap_or(false);
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && crate::popup::is_open()
             {
                 // A Beckon menu of ours took focus; it hands it back.
@@ -2890,29 +2732,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MENU_RADIOS => {
-            let shown = with_menu(|m| {
-                if m.visible && m.section == MenuSection::QuickSettings {
-                    m.rebuild_keep_selection();
-                    true
-                } else {
-                    false
-                }
-            });
-            if shown == Some(true) {
-                layout_and_paint();
-            }
+            refresh_quick();
             LRESULT(0)
         }
         WM_MENU_NAMES => {
-            let shown = with_menu(|m| {
-                if m.visible {
-                    m.rebuild_keep_selection();
-                }
-                m.visible
-            });
-            if shown == Some(true) {
-                layout_and_paint();
-            }
+            on_media();
             LRESULT(0)
         }
         WM_MENU_REACTIVATE => {
@@ -3141,8 +2965,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let s = m.scale();
                 let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
                 let h = m.size_px.1 as f32 / s;
-                let strip_top = h - footer_h(m.footer.len()) - m.pins_h();
-                if m.pins_shown() && y >= strip_top && y < h - footer_h(m.footer.len()) {
+                let strip_top = h - FOOTER_H - m.pins_h();
+                if m.pins_shown() && y >= strip_top && y < h - FOOTER_H {
                     let moved = m.scroll_pins(-crate::util::wheel_steps(wparam, 1.0));
                     return moved.then_some(true);
                 }
@@ -3270,16 +3094,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return LRESULT(0);
                 }
                 if let Some(i) = with_menu(|m| m.pin_at(x, y)).flatten() {
-                    open_bar_pin(hwnd, i);
+                    open_bar_pin(i);
                     return LRESULT(0);
                 }
                 if let Some(it) = with_menu(|m| m.footer_at(x, y)).flatten() {
                     if press_footer(it) {
-                        let main = with_menu(|m| m.main);
-                        hide();
-                        if let Some(main) = main {
-                            it.run(main);
-                        }
+                        hide_and_run(it);
                     }
                     return LRESULT(0);
                 }
@@ -3397,15 +3217,15 @@ fn app_sliders() -> Vec<Row> {
     let apps = crate::audio::quick_apps(MAX, &shown);
     let rows = apps
         .iter()
-        .map(|a| Row {
-            kind: Kind::Slider(
-                SliderId::App(app_id(&a.key)),
-                (a.volume() * 100.0).round() as u32,
-            ),
-            title: a.name.clone(),
-            subtitle: String::new(),
-            header: None,
-            score: 0,
+        .map(|a| {
+            Row::new(
+                Kind::Slider(
+                    SliderId::App(app_id(&a.key)),
+                    (a.volume() * 100.0).round() as u32,
+                ),
+                a.name.clone(),
+                "",
+            )
         })
         .collect();
     QUICK_APPS.with(|q| *q.borrow_mut() = apps);
@@ -3433,13 +3253,9 @@ fn toggle_app_slider(id: u64) {
 /// by clicking another app, else give the menu its focus back. True if the
 /// menu is still open.
 fn after_popup(hwnd: HWND) -> bool {
-    if crate::popup::lost_focus() {
+    if !crate::popup::give_back(hwnd) {
         hide();
         return false;
-    }
-    unsafe {
-        crate::winlist::activate(hwnd);
-        let _ = SetFocus(Some(hwnd));
     }
     paint();
     true
@@ -3455,6 +3271,14 @@ pub fn ask(items: Vec<crate::popup::Item>, theme: Theme) -> Option<usize> {
     picked
 }
 
+fn hide_and_run(it: crate::footer::Item) {
+    let main = with_menu(|m| m.main);
+    hide();
+    if let Some(main) = main {
+        it.run(main);
+    }
+}
+
 /// The ☰ button: the configured pop-up items.
 fn commands_menu(hwnd: HWND) {
     let (Some(theme), Some(items), Some(anchor)) = (
@@ -3462,15 +3286,7 @@ fn commands_menu(hwnd: HWND) {
         with_menu(|m| m.popup.clone()),
         with_menu(|m| {
             let r = m.cmd_rect?;
-            let s = m.scale();
-            let mut wr = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(m.hwnd, &mut wr);
-            }
-            Some(POINT {
-                x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
-                y: wr.top + (r.y * s) as i32,
-            })
+            Some(crate::panel::top_center(m.hwnd, r, m.scale()))
         })
         .flatten(),
     ) else {
@@ -3488,32 +3304,20 @@ fn commands_menu(hwnd: HWND) {
     if !press_footer(it) {
         return;
     }
-    let main = with_menu(|m| m.main);
-    hide();
-    if let Some(main) = main {
-        it.run(main);
-    }
+    hide_and_run(it);
 }
 
 /// Screen point at the top centre of a pin cell, for lists opened from it.
 fn pin_anchor(i: usize) -> Option<POINT> {
     with_menu(|m| {
         let (r, _) = m.pin_rects.iter().find(|(_, x)| *x == i)?;
-        let s = m.scale();
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(m.hwnd, &mut wr);
-        }
-        Some(POINT {
-            x: wr.left + ((r.x + r.w / 2.0) * s) as i32,
-            y: wr.top + (r.y * s) as i32,
-        })
+        Some(crate::panel::top_center(m.hwnd, *r, m.scale()))
     })
     .flatten()
 }
 
 /// Opens a mirrored bar pin: launches it, or opens a folder or group's list.
-fn open_bar_pin(_hwnd: HWND, i: usize) {
+fn open_bar_pin(i: usize) {
     let Some((pin, running)) = with_menu(|m| {
         m.bar_pins
             .get(i)
@@ -3683,7 +3487,7 @@ fn pin_menu(hwnd: HWND, i: usize) {
         layout_and_paint();
     };
     match picked {
-        Some(OPEN) => open_bar_pin(hwnd, i),
+        Some(OPEN) => open_bar_pin(i),
         Some(NEW) => {
             hide();
             crate::pins::launch(&pin);
@@ -3722,14 +3526,7 @@ fn pin_menu(hwnd: HWND, i: usize) {
 /// Frees the hidden panel's drawing buffers (see `app::schedule_trim`); the
 /// next paint grows them back.
 pub fn trim() {
-    with_menu(|m| {
-        if unsafe { IsWindowVisible(m.hwnd).as_bool() } {
-            return;
-        }
-        if let Some(s) = m.surface.as_mut() {
-            let _ = s.resize(1, 1);
-        }
-    });
+    with_menu(|m| Surface::trim(&mut m.surface, m.hwnd));
 }
 
 #[cfg(test)]

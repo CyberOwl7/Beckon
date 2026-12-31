@@ -136,6 +136,13 @@ impl Parser {
         }
     }
 
+    /// Whether the % here is followed by a number: then it means the rest of a
+    /// division, not percent.
+    fn divides(&self) -> bool {
+        let next = self.s.get(self.i + 1);
+        next.is_some_and(|c| c.is_ascii_digit() || *c == '(')
+    }
+
     fn product(&mut self) -> Option<f64> {
         let mut v = self.unary()?;
         loop {
@@ -143,12 +150,7 @@ impl Parser {
                 v *= self.unary()?;
             } else if self.eat('/') || self.eat('÷') {
                 v /= self.unary()?;
-            } else if self.peek() == Some('%')
-                && self
-                    .s
-                    .get(self.i + 1)
-                    .is_some_and(|c| c.is_ascii_digit() || *c == '(')
-            {
+            } else if self.peek() == Some('%') && self.divides() {
                 self.i += 1;
                 v %= self.unary()?;
             } else if matches!(self.peek(), Some('(')) {
@@ -213,12 +215,7 @@ impl Parser {
                     return None;
                 }
                 v = (1..=v as u64).map(|n| n as f64).product();
-            } else if self.peek() == Some('%')
-                && !self
-                    .s
-                    .get(self.i + 1)
-                    .is_some_and(|c| c.is_ascii_digit() || *c == '(')
-            {
+            } else if self.peek() == Some('%') && !self.divides() {
                 self.i += 1;
                 v /= 100.0;
             } else {
