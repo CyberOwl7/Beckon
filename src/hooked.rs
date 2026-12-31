@@ -77,6 +77,7 @@ mod tests {
     #[test]
     fn finds_only_dlls_that_are_loaded() {
         assert!(loaded("KERNEL32.dll"));
-        assert!(!loaded("RTSSHooks64.dll"));
+        // Not a real overlay: RivaTuner loads itself into this test too.
+        assert!(!loaded("beckon-no-such-overlay.dll"));
     }
 }
