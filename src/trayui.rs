@@ -76,15 +76,10 @@ impl Popup {
         crate::util::lparam_dip(lparam, self.scale())
     }
 
-    /// Shrinks a hidden popup's drawing buffers to 1x1 (memory back to the
-    /// system); [`Popup::surface`] grows them again on the next paint.
+    /// Shrinks a hidden popup's drawing buffers; [`Popup::surface`] grows them
+    /// again on the next paint.
     pub fn trim(&mut self) {
-        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-            return;
-        }
-        if let Some(s) = self.surface.as_mut() {
-            let _ = s.resize(1, 1);
-        }
+        Surface::trim(&mut self.surface, self.hwnd);
     }
 
     /// A handle to fade the popup with, once it has been drawn.

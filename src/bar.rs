@@ -559,7 +559,7 @@ fn group_active(windows: &[isize], active: Option<HWND>) -> bool {
 /// dash for more. Accent-colored and wider when the app is in front. Symbols
 /// rather than a number, so the count can't be mistaken for unread messages.
 #[allow(clippy::too_many_arguments)]
-fn draw_running(
+pub(crate) fn draw_running(
     p: &crate::render::Painter,
     r: RectF,
     py: f32,
@@ -4283,16 +4283,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DROPFILES => {
             // Files dropped on the bar are pinned to the start menu.
-            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            use windows::Win32::UI::Shell::{DragFinish, HDROP};
             let hdrop = HDROP(wparam.0 as *mut _);
-            let mut paths = Vec::new();
-            let n = DragQueryFileW(hdrop, u32::MAX, None);
-            for i in 0..n {
-                let len = DragQueryFileW(hdrop, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(hdrop, i, Some(&mut buf));
-                paths.push(String::from_utf16_lossy(&buf[..len]));
-            }
+            let paths = util::dropped_files(hdrop);
             let mut pt = POINT::default();
             let _ = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt);
             DragFinish(hdrop);

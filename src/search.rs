@@ -107,17 +107,7 @@ fn score_as(query: &str, text: &str, app: bool) -> Option<u32> {
     let mut gaps = 0u32;
     let mut it = t.chars();
     for qc in q.chars().filter(|c| !c.is_whitespace()) {
-        let mut found = false;
-        for tc in it.by_ref() {
-            if tc == qc {
-                found = true;
-                break;
-            }
-            gaps += 1;
-        }
-        if !found {
-            return None;
-        }
+        gaps += it.position(|tc| tc == qc)? as u32;
     }
     // Letters scattered across a long name ("wifi" in "Golf With Your
     // Friends") are noise, not a match.

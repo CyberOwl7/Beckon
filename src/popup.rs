@@ -12,9 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -248,11 +246,32 @@ fn finish(result: Option<usize>) {
     }
 }
 
+fn with_level<R>(depth: usize, f: impl FnOnce(&mut Level) -> R) -> Option<R> {
+    LEVELS.with(|l| l.borrow_mut().get_mut(depth).map(f))
+}
+
+/// The depth of the last open menu, where keys go.
+fn deepest() -> usize {
+    LEVELS.with(|l| l.borrow().len()).saturating_sub(1)
+}
+
 fn ours(hwnd: HWND) -> bool {
     LEVELS.with(|l| {
         l.try_borrow()
             .map_or(true, |l| l.iter().any(|v| v.hwnd == hwnd))
     })
+}
+
+/// After a pop-up closed: gives the focus back to the window it was opened
+/// from. False if the pop-up was dismissed by clicking another app: that one
+/// keeps the focus.
+pub fn give_back(hwnd: HWND) -> bool {
+    if lost_focus() {
+        return false;
+    }
+    crate::winlist::activate(hwnd);
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+    true
 }
 
 /// Shows `items` at the pointer and waits. Returns the picked item's id, or
@@ -425,28 +444,7 @@ fn open_level(items: Vec<Item>, place: Place) {
     let depth = LEVELS.with(|l| l.borrow().len());
     // The first menu takes focus (so clicking elsewhere closes it and keys
     // reach it); submenus don't.
-    let ex = if depth == 0 {
-        WINDOW_EX_STYLE(0)
-    } else {
-        WS_EX_NOACTIVATE
-    };
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
-            &windows::core::HSTRING::from(CLASS),
-            w!("Beckon"),
-            WS_POPUP,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            GetModuleHandleW(None).ok().map(|m| m.into()),
-            None,
-        )
-    };
-    let Ok(hwnd) = hwnd else {
+    let Some(hwnd) = crate::panel::list_window(CLASS, depth == 0, POINT { x, y }, (w, h)) else {
         if depth == 0 {
             finish(None);
         }
@@ -509,10 +507,8 @@ fn close_from(depth: usize) {
         }
     });
     if depth > 0 {
-        LEVELS.with(|l| {
-            if let Some(p) = l.borrow_mut().get_mut(depth - 1) {
-                p.open_child = None;
-            }
+        with_level(depth - 1, |p| {
+            p.open_child = None;
         });
     }
     for l in gone {
@@ -647,12 +643,7 @@ fn item_at(depth: usize, y_px: i32) -> Option<usize> {
     LEVELS.with(|l| {
         let l = l.try_borrow().ok()?;
         let lv = l.get(depth)?;
-        let y = y_px as f32 / (lv.dpi as f32 / 96.0) + lv.scroll;
-        lv.items
-            .iter()
-            .enumerate()
-            .find(|(i, it)| y >= lv.tops[*i] && y < lv.tops[*i] + it.height())
-            .map(|(i, _)| i)
+        lv.item_at(y_px)
     })
 }
 
@@ -698,18 +689,14 @@ fn open_sub(depth: usize, i: usize, select_first: bool) -> bool {
         let Some(r) = item_screen_rect(depth, i) else {
             return false;
         };
-        LEVELS.with(|l| {
-            if let Some(lv) = l.borrow_mut().get_mut(depth) {
-                lv.open_child = Some(i);
-            }
+        with_level(depth, |lv| {
+            lv.open_child = Some(i);
         });
         open_level(items, Place::Beside(r));
     }
     if select_first {
-        LEVELS.with(|l| {
-            if let Some(lv) = l.borrow_mut().get_mut(depth + 1) {
-                lv.hover = lv.items.iter().position(|it| it.selectable());
-            }
+        with_level(depth + 1, |lv| {
+            lv.hover = lv.items.iter().position(|it| it.selectable());
         });
     }
     repaint_all();
@@ -735,11 +722,9 @@ fn aimed_at_child(depth: usize) -> bool {
 /// Leaves the submenu of the level at `depth` up until the pointer turns away
 /// from it or rests.
 fn hold_child(depth: usize) {
-    LEVELS.with(|l| {
-        if let Some(lv) = l.borrow_mut().get_mut(depth) {
-            lv.held = true;
-            unsafe { SetTimer(Some(lv.hwnd), TIMER_AIM, AIM_REST, None) };
-        }
+    with_level(depth, |lv| {
+        lv.held = true;
+        unsafe { SetTimer(Some(lv.hwnd), TIMER_AIM, AIM_REST, None) };
     });
 }
 
@@ -799,6 +784,13 @@ impl Level {
             + PAD
     }
 
+    /// The item under window y (pixels).
+    fn item_at(&self, y: i32) -> Option<usize> {
+        let y = y as f32 / (self.dpi as f32 / 96.0) + self.scroll;
+        let mut items = self.items.iter().zip(&self.tops);
+        items.position(|(it, top)| y >= *top && y < top + it.height())
+    }
+
     /// The items moved under a pointer that didn't: highlight the one there.
     fn hover_again(&mut self) {
         let pt = util::pointer();
@@ -806,13 +798,7 @@ impl Level {
         if x < 0 || x >= self.size.0 || y < 0 || y >= self.size.1 {
             return;
         }
-        let y = y as f32 * 96.0 / self.dpi as f32 + self.scroll;
-        self.hover = self
-            .items
-            .iter()
-            .zip(&self.tops)
-            .position(|(it, top)| y >= *top && y < top + it.height())
-            .filter(|&i| self.items[i].selectable());
+        self.hover = self.item_at(y).filter(|&i| self.items[i].selectable());
     }
 
     fn scroll_by(&mut self, by: f32) {
@@ -827,26 +813,24 @@ impl Level {
 
 /// Keeps item `i` of the level at `depth` scrolled into view.
 fn scroll_into_view(depth: usize, i: usize) {
-    LEVELS.with(|l| {
-        if let Some(lv) = l.borrow_mut().get_mut(depth) {
-            let s = lv.dpi as f32 / 96.0;
-            let view = lv.size.1 as f32 / s - 2.0 * PAD;
-            let top = lv.tops[i] - PAD;
-            let bottom = top + lv.items[i].height();
-            if top < lv.scroll {
-                lv.coast.stop();
-                lv.scroll = top;
-            } else if bottom > lv.scroll + view {
-                lv.coast.stop();
-                lv.scroll = bottom - view;
-            }
+    with_level(depth, |lv| {
+        let s = lv.dpi as f32 / 96.0;
+        let view = lv.size.1 as f32 / s - 2.0 * PAD;
+        let top = lv.tops[i] - PAD;
+        let bottom = top + lv.items[i].height();
+        if top < lv.scroll {
+            lv.coast.stop();
+            lv.scroll = top;
+        } else if bottom > lv.scroll + view {
+            lv.coast.stop();
+            lv.scroll = bottom - view;
         }
     });
 }
 
 fn on_key(vk: VIRTUAL_KEY) {
     // Keys act on the deepest open menu.
-    let depth = LEVELS.with(|l| l.borrow().len()).saturating_sub(1);
+    let depth = deepest();
     let step = |dir: i32| {
         let next = LEVELS.with(|l| {
             let mut l = l.borrow_mut();
@@ -899,14 +883,12 @@ fn on_key(vk: VIRTUAL_KEY) {
             }
         }
         VK_HOME | VK_END => {
-            LEVELS.with(|l| {
-                if let Some(lv) = l.borrow_mut().get_mut(depth) {
-                    lv.hover = if vk == VK_HOME {
-                        lv.items.iter().position(|it| it.selectable())
-                    } else {
-                        lv.items.iter().rposition(|it| it.selectable())
-                    };
-                }
+            with_level(depth, |lv| {
+                lv.hover = if vk == VK_HOME {
+                    lv.items.iter().position(|it| it.selectable())
+                } else {
+                    lv.items.iter().rposition(|it| it.selectable())
+                };
             });
             let h = LEVELS.with(|l| l.borrow().get(depth).and_then(|v| v.hover));
             if let Some(i) = h {
@@ -921,7 +903,7 @@ fn on_key(vk: VIRTUAL_KEY) {
 /// A letter jumps to the next item whose text starts with it.
 fn on_char(c: char) {
     let c = c.to_lowercase().next().unwrap_or(c);
-    let depth = LEVELS.with(|l| l.borrow().len()).saturating_sub(1);
+    let depth = deepest();
     let hit = LEVELS.with(|l| {
         let mut l = l.borrow_mut();
         let lv = l.get_mut(depth)?;
@@ -998,13 +980,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some(depth) = depth_of(target) else {
                 return LRESULT(0);
             };
-            LEVELS.with(|l| {
-                if let Some(lv) = l.borrow_mut().get_mut(depth) {
-                    let by = -delta as f32 / 120.0 * row_h() * 3.0;
-                    let by = lv.coast.turn(lv.hwnd, delta, by);
-                    lv.scroll_by(by);
-                    lv.hover_again();
-                }
+            with_level(depth, |lv| {
+                let by = -delta as f32 / 120.0 * row_h() * 3.0;
+                let by = lv.coast.turn(lv.hwnd, delta, by);
+                lv.scroll_by(by);
+                lv.hover_again();
             });
             close_from(depth + 1);
             repaint_all();

@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
@@ -421,11 +421,6 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
         "ms-settings:multitasking",
     ),
     (
-        "Activation",
-        "license product key",
-        "ms-settings:activation",
-    ),
-    (
         "Projecting to this PC",
         "miracast wireless display",
         "ms-settings:project",
@@ -551,11 +546,6 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
         "Color filters",
         "colour blind filters",
         "ms-settings:easeofaccess-colorfilter",
-    ),
-    (
-        "Contrast themes",
-        "high contrast",
-        "ms-settings:easeofaccess-highcontrast",
     ),
     (
         "Live captions",
@@ -693,315 +683,226 @@ const MORE_SETTINGS: &[(&str, &str, &str)] = &[
 ];
 
 /// Control Panel applets and system tools (name, words, command line).
-const TOOLS: &[(&str, &str, &str, &str)] = &[
-    (
-        "Control Panel",
-        "classic control panel",
-        "control.exe",
-        "Tool",
-    ),
-    (
-        "Device Manager",
-        "drivers hardware devices",
-        "devmgmt.msc",
-        "Tool",
-    ),
+const TOOLS: &[(&str, &str, &str)] = &[
+    ("Control Panel", "classic control panel", "control.exe"),
+    ("Device Manager", "drivers hardware devices", "devmgmt.msc"),
     (
         "Disk Management",
         "partition format volumes",
         "diskmgmt.msc",
-        "Tool",
     ),
-    ("Services", "windows services", "services.msc", "Tool"),
-    ("Event Viewer", "logs events errors", "eventvwr.msc", "Tool"),
-    ("Task Scheduler", "scheduled tasks", "taskschd.msc", "Tool"),
-    ("Computer Management", "manage", "compmgmt.msc", "Tool"),
-    ("Registry Editor", "regedit registry", "regedit.exe", "Tool"),
-    (
-        "Task Manager",
-        "processes performance",
-        "taskmgr.exe",
-        "Tool",
-    ),
+    ("Services", "windows services", "services.msc"),
+    ("Event Viewer", "logs events errors", "eventvwr.msc"),
+    ("Task Scheduler", "scheduled tasks", "taskschd.msc"),
+    ("Computer Management", "manage", "compmgmt.msc"),
+    ("Registry Editor", "regedit registry", "regedit.exe"),
+    ("Task Manager", "processes performance", "taskmgr.exe"),
     (
         "Safely remove hardware",
         "eject usb drive unplug",
         "rundll32.exe shell32.dll,Control_RunDLL hotplug.dll",
-        "Tool",
     ),
-    (
-        "Resource Monitor",
-        "resmon performance",
-        "resmon.exe",
-        "Tool",
-    ),
-    ("Performance Monitor", "perfmon", "perfmon.exe", "Tool"),
+    ("Resource Monitor", "resmon performance", "resmon.exe"),
+    ("Performance Monitor", "perfmon", "perfmon.exe"),
     (
         "System Information",
         "msinfo hardware specs",
         "msinfo32.exe",
-        "Tool",
     ),
-    (
-        "System Configuration",
-        "msconfig boot",
-        "msconfig.exe",
-        "Tool",
-    ),
-    ("Group Policy", "gpedit policy", "gpedit.msc", "Tool"),
-    ("Local Security Policy", "secpol", "secpol.msc", "Tool"),
-    (
-        "Windows Firewall",
-        "firewall advanced security",
-        "wf.msc",
-        "Tool",
-    ),
-    (
-        "Disk Cleanup",
-        "cleanmgr free space",
-        "cleanmgr.exe",
-        "Tool",
-    ),
+    ("System Configuration", "msconfig boot", "msconfig.exe"),
+    ("Group Policy", "gpedit policy", "gpedit.msc"),
+    ("Local Security Policy", "secpol", "secpol.msc"),
+    ("Windows Firewall", "firewall advanced security", "wf.msc"),
+    ("Disk Cleanup", "cleanmgr free space", "cleanmgr.exe"),
     (
         "Defragment and Optimize Drives",
         "defrag trim",
         "dfrgui.exe",
-        "Tool",
     ),
-    ("Character Map", "symbols charmap", "charmap.exe", "Tool"),
-    ("On-Screen Keyboard", "osk keyboard", "osk.exe", "Tool"),
-    ("DirectX Diagnostic Tool", "dxdiag", "dxdiag.exe", "Tool"),
+    ("Character Map", "symbols charmap", "charmap.exe"),
+    ("On-Screen Keyboard", "osk keyboard", "osk.exe"),
+    ("DirectX Diagnostic Tool", "dxdiag", "dxdiag.exe"),
     (
         "Windows Memory Diagnostic",
         "ram memory test",
         "mdsched.exe",
-        "Tool",
     ),
-    ("ODBC Data Sources", "odbc", "odbcad32.exe", "Tool"),
-    ("Certificates", "certmgr", "certmgr.msc", "Tool"),
-    (
-        "Local Users and Groups",
-        "lusrmgr users",
-        "lusrmgr.msc",
-        "Tool",
-    ),
+    ("ODBC Data Sources", "odbc", "odbcad32.exe"),
+    ("Certificates", "certmgr", "certmgr.msc"),
+    ("Local Users and Groups", "lusrmgr users", "lusrmgr.msc"),
+];
+
+/// The same for the pages of the Control Panel.
+const APPLETS: &[(&str, &str, &str)] = &[
     (
         "User Accounts",
         "netplwiz automatic login users",
         "netplwiz.exe",
-        "Control Panel",
     ),
     (
         "Credential Manager",
         "passwords saved credentials",
         "control.exe /name Microsoft.CredentialManager",
-        "Control Panel",
     ),
     (
         "System Properties",
         "computer name advanced system settings",
         "SystemPropertiesAdvanced.exe",
-        "Control Panel",
     ),
     (
         "Environment Variables",
         "path env variables",
         "rundll32.exe sysdm.cpl,EditEnvironmentVariables",
-        "Control Panel",
     ),
     (
         "Performance Options",
         "visual effects virtual memory pagefile",
         "SystemPropertiesPerformance.exe",
-        "Control Panel",
     ),
     (
         "System Protection",
         "restore point system restore",
         "SystemPropertiesProtection.exe",
-        "Control Panel",
     ),
     (
         "Remote settings",
         "remote assistance",
         "SystemPropertiesRemote.exe",
-        "Control Panel",
     ),
     (
         "Network Connections",
         "adapters ncpa ethernet wifi adapter",
         "control.exe ncpa.cpl",
-        "Control Panel",
     ),
     (
         "Network and Sharing Center",
         "sharing network",
         "control.exe /name Microsoft.NetworkAndSharingCenter",
-        "Control Panel",
     ),
     (
         "Sound (Control Panel)",
         "playback recording mmsys audio devices",
         "control.exe mmsys.cpl",
-        "Control Panel",
     ),
     (
         "Mouse properties",
         "pointer double-click speed main.cpl",
         "control.exe main.cpl",
-        "Control Panel",
     ),
     (
         "Keyboard properties",
         "repeat rate cursor blink",
         "control.exe main.cpl,@1",
-        "Control Panel",
     ),
     (
         "Power Options",
         "power plan high performance lid",
         "control.exe powercfg.cpl",
-        "Control Panel",
     ),
     (
         "Programs and Features",
         "uninstall appwiz programs",
         "control.exe appwiz.cpl",
-        "Control Panel",
     ),
     (
         "Windows Features",
         "optional features turn windows features on off hyper-v wsl",
         "OptionalFeatures.exe",
-        "Control Panel",
     ),
     (
         "Screen saver",
         "screensaver screen saver lock timeout",
         "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,screensaver,@screensaver",
-        "Control Panel",
     ),
     (
         "Desktop icons",
         "this pc recycle bin icons",
         "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,,0",
-        "Control Panel",
     ),
     (
         "Date and Time (Control Panel)",
         "timedate clock",
         "control.exe timedate.cpl",
-        "Control Panel",
     ),
     (
         "Region (Control Panel)",
         "intl formats",
         "control.exe intl.cpl",
-        "Control Panel",
     ),
     (
         "Internet Options",
         "inetcpl proxy ie",
         "control.exe inetcpl.cpl",
-        "Control Panel",
     ),
     (
         "Folder Options",
         "file explorer options hidden files extensions",
         "control.exe folders",
-        "Control Panel",
     ),
     (
         "Indexing Options",
         "search index",
         "control.exe srchadmin.dll",
-        "Control Panel",
     ),
-    (
-        "Color Management",
-        "icc profile colour",
-        "colorcpl.exe",
-        "Control Panel",
-    ),
+    ("Color Management", "icc profile colour", "colorcpl.exe"),
+    // "control.exe printers" opens Settings instead.
     (
         "Devices and Printers",
         "printers devices",
-        // "control.exe printers" opens Settings instead.
         "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}",
-        "Control Panel",
     ),
     (
         "Recovery (Control Panel)",
         "restore recovery drive",
         "control.exe /name Microsoft.Recovery",
-        "Control Panel",
     ),
     (
         "Backup and Restore (Windows 7)",
         "backup restore",
         "control.exe /name Microsoft.BackupAndRestore",
-        "Control Panel",
     ),
     (
         "File History",
         "backup history",
         "control.exe /name Microsoft.FileHistory",
-        "Control Panel",
     ),
     (
         "Security and Maintenance",
         "action center maintenance",
         "control.exe wscui.cpl",
-        "Control Panel",
     ),
     (
         "Windows Tools",
         "administrative tools",
         "control.exe admintools",
-        "Control Panel",
     ),
     (
         "Game Controllers",
         "joystick gamepad joy.cpl",
         "control.exe joy.cpl",
-        "Control Panel",
     ),
-    (
-        "Phone and Modem",
-        "telephon",
-        "control.exe telephon.cpl",
-        "Control Panel",
-    ),
+    ("Phone and Modem", "telephon", "control.exe telephon.cpl"),
     (
         "Ease of Access Center",
         "accessibility",
         "control.exe /name Microsoft.EaseOfAccessCenter",
-        "Control Panel",
     ),
     (
         "Sync Center",
         "offline files",
         "control.exe /name Microsoft.SyncCenter",
-        "Control Panel",
     ),
     (
         "Storage Spaces",
         "storage pool",
         "control.exe /name Microsoft.StorageSpaces",
-        "Control Panel",
     ),
     (
         "BitLocker",
         "drive encryption",
         "control.exe /name Microsoft.BitLockerDriveEncryption",
-        "Control Panel",
     ),
-    (
-        "Mail (Outlook)",
-        "mail profiles",
-        "control.exe mlcfg32.cpl",
-        "Control Panel",
-    ),
+    ("Mail (Outlook)", "mail profiles", "control.exe mlcfg32.cpl"),
 ];
 
 /// Windows' own list of Control Panel tasks (the "All Tasks" folder):
@@ -1127,7 +1028,9 @@ pub fn settings(q: &str) -> Vec<(u32, Found)> {
             push(s, name, uri, "Settings");
         }
     }
-    for (name, words, cmd, kind) in TOOLS {
+    let tools = TOOLS.iter().map(|t| (t, "Tool"));
+    let applets = APPLETS.iter().map(|t| (t, "Control Panel"));
+    for ((name, words, cmd), kind) in tools.chain(applets) {
         if let Some(s) = setting_score(q, name, words) {
             // Some come only with other editions of Windows, or with Office.
             if crate::cpltasks::leads_nowhere(cmd) {
@@ -1160,7 +1063,9 @@ struct Request {
     tabs: bool,
 }
 
+/// The number of the last search.
 static GEN: AtomicU64 = AtomicU64::new(0);
+
 /// What the worker has found.
 struct Results {
     /// The search it is for.
@@ -1209,7 +1114,7 @@ pub fn browser_name(exe: &str) -> Option<&'static str> {
 
 /// Starts a search for files and tabs; `notify` gets `WM_BECKON_FOUND` with
 /// the returned generation when results are ready. Call on the UI thread.
-pub fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
+fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let q = query.trim();
     if q.is_empty() || (!files && !tabs) {
@@ -1243,10 +1148,41 @@ pub fn request(query: &str, notify: HWND, files: bool, tabs: bool) -> u64 {
     gen
 }
 
+/// The files and tabs found for what is typed in a menu, which come later
+/// than the rest.
+#[derive(Default)]
+pub struct Late {
+    pub found: Vec<(u32, Found)>,
+    gen: u64,
+    query: String,
+}
+
+impl Late {
+    /// Starts a search if `q` is new; `notify` hears of the results.
+    pub fn ask(&mut self, q: &str, notify: HWND, on: &crate::config::Search) {
+        if q != self.query {
+            self.query = q.to_string();
+            keep_matching(&mut self.found, q);
+            self.gen = request(q, notify, on.files, on.tabs);
+        }
+    }
+
+    /// Takes the results a WM_BECKON_FOUND announced. False if they are not
+    /// for this search.
+    pub fn take(&mut self, wparam: WPARAM) -> bool {
+        wparam.0 as u64 == self.gen && take_results(self.gen, &mut self.found)
+    }
+
+    pub fn clear(&mut self) {
+        self.found.clear();
+        self.query.clear();
+    }
+}
+
 /// Puts what search `gen` found so far into `found`. Until that is all, what
 /// was kept from the search before stays (see `keep_matching`). False if there
 /// is nothing from it.
-pub fn take_results(gen: u64, found: &mut Vec<(u32, Found)>) -> bool {
+fn take_results(gen: u64, found: &mut Vec<(u32, Found)>) -> bool {
     let Ok(r) = RESULTS.lock() else { return false };
     if r.gen != gen {
         return false;
@@ -1261,7 +1197,7 @@ pub fn take_results(gen: u64, found: &mut Vec<(u32, Found)>) -> bool {
 
 /// Something else is typed: of what the last search `found`, what fits that
 /// too stays until the new search answers, so the list doesn't blink.
-pub fn keep_matching(found: &mut Vec<(u32, Found)>, q: &str) {
+fn keep_matching(found: &mut Vec<(u32, Found)>, q: &str) {
     if q.is_empty() {
         found.clear();
         return;
@@ -1929,13 +1865,15 @@ unsafe fn tab_items_outside_page(
     Ok(out)
 }
 
+fn title_of(tab: &IUIAutomationElement) -> String {
+    let name = unsafe { tab.CurrentName() }.map(|b| String::from_utf16_lossy(&b));
+    clean_tab_title(&name.unwrap_or_default())
+}
+
 fn tab_titles(hwnd: isize) -> windows::core::Result<Vec<String>> {
     let mut out = Vec::new();
     for t in tab_items(hwnd)? {
-        let name = unsafe { t.CurrentName() }
-            .map(|b| String::from_utf16_lossy(&b))
-            .unwrap_or_default();
-        let name = clean_tab_title(&name);
+        let name = title_of(&t);
         if !name.is_empty() {
             out.push(name);
         }
@@ -1961,10 +1899,7 @@ fn clean_tab_title(name: &str) -> String {
 
 fn select_tab(hwnd: isize, title: &str) -> windows::core::Result<()> {
     for t in tab_items(hwnd)? {
-        let name = unsafe { t.CurrentName() }
-            .map(|b| String::from_utf16_lossy(&b))
-            .unwrap_or_default();
-        if clean_tab_title(&name) != title {
+        if title_of(&t) != title {
             continue;
         }
         unsafe {
@@ -2086,7 +2021,10 @@ mod tests {
     fn one_name_means_one_place() {
         // Search shows each name once, so a second place would never open.
         let mut seen: Vec<(&str, &str)> = Vec::new();
-        let tools = TOOLS.iter().map(|(name, _, cmd, _)| (*name, *cmd));
+        let tools = TOOLS
+            .iter()
+            .chain(APPLETS)
+            .map(|(name, _, cmd)| (*name, *cmd));
         let pages = SETTINGS.iter().chain(MORE_SETTINGS);
         for (name, uri) in pages.map(|(name, _, uri)| (*name, *uri)).chain(tools) {
             if let Some((_, first)) = seen.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
