@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::BOOL;
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL,
@@ -39,6 +39,9 @@ static LIST_LOADING: AtomicBool = AtomicBool::new(false);
 const LIST_MS: u64 = 5 * 60 * 1000;
 /// Where Windows keeps the games the Game Bar has recognized.
 const GAME_STORE: &str = r"System\GameConfigStore\Children";
+/// Registered message with which other programs ask Beckon's main window
+/// whether the window in WPARAM is a game. Oopskey uses it to pause.
+pub const IS_GAME_MESSAGE: PCWSTR = w!("Beckon.IsGame");
 /// The last window checked for being a game: (root window, process id, game).
 static LAST_WINDOW: Mutex<(isize, u32, bool)> = Mutex::new((0, 0, false));
 
@@ -98,24 +101,47 @@ fn game_at(pt: POINT) -> bool {
         if w.is_invalid() {
             return false;
         }
-        let root = GetAncestor(w, GA_ROOT);
-        if root.is_invalid() || crate::util::is_own(root) || is_desktop(root) {
-            return false;
+        is_game_window(GetAncestor(w, GA_ROOT))
+    }
+}
+
+/// True when this top-level window belongs to a game, full screen or not. The
+/// answer is kept for the last window asked about.
+fn is_game_window(root: HWND) -> bool {
+    if root.is_invalid() || crate::util::is_own(root) || unsafe { is_desktop(root) } {
+        return false;
+    }
+    let pid = crate::util::pid_of(root);
+    if pid == 0 {
+        return false;
+    }
+    let key = root.0 as isize;
+    {
+        let last = LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0 == key && last.1 == pid {
+            return last.2;
         }
-        let pid = crate::util::pid_of(root);
-        if pid == 0 {
-            return false;
-        }
-        let key = root.0 as isize;
-        {
-            let last = LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-            if last.0 == key && last.1 == pid {
-                return last.2;
-            }
-        }
-        let game = crate::util::exe_of_pid(pid).is_some_and(|e| is_game_exe(&e.to_lowercase()));
-        *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = (key, pid, game);
-        game
+    }
+    let game = crate::util::exe_of_pid(pid).is_some_and(|e| is_game_exe(&e.to_lowercase()));
+    *LAST_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = (key, pid, game);
+    game
+}
+
+/// Answers another program on this PC that asks whether a window is a game
+/// (the message `IS_GAME_MESSAGE`): 2 for yes, 1 for no. 0 is what Windows
+/// answers for a Beckon that doesn't know the message. A game is one that
+/// `is_game_exe` knows, or whatever has exclusive Direct3D full screen. Other
+/// full-screen apps (a browser, a slide show) aren't games. Doesn't depend on
+/// the settings, which are about Beckon's own bar and menu.
+pub fn answer_is_game(window: HWND) -> isize {
+    let exclusive = || unsafe {
+        window == GetForegroundWindow()
+            && SHQueryUserNotificationState().unwrap_or_default() == QUNS_RUNNING_D3D_FULL_SCREEN
+    };
+    if is_game_window(window) || exclusive() {
+        2
+    } else {
+        1
     }
 }
 
@@ -467,6 +493,26 @@ mod tests {
         let class = unsafe { crate::desktop::CLASS.to_string() }.unwrap();
         assert!(super::desktop_class(&class));
         assert!(!super::desktop_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn games_are_told_by_their_folder() {
+        assert!(is_game_exe(
+            r"d:\steam\steamapps\common\portal 2\portal2.exe"
+        ));
+        assert!(is_game_exe(
+            r"c:\program files\epic games\fortnite\game.exe"
+        ));
+        assert!(!is_game_exe(
+            r"c:\program files\epic games\launcher\epicgameslauncher.exe"
+        ));
+        assert!(!is_game_exe(r"c:\windows\notepad.exe"));
+    }
+
+    #[test]
+    fn a_window_that_is_no_game_gets_a_no() {
+        // Not 0, which would mean that this Beckon can't tell.
+        assert_eq!(answer_is_game(HWND::default()), 1);
     }
 
     #[test]

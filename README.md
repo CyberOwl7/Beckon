@@ -522,6 +522,13 @@ the bar hides again when you close what they opened. Settings > General >
 Games has "Stay hidden in full-screen apps and games" (on) and "The menu's
 double-click works in games" (off).
 
+Other programs on the PC can ask Beckon whether a window is a game:
+[Oopskey](https://github.com/CyberOwl7/Oopskey) does, to stop checking the
+typing there. They send the registered window message `Beckon.IsGame` to the
+window of class `Beckon.Main`, with the window in question as WPARAM. The answer
+is 2 for a game (as above, or anything in exclusive Direct3D full screen), 1
+for anything else and 0 from a Beckon that is too old to know.
+
 ### Quiet background apps while gaming
 
 Apps you list (Settings > General > "Quiet background apps while gaming",
