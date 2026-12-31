@@ -181,7 +181,7 @@ impl Action {
 /// when Beckon's menu takes the focus.
 fn close_context_menus() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetForegroundWindow, IsWindowVisible, PostMessageW, WM_CANCELMODE,
+        FindWindowW, GetForegroundWindow, IsWindowVisible, WM_CANCELMODE,
     };
     unsafe {
         let Ok(menu) = FindWindowW(windows::core::w!("#32768"), None) else {
@@ -192,7 +192,7 @@ fn close_context_menus() {
         }
         let fg = GetForegroundWindow();
         if !fg.is_invalid() {
-            let _ = PostMessageW(Some(fg), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            crate::util::post(fg, WM_CANCELMODE, 0, 0);
         }
     }
 }
@@ -802,14 +802,7 @@ impl App {
             // There is no Windows taskbar to fall back to: bring Explorer back.
             // Posted: leaving destroys the main window, whose WM_DESTROY must
             // reach `shutdown`, which can't run while this call holds the app.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(self.hwnd),
-                    crate::shell::WM_BECKON_SHELL_EXIT,
-                    WPARAM(1),
-                    LPARAM(0),
-                );
-            }
+            crate::util::post(self.hwnd, crate::shell::WM_BECKON_SHELL_EXIT, 1, 0);
             return;
         }
         self.paused = !self.paused;
@@ -849,9 +842,7 @@ impl App {
 /// The center of the monitor that holds the focused window (None for the
 /// desktop or no window, where the pointer's monitor is used instead).
 fn focused_monitor_point() -> Option<POINT> {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
-    };
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
     unsafe {
         let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if fg.is_invalid() {
@@ -861,8 +852,7 @@ fn focused_monitor_point() -> Option<POINT> {
             return None;
         }
         // Beckon's own windows (an open menu, Settings) don't count.
-        let mut pid = 0u32;
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+        let pid = crate::util::pid_of(fg);
         if pid == std::process::id() {
             return None;
         }
@@ -870,14 +860,7 @@ fn focused_monitor_point() -> Option<POINT> {
         if m.is_invalid() {
             return None;
         }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(m, &mut mi).as_bool() {
-            return None;
-        }
-        let r = mi.rcMonitor;
+        let r = crate::monitors::info(m)?.rcMonitor;
         Some(POINT {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
@@ -970,14 +953,7 @@ pub fn pack_point(p: POINT) -> LPARAM {
 
 /// Asks the main window to run `action` at `at`.
 pub fn post_action(main: HWND, action: Action, at: POINT) {
-    unsafe {
-        let _ = PostMessageW(
-            Some(main),
-            WM_BECKON_ACTION,
-            WPARAM(action.to_wparam()),
-            pack_point(at),
-        );
-    }
+    crate::util::post(main, WM_BECKON_ACTION, action.to_wparam(), pack_point(at).0);
 }
 
 pub fn unpack_point(l: LPARAM) -> POINT {
@@ -1199,8 +1175,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if crate::start::is_visible() {
                     crate::start::type_char(c);
                 } else {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    let pt = crate::util::pointer();
                     PENDING_TYPED.with(|p| p.set(Some(c)));
                     with_app(|a| a.perform(Action::StartFromKey, Some(pt)));
                 }
@@ -1619,7 +1594,7 @@ unsafe extern "system" fn show_proc(
 ) {
     if id_object == OBJID_WINDOW.0 && taskbar::is_taskbar_window(hwnd) {
         let main = util::isize_to_hwnd(MAIN_HWND.with(|c| c.get()));
-        let _ = PostMessageW(Some(main), WM_BECKON_TASKBAR_SHOWN, WPARAM(0), LPARAM(0));
+        crate::util::post(main, WM_BECKON_TASKBAR_SHOWN, 0, 0);
     }
 }
 
@@ -1645,13 +1620,9 @@ fn watch_taskbar() -> HWINEVENTHOOK {
 }
 
 fn explorer_pid() -> u32 {
-    let mut pid = 0u32;
-    if let Some(h) = taskbar::taskbar_windows().first() {
-        unsafe {
-            GetWindowThreadProcessId(*h, Some(&mut pid));
-        }
-    }
-    pid
+    taskbar::taskbar_windows()
+        .first()
+        .map_or(0, |h| util::pid_of(*h))
 }
 
 /// Watches the config folder on a background thread and pokes the UI thread on change.
@@ -1969,10 +1940,10 @@ pub fn request_quit_for_update() -> bool {
 
 pub fn request_quit() {
     match find_running() {
-        Some(h) => unsafe {
-            let _ = PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
+        Some(h) => {
+            crate::util::post(h, WM_BECKON_QUIT, 0, 0);
             println!("Asked Beckon to quit.");
-        },
+        }
         None => println!("Beckon is not running."),
     }
 }

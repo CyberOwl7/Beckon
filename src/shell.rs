@@ -650,9 +650,7 @@ pub fn explorer_helper(pid: u32, restart: bool) {
 /// or starts Explorer straight away if no Beckon is running.
 pub fn request_explorer() {
     match crate::app::find_running() {
-        Some(h) => unsafe {
-            let _ = PostMessageW(Some(h), WM_BECKON_SHELL_EXIT, WPARAM(1), LPARAM(0));
-        },
+        Some(h) => crate::util::post(h, WM_BECKON_SHELL_EXIT, 1, 0),
         None => {
             if crate::taskbar::primary().is_none() {
                 start_explorer();
@@ -703,14 +701,9 @@ pub fn try_now() {
         spawn_self(&["--shell", "--session"]);
         return;
     };
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(tray, Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(tray);
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) };
-    unsafe {
-        let _ = PostMessageW(Some(tray), WM_EXIT_EXPLORER, WPARAM(0), LPARAM(0));
-    }
+    crate::util::post(tray, WM_EXIT_EXPLORER, 0, 0);
     if let Ok(h) = handle {
         unsafe {
             if WaitForSingleObject(h, 8000) != windows::Win32::Foundation::WAIT_OBJECT_0 {

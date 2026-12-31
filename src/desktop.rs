@@ -18,14 +18,12 @@ pub mod window;
 use std::cell::RefCell;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, RegisterWaitForSingleObject, UnregisterWait, INFINITE,
     WT_EXECUTEONLYONCE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_APP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, WM_APP};
 
 use crate::config::DesktopCfg;
 use crate::util;
@@ -87,9 +85,7 @@ pub fn apply(cfg: &DesktopCfg, main: HWND) {
             // early for a window means it has yet to read them at all.
             Some(helper) if changed => {
                 if let Some(w) = window_of(helper.pid) {
-                    unsafe {
-                        let _ = PostMessageW(Some(w), WM_DESKTOP_RELOAD, WPARAM(0), LPARAM(0));
-                    }
+                    crate::util::post(w, WM_DESKTOP_RELOAD, 0, 0);
                 }
             }
             Some(_) => {}
@@ -136,10 +132,7 @@ fn window_of(pid: u32) -> Option<HWND> {
     let mut last = None;
     loop {
         let w = unsafe { FindWindowExW(None, last, CLASS, PCWSTR::null()) }.ok()?;
-        let mut owner = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(w, Some(&mut owner));
-        }
+        let owner = crate::util::pid_of(w);
         if owner == pid {
             return Some(w);
         }
@@ -150,11 +143,11 @@ fn window_of(pid: u32) -> Option<HWND> {
 /// Thread pool: tells the main window (the context) that the process ended.
 unsafe extern "system" fn ended(ctx: *mut core::ffi::c_void, _timed_out: u8) {
     let ctx = Box::from_raw(ctx as *mut (isize, u32));
-    let _ = PostMessageW(
-        Some(util::isize_to_hwnd(ctx.0)),
+    crate::util::post(
+        util::isize_to_hwnd(ctx.0),
         WM_BECKON_DESKTOP_GONE,
-        WPARAM(ctx.1 as usize),
-        LPARAM(0),
+        ctx.1 as usize,
+        0,
     );
 }
 

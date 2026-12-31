@@ -12,7 +12,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+};
 
 /// Window class of Beckon's hidden main window. The guard and the CLI find it by this name.
 pub const MAIN_CLASS: &str = "Beckon.Main";
@@ -39,14 +41,12 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
 /// Whether the window in front belongs to a program running as administrator.
 /// While it does, Windows keeps mouse and keyboard input from Beckon's hooks.
 pub fn admin_in_front() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     thread_local! {
         static LAST: std::cell::Cell<(isize, u32, bool)> = const { std::cell::Cell::new((0, 0, false)) };
     }
     unsafe {
         let hwnd = GetForegroundWindow();
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let pid = pid_of(hwnd);
         if hwnd.is_invalid() || pid == 0 || pid == std::process::id() {
             return false;
         }
@@ -96,6 +96,57 @@ fn is_admin(pid: u32) -> bool {
 
 pub fn isize_to_hwnd(v: isize) -> HWND {
     HWND(v as *mut core::ffi::c_void)
+}
+
+/// The process a window belongs to (0 if the window is gone).
+pub fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// Whether the window is one of this process's own.
+pub fn is_own(hwnd: HWND) -> bool {
+    pid_of(hwnd) == std::process::id()
+}
+
+/// Posts a message, for when it doesn't matter whether the window is still there.
+pub fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
+    let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) };
+}
+
+/// The text up to the first NUL, or all of it.
+pub fn from_wide(units: &[u16]) -> String {
+    let n = units.iter().position(|c| *c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..n])
+}
+
+/// The UTF-16 text in `bytes` up to the first NUL, or all of it.
+pub fn from_wide_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|c| *c != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Copies a string Windows allocated, and frees it. None if it is null or not
+/// valid UTF-16.
+pub fn take_pwstr(p: PWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+/// [`take_pwstr`], with "" for None.
+pub fn take_text(p: PWSTR) -> String {
+    take_pwstr(p).unwrap_or_default()
 }
 
 /// Where to put something `size` long that should start at `pos`, so that it
@@ -161,9 +212,7 @@ pub fn exe_of_pid(pid: u32) -> Option<String> {
 
 /// Full path of the exe whose window is in front.
 pub fn front_exe() -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    let pid = pid_of(unsafe { GetForegroundWindow() });
     (pid != 0).then(|| exe_of_pid(pid)).flatten()
 }
 
@@ -364,13 +413,9 @@ pub fn track_leave(hwnd: HWND) -> bool {
 /// asks for WM_MOUSELEAVE again. False if the pointer is outside by now, and
 /// the window should act as if it just left.
 pub fn track_leave_after_drag(hwnd: HWND) -> bool {
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
-    let (mut pt, mut rc) = (POINT::default(), RECT::default());
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-        let _ = GetWindowRect(hwnd, &mut rc);
-    }
+    let pt = pointer();
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc) };
     let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
     inside && track_leave(hwnd)
 }
@@ -407,7 +452,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Where the pointer is on the screen.
-pub fn pointer() -> windows::Win32::Foundation::POINT {
+pub fn pointer() -> POINT {
     let mut pt = Default::default();
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
     pt

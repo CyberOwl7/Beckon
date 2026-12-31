@@ -8,13 +8,11 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use windows::core::{Interface, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, WM_APP};
 
 use crate::appgroup::AppId;
 use crate::startmenu::{self, Known, Link};
@@ -72,14 +70,12 @@ pub fn ensure_loaded(notify: HWND) {
                 "apps indexed"
             );
             *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(apps);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(target as *mut _)),
-                    WM_BECKON_APPS_READY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            crate::util::post(
+                crate::util::isize_to_hwnd(target),
+                WM_BECKON_APPS_READY,
+                0,
+                0,
+            );
         });
 }
 
@@ -115,12 +111,6 @@ pub fn with<R>(f: impl FnOnce(&[App]) -> R) -> R {
 
 pub fn all() -> Vec<App> {
     with(<[App]>::to_vec)
-}
-
-pub(crate) unsafe fn take_pwstr(p: windows::core::PWSTR) -> String {
-    let s = p.to_string().unwrap_or_default();
-    CoTaskMemFree(Some(p.0 as *const _));
-    s
 }
 
 /// All apps: Windows' list, and those only the Start Menu's shortcuts have.
@@ -182,7 +172,7 @@ unsafe fn link_of(id: &str, item: &IShellItem) -> Link {
     let text = |key| {
         item.cast::<IShellItem2>()
             .and_then(|i| i.GetString(key))
-            .map(|p| take_pwstr(p))
+            .map(crate::util::take_text)
             .unwrap_or_default()
     };
     Link {
@@ -213,11 +203,11 @@ unsafe fn enumerate() -> windows::core::Result<Vec<(App, String, IShellItem)>> {
         let Some(item) = batch[0].take() else { break };
         let name = item
             .GetDisplayName(SIGDN_NORMALDISPLAY)
-            .map(|p| take_pwstr(p))
+            .map(crate::util::take_text)
             .unwrap_or_default();
         let id = item
             .GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
-            .map(|p| take_pwstr(p))
+            .map(crate::util::take_text)
             .unwrap_or_default();
         if name.is_empty() || id.is_empty() {
             continue;

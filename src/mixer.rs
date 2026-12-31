@@ -11,11 +11,8 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -25,7 +22,6 @@ use crate::theme::Theme;
 use crate::util;
 
 const CLASS: &str = "Beckon.Mixer";
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WIDTH: f32 = 440.0;
 const PAD: f32 = 8.0;
 const TITLE_H: f32 = 40.0;
@@ -406,17 +402,7 @@ fn place() {
     let Some((hwnd, anchor, above, hd)) = with(|m| (m.hwnd, m.anchor, m.above, m.height())) else {
         return;
     };
-    let (work, dpi) = unsafe {
-        let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcMonitor, dx.max(96))
-    };
+    let (work, _, dpi) = crate::monitors::at(anchor);
     let s = dpi as f32 / 96.0;
     let w = (WIDTH * s).round() as i32;
     let h = ((hd * s).round() as i32).min(work.bottom - work.top - 16);
@@ -933,7 +919,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             if !crate::popup::is_open() {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_CLOSE, 0, 0);
             }
             LRESULT(0)
         }
@@ -1077,13 +1063,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip(lparam) {
                 let changed = with(|m| {
                     if !m.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        m.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        m.tracking = crate::util::track_leave(hwnd);
                     }
                     if let Some(row) = m.dragging {
                         let v = m.slider_value(x);

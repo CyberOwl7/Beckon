@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, SYSTEMTIME};
 use windows::Win32::System::SystemInformation::GetSystemTime;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 const KEEP: usize = 500;
 
@@ -66,10 +66,7 @@ pub fn panel(hwnd: HWND, opens: bool) {
 
 /// Another window got the focus.
 pub fn focus(hwnd: HWND) {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(hwnd);
     // The file name only; the report needs no more.
     let exe = crate::util::exe_of_pid(pid).unwrap_or_default();
     let exe = exe.rsplit('\\').next().unwrap_or_default();

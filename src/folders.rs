@@ -5,11 +5,8 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -19,7 +16,6 @@ use crate::theme::Theme;
 use crate::util;
 
 const CLASS: &str = "Beckon.FolderList";
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WIDTH: f32 = 300.0;
 const TITLE_H: f32 = 40.0;
 const ROW_H: f32 = 34.0;
@@ -64,14 +60,12 @@ fn list_dir_soon(path: &str) -> Listing {
             move || {
                 // Fails when the list was closed meanwhile: nothing to tell.
                 if tx.send(list_dir(&path)).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(main as *mut _)),
-                            WM_BECKON_FOLDER_LISTED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    crate::util::post(
+                        crate::util::isize_to_hwnd(main),
+                        WM_BECKON_FOLDER_LISTED,
+                        0,
+                        0,
+                    );
                 }
             }
         });
@@ -329,17 +323,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
             y: r.top,
         },
     };
-    let (work, dpi) = unsafe {
-        let m = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(m, &mut mi);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcWork, dx.max(96))
-    };
+    let (_, work, dpi) = crate::monitors::at(point);
     let s = dpi as f32 / 96.0;
     let (w, h) = ((WIDTH * s).round() as i32, list_height(entries.len(), s));
     let gap = (10.0 * s) as i32;
@@ -666,7 +650,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            crate::util::post(hwnd, WM_CLOSE, 0, 0);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -692,8 +676,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEWHEEL => {
             let rows = crate::util::wheel_steps(wparam, 3.0);
             // The wheel goes to the focused (first) list; scroll the one under the pointer.
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
+            let pt = crate::util::pointer();
             let target = WindowFromPoint(pt);
             let changed = LEVELS.with(|l| {
                 let mut l = l.borrow_mut();
@@ -731,13 +714,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut l = l.borrow_mut();
                 let lv = l.iter_mut().find(|v| v.hwnd == hwnd)?;
                 if !lv.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    lv.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    lv.tracking = crate::util::track_leave(hwnd);
                 }
                 let row = match h {
                     Some((_, Hit::Row(i))) => Some(i),

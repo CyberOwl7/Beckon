@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::{Lines, RectF};
@@ -16,7 +17,6 @@ const W: f32 = 380.0;
 const PAD: f32 = 16.0;
 const BUTTON_H: f32 = 32.0;
 const GAP: f32 = 8.0;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Card {
     popup: Popup,
@@ -105,7 +105,7 @@ pub fn show(title: &str, text: &str, buttons: &[&'static str], answer: fn(Option
             })
         });
     }
-    let (work, dpi) = trayui::monitor_at(POINT { x: 0, y: 0 });
+    let (_, work, dpi) = crate::monitors::at(POINT { x: 0, y: 0 });
     let s = dpi as f32 / 96.0;
     let lines = crate::render::wrap(text, 12.5, 400, W - 2.0 * PAD, 6);
     let tall = height(lines.len());

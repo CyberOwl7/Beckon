@@ -19,11 +19,11 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::search::{fold, score};
 
@@ -1456,14 +1456,12 @@ fn publish(
         };
     }
     *sent = Some(out);
-    unsafe {
-        let _ = PostMessageW(
-            Some(crate::util::isize_to_hwnd(req.notify)),
-            WM_BECKON_FOUND,
-            WPARAM(req.gen as usize),
-            LPARAM(0),
-        );
-    }
+    crate::util::post(
+        crate::util::isize_to_hwnd(req.notify),
+        WM_BECKON_FOUND,
+        req.gen as usize,
+        0,
+    );
 }
 
 fn stale(gen: u64) -> bool {
@@ -1530,8 +1528,7 @@ fn windows_search(q: &str, gen: u64, limit: usize) -> windows::core::Result<Vec<
             let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
                 continue;
             };
-            let path = PathBuf::from(p.to_string().unwrap_or_default());
-            CoTaskMemFree(Some(p.0 as *const _));
+            let path = PathBuf::from(crate::util::take_text(p));
             let Some(f) = file_found(&path) else { continue };
             // The index matches anywhere in the name; rank like everything else.
             let s = score(q, f.title()).unwrap_or(300);

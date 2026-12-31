@@ -107,15 +107,6 @@ fn subkeys(k: &Key) -> Vec<String> {
     out
 }
 
-fn as_string(data: &[u8]) -> String {
-    let wide: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&c| c != 0)
-        .collect();
-    String::from_utf16_lossy(&wide)
-}
-
 fn expand(s: &str) -> String {
     let src = HSTRING::from(s);
     let mut buf = vec![0u16; 4096];
@@ -414,7 +405,7 @@ fn entries(off: &[String]) -> Vec<Entry> {
             if name.eq_ignore_ascii_case("Beckon") {
                 continue; // that is us, already running as the shell
             }
-            let line = as_string(&data);
+            let line = crate::util::from_wide_bytes(&data);
             let switch = Switch::read(list, &name);
             out.push(Entry {
                 exe: exe_of_command(&line),
@@ -614,7 +605,7 @@ fn run_once() {
         if !after {
             delete();
         }
-        run_command(&as_string(&data), "asked to run once");
+        run_command(&crate::util::from_wide_bytes(&data), "asked to run once");
         if after {
             delete();
         }
@@ -666,8 +657,7 @@ fn package_dir(family: &str) -> Option<PathBuf> {
         {
             return None;
         }
-        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&path[..end])))
+        Some(PathBuf::from(crate::util::from_wide(&path)))
     }
 }
 

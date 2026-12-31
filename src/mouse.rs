@@ -361,8 +361,7 @@ fn desktop_at(pt: POINT) -> Option<bool> {
         if !crate::gamemode::desktop_class(&class) {
             return None;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(root, Some(&mut pid));
+        let pid = crate::util::pid_of(root);
         Some(pid == std::process::id())
     }
 }

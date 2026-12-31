@@ -860,15 +860,9 @@ fn offer_startup_list() {
         MB_YESNO | MB_ICONQUESTION,
     ) {
         unsafe {
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
             use windows::Win32::UI::WindowsAndMessaging::*;
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = PostMessageW(
-                Some(beckon),
-                crate::app::WM_BECKON_STARTUP_APPS,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            crate::util::post(beckon, crate::app::WM_BECKON_STARTUP_APPS, 0, 0);
         }
     }
 }

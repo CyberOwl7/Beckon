@@ -7,7 +7,7 @@
 //! since Windows 7); Beckon reads the shell links stored in it. Anything that
 //! can't be read is simply left out.
 
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::*;
@@ -167,8 +167,14 @@ fn recent(app_id: &str) -> Vec<Entry> {
         let n = arr.GetCount().unwrap_or(0);
         for i in 0..n {
             if let Ok(item) = arr.GetAt::<IShellItem>(i) {
-                let name = take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok());
-                let path = take(item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok());
+                let name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .map(crate::util::take_text)
+                    .unwrap_or_default();
+                let path = item
+                    .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                    .map(crate::util::take_text)
+                    .unwrap_or_default();
                 if !path.is_empty() {
                     out.push(Entry {
                         title: if name.is_empty() { path.clone() } else { name },
@@ -184,17 +190,6 @@ fn recent(app_id: &str) -> Vec<Entry> {
         }
     }
     out
-}
-
-fn take(p: Option<PWSTR>) -> String {
-    match p {
-        Some(p) if !p.is_null() => unsafe {
-            let s = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as *const _));
-            s
-        },
-        _ => String::new(),
-    }
 }
 
 /// CLSID_ShellLink as it is stored: {00021401-0000-0000-C000-000000000046}.
@@ -274,7 +269,7 @@ fn link_entry(link: &IShellLinkW) -> Option<Entry> {
         let mut title = store
             .as_ref()
             .and_then(|s| s.GetValue(&PKEY_Title).ok())
-            .map(|v| take(PropVariantToStringAlloc(&v).ok()))
+            .and_then(|v| crate::util::take_pwstr(PropVariantToStringAlloc(&v).ok()?))
             .unwrap_or_default();
         if title.is_empty() {
             let mut d = [0u16; 512];
@@ -304,8 +299,7 @@ fn link_entry(link: &IShellLinkW) -> Option<Entry> {
 }
 
 fn from_buf(b: &[u16]) -> String {
-    let n = b.iter().position(|c| *c == 0).unwrap_or(b.len());
-    String::from_utf16_lossy(&b[..n]).trim().to_string()
+    crate::util::from_wide(b).trim().to_string()
 }
 
 #[cfg(test)]

@@ -20,9 +20,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_APP};
 
 use crate::config::Updates;
 use crate::state::State;
@@ -111,14 +111,7 @@ pub fn check(notify: HWND, force: bool) {
                 }
             };
             if found || force {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(crate::util::isize_to_hwnd(notify)),
-                        WM_BECKON_UPDATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                crate::util::post(crate::util::isize_to_hwnd(notify), WM_BECKON_UPDATE, 0, 0);
             }
         });
 }
@@ -530,14 +523,13 @@ fn fetch_in_background(notify: HWND, r: Release) {
                     *le = Some(e);
                 }
             }
-            unsafe {
-                let _ = PostMessageW(
-                    Some(crate::util::isize_to_hwnd(notify)),
-                    WM_BECKON_UPDATE,
-                    WPARAM(if failed { SHOW_ONLY } else { 0 }),
-                    LPARAM(0),
-                );
-            }
+            let what = if failed { SHOW_ONLY } else { 0 };
+            crate::util::post(
+                crate::util::isize_to_hwnd(notify),
+                WM_BECKON_UPDATE,
+                what,
+                0,
+            );
         });
     if spawned.is_err() {
         DOWNLOADING.store(false, Ordering::Relaxed);

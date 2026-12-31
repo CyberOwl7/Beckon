@@ -153,19 +153,6 @@ fn load() -> Loaded {
     compose(main, whole, added)
 }
 
-fn dpi_of(mon: HMONITOR) -> u32 {
-    let (mut x, mut y) = (96u32, 96u32);
-    unsafe {
-        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(
-            mon,
-            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
-            &mut x,
-            &mut y,
-        );
-    }
-    x.max(96)
-}
-
 fn colorref(c: crate::render::Rgba) -> COLORREF {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     COLORREF(b(c.0) | (b(c.1) << 8) | (b(c.2) << 16))
@@ -196,18 +183,10 @@ fn open(theme: Theme) {
         };
         RegisterClassW(&wc);
 
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        let mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let dpi = dpi_of(mon);
+        let p = crate::util::pointer();
+        let (_, wa, dpi) = crate::monitors::at(p);
         let k = dpi as f32 / 96.0;
         let (w, h) = ((W as f32 * k) as i32, (H as f32 * k) as i32);
-        let wa = mi.rcWork;
         let x = (p.x - w / 2).clamp(wa.left + 8, (wa.right - w - 8).max(wa.left));
         let y = (p.y - h / 2).clamp(wa.top + 8, (wa.bottom - h - 8).max(wa.top));
 
@@ -227,20 +206,8 @@ fn open(theme: Theme) {
         ) else {
             return;
         };
-        let dark: i32 = theme.dark as i32;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            4,
-        );
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &round as *const _ as *const _,
-            4,
-        );
+        crate::panel::dark_frame(hwnd, theme.dark);
+        crate::panel::set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
 
         let font = CreateFontW(
             -((14.0 * k) as i32),
@@ -491,7 +458,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     FillRect(hdc, &rc, st.bg);
-                    let k = dpi_of(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) as f32 / 96.0;
+                    let k = crate::monitors::dpi_of_window(hwnd) as f32 / 96.0;
                     let old = SelectObject(hdc, st.title_font.into());
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, colorref(st.theme.text_dim));
@@ -524,7 +491,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 // Clicking elsewhere closes it (after this message returns).
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_CLOSE, 0, 0);
             }
             LRESULT(0)
         }

@@ -832,8 +832,7 @@ pub fn app_process_window(hwnd: HWND) -> HWND {
 }
 
 pub fn exe_path(hwnd: HWND) -> Option<String> {
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let pid = crate::util::pid_of(hwnd);
     if pid == 0 {
         return None;
     }

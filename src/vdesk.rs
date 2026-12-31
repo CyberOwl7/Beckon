@@ -153,10 +153,7 @@ pub fn move_window(hwnd: HWND, index: usize) -> Result<(), String> {
         return Err("That desktop no longer exists".into());
     };
     // The public API can move our own windows.
-    let mut pid = 0u32;
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(hwnd);
     if pid == std::process::id() {
         let r = unsafe {
             let m: IVirtualDesktopManager =
