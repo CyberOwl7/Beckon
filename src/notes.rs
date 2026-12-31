@@ -235,12 +235,12 @@ fn create() -> windows::core::Result<HWND> {
 }
 
 /// Notes grouped by app, apps in order of their newest note.
-fn groups(notes: &[Note]) -> Vec<(String, Vec<Note>)> {
-    let mut out: Vec<(String, Vec<Note>)> = Vec::new();
+fn groups(notes: &[Note]) -> Vec<(&str, Vec<&Note>)> {
+    let mut out: Vec<(&str, Vec<&Note>)> = Vec::new();
     for n in notes {
         match out.iter_mut().find(|(a, _)| *a == n.app) {
-            Some((_, v)) => v.push(n.clone()),
-            None => out.push((n.app.clone(), vec![n.clone()])),
+            Some((_, v)) => v.push(n),
+            None => out.push((&n.app, vec![n])),
         }
     }
     out
@@ -350,11 +350,10 @@ impl Panel {
 
     /// What the pointer is on changed. False if it is the same.
     fn hover_at(&mut self, x: f32, y: f32) -> bool {
-        let (t, c) = self.hit(x, y);
         let (t, c) = if self.bar.held() {
             (None, None)
         } else {
-            (t, c)
+            self.hit(x, y)
         };
         let changed = t != self.hover || c != self.hover_card;
         (self.hover, self.hover_card) = (t, c);
@@ -363,11 +362,7 @@ impl Panel {
 
     fn render(&mut self) -> bool {
         let (wp, hp) = self.size;
-        if self.surface.is_none() {
-            self.surface = Surface::panel(self.hwnd, wp as u32, hp as u32).ok();
-        } else if let Some(s) = self.surface.as_mut() {
-            let _ = s.resize(wp as u32, hp as u32);
-        }
+        let _ = Surface::fit(&mut self.surface, self.hwnd, self.size);
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
@@ -496,7 +491,7 @@ impl Panel {
                                 theme.text_dim,
                             );
                             let xr = RectF::new(body.x + body.w - 30.0, y + 3.0, 26.0, 24.0);
-                            let t = Target::ClearApp(app.clone());
+                            let t = Target::ClearApp(app.to_string());
                             if hover.as_ref() == Some(&t) {
                                 p.fill_round_rect(xr, 6.0, theme.hover);
                             }
@@ -799,7 +794,7 @@ fn draw_calendar(
     if let Some(ev) = events {
         let r = RectF::new(area.x, y, area.w, CAL_EVENTS_H - 8.0);
         p.fill_round_rect(r, 6.0, card);
-        let (sy, sm, sd) = cal::civil_from_days(sel);
+        let (_, sm, sd) = cal::civil_from_days(sel);
         let label = if sel == today {
             "Today".to_string()
         } else {
@@ -809,7 +804,6 @@ fn draw_calendar(
                 cal::month_name(sm)
             )
         };
-        let _ = sy;
         p.text(
             &label,
             RectF::new(r.x + 12.0, r.y + 4.0, r.w - 24.0, 22.0),
@@ -833,14 +827,12 @@ fn draw_calendar(
             cal::Events::Unavailable(why) => {
                 if why == cal::ACCESS_OFF {
                     line(p, 0, cal::ACCESS_OFF, true);
-                } else {
-                    line(p, 0, &format!("No calendar events ({why})"), true);
-                }
-                if why == cal::ACCESS_OFF {
                     targets.push((
                         RectF::new(r.x + 12.0, r.y + 26.0, r.w - 24.0, 20.0),
                         Target::CalAccess,
                     ));
+                } else {
+                    line(p, 0, &format!("No calendar events ({why})"), true);
                 }
             }
             cal::Events::Ready(list) => {

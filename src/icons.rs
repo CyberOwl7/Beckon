@@ -1,6 +1,6 @@
 //! Icons as Direct2D bitmaps, loaded at the pixel size they are drawn at and cached.
 //!
-//! Every icon goes through one pipeline (`finish`): its pixels are read, their
+//! Every icon goes through one pipeline (`pixels`): its pixels are read, their
 //! alpha is checked (the shell hands out both straight and premultiplied
 //! bitmaps, and treating straight alpha as premultiplied makes edges glow and
 //! hidden pixels show as stray colors), a bigger image is shrunk once with a
@@ -848,7 +848,8 @@ fn hicon_bitmap(
     // WIC turns the icon (and its mask, for icons without alpha) into
     // straight-alpha BGRA.
     let src = unsafe { wic.CreateBitmapFromHICON(icon) }.ok()?;
-    finish(&src.cast().ok()?, Alpha::Straight, px, wic, gfx)
+    let px = pixels(&src.cast().ok()?, Alpha::Straight, px, wic)?;
+    bitmap(&px, gfx)
 }
 
 /// What alpha the source pixels carry.
@@ -917,17 +918,6 @@ fn fit(w: u32, h: u32, px: u32) -> (u32, u32) {
             px,
         )
     }
-}
-
-/// Reads `src`, fixes its alpha, shrinks it to fit `px` and makes the D2D bitmap.
-fn finish(
-    src: &IWICBitmapSource,
-    alpha: Alpha,
-    px: u32,
-    wic: &IWICImagingFactory,
-    gfx: &crate::render::Gfx,
-) -> Option<ID2D1Bitmap> {
-    bitmap(&pixels(src, alpha, px, wic)?, gfx)
 }
 
 /// An icon's finished pixels: premultiplied BGRA, already at its drawn size.

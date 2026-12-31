@@ -268,16 +268,7 @@ fn fill_patch(
     radius: f32,
     color: Rgba,
 ) -> windows::core::Result<()> {
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        ..Default::default()
-    };
+    let props = super::bitmap_props(96.0, super::OPTIONS_TARGET);
     let (x, y) = (at.x as f32, at.y as f32);
     let rect = D2D_RECT_F {
         left: x,

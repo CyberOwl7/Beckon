@@ -3,9 +3,7 @@
 
 use std::cell::RefCell;
 
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -222,14 +220,8 @@ pub fn toggle(index: usize, pin: &Pin, anchor: POINT, above: bool, theme: Theme)
 }
 
 pub fn close_all() {
-    let levels = LEVELS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     OPEN_PIN.with(|c| c.set(None));
-    for l in levels {
-        unsafe {
-            crate::trail::panel(l.hwnd, false);
-            let _ = DestroyWindow(l.hwnd);
-        }
-    }
+    close_from(0);
 }
 
 fn close_from(depth: usize) {
@@ -343,28 +335,8 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
     let depth = LEVELS.with(|l| l.borrow().len());
     // The first list takes focus (so a click elsewhere closes it); sublists don't,
     // so the first stays active.
-    let ex = if depth == 0 {
-        WINDOW_EX_STYLE(0)
-    } else {
-        WS_EX_NOACTIVATE
-    };
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
-            &windows::core::HSTRING::from(CLASS),
-            w!("Beckon"),
-            WS_POPUP,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            GetModuleHandleW(None).ok().map(|m| m.into()),
-            None,
-        )
-    };
-    let Ok(hwnd) = hwnd else { return };
+    let window = crate::panel::list_window(CLASS, depth == 0, POINT { x, y }, (w, h));
+    let Some(hwnd) = window else { return };
     crate::panel::round(hwnd);
     LEVELS.with(|l| {
         l.borrow_mut().push(Level {

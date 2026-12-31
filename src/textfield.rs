@@ -150,94 +150,50 @@ impl TextField {
             .map_or(self.text.len(), |c| i + c.len_utf8())
     }
 
+    fn at(&self, i: usize) -> Option<char> {
+        self.text[i..].chars().next()
+    }
+
+    fn before(&self, i: usize) -> Option<char> {
+        self.text[..i].chars().next_back()
+    }
+
+    /// Goes back from `i` over characters that are `in_run`.
+    fn back_while(&self, i: usize, in_run: impl Fn(char) -> bool) -> usize {
+        self.text[..i].trim_end_matches(in_run).len()
+    }
+
+    /// Goes on from `i` over characters that are `in_run`.
+    fn on_while(&self, i: usize, in_run: impl Fn(char) -> bool) -> usize {
+        self.text.len() - self.text[i..].trim_start_matches(in_run).len()
+    }
+
     /// Start of the word before `i` (Ctrl+Left): skips spaces, then word chars.
     pub fn word_left(&self, i: usize) -> usize {
-        let mut j = i;
-        while j > 0 {
-            let p = self.prev_boundary(j);
-            if !self.text[p..j].chars().all(char::is_whitespace) {
-                break;
-            }
-            j = p;
-        }
-        if j == 0 {
-            return 0;
-        }
-        let first = self.text[self.prev_boundary(j)..j]
-            .chars()
-            .next()
-            .unwrap_or(' ');
+        let j = self.back_while(i, char::is_whitespace);
+        let Some(first) = self.before(j) else {
+            return j;
+        };
         let word = is_word(first);
-        while j > 0 {
-            let p = self.prev_boundary(j);
-            let c = self.text[p..j].chars().next().unwrap_or(' ');
-            if c.is_whitespace() || is_word(c) != word {
-                break;
-            }
-            j = p;
-        }
-        j
+        self.back_while(j, |c| !c.is_whitespace() && is_word(c) == word)
     }
 
     /// Start of the next word after `i` (Ctrl+Right): skips the current word, then spaces.
     pub fn word_right(&self, i: usize) -> usize {
-        let n = self.text.len();
-        let mut j = i;
-        if let Some(c) = self.text[j..].chars().next() {
-            if !c.is_whitespace() {
-                let word = is_word(c);
-                while j < n {
-                    let c = self.text[j..].chars().next().unwrap_or(' ');
-                    if c.is_whitespace() || is_word(c) != word {
-                        break;
-                    }
-                    j = self.next_boundary(j);
-                }
-            }
-        }
-        while j < n {
-            let c = self.text[j..].chars().next().unwrap_or(' ');
-            if !c.is_whitespace() {
-                break;
-            }
-            j = self.next_boundary(j);
-        }
-        j
+        let word = self.at(i).is_some_and(is_word);
+        let j = self.on_while(i, |c| !c.is_whitespace() && is_word(c) == word);
+        self.on_while(j, char::is_whitespace)
     }
 
     /// The word (or run of spaces) around `i`, for double-click.
     pub fn word_at(&self, i: usize) -> (usize, usize) {
         let i = i.min(self.text.len());
-        let Some(c) = self.text[i..]
-            .chars()
-            .next()
-            .or_else(|| self.text[..i].chars().next_back())
-        else {
+        let Some(c) = self.at(i).or_else(|| self.before(i)) else {
             return (0, 0);
         };
-        let at = if i == self.text.len() {
-            self.prev_boundary(i)
-        } else {
-            i
-        };
         let class = |c: char| (c.is_whitespace(), is_word(c));
-        let k = class(c);
-        let mut a = at;
-        while a > 0 {
-            let p = self.prev_boundary(a);
-            if class(self.text[p..a].chars().next().unwrap_or(' ')) != k {
-                break;
-            }
-            a = p;
-        }
-        let mut b = at;
-        while b < self.text.len() {
-            if class(self.text[b..].chars().next().unwrap_or(' ')) != k {
-                break;
-            }
-            b = self.next_boundary(b);
-        }
-        (a, b)
+        let same = |other: char| class(other) == class(c);
+        (self.back_while(i, same), self.on_while(i, same))
     }
 
     /// Moves the caret to `i`; with `extend`, keeps the anchor so the selection grows.
@@ -360,18 +316,7 @@ impl TextField {
         } else {
             self.prev_boundary(self.caret)
         };
-        self.checkpoint(if word {
-            EditKind::Other
-        } else {
-            EditKind::Deleting
-        });
-        self.text.replace_range(from..self.caret, "");
-        self.caret = from;
-        self.anchor = from;
-        if word {
-            self.break_run();
-        }
-        true
+        self.remove(from, self.caret, word)
     }
 
     /// Delete (Ctrl: to the start of the next word).
@@ -387,13 +332,19 @@ impl TextField {
         } else {
             self.next_boundary(self.caret)
         };
+        self.remove(self.caret, to, word)
+    }
+
+    /// Deletes a character, or a `word` (which is its own undo step).
+    fn remove(&mut self, from: usize, to: usize, word: bool) -> bool {
         self.checkpoint(if word {
             EditKind::Other
         } else {
             EditKind::Deleting
         });
-        self.text.replace_range(self.caret..to, "");
-        self.anchor = self.caret;
+        self.text.replace_range(from..to, "");
+        self.caret = from;
+        self.anchor = from;
         if word {
             self.break_run();
         }
