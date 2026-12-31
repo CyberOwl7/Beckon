@@ -14,17 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONULL,
+    MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WindowFromPoint, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -101,11 +99,10 @@ fn game_at(pt: POINT) -> bool {
             return false;
         }
         let root = GetAncestor(w, GA_ROOT);
-        if root.is_invalid() || is_ours(root) || is_desktop(root) {
+        if root.is_invalid() || crate::util::is_own(root) || is_desktop(root) {
             return false;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(root, Some(&mut pid));
+        let pid = crate::util::pid_of(root);
         if pid == 0 {
             return false;
         }
@@ -214,7 +211,7 @@ fn game_monitor() -> Option<isize> {
 fn detect() -> Option<isize> {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || is_ours(fg) || is_desktop(fg) {
+        if fg.is_invalid() || crate::util::is_own(fg) || is_desktop(fg) {
             return None;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
@@ -238,13 +235,9 @@ fn detect() -> Option<isize> {
 /// The window reaches all edges of the monitor, as a borderless full-screen
 /// window does. With nothing docked, a maximized window does too.
 unsafe fn covers(hwnd: HWND, mon: HMONITOR) -> bool {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+    let Some(mi) = crate::monitors::info(mon) else {
         return false;
-    }
+    };
     let m = mi.rcMonitor;
     let mut r = RECT::default();
     GetWindowRect(hwnd, &mut r).is_ok()
@@ -385,12 +378,6 @@ pub fn covered(monitor: HMONITOR) -> bool {
         let _ = EnumWindows(Some(each), LPARAM(&mut look as *mut _ as isize));
     }
     look.found
-}
-
-pub unsafe fn is_ours(hwnd: HWND) -> bool {
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    pid == std::process::id()
 }
 
 pub unsafe fn is_desktop(hwnd: HWND) -> bool {

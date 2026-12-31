@@ -3,7 +3,7 @@
 //! reserved screen space is released.
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
@@ -40,11 +40,7 @@ pub fn is_taskbar_window(hwnd: HWND) -> bool {
 /// tray host window of a running Beckon (same class name), whichever
 /// Beckon process asks. Used by the updater, a separate process.
 pub fn explorer_primary() -> Option<HWND> {
-    let beckon = crate::app::find_running().map(|h| {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        pid
-    });
+    let beckon = crate::app::find_running().map(|h| crate::util::pid_of(h));
     let me = std::process::id();
     let mut after: Option<HWND> = None;
     unsafe {
@@ -52,8 +48,7 @@ pub fn explorer_primary() -> Option<HWND> {
             if h.is_invalid() {
                 break;
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
+            let pid = crate::util::pid_of(h);
             if pid != me && Some(pid) != beckon {
                 return Some(h);
             }
@@ -73,8 +68,7 @@ pub fn primary() -> Option<HWND> {
             if h.is_invalid() {
                 break;
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
+            let pid = crate::util::pid_of(h);
             if pid != me {
                 return Some(h);
             }
@@ -166,7 +160,7 @@ pub fn broadcast_taskbar_created() {
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         if msg != 0 {
-            let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0));
+            crate::util::post(HWND_BROADCAST, msg, 0, 0);
         }
     }
 }

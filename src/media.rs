@@ -17,11 +17,11 @@ use std::time::Duration;
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// Posted to the main window when what's playing changes.
 pub const WM_BECKON_MEDIA: u32 = WM_APP + 42;
@@ -536,14 +536,7 @@ pub fn start(notify: HWND) {
                     changed
                 });
                 if changed {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(crate::util::isize_to_hwnd(notify)),
-                            WM_BECKON_MEDIA,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    crate::util::post(crate::util::isize_to_hwnd(notify), WM_BECKON_MEDIA, 0, 0);
                 }
             }
         });

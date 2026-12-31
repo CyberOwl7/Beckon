@@ -6,9 +6,9 @@
 
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -92,14 +92,7 @@ pub fn request_access(notify: HWND) {
         op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(
             move |_, _| {
                 forget_access();
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(target as *mut _)),
-                        WM_BECKON_NOTES,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                crate::util::post(crate::util::isize_to_hwnd(target), WM_BECKON_NOTES, 0, 0);
                 Ok(())
             },
         ))
@@ -239,14 +232,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
                 }
             }
         }
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(target as *mut _)),
-                WM_BECKON_NOTES,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(target), WM_BECKON_NOTES, 0, 0);
     }
 }
 

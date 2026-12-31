@@ -95,9 +95,8 @@ fn just_now(stopped: u64, now: u64) -> bool {
 
 /// The process of a window and when it started; None if the window is gone.
 fn owner(window: isize) -> Option<(u32, u64)> {
-    let mut pid = 0u32;
+    let pid = crate::util::pid_of(crate::util::isize_to_hwnd(window));
     unsafe {
-        GetWindowThreadProcessId(crate::util::isize_to_hwnd(window), Some(&mut pid));
         if pid == 0 {
             return None;
         }

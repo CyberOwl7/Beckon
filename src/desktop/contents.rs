@@ -57,12 +57,7 @@ impl Drop for Id {
 
 /// The full name of an item of the desktop folder: a path, or "::{...}".
 pub fn name_of(id: *const ITEMIDLIST) -> Option<String> {
-    unsafe {
-        let name = SHGetNameFromIDList(id, SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
-        let text = name.to_string().ok();
-        CoTaskMemFree(Some(name.0 as *const _));
-        text
-    }
+    util::take_pwstr(unsafe { SHGetNameFromIDList(id, SIGDN_DESKTOPABSOLUTEPARSING) }.ok()?)
 }
 
 struct Places {

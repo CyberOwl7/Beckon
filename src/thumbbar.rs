@@ -78,10 +78,7 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         return false;
     }
     let hwnd = wparam.0 as isize;
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(crate::util::isize_to_hwnd(hwnd));
     if pid == 0 || lparam.0 == 0 {
         return true;
     }
@@ -293,12 +290,10 @@ pub fn buttons(hwnd: HWND) -> Vec<Button> {
 
 /// Tells the app its button was clicked.
 pub fn click(hwnd: HWND, id: u32) {
-    unsafe {
-        let _ = PostMessageW(
-            Some(hwnd),
-            WM_COMMAND,
-            WPARAM((THBN_CLICKED << 16) | (id as usize & 0xFFFF)),
-            LPARAM(0),
-        );
-    }
+    crate::util::post(
+        hwnd,
+        WM_COMMAND,
+        (THBN_CLICKED << 16) | (id as usize & 0xFFFF),
+        0,
+    );
 }

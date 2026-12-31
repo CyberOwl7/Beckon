@@ -323,11 +323,11 @@ static OWNERS: std::sync::Mutex<Vec<(u32, isize, isize)>> = std::sync::Mutex::ne
 unsafe extern "system" fn owner_exited(ctx: *mut core::ffi::c_void, _timed_out: u8) {
     let h = TRAY_HWND.load(std::sync::atomic::Ordering::Relaxed);
     if h != 0 {
-        let _ = PostMessageW(
-            Some(HWND(h as *mut _)),
+        crate::util::post(
+            crate::util::isize_to_hwnd(h),
             WM_TRAY_OWNER_GONE,
-            WPARAM(ctx as usize),
-            LPARAM(0),
+            ctx as usize,
+            0,
         );
     }
 }
@@ -338,10 +338,7 @@ fn watch_owner(hwnd: isize) {
     use windows::Win32::System::Threading::{
         OpenProcess, RegisterWaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, WT_EXECUTEONLYONCE,
     };
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(util::isize_to_hwnd(hwnd), Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(util::isize_to_hwnd(hwnd));
     if pid == 0 || pid == std::process::id() {
         return;
     }
@@ -521,8 +518,7 @@ fn forward(wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
 }
 
 fn wide_str(buf: &[u16]) -> String {
-    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
+    crate::util::from_wide(buf)
 }
 
 fn same_icon(i: &TrayIcon, nid: &NotifyIconData32) -> bool {
@@ -906,14 +902,7 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 }
             }
             if changed != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(notify),
-                        WM_BECKON_TRAY_CHANGED,
-                        WPARAM(changed),
-                        LPARAM(0),
-                    );
-                }
+                crate::util::post(notify, WM_BECKON_TRAY_CHANGED, changed, 0);
             }
             LRESULT(ok as isize)
         }
@@ -956,11 +945,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unwatch(Some(wparam.0 as u32));
             if prune() {
                 if let Some(notify) = with(|t| t.notify) {
-                    let _ = PostMessageW(
-                        Some(notify),
+                    crate::util::post(
+                        notify,
                         WM_BECKON_TRAY_CHANGED,
-                        WPARAM(CHANGED_BAR | CHANGED_FLYOUT),
-                        LPARAM(0),
+                        CHANGED_BAR | CHANGED_FLYOUT,
+                        0,
                     );
                 }
             }
@@ -1019,9 +1008,8 @@ pub fn click(id: u64, kind: Click, anchor: POINT) {
     if icon.callback == 0 || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
-    let mut pid = 0u32;
+    let pid = crate::util::pid_of(hwnd);
     unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if kind != Click::Hover {
             let _ = AllowSetForegroundWindow(pid);
             crate::startwin::user_opened(&icon.exe);

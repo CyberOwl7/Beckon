@@ -8,7 +8,6 @@ use std::cell::RefCell;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -194,13 +193,7 @@ fn create(theme: Theme) -> windows::core::Result<HWND> {
             Some(inst.into()),
             None,
         )?;
-        let dark = theme.dark as i32;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            4,
-        );
+        crate::panel::dark_frame(hwnd, theme.dark);
         let edit = WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN) as u32);
         let note = edit | WINDOW_STYLE(ES_AUTOVSCROLL as u32);
         let text = note | WS_HSCROLL | WINDOW_STYLE((ES_AUTOHSCROLL | ES_NOHIDESEL) as u32);
@@ -611,7 +604,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let (id, code) = (wparam.0 & 0xFFFF, (wparam.0 >> 16) as u32);
             if id == IDCANCEL.0 as usize {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_CLOSE, 0, 0);
             } else if code == BN_CLICKED && lparam.0 != 0 {
                 command(id);
             }
@@ -788,12 +781,7 @@ mod tests {
         };
         // The control with the focus after `key`.
         let press = |key: VIRTUAL_KEY| unsafe {
-            let _ = PostMessageW(
-                Some(GetFocus()),
-                WM_KEYDOWN,
-                WPARAM(key.0 as usize),
-                LPARAM(1),
-            );
+            crate::util::post(GetFocus(), WM_KEYDOWN, key.0 as usize, 1);
             run(50);
             GetDlgCtrlID(GetFocus()) as usize
         };

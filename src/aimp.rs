@@ -117,14 +117,7 @@ pub fn start() {
 fn post(msg: u32, wparam: usize) {
     let h = WINDOW.load(Ordering::Acquire);
     if h != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(crate::util::isize_to_hwnd(h)),
-                msg,
-                WPARAM(wparam),
-                LPARAM(0),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(h), msg, wparam, 0);
     }
 }
 
@@ -148,8 +141,7 @@ pub fn command(c: Cmd) {
 pub fn exe() -> Option<String> {
     unsafe {
         let h = FindWindowW(REMOTE, None).ok()?;
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
+        let pid = crate::util::pid_of(h);
         crate::util::exe_of_pid(pid)
     }
 }

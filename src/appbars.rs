@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, LPARAM, RECT};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -77,14 +77,7 @@ fn alive(h: isize) -> bool {
 
 fn notify(bar: &Bar, code: usize, l: isize) {
     if bar.callback != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(crate::util::isize_to_hwnd(bar.hwnd)),
-                bar.callback,
-                WPARAM(code),
-                LPARAM(l),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(bar.hwnd), bar.callback, code, l);
     }
 }
 
@@ -166,14 +159,7 @@ pub const WM_BECKON_WORK_AREA: u32 = WM_APP + 61;
 /// Updates the work area from the main message loop, not inside an app-bar
 /// call: the change is broadcast to every window, Beckon's bars included.
 fn update_work_area_soon() {
-    unsafe {
-        let _ = PostMessageW(
-            Some(crate::app::main_hwnd()),
-            WM_BECKON_WORK_AREA,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
+    crate::util::post(crate::app::main_hwnd(), WM_BECKON_WORK_AREA, 0, 0);
 }
 
 /// Answers one app-bar message. `abd` is read and, where the message returns a
@@ -284,8 +270,7 @@ fn taskbar_rect() -> Option<(RECT, u32)> {
     let ours: Vec<Bar> = bars
         .into_iter()
         .filter(|b| {
-            let mut p = 0u32;
-            unsafe { GetWindowThreadProcessId(crate::util::isize_to_hwnd(b.hwnd), Some(&mut p)) };
+            let p = crate::util::pid_of(crate::util::isize_to_hwnd(b.hwnd));
             p == pid
         })
         .collect();
@@ -302,11 +287,7 @@ fn taskbar_rect() -> Option<(RECT, u32)> {
     let on_primary = |r: &RECT| unsafe {
         use windows::Win32::Graphics::Gdi::*;
         let m = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(m, &mut mi).as_bool() && mi.dwFlags & MONITORINFOF_PRIMARY != 0
+        crate::monitors::info(m).is_some_and(|mi| mi.dwFlags & MONITORINFOF_PRIMARY != 0)
     };
     let pick = ours
         .iter()

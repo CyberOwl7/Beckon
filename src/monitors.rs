@@ -1,10 +1,10 @@
 //! Monitor enumeration, numbered left to right starting at 1.
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, DISPLAY_DEVICEW,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+    DISPLAY_DEVICEW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
@@ -31,17 +31,27 @@ unsafe extern "system" fn collect(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LP
     BOOL(1)
 }
 
-/// The scale (as DPI) of the monitor a window is on.
-pub fn dpi_of_window(hwnd: HWND) -> u32 {
+/// The scale (as DPI) of a monitor, at least 96.
+pub fn dpi(h: HMONITOR) -> u32 {
     let (mut dx, mut dy) = (96u32, 96u32);
-    unsafe {
-        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-    }
-    dx
+    let _ = unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+    dx.max(96)
 }
 
-fn info(h: HMONITOR) -> Option<MONITORINFO> {
+/// The scale (as DPI) of the monitor a window is on.
+pub fn dpi_of_window(hwnd: HWND) -> u32 {
+    dpi(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The monitor at (or nearest to) `p`: all of it, its work area, and its DPI.
+pub fn at(p: POINT) -> (RECT, RECT, u32) {
+    let m = unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
+    let mi = info(m).unwrap_or_default();
+    (mi.rcMonitor, mi.rcWork, dpi(m))
+}
+
+/// What Windows says of a monitor; None if it is gone.
+pub fn info(h: HMONITOR) -> Option<MONITORINFO> {
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -94,16 +104,12 @@ pub fn all() -> Vec<Monitor> {
         .into_iter()
         .filter_map(|h| {
             let mi = info(h)?;
-            let (mut dx, mut dy) = (96u32, 96u32);
-            unsafe {
-                let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            }
             Some(Monitor {
                 handle: h,
                 number: 0,
                 rect: mi.rcMonitor,
                 work: mi.rcWork,
-                dpi: dx.max(96),
+                dpi: dpi(h),
             })
         })
         .collect();

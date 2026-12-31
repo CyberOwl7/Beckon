@@ -13,9 +13,9 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO};
+use windows::Win32::Graphics::Gdi::MonitorFromWindow;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::{RectF, Rgba};
@@ -36,7 +36,6 @@ const GAP: f32 = 8.0;
 const TITLE_H: f32 = 28.0;
 const HEAD_H: f32 = 28.0;
 const TOP_H: f32 = 36.0;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
@@ -240,24 +239,13 @@ fn build(all: bool, keep: Option<HWND>, closing: Option<HWND>) {
     let fg = unsafe { GetForegroundWindow() };
     // The switcher opens on the monitor of the window in front (else the pointer's).
     let mon = if fg.is_invalid() {
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-        }
+        let pt = crate::util::pointer();
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     } else {
         unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }
     };
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let (mut dx, mut dy) = (96u32, 96u32);
-    unsafe {
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-    }
-    let dpi = dx.max(96);
+    let mi = crate::monitors::info(mon).unwrap_or_default();
+    let dpi = crate::monitors::dpi(mon);
     let s = dpi as f32 / 96.0;
     let work = mi.rcWork;
     let max_w_full = (work.right - work.left) as f32 / s * 0.86;

@@ -6,11 +6,11 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -21,7 +21,6 @@ use crate::theme::Theme;
 use crate::{monitors, util, zones};
 
 pub const CLASS: &str = "Beckon.Settings";
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const HOTKEY_PROBE_ID: i32 = 0xBEC;
 
 const NAV_W: f32 = 240.0;
@@ -391,21 +390,8 @@ pub fn on_theme_changed(mode: crate::config::ThemeMode) {
     };
     set_icon(hwnd, theme.accent);
     if theme != old {
-        set_dark_title(hwnd, theme.dark);
+        crate::panel::dark_frame(hwnd, theme.dark);
         paint();
-    }
-}
-
-/// Makes the window's title bar dark or light.
-fn set_dark_title(hwnd: HWND, dark: bool) {
-    let dark = windows::core::BOOL::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<windows::core::BOOL>() as u32,
-        );
     }
 }
 
@@ -451,9 +437,7 @@ fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
 /// Closes the settings window, if it is open.
 pub fn close() {
     if let Some(h) = with_settings(|s| s.hwnd) {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(h, WM_CLOSE, 0, 0);
     }
 }
 
@@ -547,8 +531,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
         };
         RegisterClassExW(&wc);
         // Open centered on the monitor under the pointer.
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let pt = crate::util::pointer();
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -579,7 +562,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             Some(instance.into()),
             None,
         )?;
-        set_dark_title(hwnd, theme.dark);
+        crate::panel::dark_frame(hwnd, theme.dark);
         set_icon(hwnd, theme.accent);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -2996,7 +2979,7 @@ fn pick_picture(owner: HWND) -> Option<String> {
 
 /// `types`: the kinds of files to choose from, as (name, patterns).
 fn pick_with(owner: HWND, folder: bool, types: &[(&str, &str)]) -> Option<String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
         FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
@@ -3015,10 +2998,7 @@ fn pick_with(owner: HWND, folder: bool, types: &[(&str, &str)]) -> Option<String
         }
         dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
+        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?)
     }
 }
 
@@ -3057,7 +3037,7 @@ pub fn save_as(
     ending: &str,
     name: &str,
 ) -> Option<std::path::PathBuf> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
     };
@@ -3072,16 +3052,13 @@ pub fn save_as(
         dlg.SetOptions(o).ok()?;
         dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s.map(Into::into)
+        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?).map(Into::into)
     }
 }
 
 /// Asks for a settings zip to import.
 fn open_zip(owner: HWND) -> Option<std::path::PathBuf> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     unsafe {
         let dlg: IFileOpenDialog =
@@ -3090,10 +3067,7 @@ fn open_zip(owner: HWND) -> Option<std::path::PathBuf> {
         dlg.SetFileTypes(&specs).ok()?;
         dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s.map(Into::into)
+        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?).map(Into::into)
     }
 }
 
@@ -3624,14 +3598,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             } else {
                 open_zip(hwnd).map(|p| {
                     crate::backup::import(&p).map(|names| {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(main),
-                                crate::app::WM_BECKON_CONFIG_CHANGED,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                        crate::util::post(main, crate::app::WM_BECKON_CONFIG_CHANGED, 0, 0);
                         crate::bar::reload_pins();
                         format!("Imported {}.", names.join(", "))
                     })
@@ -3654,14 +3621,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::About(AboutAct::Shell), _) => {
             if crate::shell::active() {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(main),
-                        crate::shell::WM_BECKON_SHELL_EXIT,
-                        WPARAM(1),
-                        LPARAM(0),
-                    );
-                }
+                crate::util::post(main, crate::shell::WM_BECKON_SHELL_EXIT, 1, 0);
             } else {
                 crate::shell::spawn_self(&["--shell-now"]);
             }
@@ -3670,10 +3630,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             if part == 0 {
                 crate::app::post_action(main, crate::app::Action::EscapeHatch, POINT::default());
             } else {
-                unsafe {
-                    let _ =
-                        PostMessageW(Some(main), crate::app::WM_BECKON_QUIT, WPARAM(0), LPARAM(0));
-                }
+                crate::util::post(main, crate::app::WM_BECKON_QUIT, 0, 0);
             }
         }
         _ => {}
@@ -3972,13 +3929,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let changed = with_settings(|s| {
                     if !s.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        s.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        s.tracking = crate::util::track_leave(hwnd);
                     }
                     let h = s.hit(x, y);
                     let bar = s.bar.hover(Some((x, y)));

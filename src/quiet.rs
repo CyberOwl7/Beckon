@@ -27,9 +27,7 @@ use windows::Win32::System::Threading::{
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, KillTimer, SetTimer};
 
 /// How often the list is re-checked while a game runs (new processes, focus).
 const TICK_MS: u32 = 2000;
@@ -249,8 +247,7 @@ fn foreground() -> Option<(u32, String)> {
     if fg.is_invalid() {
         return None;
     }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    let pid = crate::util::pid_of(fg);
     let exe = crate::icons::exe_path(fg).map(|p| key(&p))?;
     Some((pid, exe))
 }

@@ -1,12 +1,13 @@
 //! What Beckon's panels and pop-ups share: how their windows look, and how
 //! they come up and go away.
 
+use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,7 +32,7 @@ fn see_through() -> bool {
     SEE_THROUGH.with(|c| c.get())
 }
 
-fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, v: T) {
+pub(crate) fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, v: T) {
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -40,6 +41,11 @@ fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, v: T) {
             std::mem::size_of::<T>() as u32,
         );
     }
+}
+
+/// The colours of the frame Windows draws around the window.
+pub fn dark_frame(hwnd: HWND, dark: bool) {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL::from(dark));
 }
 
 /// Rounded corners, and no border: Windows draws its own on the window, where

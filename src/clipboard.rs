@@ -241,8 +241,6 @@ pub fn on_update(owner: HWND) {
 }
 
 fn read_loop(rx: std::sync::mpsc::Receiver<isize>) {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     while let Ok(mut main) = rx.recv() {
         // Several changes in a row: what is on the clipboard now is read once.
         while let Ok(newer) = rx.try_recv() {
@@ -258,14 +256,7 @@ fn read_loop(rx: std::sync::mpsc::Receiver<isize>) {
             }
             waiting.push(clip);
         }
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(main as *mut _)),
-                WM_BECKON_CLIP_READY,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(main), WM_BECKON_CLIP_READY, 0, 0);
     }
 }
 
@@ -308,12 +299,7 @@ fn read() -> Option<Clip> {
         if !private {
             if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
                 if let Some(b) = global_bytes(h) {
-                    let wide: Vec<u16> = b
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|c| *c != 0)
-                        .collect();
-                    let t = String::from_utf16_lossy(&wide);
+                    let t = crate::util::from_wide_bytes(&b);
                     if !t.trim().is_empty() {
                         clip = Some(Clip::Text(t));
                     }

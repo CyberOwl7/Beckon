@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
     ABN_POSCHANGED, APPBARDATA,
@@ -52,7 +52,6 @@ const WM_BAR_WAKE: u32 = WM_APP + 24;
 const TIMER_ANIM: usize = 2;
 /// Auto-hide: watches the pointer while the bar hides itself.
 const TIMER_POLL: usize = 3;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Samples the performance widget (when it's on).
 const TIMER_PERF: usize = 5;
 
@@ -976,7 +975,7 @@ pub fn typed() {
     }
     let monitor = unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || crate::gamemode::is_ours(fg) || crate::gamemode::is_desktop(fg) {
+        if fg.is_invalid() || crate::util::is_own(fg) || crate::gamemode::is_desktop(fg) {
             return;
         }
         MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
@@ -984,10 +983,7 @@ pub fn typed() {
     if held_by_panel(monitor) {
         return;
     }
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
+    let pt = crate::util::pointer();
     let hidden = BARS.with(|b| {
         let mut bars = b.try_borrow_mut().ok()?;
         let bar = bars
@@ -1008,10 +1004,7 @@ pub fn typed() {
 /// The bar went away without the pointer leaving it: what the pointer had
 /// opened or lit up on it goes too.
 fn gone_from_pointer(hwnd: HWND) {
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
+    let pt = crate::util::pointer();
     if with_bar(hwnd, |b| b.on_monitor(pt)) == Some(true) {
         // The tip and preview belong to the bar under the pointer.
         crate::trayui::hide_tip();
@@ -1036,14 +1029,12 @@ pub fn pointer_moved(pt: POINT) {
             .or_else(|| typing_over.then_some(Woken::Moved));
         if let Some(why) = why {
             let at = crate::app::pack_point(pt);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(h as *mut _)),
-                    WM_BAR_WAKE,
-                    WPARAM(why as usize),
-                    at,
-                );
-            }
+            crate::util::post(
+                crate::util::isize_to_hwnd(h),
+                WM_BAR_WAKE,
+                why as usize,
+                at.0,
+            );
         }
         why.is_none()
     });
@@ -1168,18 +1159,9 @@ pub fn open_mixer(pt: POINT) {
             crate::mixer::toggle(anchor, above, theme, all);
         }
         None => {
-            let mid = unsafe {
-                let m = windows::Win32::Graphics::Gdi::MonitorFromPoint(
-                    pt,
-                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-                );
-                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
-                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>()
-                        as u32,
-                    ..Default::default()
-                };
-                let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(m, &mut mi);
-                (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2
+            let mid = {
+                let (whole, ..) = crate::monitors::at(pt);
+                (whole.top + whole.bottom) / 2
             };
             crate::mixer::toggle(pt, pt.y > mid, theme, all);
         }
@@ -2259,9 +2241,7 @@ impl Bar {
                 );
             }
         }
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_BAR_SLIDE, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(self.hwnd, WM_BAR_SLIDE, 0, 0);
     }
 
     /// Hands the slide to the compositor and sets the timer for its end.
@@ -2437,10 +2417,7 @@ impl Bar {
         if self.away {
             return false;
         }
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
+        let mut pt = crate::util::pointer();
         // Fresh from the mouse hook: Windows may not have moved the pointer
         // there yet.
         if let Some((at, when)) = AT_EDGE.with(|c| c.get()) {
@@ -2557,10 +2534,7 @@ impl Bar {
                 shared: self.shared_edge,
             }
         } else {
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-            }
+            let pt = crate::util::pointer();
             if !keeps_up(self.full_rect, m, bottom, pt) {
                 // The hide delay is running: keep checking. While something
                 // holds the bar open (Settings, a menu) there is only the
@@ -2595,10 +2569,7 @@ impl Bar {
         bars.push((h, wake));
         drop(bars);
         // The pointer may have got there just before the hook knew to look.
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
+        let pt = crate::util::pointer();
         let missed = wake.by_pointer(pt).is_some() && typed_at().is_none();
         if missed {
             sleeping().retain(|x| x.0 != h);
@@ -3791,10 +3762,7 @@ pub fn explain() -> String {
         let Ok(bars) = b.try_borrow() else {
             return "busy\n".into();
         };
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
+        let pt = crate::util::pointer();
         let mut s = String::new();
         for b in bars.iter() {
             let m = b.monitor.handle;
@@ -3893,10 +3861,7 @@ fn is_on(window: Option<HWND>, monitor: HMONITOR) -> bool {
 }
 
 fn post_action(action: Action) {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
+    let p = crate::util::pointer();
     post_action_at(action, p);
 }
 
@@ -4118,9 +4083,7 @@ fn paint_now(hwnd: HWND) {
         // Device lost (driver update, GPU reset): rebuild everything from scratch.
         crate::render::reset_gfx();
         let main = shared(|s| s.main).unwrap_or_default();
-        unsafe {
-            let _ = PostMessageW(Some(main), WM_BECKON_REBUILD, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(main, WM_BECKON_REBUILD, 0, 0);
     }
 }
 
@@ -4200,13 +4163,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let changed = with_bar(hwnd, |b| {
                     if !b.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        b.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        b.tracking = crate::util::track_leave(hwnd);
                         // The pointer just came onto the bar, often to minimize
                         // or switch away from the focused window: refresh its
                         // picture while it is still on screen.
@@ -4715,7 +4672,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
             // Often sent from inside a bar update, so not here and now.
-            let _ = PostMessageW(Some(hwnd), WM_BAR_WORK_AREA, WPARAM(0), LPARAM(0));
+            crate::util::post(hwnd, WM_BAR_WORK_AREA, 0, 0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_BAR_WORK_AREA => {
@@ -4738,14 +4695,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             // Geometry changed: let the main loop rebuild all bars.
             let main = shared(|s| s.main).unwrap_or_default();
-            let _ = PostMessageW(Some(main), WM_BECKON_REBUILD, WPARAM(0), LPARAM(0));
+            crate::util::post(main, WM_BECKON_REBUILD, 0, 0);
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGED => {
             let pos = &*(lparam.0 as *const WINDOWPOS);
             if pos.flags.contains(SWP_SHOWWINDOW) {
                 // Shown again (often from inside a bar update, so not here and now).
-                let _ = PostMessageW(Some(hwnd), WM_BAR_SHOWN, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_BAR_SHOWN, 0, 0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -5027,10 +4984,7 @@ fn run_popup(bar: HWND, items: Vec<crate::popup::Item>) -> Option<usize> {
             (b.full_rect.bottom, false)
         }
     })?;
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
+    let pt = crate::util::pointer();
     let picked = crate::popup::show_from_bar(items, theme, pt.x, edge_y, above);
     paint(bar);
     picked

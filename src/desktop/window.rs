@@ -290,10 +290,7 @@ fn in_front(desktop: HWND, front: HWND) -> bool {
     if front == desktop || (!shell.is_invalid() && front == shell) {
         return true;
     }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(front, Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(front);
     pid == std::process::id()
 }
 

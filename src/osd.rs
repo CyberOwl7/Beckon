@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,7 +23,6 @@ use crate::trayui::{self, Popup};
 const CLASS: &str = "Beckon.VolumeOsd";
 const TIMER_HIDE: usize = 1;
 const TIMER_POLL: usize = 2;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 /// How long the pop-up stays after the last change.
 const STAY_MS: u32 = 1500;
 /// How often the volume is checked for changes made elsewhere.
@@ -147,18 +147,12 @@ fn ensure() -> Option<HWND> {
 
 /// The monitor in use: the focused window's, else the pointer's.
 fn anchor_monitor() -> POINT {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
-    };
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_invalid() {
             let m = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !m.is_invalid() && GetMonitorInfoW(m, &mut mi).as_bool() {
+            if let Some(mi) = crate::monitors::info(m) {
                 let r = mi.rcMonitor;
                 return POINT {
                     x: (r.left + r.right) / 2,
@@ -166,9 +160,8 @@ fn anchor_monitor() -> POINT {
                 };
             }
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        pt
+
+        crate::util::pointer()
     }
 }
 
@@ -179,7 +172,7 @@ fn show() {
     if crate::gamemode::active_at(at) {
         return;
     }
-    let (work, dpi) = trayui::monitor_at(at);
+    let (_, work, dpi) = crate::monitors::at(at);
     let s = dpi as f32 / 96.0;
     let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
     // Above where the bar sits (bars may auto-hide, so not the work area's edge).

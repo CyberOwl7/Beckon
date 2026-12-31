@@ -6,12 +6,9 @@ use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -29,7 +26,6 @@ const TIMER_DRAG: usize = 3;
 /// How long a dragged pin must rest near a slot's edge before the pins shift,
 /// so passing over an edge on the way to a pin's middle doesn't move anything.
 const DRAG_DWELL: std::time::Duration = std::time::Duration::from_millis(250);
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_START_REACTIVATE: u32 = WM_APP + 31;
 
 const PAD: f32 = 20.0;
@@ -342,7 +338,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.hwnd
     });
     let Some(hwnd) = hwnd else { return };
-    apply_window_theme(hwnd, theme.dark);
+    crate::panel::dark_frame(hwnd, theme.dark);
     crate::panel::dress(hwnd);
     paint();
     let (motion, dpi) = with_start(|m| {
@@ -452,18 +448,6 @@ fn create(main: HWND) -> windows::core::Result<Start> {
     }
 }
 
-fn apply_window_theme(hwnd: HWND, dark: bool) {
-    let v = windows::core::BOOL::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &v as *const _ as *const _,
-            std::mem::size_of::<windows::core::BOOL>() as u32,
-        );
-    }
-}
-
 /// Where the arrow keys (and Tab, Page, Home, End) go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Go {
@@ -527,16 +511,10 @@ impl Start {
     fn place(&mut self, at: POINT) {
         unsafe {
             let mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                self.work = mi.rcWork;
+            if let Some(work) = crate::monitors::work_area(mon) {
+                self.work = work;
             }
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.dpi = dx.max(96);
+            self.dpi = crate::monitors::dpi(mon);
         }
         let s = self.scale();
         let gap = (10.0 * s) as i32;
@@ -1970,7 +1948,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if crate::popup::is_open() {
                     // A right-click menu of ours took focus; it hands it back.
                 } else if settling {
-                    let _ = PostMessageW(Some(hwnd), WM_START_REACTIVATE, WPARAM(0), LPARAM(0));
+                    crate::util::post(hwnd, WM_START_REACTIVATE, 0, 0);
                 } else {
                     hide();
                 }
@@ -2242,13 +2220,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip_point(lparam) {
                 let changed = with_start(|m| {
                     if !m.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        m.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        m.tracking = crate::util::track_leave(hwnd);
                     }
                     if m.selecting {
                         crate::textbox::mouse_drag(m.field_mut(), x);

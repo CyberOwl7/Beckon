@@ -43,14 +43,7 @@ fn changed() {
     CHANGED.store(true, Ordering::SeqCst);
     let h = NOTIFY.load(Ordering::Relaxed);
     if h != 0 {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(windows::Win32::Foundation::HWND(h as *mut _)),
-                WM_BECKON_PRIVACY,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(h), WM_BECKON_PRIVACY, 0, 0);
     }
 }
 
