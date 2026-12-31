@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_APP, WM_SETTINGCHANGE,
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_APP, WM_SETTINGCHANGE,
 };
 
 // ---------- Volume ----------
@@ -242,14 +242,7 @@ fn power_allowed(what: &str) -> bool {
 /// (or a stray synthetic click) can't quit it.
 pub fn quit(main: windows::Win32::Foundation::HWND) {
     if power_allowed("quit") {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(main),
-                crate::app::WM_BECKON_QUIT,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            );
-        }
+        crate::util::post(main, crate::app::WM_BECKON_QUIT, 0, 0);
     }
 }
 
@@ -405,14 +398,12 @@ fn worker(notify: isize) -> Worker {
                         })
                         .collect();
                     *RESULTS.lock().unwrap_or_else(|e| e.into_inner()) = results;
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(notify as *mut _)),
-                            WM_BECKON_BRIGHTNESS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    crate::util::post(
+                        crate::util::isize_to_hwnd(notify),
+                        WM_BECKON_BRIGHTNESS,
+                        0,
+                        0,
+                    );
                 }
             }
         });

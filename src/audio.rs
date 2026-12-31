@@ -22,7 +22,7 @@ use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
@@ -174,12 +174,7 @@ fn enumerator() -> Option<IMMDeviceEnumerator> {
 }
 
 pub fn device_id(dev: &IMMDevice) -> Option<String> {
-    unsafe {
-        let p = dev.GetId().ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const c_void));
-        s
-    }
+    crate::util::take_pwstr(unsafe { dev.GetId() }.ok()?)
 }
 
 fn device_name(dev: &IMMDevice) -> String {
@@ -187,12 +182,7 @@ fn device_name(dev: &IMMDevice) -> String {
         dev.OpenPropertyStore(STGM_READ)
             .and_then(|store| store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME))
             .ok()
-            .and_then(|v| {
-                let p = PropVariantToStringAlloc(&v).ok()?;
-                let s = p.to_string().ok();
-                CoTaskMemFree(Some(p.0 as *const c_void));
-                s
-            })
+            .and_then(|v| crate::util::take_pwstr(PropVariantToStringAlloc(&v).ok()?))
             .unwrap_or_else(|| "Speakers".into())
     }
 }
@@ -256,11 +246,7 @@ fn apps_on(dev: &IMMDevice, id: &str) -> Vec<App> {
                 let shown = ctl
                     .GetDisplayName()
                     .ok()
-                    .and_then(|p| {
-                        let s = p.to_string().ok();
-                        CoTaskMemFree(Some(p.0 as *const c_void));
-                        s
-                    })
+                    .and_then(crate::util::take_pwstr)
                     .filter(|s| !s.is_empty() && !s.starts_with('@'));
                 shown.unwrap_or_else(|| match &exe {
                     Some(e) => crate::pins::for_path(e).name,
@@ -589,10 +575,7 @@ pub fn quick_apps(max: usize, shown: &[String]) -> Vec<App> {
 
 /// The key the mixer uses for a window's app: its program path in lower case.
 pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
-    let mut pid = 0u32;
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid))
-    };
+    let pid = crate::util::pid_of(hwnd);
     if pid == 0 {
         return None;
     }

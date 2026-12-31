@@ -14,11 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -27,7 +24,6 @@ use crate::theme::Theme;
 use crate::util;
 
 const CLASS: &str = "Beckon.Popup";
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const PAD: f32 = 4.0;
 const SEP_H: f32 = 9.0;
 const MIN_W: f32 = 200.0;
@@ -248,9 +244,7 @@ fn finish(result: Option<usize>) {
     DONE.with(|d| d.set(true));
     let root = LEVELS.with(|l| l.try_borrow().ok().and_then(|l| l.first().map(|v| v.hwnd)));
     if let Some(h) = root {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(h, WM_NULL, 0, 0);
     }
 }
 
@@ -264,10 +258,7 @@ fn ours(hwnd: HWND) -> bool {
 /// Shows `items` at the pointer and waits. Returns the picked item's id, or
 /// None if the menu was dismissed.
 pub fn show(items: Vec<Item>, theme: Theme) -> Option<usize> {
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
+    let pt = crate::util::pointer();
     show_at(items, theme, pt)
 }
 
@@ -328,7 +319,7 @@ fn run(items: Vec<Item>, theme: Theme, place: Place) -> Option<usize> {
             {
                 finish(None);
                 if msg.message == WM_LBUTTONDOWN && crate::bar::is_bar(msg.hwnd) {
-                    let _ = PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam);
+                    crate::util::post(msg.hwnd, msg.message, msg.wParam.0, msg.lParam.0);
                 }
                 continue;
             }
@@ -393,17 +384,7 @@ fn open_level(items: Vec<Item>, place: Place) {
             y: r.top,
         },
     };
-    let (work, dpi) = unsafe {
-        let m = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(m, &mut mi);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcMonitor, dx.max(96))
-    };
+    let (work, _, dpi) = crate::monitors::at(point);
     let s = dpi as f32 / 96.0;
     let (wd, tops, full_h) = layout(&items);
     let checked = items.iter().position(|i| i.kind == Kind::Checked);
@@ -1012,8 +993,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let delta = crate::util::wheel_delta(wparam);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
+            let pt = crate::util::pointer();
             let target = WindowFromPoint(pt);
             let Some(depth) = depth_of(target) else {
                 return LRESULT(0);
@@ -1042,7 +1022,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if std::mem::take(&mut parent.held) {
                         parent.hover = parent.open_child;
                         let _ = KillTimer(Some(parent.hwnd), TIMER_AIM);
-                        let _ = PostMessageW(Some(parent.hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));
+                        crate::util::post(parent.hwnd, WM_REPAINT, 0, 0);
                     }
                 }
             });

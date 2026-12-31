@@ -8,8 +8,8 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 pub const WM_BECKON_CAL: u32 = WM_APP + 61;
 
@@ -205,14 +205,7 @@ pub fn events(y: i32, m: u32, notify: HWND) -> Events {
 }
 
 fn post(notify: isize) {
-    unsafe {
-        let _ = PostMessageW(
-            Some(crate::util::isize_to_hwnd(notify)),
-            WM_BECKON_CAL,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
+    crate::util::post(crate::util::isize_to_hwnd(notify), WM_BECKON_CAL, 0, 0);
 }
 
 /// 100 ns ticks between 1601-01-01 and 1970-01-01.

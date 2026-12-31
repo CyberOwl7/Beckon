@@ -283,8 +283,7 @@ fn app_windows() -> Vec<HWND> {
             && crate::winlist::is_task_window(h)
             && !cloaked(h)
         {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
+            let pid = crate::util::pid_of(h);
             if pid != std::process::id() {
                 out.push(h);
             }
@@ -311,7 +310,7 @@ fn minimize_all() {
             if GetLastError() == ERROR_ACCESS_DENIED {
                 // An admin window: it does take the system command.
                 let sc = WPARAM(SC_MINIMIZE as usize);
-                let _ = PostMessageW(Some(*h), WM_SYSCOMMAND, sc, LPARAM(0));
+                crate::util::post(*h, WM_SYSCOMMAND, sc.0, 0);
             }
         }
     }
@@ -395,16 +394,10 @@ fn restore_all() {
                     continue;
                 }
                 let _ = OpenIcon(h);
-                let _ = PostMessageW(
-                    Some(h),
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_RESTORE as usize),
-                    LPARAM(0),
-                );
+                crate::util::post(h, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if IsIconic(h).as_bool() {
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    let pid = crate::util::pid_of(h);
                     tracing::warn!(
                         exe = crate::util::exe_of_pid(pid).unwrap_or_default(),
                         "window stayed minimized after Win+Shift+M"
@@ -538,8 +531,7 @@ fn screenshot() -> windows::core::Result<()> {
         }
 
         let dir = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_CREATE, None)?;
-        let dir_s = dir.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(dir.0 as *const _));
+        let dir_s = crate::util::take_text(dir);
         let mut n = 1;
         let path = loop {
             let p = format!("{dir_s}\\Screenshot {}.png", stamp(n));

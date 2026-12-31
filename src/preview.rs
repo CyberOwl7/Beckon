@@ -11,6 +11,7 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -28,7 +29,6 @@ const HIDE_DELAY: u32 = 250;
 /// A pointer that stops on its way to the preview for this long (ms) means the
 /// button it is on.
 const AIM_REST: u32 = 150;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_METER: usize = 3;
 /// Height of the audio row under a playing window's picture.
 const AUDIO_H: f32 = 30.0;
@@ -664,7 +664,7 @@ fn show(targets: Vec<HWND>, anchor: POINT, above: bool, theme: Theme, closed: Op
         return;
     }
     let _probe = crate::stats::probe("open preview");
-    let (work, dpi) = trayui::monitor_at(anchor);
+    let (_, work, dpi) = crate::monitors::at(anchor);
     let s = dpi as f32 / 96.0;
     // Shrink the cells when many windows would not fit across the screen.
     let room = (work.right - work.left) as f32 / s - 16.0;
@@ -1286,7 +1286,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         // The pointer is on another window now, without a move.
                         let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                         let at = LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF));
-                        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), at);
+                        crate::util::post(hwnd, WM_MOUSEMOVE, 0, at.0);
                     }
                     _ => {
                         drop_thumb_of(target);

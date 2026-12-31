@@ -191,14 +191,6 @@ fn monitor_at(p: POINT) -> Option<Monitor> {
         .or_else(|| all.into_iter().next())
 }
 
-fn cursor() -> POINT {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
-    p
-}
-
 pub fn drag_active() -> bool {
     with(|o| o.mode == Mode::Drag).unwrap_or(false)
 }
@@ -227,7 +219,7 @@ pub fn open_editor(at: POINT, theme: Theme, gap: u32) {
     let back = unsafe { GetForegroundWindow() };
     if let Some(h) = open(Mode::Editor, m, theme, gap) {
         with(|o| {
-            o.cursor = cursor();
+            o.cursor = crate::util::pointer();
             o.back = back;
             o.take_draft();
         });
@@ -892,7 +884,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         (WM_ACTIVATE, Some(Mode::Editor)) => {
             // Switching away cancels the editor so it never blocks the screen.
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_CLOSE, 0, 0);
             }
             LRESULT(0)
         }

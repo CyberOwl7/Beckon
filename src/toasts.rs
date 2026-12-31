@@ -13,6 +13,7 @@ use std::collections::HashSet;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::notify::{Access, Note};
@@ -32,7 +33,6 @@ const W: f32 = 360.0;
 /// With one line of text; each further one adds `line_h`.
 const H: f32 = 84.0;
 const MOST_LINES: usize = 3;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 /// How often to look for new notifications while the fallback is needed.
 pub const POLL_MS: u32 = 3000;
 
@@ -122,8 +122,7 @@ unsafe fn is_banner(h: HWND) -> bool {
     {
         return false;
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(h, Some(&mut pid));
+    let pid = crate::util::pid_of(h);
     crate::util::exe_of_pid(pid).is_some_and(|p| {
         std::path::Path::new(&p)
             .file_name()
@@ -300,7 +299,7 @@ fn show_waiting() -> bool {
 fn show(note: Note, more: usize) {
     let Some(hwnd) = ensure() else { return };
     // The primary monitor, where the main bar and the clock are.
-    let (work, dpi) = trayui::monitor_at(POINT { x: 0, y: 0 });
+    let (_, work, dpi) = crate::monitors::at(POINT { x: 0, y: 0 });
     let s = dpi as f32 / 96.0;
     let lines = crate::render::wrap(&note.body, 12.0, 400, W - 28.0, MOST_LINES);
     let tall = H + lines.len().saturating_sub(1) as f32 * line_h();

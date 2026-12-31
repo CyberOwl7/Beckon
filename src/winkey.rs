@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -451,9 +451,7 @@ pub fn set_target(main: HWND) {
 
 fn post(msg: u32, w: usize, l: isize) {
     let target = crate::util::isize_to_hwnd(TARGET.load(Relaxed));
-    unsafe {
-        let _ = PostMessageW(Some(target), msg, WPARAM(w), LPARAM(l));
-    }
+    crate::util::post(target, msg, w, l);
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -545,8 +543,7 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 }
                 if alone && o.start {
                     send_mask();
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    let pt = crate::util::pointer();
                     post(
                         WM_BECKON_ACTION,
                         Action::StartFromKey.to_wparam(),

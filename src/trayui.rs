@@ -5,12 +5,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -26,7 +23,6 @@ const COLS: usize = 6;
 const PAD: f32 = 8.0;
 /// Line under the icons naming the hovered one.
 const FOOTER: f32 = 26.0;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted to the flyout when the last open menu closes; wParam 1 = an item
 /// was picked (the pointer was inside the menu).
 const WM_FLY_MENU_END: u32 = WM_APP + 1;
@@ -165,17 +161,9 @@ impl Watch {
     }
 }
 
-fn pid_of(hwnd: HWND) -> u32 {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    pid
-}
-
 /// In the menu phase (see `Watch::menu_phase`) for this window's app.
 fn in_menu_phase(hwnd: HWND) -> bool {
-    let pid = pid_of(hwnd);
+    let pid = crate::util::pid_of(hwnd);
     WATCH.with(|w| w.try_borrow().is_ok_and(|w| w.menu_phase(pid)))
 }
 
@@ -225,25 +213,10 @@ pub(crate) fn create(class: &str, ex: WINDOW_EX_STYLE) -> windows::core::Result<
     }
 }
 
-/// Work area and DPI of the monitor at `p`.
-pub(crate) fn monitor_at(p: POINT) -> (RECT, u32) {
-    unsafe {
-        let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(m, &mut mi);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcWork, dx.max(96))
-    }
-}
-
 /// Places a popup of `w`×`h` pixels centered on `anchor.x`, above the anchor
 /// when `above`, else below, kept inside the work area.
 pub(crate) fn place(hwnd: HWND, anchor: POINT, above: bool, w: i32, h: i32, gap: i32) -> POINT {
-    let (work, _) = monitor_at(anchor);
+    let (_, work, _) = crate::monitors::at(anchor);
     let x = crate::util::keep_inside(anchor.x - w / 2, w, work.left, work.right, 4);
     let y = if above {
         anchor.y - gap - h
@@ -380,7 +353,7 @@ pub fn show_tip(text: &str, anchor: POINT, above: bool, theme: Theme) {
         };
         TIP.with(|t| *t.borrow_mut() = Some(tip));
     }
-    let (_, dpi) = monitor_at(anchor);
+    let (_, _, dpi) = crate::monitors::at(anchor);
     let s = dpi as f32 / 96.0;
     let lines: Vec<&str> = text.lines().take(6).collect();
     let tw = crate::render::gfx()
@@ -511,7 +484,7 @@ pub fn toggle_flyout(anchor: POINT, above: bool, theme: Theme) {
     let Ok(hwnd) = create(FLY_CLASS, WINDOW_EX_STYLE(0)) else {
         return;
     };
-    let (_, dpi) = monitor_at(anchor);
+    let (_, _, dpi) = crate::monitors::at(anchor);
     let s = dpi as f32 / 96.0;
     let cols = overflow.len().min(COLS);
     let rows = overflow.len().div_ceil(COLS);
@@ -636,7 +609,7 @@ fn stop_watch() {
 /// Watches the clicked icon's app for a few seconds: a window it shows
 /// (its main window, its own flyout) means the click did something.
 fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
-    let pid = pid_of(util::isize_to_hwnd(icon_hwnd));
+    let pid = crate::util::pid_of(util::isize_to_hwnd(icon_hwnd));
     let old = WATCH.with(|w| {
         let mut w = w.borrow_mut();
         let now = Instant::now();
@@ -759,8 +732,7 @@ unsafe extern "system" fn watch_proc(
                     return None;
                 }
                 let r = w.menu_rect.take()?;
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
+                let p = crate::util::pointer();
                 // Esc closes a menu without an action even with the pointer on it.
                 let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                 let picked =
@@ -773,12 +745,7 @@ unsafe extern "system" fn watch_proc(
                 Some(picked)
             });
             if let Some(picked) = picked {
-                let _ = PostMessageW(
-                    Some(fly),
-                    WM_FLY_MENU_END,
-                    WPARAM(picked as usize),
-                    LPARAM(0),
-                );
+                crate::util::post(fly, WM_FLY_MENU_END, picked as usize, 0);
             }
         }
         EVENT_OBJECT_HIDE => {
@@ -795,8 +762,7 @@ unsafe extern "system" fn watch_proc(
                     return None;
                 }
                 w.custom_menu = None;
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
+                let p = crate::util::pointer();
                 let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                 let picked =
                     !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
@@ -806,12 +772,7 @@ unsafe extern "system" fn watch_proc(
                 Some(picked)
             });
             if let Some(picked) = picked {
-                let _ = PostMessageW(
-                    Some(fly),
-                    WM_FLY_MENU_END,
-                    WPARAM(picked as usize),
-                    LPARAM(0),
-                );
+                crate::util::post(fly, WM_FLY_MENU_END, picked as usize, 0);
             }
         }
         EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW => {
@@ -826,7 +787,7 @@ unsafe extern "system" fn watch_proc(
                 // Only the right-clicked app's windows reach here as SHOW.
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
-                let pid = pid_of(hwnd);
+                let pid = crate::util::pid_of(hwnd);
                 WATCH.with(|w| {
                     if let Ok(mut w) = w.try_borrow_mut() {
                         if w.right_click.is_some_and(|(_, p)| p == pid) {
@@ -837,7 +798,7 @@ unsafe extern "system" fn watch_proc(
                 return;
             }
             if is_real_window(hwnd) && !in_menu_phase(hwnd) {
-                let _ = PostMessageW(Some(fly), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(fly, WM_CLOSE, 0, 0);
             }
         }
         _ => {}
@@ -1022,7 +983,7 @@ unsafe extern "system" fn fly_proc(
             if dismissed && !pressed {
                 let _ = SetTimer(Some(hwnd), TIMER_SETTLE, 50, None);
             } else if !reacting || (is_real_window(fg) && !in_menu_phase(fg)) {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_CLOSE, 0, 0);
             }
             LRESULT(0)
         }
@@ -1136,7 +1097,7 @@ unsafe extern "system" fn fly_proc(
                 Some((id, true)) => {
                     hide_tip();
                     if crate::bar::tray_drop(id, pt) {
-                        let _ = PostMessageW(Some(hwnd), WM_FLY_REOPEN, WPARAM(0), LPARAM(0));
+                        crate::util::post(hwnd, WM_FLY_REOPEN, 0, 0);
                     } else {
                         paint_flyout();
                     }
@@ -1156,13 +1117,7 @@ unsafe extern "system" fn fly_proc(
                 let mut f = f.try_borrow_mut().ok()?;
                 let f = f.as_mut()?;
                 if !f.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    f.tracking = TrackMouseEvent(&mut tme).is_ok();
+                    f.tracking = crate::util::track_leave(hwnd);
                 }
                 let new = hit
                     .as_ref()

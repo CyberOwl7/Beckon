@@ -6,12 +6,9 @@ use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -24,7 +21,6 @@ use crate::{apps, layout, rank, search, system, util, winlist};
 const CLASS: &str = "Beckon.Menu";
 const TIMER_CARET: usize = 1;
 const TIMER_LAPSE: usize = 2;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MENU_REACTIVATE: u32 = WM_APP + 30;
 /// The radio states (Wi-Fi, Bluetooth) were read in the background.
 const WM_MENU_RADIOS: u32 = WM_APP + 31;
@@ -56,9 +52,7 @@ fn post_names_read() {
 fn post_to_menu(msg: u32) {
     let h = MENU_HWND.load(std::sync::atomic::Ordering::Relaxed);
     if h != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(util::isize_to_hwnd(h)), msg, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(util::isize_to_hwnd(h), msg, 0, 0);
     }
 }
 
@@ -510,7 +504,7 @@ pub fn pointer_pressed(pt: POINT) {
             return;
         }
         let at = crate::app::pack_point(pt);
-        let _ = PostMessageW(Some(hwnd), WM_MENU_CLICKAWAY, WPARAM(0), at);
+        crate::util::post(hwnd, WM_MENU_CLICKAWAY, 0, at.0);
     }
 }
 
@@ -694,7 +688,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     if section == MenuSection::QuickSettings {
         system::query_brightness(main);
     }
-    apply_window_theme(hwnd, theme.dark);
+    crate::panel::dark_frame(hwnd, theme.dark);
     crate::panel::dress(hwnd);
     layout_and_paint();
     let (motion, dpi) = with_menu(|m| {
@@ -822,18 +816,6 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
     }
 }
 
-fn apply_window_theme(hwnd: HWND, dark: bool) {
-    let v = windows::core::BOOL::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &v as *const _ as *const _,
-            std::mem::size_of::<windows::core::BOOL>() as u32,
-        );
-    }
-}
-
 impl Menu {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
@@ -842,16 +824,10 @@ impl Menu {
     fn place_for(&mut self, at: POINT) {
         unsafe {
             let mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                self.work = mi.rcWork;
+            if let Some(work) = crate::monitors::work_area(mon) {
+                self.work = work;
             }
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.dpi = dx.max(96);
+            self.dpi = crate::monitors::dpi(mon);
         }
         // Open below the pointer unless that would run off the bottom half of the screen.
         let mid = (self.work.top + self.work.bottom) / 2;
@@ -2771,7 +2747,7 @@ fn run_tile(id: TileId) {
                 (m.hwnd, m.theme.dark)
             });
             if let Some((h, dark)) = hwnd {
-                apply_window_theme(h, dark);
+                crate::panel::dark_frame(h, dark);
             }
             refresh();
         }
@@ -2903,7 +2879,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             {
                 // A Beckon menu of ours took focus; it hands it back.
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
-                let _ = PostMessageW(Some(hwnd), WM_MENU_REACTIVATE, WPARAM(0), LPARAM(0));
+                crate::util::post(hwnd, WM_MENU_REACTIVATE, 0, 0);
             } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
                 hide();
             }
@@ -3239,13 +3215,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let changed = with_menu(|m| {
                     if !m.tracking {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        m.tracking = TrackMouseEvent(&mut tme).is_ok();
+                        m.tracking = crate::util::track_leave(hwnd);
                     }
                     let f = m.footer_at(x, y);
                     let mut fc = std::mem::replace(&mut m.footer_hover, f) != f;

@@ -24,12 +24,10 @@ use windows::Win32::Storage::EnhancedStorage::{
     PKEY_Link_TargetParsingPath,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use crate::winlist::WindowInfo;
 
@@ -136,25 +134,19 @@ thread_local! {
 const SETTLE: Duration = Duration::from_secs(10);
 const YOUNG_TTL: Duration = Duration::from_secs(1);
 
-fn take_pwstr(p: PWSTR) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let s = unsafe { p.to_string() }.unwrap_or_default();
-    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
-    s
-}
-
 /// The command line a window's app gave to start it again ("" if none).
 fn relaunch_command(hwnd: HWND) -> String {
+    window_property(hwnd, &PKEY_AppUserModel_RelaunchCommand)
+}
+
+/// A text a window's app set on it for the taskbar ("" if none).
+fn window_property(hwnd: HWND, key: &windows::Win32::Foundation::PROPERTYKEY) -> String {
     unsafe {
-        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else {
-            return String::new();
-        };
-        let Ok(v) = store.GetValue(&PKEY_AppUserModel_RelaunchCommand) else {
-            return String::new();
-        };
-        PropVariantToStringAlloc(&v).map_or_else(|_| String::new(), take_pwstr)
+        SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd)
+            .and_then(|store| store.GetValue(key))
+            .and_then(|v| PropVariantToStringAlloc(&v))
+            .map(crate::util::take_text)
+            .unwrap_or_default()
     }
 }
 
@@ -173,20 +165,13 @@ fn relaunch_program(cmd: &str) -> String {
 }
 
 fn window_aumid(hwnd: HWND) -> String {
+    let set = window_property(hwnd, &PKEY_AppUserModel_ID);
+    if !set.is_empty() {
+        return set;
+    }
     unsafe {
-        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
-            if let Ok(v) = store.GetValue(&PKEY_AppUserModel_ID) {
-                if let Ok(p) = PropVariantToStringAlloc(&v) {
-                    let s = take_pwstr(p);
-                    if !s.is_empty() {
-                        return s;
-                    }
-                }
-            }
-        }
         // Packaged apps: the process's own ID.
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let pid = crate::util::pid_of(hwnd);
         if pid == 0 {
             return String::new();
         }
@@ -278,8 +263,7 @@ fn parent_ids() -> HashMap<u32, u32> {
 
 /// The launcher of the program behind `hwnd` (see `pick_launcher`).
 fn window_launcher(hwnd: HWND, exe: &str) -> String {
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let pid = crate::util::pid_of(hwnd);
     if pid == 0 {
         return String::new();
     }
@@ -476,7 +460,11 @@ fn resolve_target(target: &str) -> Option<AppId> {
     let link = unsafe {
         let item =
             SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(target), None).ok()?;
-        let text = |key| item.GetString(key).map(take_pwstr).unwrap_or_default();
+        let text = |key| {
+            item.GetString(key)
+                .map(crate::util::take_text)
+                .unwrap_or_default()
+        };
         crate::startmenu::Link {
             target: text(&PKEY_Link_TargetParsingPath),
             args: text(&PKEY_Link_Arguments),
@@ -536,7 +524,7 @@ fn implied_id_path(id: &str) -> Option<String> {
             None,
         )
         .ok()?;
-        take_pwstr(p)
+        crate::util::take_text(p)
     };
     if dir.is_empty() {
         return None;
@@ -870,7 +858,7 @@ fn shell_name(target: &str) -> Option<String> {
     unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
         let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
-        Some(take_pwstr(name)).filter(|n| !n.is_empty())
+        Some(crate::util::take_text(name)).filter(|n| !n.is_empty())
     }
 }
 

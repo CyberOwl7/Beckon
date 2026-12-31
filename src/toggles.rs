@@ -367,8 +367,7 @@ pub fn hdr_displays() -> Vec<HdrDisplay> {
             };
             let label = if DisplayConfigGetDeviceInfo(&mut name.header) == 0 {
                 let w = &name.monitorFriendlyDeviceName;
-                let n = w.iter().position(|c| *c == 0).unwrap_or(w.len());
-                String::from_utf16_lossy(&w[..n])
+                crate::util::from_wide(w)
             } else {
                 String::new()
             };

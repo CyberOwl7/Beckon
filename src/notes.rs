@@ -4,12 +4,9 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -29,7 +26,6 @@ const CARD_H: f32 = 62.0;
 const CARD_GAP: f32 = 6.0;
 /// Longer texts are cut after so many lines.
 const MOST_LINES: usize = 3;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
@@ -159,18 +155,8 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
             return;
         }
     };
-    let (work, dpi) = unsafe {
-        let m = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(m, &mut mi);
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (mi.rcWork, dx.max(96))
-    };
-    apply_theme(hwnd, theme.dark);
+    let (_, work, dpi) = crate::monitors::at(anchor);
+    crate::panel::dark_frame(hwnd, theme.dark);
     crate::panel::dress(hwnd);
     PANEL.with(|p| {
         *p.borrow_mut() = Some(Panel {
@@ -245,18 +231,6 @@ fn create() -> windows::core::Result<HWND> {
             None,
         )?;
         Ok(hwnd)
-    }
-}
-
-fn apply_theme(hwnd: HWND, dark: bool) {
-    let v = windows::core::BOOL::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &v as *const _ as *const _,
-            4,
-        );
     }
 }
 
@@ -1000,7 +974,7 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            crate::util::post(hwnd, WM_CLOSE, 0, 0);
             LRESULT(0)
         }
         WM_CLOSE => {

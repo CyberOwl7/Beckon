@@ -224,8 +224,7 @@ pub fn is_task_window(hwnd: HWND) -> bool {
                 return false;
             }
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let pid = crate::util::pid_of(hwnd);
         // Beckon's own windows stay off the bar, except its settings window.
         if pid == std::process::id() && crate::util::class_name(hwnd) != crate::settings::CLASS {
             return false;
@@ -414,7 +413,7 @@ unsafe extern "system" fn event_proc(
         }
     }
     let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
-    let _ = PostMessageW(Some(target), WM_BECKON_WINDOWS_DIRTY, WPARAM(0), LPARAM(0));
+    crate::util::post(target, WM_BECKON_WINDOWS_DIRTY, 0, 0);
 }
 
 /// Starts tracking. `notify` receives WM_BECKON_WINDOWS_DIRTY.
@@ -476,10 +475,7 @@ thread_local! {
 
 /// Moves the move hook to the process of the newly focused window.
 fn follow_focus(hwnd: HWND) {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
+    let pid = crate::util::pid_of(hwnd);
     let (old, old_pid) = FG_HOOK.with(|c| c.get());
     if pid == old_pid && old != 0 {
         return;
@@ -672,12 +668,7 @@ unsafe extern "system" fn shell_proc(
         }
         if matches!(wparam.0 as u32, 1 | 2 | 4 | 6 | 13 | 14 | 16 | 0x8004) {
             let target = util::isize_to_hwnd(TRACKER.with(|t| t.borrow().notify));
-            let _ = PostMessageW(
-                Some(target),
-                WM_BECKON_WINDOWS_DIRTY,
-                WPARAM(what),
-                LPARAM(0),
-            );
+            crate::util::post(target, WM_BECKON_WINDOWS_DIRTY, what, 0);
         }
         return LRESULT(0);
     }
@@ -791,13 +782,6 @@ pub fn responsive(hwnd: HWND) -> bool {
     }
 }
 
-/// Whether the window is Beckon's own.
-fn is_own(hwnd: HWND) -> bool {
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid == std::process::id()
-}
-
 /// ShowWindow for another app's window, without waiting for it: an app may
 /// take a good part of a second to restore or minimize a window, and the bar
 /// would stand still meanwhile. The request is in the window's queue when this
@@ -810,7 +794,7 @@ pub fn show_cmd(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
         GetLastError, SetLastError, ERROR_ACCESS_DENIED, WIN32_ERROR,
     };
     unsafe {
-        if is_own(hwnd) {
+        if crate::util::is_own(hwnd) {
             let _ = ShowWindow(hwnd, cmd);
             return;
         }

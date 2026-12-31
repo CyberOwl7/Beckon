@@ -135,8 +135,7 @@ pub fn wallpaper_path() -> Option<String> {
         )
         .ok()?;
     }
-    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    let p = String::from_utf16_lossy(&buf[..n]);
+    let p = crate::util::from_wide(&buf);
     (!p.is_empty()).then_some(p)
 }
 

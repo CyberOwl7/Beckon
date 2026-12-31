@@ -6,11 +6,10 @@ use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP,
+    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP,
 };
 
 use crate::config::Animations;
@@ -273,9 +272,7 @@ fn clock() {
         last = Instant::now();
         let asked = std::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner()));
         for h in asked {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FRAME, WPARAM(0), LPARAM(0));
-            }
+            crate::util::post(crate::util::isize_to_hwnd(h), WM_FRAME, 0, 0);
         }
     }
 }

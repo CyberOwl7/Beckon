@@ -21,9 +21,8 @@ use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
-use windows::Win32::Foundation::{DEVPROPKEY, LPARAM, WPARAM};
+use windows::Win32::Foundation::DEVPROPKEY;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::battery::{Battery, Kind};
 
@@ -151,14 +150,7 @@ fn publish(found: Vec<Battery>, main: isize) {
 }
 
 fn tell(main: isize) {
-    unsafe {
-        let _ = PostMessageW(
-            Some(crate::util::isize_to_hwnd(main)),
-            WM_BECKON_BATTERIES,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
+    crate::util::post(crate::util::isize_to_hwnd(main), WM_BECKON_BATTERIES, 0, 0);
 }
 
 /// `main` gets WM_BECKON_BATTERIES when the list changes.
@@ -427,12 +419,7 @@ unsafe fn battery(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<(String, u8)>
         return None;
     }
     let (_, name, size) = property::<512>(set, data, &DEVPKEY_Device_FriendlyName)?;
-    let units: Vec<u16> = name[..size]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|c| *c != 0)
-        .collect();
-    let name = clean(&String::from_utf16_lossy(&units));
+    let name = clean(&crate::util::from_wide_bytes(&name[..size]));
     (!name.is_empty()).then_some((name, percent))
 }
 
@@ -447,8 +434,7 @@ fn address_in(id: &str) -> Option<u64> {
 unsafe fn address(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<u64> {
     let mut id = [0u16; 256];
     SetupDiGetDeviceInstanceIdW(set, data, Some(&mut id), None).ok()?;
-    let len = id.iter().position(|c| *c == 0).unwrap_or(id.len());
-    address_in(&String::from_utf16_lossy(&id[..len]))
+    address_in(&crate::util::from_wide(&id))
 }
 
 /// What a node of this class is a part of.

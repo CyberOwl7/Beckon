@@ -2,9 +2,7 @@
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// A region of the work area as fractions (x, y, w, h) in 0..=1.
@@ -60,14 +58,7 @@ fn work_area_of(hwnd: HWND) -> Option<RECT> {
 
 /// The work area of the monitor most of `r` is on.
 fn work_area(r: &RECT) -> Option<RECT> {
-    unsafe {
-        let mon = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
-    }
+    crate::monitors::work_area(unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONEAREST) })
 }
 
 /// Places `hwnd` so its visible frame fills `frac` of `area`, with `gap` pixels around.

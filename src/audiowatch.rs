@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
@@ -35,9 +35,7 @@ use windows::Win32::Media::Audio::{
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostMessageW, SetCoalescableTimer, WM_APP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetCoalescableTimer, WM_APP};
 use windows_core::{implement, Ref, BOOL, GUID};
 
 /// Posted to the main window when anything audio changed.
@@ -87,14 +85,7 @@ fn post() {
     }
     let h = TARGET.load(Ordering::Relaxed);
     if h != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(h as *mut _)),
-                WM_BECKON_AUDIO,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        crate::util::post(crate::util::isize_to_hwnd(h), WM_BECKON_AUDIO, 0, 0);
     }
 }
 

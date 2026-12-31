@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, GENERIC_READ, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, GetSysColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     COLOR_BACKGROUND, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
     DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
@@ -65,14 +65,6 @@ pub struct Plan {
     pub area: RECT,
     /// 0x00BBGGRR, as Windows has it.
     pub color: u32,
-}
-
-fn take_string(p: PWSTR) -> String {
-    unsafe {
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
-    }
 }
 
 /// Where Windows keeps its copies of the current wallpapers.
@@ -165,11 +157,11 @@ fn from_windows() -> windows::core::Result<Found> {
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
         let mut by_monitor = Vec::new();
         for i in 0..dw.GetMonitorDevicePathCount()? {
-            let Ok(monitor) = dw.GetMonitorDevicePathAt(i).map(take_string) else {
+            let Ok(monitor) = dw.GetMonitorDevicePathAt(i).map(crate::util::take_text) else {
                 continue;
             };
             if let Ok(file) = dw.GetWallpaper(&HSTRING::from(&monitor)) {
-                by_monitor.push((monitor, take_string(file).into(), None));
+                by_monitor.push((monitor, crate::util::take_text(file).into(), None));
             }
         }
         Ok(Found {
@@ -222,13 +214,8 @@ fn from_registry() -> Found {
 /// 128 characters.
 fn cached(value: &[u8]) -> Option<(String, String)> {
     let text = |from: usize, chars: usize| {
-        let units: Vec<u16> = value
-            .get(from..from + chars * 2)?
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|c| *c != 0)
-            .collect();
-        (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+        let s = crate::util::from_wide_bytes(value.get(from..from + chars * 2)?);
+        (!s.is_empty()).then_some(s)
     };
     Some((text(24, 260)?, text(24 + 260 * 2, 128)?))
 }

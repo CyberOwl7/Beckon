@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
 };
 
 /// Longest side of a kept picture, in pixels.
@@ -252,8 +252,7 @@ fn capture(h: isize, own_pid: u32) {
         {
             return;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let pid = crate::util::pid_of(hwnd);
         if pid == own_pid || pid == 0 {
             return;
         }

@@ -452,9 +452,8 @@ fn take_band() {
 fn give_back_band() {
     let me = std::process::id();
     for t in tray_windows() {
-        let mut pid = 0u32;
+        let pid = crate::util::pid_of(t);
         unsafe {
-            GetWindowThreadProcessId(t, Some(&mut pid));
             if pid != me {
                 if let Some(band) = explorer_band(t) {
                     let _ = SetPropW(t, w!("TaskbandHWND"), Some(HANDLE(band.0)));
@@ -525,9 +524,7 @@ fn ask_repaint(full: bool) {
         s.hwnd.filter(|_| p)
     });
     if let Some(h) = post {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_REPAINT, WPARAM(0), LPARAM(0));
-        }
+        crate::util::post(h, WM_REPAINT, 0, 0);
     }
 }
 

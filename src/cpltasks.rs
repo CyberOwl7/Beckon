@@ -56,10 +56,7 @@ unsafe fn listed() -> windows::core::Result<Vec<(String, String)>> {
             break;
         }
         let Some(item) = got[0].take() else { break };
-        let text = |kind| {
-            item.GetDisplayName(kind)
-                .map(|p| crate::apps::take_pwstr(p))
-        };
+        let text = |kind| item.GetDisplayName(kind).map(crate::util::take_text);
         // The parsing name is "::{folder}\...\{task ID}".
         if let (Ok(name), Ok(path)) = (
             text(SIGDN_NORMALDISPLAY),

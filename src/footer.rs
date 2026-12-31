@@ -6,8 +6,8 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_COMMAND};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
 use crate::render::{Painter, RectF};
 use crate::theme::Theme;
@@ -113,10 +113,7 @@ impl Item {
             Item::Notes => post_action(main, crate::app::Action::Notes, 0),
             Item::Mixer => {
                 // The mixer opens at the pointer.
-                let mut p = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut p);
-                }
+                let p = crate::util::pointer();
                 crate::app::post_action(main, crate::app::Action::Mixer, p);
             }
             Item::TaskManager => crate::apps::open("taskmgr.exe"),
@@ -125,9 +122,7 @@ impl Item {
             Item::ShowDesktop => {
                 // The classic "minimize all" command of the (hidden) Explorer taskbar.
                 if let Some(tray) = crate::taskbar::taskbar_windows().first() {
-                    unsafe {
-                        let _ = PostMessageW(Some(*tray), WM_COMMAND, WPARAM(419), LPARAM(0));
-                    }
+                    crate::util::post(*tray, WM_COMMAND, 419, 0);
                 }
             }
         }
@@ -135,14 +130,7 @@ impl Item {
 }
 
 fn post_action(main: HWND, a: crate::app::Action, l: isize) {
-    unsafe {
-        let _ = PostMessageW(
-            Some(main),
-            crate::app::WM_BECKON_ACTION,
-            WPARAM(a.to_wparam()),
-            LPARAM(l),
-        );
-    }
+    crate::util::post(main, crate::app::WM_BECKON_ACTION, a.to_wparam(), l);
 }
 
 /// Shows the ☰ pop-up with `items` above `at`. Returns the picked item.

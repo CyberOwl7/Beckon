@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::*;
 
-use crate::apps::{take_pwstr, App};
+use crate::apps::App;
 
 /// What a shortcut starts, as far as it tells.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -107,7 +107,7 @@ pub fn apps(found: Vec<PathBuf>, known: &mut Known) -> Vec<App> {
 /// Where one of Windows' known folders is on this PC.
 pub fn folder(id: &GUID) -> Option<PathBuf> {
     let p = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()? };
-    let s = unsafe { take_pwstr(p) };
+    let s = crate::util::take_text(p);
     (!s.is_empty()).then(|| s.into())
 }
 
@@ -156,7 +156,7 @@ fn display_name(path: &Path) -> String {
     let shown = unsafe {
         SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None)
             .and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY))
-            .map(|p| take_pwstr(p))
+            .map(crate::util::take_text)
             .unwrap_or_default()
     };
     // With file extensions on show, some kinds come with theirs.
@@ -204,7 +204,7 @@ unsafe fn read_lnk(path: &Path) -> windows::core::Result<Link> {
         .cast::<IPropertyStore>()
         .and_then(|s| s.GetValue(&PKEY_AppUserModel_ID))
         .and_then(|v| PropVariantToStringAlloc(&v))
-        .map(|p| take_pwstr(p))
+        .map(crate::util::take_text)
         .unwrap_or_default();
     Ok(Link {
         target: from_buf(&target),
@@ -214,8 +214,7 @@ unsafe fn read_lnk(path: &Path) -> windows::core::Result<Link> {
 }
 
 fn from_buf(b: &[u16]) -> String {
-    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
-    String::from_utf16_lossy(&b[..end])
+    crate::util::from_wide(b)
 }
 
 /// The address in a .url file, unless it's a web page or a file (games use
