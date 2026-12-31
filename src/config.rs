@@ -711,6 +711,8 @@ pub struct Bar {
     /// A volume icon next to the tray: click for the mixer, scroll for volume,
     /// middle-click to mute.
     pub volume_icon: bool,
+    /// How strong the Wi-Fi signal is, while Wi-Fi is on.
+    pub wifi_signal: bool,
     /// Battery levels: the PC's own and those of connected devices.
     pub batteries: bool,
     /// CPU, GPU and memory use on the bar, refreshed every 2 seconds.
@@ -770,6 +772,7 @@ impl Default for Bar {
             all_desktops: false,
             media_player: false,
             volume_icon: true,
+            wifi_signal: true,
             batteries: true,
             perf_widget: false,
             perf_network: false,

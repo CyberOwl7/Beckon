@@ -45,6 +45,12 @@ fn post_radios_changed() {
     post_to_menu(WM_MENU_RADIOS);
 }
 
+/// Runs on the radio worker thread, after the button switched Wi-Fi.
+fn wifi_switched() {
+    post_radios_changed();
+    crate::wifi::refresh_soon();
+}
+
 fn post_names_read() {
     post_to_menu(WM_MENU_NAMES);
 }
@@ -547,6 +553,11 @@ pub fn on_batteries() {
     }
 }
 
+/// The Wi-Fi signal changed: quick settings has it on the Wi-Fi button.
+pub fn on_wifi() {
+    refresh_quick();
+}
+
 /// Called when the app list finished loading.
 pub fn on_apps_ready() {
     apps::take_ready();
@@ -651,6 +662,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
         MENU_HWND.store(m.hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         if section == MenuSection::QuickSettings {
             crate::toggles::refresh_radios(post_radios_changed);
+            crate::wifi::refresh_soon();
         }
         m.bar_pins = crate::pins::Pins::load().bar;
         m.pin_scroll = 0;
@@ -2394,6 +2406,8 @@ fn draw_tiles(
         let icon_r = RectF::new(tr.x, tr.y + 6.0, tr.w, 26.0);
         if let Some(f) = t.preview {
             draw_preview(p, icon_r, f, fg);
+        } else if let (TileId::WiFi, Some(s)) = (t.id, crate::wifi::current()) {
+            crate::wifi::draw(p, icon_r, 16.0, &s, fg);
         } else {
             p.glyph(t.id.glyph(), icon_r, 16.0, fg);
         }
@@ -2625,15 +2639,23 @@ fn run_tile(id: TileId) {
             refresh();
         }
         TileId::WiFi | TileId::Bluetooth => {
-            let (radio, page) = if id == TileId::WiFi {
-                (crate::toggles::RadioId::WiFi, "ms-settings:network-wifi")
+            let (radio, page, after): (_, _, fn()) = if id == TileId::WiFi {
+                (
+                    crate::toggles::RadioId::WiFi,
+                    crate::wifi::SETTINGS,
+                    wifi_switched,
+                )
             } else {
-                (crate::toggles::RadioId::Bluetooth, "ms-settings:bluetooth")
+                (
+                    crate::toggles::RadioId::Bluetooth,
+                    "ms-settings:bluetooth",
+                    post_radios_changed,
+                )
             };
             // No radio of that kind, or not readable: open its Settings page.
             let there = crate::toggles::radio(radio).is_some();
             if there {
-                crate::toggles::toggle_radio(radio, post_radios_changed);
+                crate::toggles::toggle_radio(radio, after);
             }
             done(there, page);
         }
