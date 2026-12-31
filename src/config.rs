@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub general: General,
@@ -131,7 +131,7 @@ impl Default for ClockCfg {
 }
 
 /// Clipboard history (kept in memory for this session only).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ClipboardCfg {
     /// Remember the last 50 copies. Copies marked private are always skipped.
@@ -324,7 +324,7 @@ impl Default for Zones {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Menu {
     /// No longer used: the menu shows the bar's pins (pins.toml) instead. Kept so
@@ -363,7 +363,7 @@ impl Default for Menu {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct General {
     /// Hide the Windows taskbar and take its place. Set to false to keep it.
@@ -492,7 +492,7 @@ impl Default for Footer {
 }
 
 /// Hotkeys as text, for example "Alt+Shift+W". An empty string disables one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
     pub menu: String,
@@ -512,7 +512,7 @@ pub struct Hotkeys {
     pub notes: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Mouse {
     /// Which double-click opens the menu at the cursor: "right", "wheel" or "off".
@@ -626,7 +626,7 @@ pub enum ThemeMode {
     Light,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
@@ -1075,5 +1075,15 @@ mod tests {
         let main = cfg.bar.for_monitor(1, true);
         assert!(!main.hide_tray && !main.hide_pins);
         assert!(cfg.bar.for_monitor(3, false).hide_tray);
+    }
+
+    #[test]
+    fn a_change_of_an_older_key_counts() {
+        let c = |t: &str| toml::from_str::<Config>(t).unwrap();
+        assert_ne!(
+            c("[mouse]\nzone_right_click = true\n"),
+            c("[mouse]\nzone_right_click = false\n")
+        );
+        assert_eq!(c("[mouse]\n"), Config::default());
     }
 }

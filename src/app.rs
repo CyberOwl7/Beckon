@@ -685,8 +685,7 @@ impl App {
         if now.config != before.config {
             match Config::load() {
                 Ok(cfg) => {
-                    let same = toml::to_string(&cfg).ok() == toml::to_string(&self.config).ok();
-                    if !same {
+                    if cfg != self.config {
                         tracing::info!("config reloaded");
                         crate::trail::note("settings changed");
                         self.config = cfg;

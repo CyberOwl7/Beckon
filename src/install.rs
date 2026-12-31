@@ -649,7 +649,7 @@ pub fn uninstall() {
     );
     if !keep {
         let _ = std::fs::remove_dir_all(crate::paths::config_dir());
-        let _ = std::fs::remove_dir_all(crate::paths::data_dir().join("package"));
+        delete_data(&crate::paths::data_dir());
     }
 
     message("Beckon has been removed.", Kind::Info);
@@ -664,6 +664,30 @@ pub fn uninstall() {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
+}
+
+/// Deletes what Beckon keeps in its data folder: copies of the settings, what
+/// search learned, logs. Not the symbol files of releases built on this PC,
+/// which can't be made again.
+fn delete_data(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        if name == "releases" || name == "symbols" {
+            continue;
+        }
+        let path = e.path();
+        // One that is in use must not keep the others.
+        let gone = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = gone {
+            tracing::warn!("{} not deleted: {e}", path.display());
+        }
+    }
+    // Only if nothing is left in it.
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// cmd.exe's arguments to delete `dir` in two seconds, and once more later if
@@ -856,5 +880,27 @@ pub fn toggle_shell_at_sign_in(on: bool) {
             );
         }
         Err(e) => show_message(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletes_the_data_but_not_the_symbols() {
+        let dir = std::env::temp_dir().join(format!("beckon-data-{}", std::process::id()));
+        for d in ["backups", "releases"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("a"), "x").unwrap();
+        }
+        std::fs::write(dir.join("opened.toml"), "x").unwrap();
+        delete_data(&dir);
+        assert!(!dir.join("backups").exists());
+        assert!(!dir.join("opened.toml").exists());
+        assert!(dir.join("releases").join("a").exists());
+        std::fs::remove_dir_all(dir.join("releases")).unwrap();
+        delete_data(&dir);
+        assert!(!dir.exists());
     }
 }
