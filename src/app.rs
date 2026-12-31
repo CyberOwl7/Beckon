@@ -290,6 +290,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static MAIN_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static TASKBAR_CREATED_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static IS_GAME_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static PENDING_MENU: std::cell::Cell<Option<(MenuSection, POINT, HWND)>> = const { std::cell::Cell::new(None) };
     static PENDING_CFG: RefCell<Option<Config>> = const { RefCell::new(None) };
     static PENDING_OVERLAY: std::cell::Cell<Option<Overlay>> = const { std::cell::Cell::new(None) };
@@ -1557,6 +1558,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::shellkeys::on_shell_hook((wparam.0 & 0xFFFF_FFFF) as u32, lparam);
                 return LRESULT(handled as isize);
             }
+            let is_game = IS_GAME_MSG.with(|c| c.get());
+            if is_game != 0 && msg == is_game {
+                let window = HWND(wparam.0 as *mut _);
+                return LRESULT(crate::gamemode::answer_is_game(window));
+            }
             let created = TASKBAR_CREATED_MSG.with(|c| c.get());
             if created != 0 && msg == created {
                 if recent_self_broadcast() {
@@ -1799,9 +1805,12 @@ pub fn run() -> Result<(), String> {
 
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.with(|c| c.set(msg_taskbar_created));
-    // Let the broadcast through even if Beckon ever runs elevated.
+    let msg_is_game = unsafe { RegisterWindowMessageW(crate::gamemode::IS_GAME_MESSAGE) };
+    IS_GAME_MSG.with(|c| c.set(msg_is_game));
+    // Let them through even if Beckon ever runs elevated.
     unsafe {
         let _ = ChangeWindowMessageFilterEx(hwnd, msg_taskbar_created, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, msg_is_game, MSGFLT_ALLOW, None);
     }
 
     crate::clipboard::listen(hwnd);
