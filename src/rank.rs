@@ -10,13 +10,13 @@ use crate::pins::Pin;
 use crate::search::{score, score_app};
 use crate::winlist::WindowInfo;
 
-/// Added to what fits equally well, so that the order is: windows, pins,
-/// apps, open browser tabs, commands, the rest.
+/// Added to what fits equally well, so that the order is: windows, pins, apps
+/// and Beckon's own commands, open browser tabs, the rest.
 const OPEN_WINDOW: u32 = 80;
 const PIN: u32 = 60;
 const APP: u32 = 40;
 pub const TAB: u32 = 35;
-const COMMAND: u32 = 30;
+const COMMAND: u32 = APP;
 /// The window used last gets this on top, each one before it a step less.
 const LAST_USED: u32 = 30;
 const LAST_USED_STEP: u32 = 5;
@@ -128,7 +128,7 @@ pub fn pin(q: &str, pin: &Pin, apps: &[App]) -> Option<u32> {
 }
 
 pub fn command(q: &str, title: &str) -> Option<u32> {
-    Some(score(q, title)? + COMMAND + crate::learn::boost(title))
+    Some(score_app(q, title)? + COMMAND + crate::learn::boost(title))
 }
 
 /// Where the best `most` of `scores` are, best first (the earlier of equals).
@@ -192,6 +192,14 @@ mod tests {
         for page in ["Sound", "Sound output and input devices"] {
             assert!(crate::find::setting_score("sound", page, "").unwrap() > app);
         }
+    }
+
+    #[test]
+    fn a_command_is_found_like_an_app() {
+        let app = |name| score_app("notes", name).unwrap() + APP;
+        let notes = command("notes", "Quick notes").unwrap();
+        assert!(notes > app("Git Release Notes"));
+        assert!(notes < app("Notes") && notes < app("Notes for Work"));
     }
 
     #[test]

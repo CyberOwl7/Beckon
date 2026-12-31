@@ -5,7 +5,6 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -13,6 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::icons::{for_shortcut, shortcut_glyph};
 use crate::pins::{self, Pin, Pins};
 use crate::render::{RectF, Rgba, Surface};
 use crate::theme::Theme;
@@ -1116,7 +1116,7 @@ impl Start {
                     }
                     let ir = RectF::new(r.x + 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
                     let bmp = match res {
-                        Res::Pin(j) => self.pins.start.get(*j).and_then(|pin| pin_icon(pin, p.px(ir.w))),
+                        Res::Pin(j) => self.pins.start.get(*j).and_then(|pin| for_shortcut(&pin.target, p.px(ir.w))),
                         Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_target(&a.target, true, p.px(ir.w))),
                         Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(ir.w)),
                         Res::Command(_) => None,
@@ -1135,6 +1135,7 @@ impl Start {
                                 Res::Command(Cmd::TaskManager) => '\u{E9D9}',
                                 Res::Command(Cmd::BeckonSettings) => crate::gear::GLYPH,
                                 Res::Command(_) => '\u{E713}',
+                                Res::Pin(j) => self.pins.start.get(*j).map_or('\u{E8A5}', |pin| shortcut_glyph(&pin.target)),
                                 Res::Found(j) => self.found.get(*j).map_or('\u{E8A5}', |f| f.glyph()),
                                 _ => '\u{E8A5}',
                             };
@@ -1209,10 +1210,10 @@ impl Start {
                     if pin.group {
                         draw_folder_icon(p, ir, pin, &theme);
                     } else {
-                        match pin_icon(pin, p.px(ir.w)) {
+                        match for_shortcut(&pin.target, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph(
-                            pin_glyph(pin),
+                            shortcut_glyph(&pin.target),
                             ir,
                             24.0,
                             theme.text,
@@ -1402,9 +1403,9 @@ impl Start {
                         state(Hit::FolderItem(j), r);
                     }
                     let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
-                    match pin_icon(it, p.px(ir.w)) {
+                    match for_shortcut(&it.target, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
-                        None => p.glyph(pin_glyph(it), ir, 24.0, theme.text),
+                        None => p.glyph(shortcut_glyph(&it.target), ir, 24.0, theme.text),
                     }
                     p.text(&it.name, RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0), 12.0, 400, true, theme.text);
                     rects.items.push((r, Hit::FolderItem(j)));
@@ -1460,27 +1461,14 @@ fn draw_folder_icon(p: &crate::render::Painter, ir: RectF, pin: &Pin, theme: &Th
             half,
             half,
         );
-        match pin_icon(it, p.px(r.w)) {
+        match for_shortcut(&it.target, p.px(r.w)) {
             Some(b) => p.bitmap(&b, r, 1.0),
+            None if pins::is_url(&it.target) => {
+                p.glyph(shortcut_glyph(&it.target), r, r.w * 0.8, theme.text)
+            }
             None => p.fill_round_rect(r, 3.0, theme.text_dim.fade(0.4)),
         }
     }
-}
-
-/// What a pin without an icon shows: a globe for a web page, else a page.
-fn pin_glyph(pin: &Pin) -> char {
-    if pins::is_url(&pin.target) {
-        '\u{E774}'
-    } else {
-        '\u{E8A5}'
-    }
-}
-
-fn pin_icon(pin: &Pin, px: u32) -> Option<ID2D1Bitmap> {
-    if pins::is_url(&pin.target) {
-        return None;
-    }
-    crate::icons::for_target(&pin.target, true, px)
 }
 
 fn paint() {

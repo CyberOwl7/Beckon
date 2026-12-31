@@ -691,15 +691,15 @@ fn draw_task_icon(
 /// Draws a bar pin's icon in `r`.
 fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
     let ir = r.centered(crate::render::bar_icon());
-    let bmp = if pin.group || crate::pins::is_url(&pin.target) {
-        None
-    } else {
-        crate::icons::for_target(&pin.target, true, p.px(ir.w))
-    };
-    match bmp {
+    match crate::icons::for_shortcut(&pin.target, p.px(ir.w)) {
         Some(b) => p.bitmap(&b, ir, 1.0),
         None if pin.group => p.glyph('\u{E8B7}', r, 15.0 * ui_k(), theme.accent),
-        None => p.glyph('\u{E8A5}', r, 14.0 * ui_k(), theme.text),
+        None => p.glyph(
+            crate::icons::shortcut_glyph(&pin.target),
+            r,
+            14.0 * ui_k(),
+            theme.text,
+        ),
     }
 }
 

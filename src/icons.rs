@@ -271,6 +271,24 @@ pub fn for_target(target: &str, icon_only: bool, px: u32) -> Option<ID2D1Bitmap>
     with_cache(|c, wic, gfx| parsing_cached(c, target, icon_only, px, wic, gfx).ready())
 }
 
+/// The icon of a shortcut in a pin, folder or group. None for a web page, which
+/// has none of its own, and while it is read.
+pub fn for_shortcut(target: &str, px: u32) -> Option<ID2D1Bitmap> {
+    if target.is_empty() || crate::pins::is_url(target) {
+        return None;
+    }
+    for_target(target, true, px)
+}
+
+/// What a shortcut without an icon shows: a globe for a web page, else a page.
+pub fn shortcut_glyph(target: &str) -> char {
+    if crate::pins::is_url(target) {
+        '\u{E774}'
+    } else {
+        '\u{E8A5}'
+    }
+}
+
 /// A shell icon from the cache. One that is not there yet is read on the
 /// loader thread, never here: asking the shell for an icon can take seconds
 /// (a file on a slow or unplugged network drive, a cold icon cache right

@@ -158,6 +158,16 @@ struct Row {
     act: Act,
 }
 
+/// Whether a word on one of the row's buttons starts with `typed` (lower
+/// case). Not just any part of it: "name" isn't about every "Rename".
+fn on_button(r: &Row, typed: &str) -> bool {
+    let Ctl::Buttons(labels) = &r.ctl else {
+        return false;
+    };
+    let mut words = labels.iter().flat_map(|l| l.split_whitespace());
+    words.any(|w| w.to_lowercase().starts_with(typed))
+}
+
 /// Extra words a setting can be found by (its config key and common names).
 fn keywords(r: &Row) -> String {
     let mut k = match &r.act {
@@ -1087,7 +1097,7 @@ impl Settings {
                     keywords(&row)
                 )
                 .to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
+                if words.iter().all(|w| hay.contains(w) || on_button(&row, w)) {
                     hits.push(row);
                 }
             }
@@ -3874,5 +3884,18 @@ mod pin_tests {
         assert_eq!(find_pin(&pins, 3, &b), Some(3));
         assert_eq!(find_pin(&pins, 0, &b), Some(2));
         assert_eq!(find_pin(&pins[..1], 5, &a), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_is_found_by_the_words_on_its_buttons() {
+        let r = row("Backup", "", buttons(&["Export…", "Import…"]), Act::None);
+        assert!(on_button(&r, "export") && on_button(&r, "imp"));
+        assert!(!on_button(&r, "port") && !on_button(&r, "backup"));
+        assert!(!on_button(&note("Export", ""), "export"));
     }
 }
