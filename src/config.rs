@@ -384,7 +384,7 @@ pub struct General {
     pub confirm_presses: u32,
     /// Row height in menus and lists: "compact", "normal" or "large".
     pub density: Density,
-    /// Text size in percent (85 to 130).
+    /// Text size in percent (80 to 150).
     pub text_scale: u32,
     /// Bars slide and panels fade: "on", "windows" (follow Windows' animation
     /// effects switch) or "off".
@@ -630,7 +630,7 @@ pub enum ThemeMode {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
-    /// Bar height in DIPs (24 to 48).
+    /// Bar height in DIPs (24 to 64).
     pub height: u32,
     /// Default mode for every monitor.
     pub mode: BarMode,

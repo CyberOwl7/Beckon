@@ -154,11 +154,11 @@ fn load() -> Loaded {
     compose(main, whole, added)
 }
 
-/// Opens the note at the pointer, or closes it when it is already open.
 pub fn is_open() -> bool {
     STATE.with(|s| s.try_borrow().map_or(true, |s| s.is_some()))
 }
 
+/// Opens the note at the pointer, or closes it when it is already open.
 pub fn toggle(theme: Theme) {
     if STATE.with(|s| s.borrow().is_some()) {
         close();
@@ -183,8 +183,8 @@ fn open(theme: Theme) {
         let (_, wa, dpi) = crate::monitors::at(p);
         let k = dpi as f32 / 96.0;
         let (w, h) = ((W as f32 * k) as i32, (H as f32 * k) as i32);
-        let x = (p.x - w / 2).clamp(wa.left + 8, (wa.right - w - 8).max(wa.left));
-        let y = (p.y - h / 2).clamp(wa.top + 8, (wa.bottom - h - 8).max(wa.top));
+        let x = crate::util::keep_inside(p.x - w / 2, w, wa.left, wa.right, 8);
+        let y = crate::util::keep_inside(p.y - h / 2, h, wa.top, wa.bottom, 8);
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,

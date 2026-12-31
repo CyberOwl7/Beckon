@@ -299,8 +299,12 @@ fn name_of<T: serde::Serialize>(v: &T) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 enum EditTarget {
-    Start(usize),
-    Bar(usize),
+    /// A pin on the bar or in Start, and where it was when the edit began.
+    Pin {
+        bar: bool,
+        at: usize,
+        was: crate::pins::Pin,
+    },
     /// By name: the list is sorted, so a rename moves profiles.
     Profile(String),
     WeatherCity,
@@ -1098,6 +1102,16 @@ impl Settings {
         out
     }
 
+    /// Which of the bar's or Start's `pins` is being renamed.
+    fn renamed_pin(&self, on_bar: bool, pins: &[crate::pins::Pin]) -> Option<usize> {
+        match &self.editing {
+            Some((EditTarget::Pin { bar, at, was }, _)) if *bar == on_bar => {
+                find_pin(pins, *at, was)
+            }
+            _ => None,
+        }
+    }
+
     /// The text field of `target` while it is edited, else its buttons.
     fn edit_or(&self, target: &EditTarget, labels: &[&str]) -> Ctl {
         match &self.editing {
@@ -1420,7 +1434,13 @@ impl Settings {
             }
             Page::Pins => {
                 let pins = crate::pins::Pins::load();
-                const PIN: [&str; 4] = ["Up", "Down", "Rename", "Remove"];
+                let pin_ctl = |edited: bool| {
+                    if edited {
+                        Ctl::Edit
+                    } else {
+                        buttons(&["Up", "Down", "Rename", "Remove"])
+                    }
+                };
                 r.push(header("Start menu"));
                 if pins.start.is_empty() {
                     r.push(note(
@@ -1428,11 +1448,12 @@ impl Settings {
                         "Right-click an app in the start menu and choose Pin to Start",
                     ));
                 }
+                let renamed = self.renamed_pin(false, &pins.start);
                 for (i, p) in pins.start.iter().enumerate() {
                     r.push(row(
                         &p.name,
                         &p.target,
-                        self.edit_or(&EditTarget::Start(i), &PIN),
+                        pin_ctl(renamed == Some(i)),
                         Act::StartPin(i),
                     ));
                 }
@@ -1455,6 +1476,7 @@ impl Settings {
                         "Pin a folder to get a list of its shortcuts right on the bar",
                     ));
                 }
+                let renamed = self.renamed_pin(true, &pins.bar);
                 for (i, p) in pins.bar.iter().enumerate() {
                     let desc = if p.group {
                         format!("Group of {} shortcuts", p.items.len())
@@ -1464,7 +1486,7 @@ impl Settings {
                     r.push(row(
                         &p.name,
                         &desc,
-                        self.edit_or(&EditTarget::Bar(i), &PIN),
+                        pin_ctl(renamed == Some(i)),
                         Act::BarPin(i),
                     ));
                     if p.group {
@@ -1509,7 +1531,7 @@ impl Settings {
                 r.push(header("Pinned apps"));
                 r.push(note(
                     "The bar's pins",
-                    "The menu shows the bar's pins at the bottom; pin, unpin and reorder them on the bar or the Bar page",
+                    "The menu shows the bar's pins at the bottom; pin, unpin and reorder them on the bar or the Pins page",
                 ));
                 footer_rows(&mut r, &c.footer);
             }
@@ -2835,16 +2857,27 @@ fn commit_edit() {
         }
         _ if name.is_empty() => {}
         EditTarget::Profile(old) => crate::profiles::rename(&old, name),
-        EditTarget::Start(i) => rename_pin(false, i, name),
-        EditTarget::Bar(i) => rename_pin(true, i, name),
+        EditTarget::Pin { bar, at, was } => rename_pin(bar, at, &was, name),
     }
 }
 
-fn rename_pin(bar: bool, i: usize, name: &str) {
+/// Where the pin that `was` at `at` is now: the pins may have been moved or
+/// removed since.
+fn find_pin(pins: &[crate::pins::Pin], at: usize, was: &crate::pins::Pin) -> Option<usize> {
+    // What is in a group may change meanwhile.
+    let same =
+        |p: &crate::pins::Pin| p.name == was.name && p.target == was.target && p.group == was.group;
+    if pins.get(at).is_some_and(same) {
+        return Some(at);
+    }
+    pins.iter().position(same)
+}
+
+fn rename_pin(bar: bool, at: usize, was: &crate::pins::Pin, name: &str) {
     let mut pins = crate::pins::Pins::load();
     let list = if bar { &mut pins.bar } else { &mut pins.start };
-    if let Some(p) = list.get_mut(i) {
-        p.name = name.to_string();
+    if let Some(i) = find_pin(list, at, was) {
+        list[i].name = name.to_string();
         save_pins(&pins);
     }
 }
@@ -2860,6 +2893,11 @@ fn start_edit(hwnd: HWND, target: EditTarget, text: &str) {
     unsafe {
         let _ = SetFocus(Some(hwnd));
     }
+}
+
+fn start_pin_edit(hwnd: HWND, bar: bool, at: usize, pin: &crate::pins::Pin) {
+    let was = pin.clone();
+    start_edit(hwnd, EditTarget::Pin { bar, at, was }, &pin.name);
 }
 
 /// A program picked from the running apps that aren't `listed`, or by browsing.
@@ -3051,13 +3089,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 0 if *i > 0 => list.swap(*i, i - 1),
                 1 if *i + 1 < n => list.swap(*i, i + 1),
                 2 => {
-                    let target = if bar {
-                        EditTarget::Bar(*i)
-                    } else {
-                        EditTarget::Start(*i)
-                    };
-                    let name = list[*i].name.clone();
-                    start_edit(hwnd, target, &name);
+                    start_pin_edit(hwnd, bar, *i, &list[*i]);
                     return;
                 }
                 3 => {
@@ -3075,8 +3107,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
                 _ => {
                     let g = pins.new_group();
-                    let name = pins.bar[g].name.clone();
-                    start_edit(hwnd, EditTarget::Bar(g), &name);
+                    start_pin_edit(hwnd, true, g, &pins.bar[g]);
                     true
                 }
             };
@@ -3820,5 +3851,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::find_pin;
+    use crate::pins::Pin;
+
+    #[test]
+    fn a_renamed_pin_is_found_after_it_moved() {
+        let pin = |name: &str, target: &str| Pin {
+            name: name.into(),
+            target: target.into(),
+            ..Default::default()
+        };
+        let (a, b, twin) = (pin("A", "a"), pin("B", "b"), pin("B", "other"));
+        let pins = [twin, a.clone(), b.clone(), b.clone()];
+        assert_eq!(find_pin(&pins, 1, &a), Some(1));
+        assert_eq!(find_pin(&pins, 0, &a), Some(1));
+        // The one at its old place comes first.
+        assert_eq!(find_pin(&pins, 3, &b), Some(3));
+        assert_eq!(find_pin(&pins, 0, &b), Some(2));
+        assert_eq!(find_pin(&pins[..1], 5, &a), None);
     }
 }

@@ -1212,7 +1212,7 @@ impl Start {
                         match pin_icon(pin, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph(
-                            if pins::is_url(&pin.target) { '\u{E774}' } else { '\u{E8A5}' },
+                            pin_glyph(pin),
                             ir,
                             24.0,
                             theme.text,
@@ -1404,7 +1404,7 @@ impl Start {
                     let ir = RectF::new(r.x + (r.w - 32.0) / 2.0, r.y + 12.0, 32.0, 32.0);
                     match pin_icon(it, p.px(ir.w)) {
                         Some(b) => p.bitmap(&b, ir, 1.0),
-                        None => p.glyph('\u{E8A5}', ir, 24.0, theme.text),
+                        None => p.glyph(pin_glyph(it), ir, 24.0, theme.text),
                     }
                     p.text(&it.name, RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0), 12.0, 400, true, theme.text);
                     rects.items.push((r, Hit::FolderItem(j)));
@@ -1464,6 +1464,15 @@ fn draw_folder_icon(p: &crate::render::Painter, ir: RectF, pin: &Pin, theme: &Th
             Some(b) => p.bitmap(&b, r, 1.0),
             None => p.fill_round_rect(r, 3.0, theme.text_dim.fade(0.4)),
         }
+    }
+}
+
+/// What a pin without an icon shows: a globe for a web page, else a page.
+fn pin_glyph(pin: &Pin) -> char {
+    if pins::is_url(&pin.target) {
+        '\u{E774}'
+    } else {
+        '\u{E8A5}'
     }
 }
 
