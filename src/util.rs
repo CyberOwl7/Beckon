@@ -394,6 +394,109 @@ pub fn register_class(
     Ok(())
 }
 
+/// The top-level windows of `class`, front to back.
+pub fn windows_of_class(class: windows::core::PCWSTR) -> impl Iterator<Item = HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let next = move |after| {
+        unsafe { FindWindowExW(None, after, class, None) }
+            .ok()
+            .filter(|h| !h.is_invalid())
+    };
+    std::iter::successors(next(None), move |h| next(Some(*h)))
+}
+
+/// A running process, from [`processes`].
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    /// Program file name, lower case.
+    pub exe: String,
+}
+
+/// Every running process.
+pub fn processes() -> Vec<Process> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            out.push(Process {
+                pid: e.th32ProcessID,
+                parent: e.th32ParentProcessID,
+                exe: from_wide(&e.szExeFile).to_lowercase(),
+            });
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Runs `f` on a process Beckon may ask about. None if Windows doesn't allow
+/// it, or the process is gone.
+pub fn with_process<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = f(h);
+        let _ = CloseHandle(h);
+        Some(r)
+    }
+}
+
+/// The header of a 32-bit picture whose rows go from the top down.
+pub fn top_down_bgra(width: i32, height: i32) -> windows::Win32::Graphics::Gdi::BITMAPINFO {
+    use windows::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB};
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Makes an icon of `color` (32 bits with alpha), which is used up. The
+/// caller destroys the icon.
+pub fn icon_from(
+    color: windows::Win32::Graphics::Gdi::HBITMAP,
+    width: i32,
+    height: i32,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    // The alpha says what shows: the mask is only there because it must be.
+    // One bit per pixel, rows padded to 16 bits.
+    let none = vec![0u8; ((width + 15) / 16 * 2 * height) as usize];
+    unsafe {
+        let mask = CreateBitmap(width, height, 1, 1, Some(none.as_ptr().cast()));
+        let icon = CreateIconIndirect(&ICONINFO {
+            fIcon: true.into(),
+            hbmMask: mask,
+            hbmColor: color,
+            ..Default::default()
+        });
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon.ok()
+    }
+}
+
 /// Asks for one WM_MOUSELEAVE when the pointer leaves `hwnd`. False if
 /// Windows refused.
 pub fn track_leave(hwnd: HWND) -> bool {

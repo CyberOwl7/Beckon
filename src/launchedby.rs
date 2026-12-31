@@ -4,15 +4,11 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Services::*;
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+
+use crate::util::{processes, Process};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum By {
@@ -43,38 +39,6 @@ pub struct Running {
     pub by: By,
 }
 
-struct Process {
-    exe: String,
-    parent: u32,
-}
-
-fn processes() -> HashMap<u32, Process> {
-    let mut map = HashMap::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return map;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut ok = Process32FirstW(snap, &mut e).is_ok();
-        while ok {
-            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-            map.insert(
-                e.th32ProcessID,
-                Process {
-                    exe: String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase(),
-                    parent: e.th32ParentProcessID,
-                },
-            );
-            ok = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    map
-}
-
 /// The process the Task Scheduler service runs in.
 fn scheduler() -> Option<u32> {
     unsafe {
@@ -103,12 +67,7 @@ fn session(pid: u32) -> Option<u32> {
 
 /// None when Windows doesn't let Beckon look (a system process).
 fn started(pid: u32) -> Option<u64> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let t = crate::util::process_started(h);
-        let _ = CloseHandle(h);
-        t
-    }
+    crate::util::with_process(pid, crate::util::process_started)?
 }
 
 fn origin(pid: u32, all: &HashMap<u32, Process>, scheduler: Option<u32>) -> By {
@@ -137,7 +96,7 @@ fn origin(pid: u32, all: &HashMap<u32, Process>, scheduler: Option<u32>) -> By {
 /// The apps of this sign-in, one line per program: the process that wasn't
 /// started by the same program. Windows' own programs are left out.
 pub fn running() -> Vec<Running> {
-    let all = processes();
+    let all: HashMap<u32, Process> = processes().into_iter().map(|p| (p.pid, p)).collect();
     let scheduler = scheduler();
     let here = session(unsafe { GetCurrentProcessId() });
     let mut out: Vec<Running> = Vec::new();
@@ -172,6 +131,7 @@ mod tests {
     #[test]
     fn who_started_a_program() {
         let p = |exe: &str, parent| Process {
+            pid: 0,
             exe: exe.into(),
             parent,
         };

@@ -6,8 +6,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES,
+    DWM_TNP_OPACITY,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -52,7 +53,7 @@ pub fn dark_frame(hwnd: HWND, dark: bool) {
 /// it would stand empty while the panel fades in. Panels draw their outline.
 pub fn round(hwnd: HWND) {
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    set(hwnd, DWMWA_BORDER_COLOR, 0xFFFF_FFFEu32); // DWMWA_COLOR_NONE
+    set(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
 }
 
 /// The look of a panel that takes the focus: like `round`, with the Windows 11

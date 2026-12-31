@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -32,6 +32,14 @@ struct Tracker {
     notify: isize,
     /// The listed window in front, since when, and its app.
     in_front: Option<(HWND, std::time::Instant, crate::appgroup::AppId)>,
+}
+
+impl Tracker {
+    /// Where a window comes by how recently it was active.
+    fn mru_rank(&self, w: &WindowInfo) -> usize {
+        let at = self.mru.iter().position(|h| *h == w.hwnd.0 as isize);
+        at.unwrap_or(usize::MAX)
+    }
 }
 
 thread_local! {
@@ -118,13 +126,18 @@ pub fn windows_mru() -> Vec<WindowInfo> {
     TRACKER.with(|t| {
         let t = t.borrow();
         let mut list = t.windows.clone();
-        list.sort_by_key(|w| {
-            t.mru
-                .iter()
-                .position(|h| *h == w.hwnd.0 as isize)
-                .unwrap_or(usize::MAX)
-        });
+        list.sort_by_key(|w| t.mru_rank(w));
         list
+    })
+}
+
+/// The handles of [`windows_mru`].
+pub fn handles_mru() -> Vec<isize> {
+    TRACKER.with(|t| {
+        let t = t.borrow();
+        let mut list: Vec<&WindowInfo> = t.windows.iter().collect();
+        list.sort_by_key(|w| t.mru_rank(w));
+        list.iter().map(|w| w.hwnd.0 as isize).collect()
     })
 }
 
@@ -170,6 +183,7 @@ pub fn set_all_desktops(on: bool) {
     ALL_DESKTOPS.with(|c| c.set(on));
 }
 
+/// Why a window is there but not shown (DWM_CLOAKED_...), 0 if it isn't cloaked.
 fn cloak_reason(hwnd: HWND) -> u32 {
     let mut cloaked = 0u32;
     unsafe {
@@ -184,17 +198,7 @@ fn cloak_reason(hwnd: HWND) -> u32 {
 }
 
 pub fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut _ as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-    }
+    cloak_reason(hwnd) != 0
 }
 
 /// True for windows that belong on a taskbar.
@@ -280,25 +284,16 @@ pub fn refresh() -> bool {
         .filter(|h| !h.is_invalid());
     let changed = TRACKER.with(|t| {
         let mut t = t.borrow_mut();
-        let before: Vec<(isize, String, isize, bool)> = t
-            .windows
-            .iter()
-            .map(|w| {
-                (
-                    w.hwnd.0 as isize,
-                    w.title.clone(),
-                    w.monitor.0 as isize,
-                    w.minimized,
-                )
-            })
-            .collect();
+        let before = t.windows.len();
         // Keep first-seen order: existing windows stay in place, new ones are appended.
         t.windows.retain(|w| found.contains(&w.hwnd));
+        let mut changed = t.windows.len() != before;
         for h in &found {
             if !t.windows.iter().any(|w| w.hwnd == *h) {
                 let exe = crate::icons::exe_path(*h)
                     .and_then(|p| p.rsplit('\\').next().map(str::to_string))
                     .unwrap_or_default();
+                changed = true;
                 t.windows.push(WindowInfo {
                     hwnd: *h,
                     title: String::new(),
@@ -315,23 +310,14 @@ pub fn refresh() -> bool {
                 // web apps): read it again.
                 crate::appgroup::forget_window(w.hwnd);
                 w.title = title;
+                changed = true;
             }
-            w.monitor = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) };
-            w.minimized = unsafe { IsIconic(w.hwnd).as_bool() };
+            let monitor = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let minimized = unsafe { IsIconic(w.hwnd).as_bool() };
+            changed |= (monitor, minimized) != (w.monitor, w.minimized);
+            (w.monitor, w.minimized) = (monitor, minimized);
         }
-        let after: Vec<(isize, String, isize, bool)> = t
-            .windows
-            .iter()
-            .map(|w| {
-                (
-                    w.hwnd.0 as isize,
-                    w.title.clone(),
-                    w.monitor.0 as isize,
-                    w.minimized,
-                )
-            })
-            .collect();
-        let active_changed = t.active != active;
+        changed |= t.active != active;
         t.active = active;
         if let Some(a) = active {
             let a = a.0 as isize;
@@ -340,7 +326,7 @@ pub fn refresh() -> bool {
         }
         let alive: Vec<isize> = t.windows.iter().map(|w| w.hwnd.0 as isize).collect();
         t.mru.retain(|h| alive.contains(h));
-        before != after || active_changed
+        changed
     });
     count_use(active);
     changed
@@ -577,14 +563,7 @@ fn start_shell_hook() -> bool {
             return false;
         };
         let name = util::wide(SHELL_CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(shell_proc),
-            hInstance: instance.into(),
-            lpszClassName: util::pcwstr(&name),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+        let _ = util::register_class(SHELL_CLASS, Some(shell_proc), Default::default());
         let Ok(h) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             util::pcwstr(&name),
@@ -1035,25 +1014,18 @@ pub fn opacity(hwnd: HWND) -> u8 {
 /// Sets a window's opacity in percent; 100 undoes Beckon's change.
 pub fn set_opacity(hwnd: HWND, percent: u8) {
     let key = hwnd.0 as isize;
+    let alpha = |a: u8| unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
+    };
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if percent >= 100 {
             let ours = FADED.with(|f| f.borrow_mut().remove(&key));
+            if ours || ex as u32 & WS_EX_LAYERED.0 != 0 {
+                alpha(255);
+            }
             if ours {
-                let _ = SetLayeredWindowAttributes(
-                    hwnd,
-                    windows::Win32::Foundation::COLORREF(0),
-                    255,
-                    LWA_ALPHA,
-                );
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
-            } else if ex as u32 & WS_EX_LAYERED.0 != 0 {
-                let _ = SetLayeredWindowAttributes(
-                    hwnd,
-                    windows::Win32::Foundation::COLORREF(0),
-                    255,
-                    LWA_ALPHA,
-                );
             }
             return;
         }
@@ -1061,13 +1033,7 @@ pub fn set_opacity(hwnd: HWND, percent: u8) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
             FADED.with(|f| f.borrow_mut().insert(key));
         }
-        let alpha = (percent as u32 * 255 / 100) as u8;
-        let _ = SetLayeredWindowAttributes(
-            hwnd,
-            windows::Win32::Foundation::COLORREF(0),
-            alpha,
-            LWA_ALPHA,
-        );
+        alpha((percent as u32 * 255 / 100) as u8);
     }
 }
 

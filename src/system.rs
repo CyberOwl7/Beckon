@@ -134,31 +134,8 @@ pub fn media(key: Media) {
 /// Presses Win+`key` (for example 'N' for the notification center), tagged as
 /// Beckon's own input.
 pub fn win_key(key: u16) {
-    let make = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
-                time: 0,
-                dwExtraInfo: crate::mouse::BECKON_INPUT_TAG,
-            },
-        },
-    };
-    let inputs = [
-        make(VK_LWIN, false),
-        make(VIRTUAL_KEY(key), false),
-        make(VIRTUAL_KEY(key), true),
-        make(VK_LWIN, true),
-    ];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    let key = VIRTUAL_KEY(key);
+    crate::winkey::send_keys(&[(VK_LWIN, false), (key, false), (key, true), (VK_LWIN, true)]);
 }
 
 /// Opens the Windows notification center with the calendar. The

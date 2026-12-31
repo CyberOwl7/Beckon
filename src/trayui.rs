@@ -148,6 +148,20 @@ impl Watch {
         self.dismissed.is_some_and(|t| t.elapsed() < DISMISS_GRACE)
     }
 
+    /// The app's menu at `r` closed: whether something in it was picked.
+    fn menu_gone(&mut self, r: RECT) -> bool {
+        let p = crate::util::pointer();
+        // Esc closes a menu without an action even with the pointer on it.
+        let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000 != 0 };
+        let picked = !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+        // Set here, not when the posted message arrives: the
+        // foreground change Windows makes next is handled first.
+        if !picked {
+            self.dismissed = Some(Instant::now());
+        }
+        picked
+    }
+
     /// True while focus changes are the menu's doing, not a window the
     /// click opened: an icon menu is open, one was just dismissed, or a
     /// right-click is fresh and `pid` is the app that was right-clicked.
@@ -649,7 +663,6 @@ fn watch_app(fly: HWND, icon_hwnd: isize, right: bool) {
 /// A window a person would see as "something opened": visible, not cloaked,
 /// not a menu, tooltip or shadow, and not tiny.
 fn is_real_window(hwnd: HWND) -> bool {
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     if hwnd.is_invalid() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return false;
     }
@@ -657,18 +670,7 @@ fn is_real_window(hwnd: HWND) -> bool {
     if hwnd == fly {
         return false;
     }
-    let mut cloaked = 0u32;
-    let is_cloaked = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut _ as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-    };
-    if is_cloaked {
+    if crate::winlist::is_cloaked(hwnd) {
         return false;
     }
     let class = crate::util::class_name(hwnd);
@@ -721,9 +723,7 @@ unsafe extern "system" fn watch_proc(
         }
         EVENT_SYSTEM_MENUPOPUPEND => {
             let picked = WATCH.with(|w| {
-                let Ok(mut w) = w.try_borrow_mut() else {
-                    return None;
-                };
+                let mut w = w.try_borrow_mut().ok()?;
                 if w.menus == 0 {
                     return None;
                 }
@@ -732,17 +732,7 @@ unsafe extern "system" fn watch_proc(
                     return None;
                 }
                 let r = w.menu_rect.take()?;
-                let p = crate::util::pointer();
-                // Esc closes a menu without an action even with the pointer on it.
-                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                let picked =
-                    !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
-                // Set here, not when the posted message arrives: the
-                // foreground change Windows makes next is handled first.
-                if !picked {
-                    w.dismissed = Some(Instant::now());
-                }
-                Some(picked)
+                Some(w.menu_gone(r))
             });
             if let Some(picked) = picked {
                 crate::util::post(fly, WM_FLY_MENU_END, picked as usize, 0);
@@ -754,22 +744,13 @@ unsafe extern "system" fn watch_proc(
                 return;
             }
             let picked = WATCH.with(|w| {
-                let Ok(mut w) = w.try_borrow_mut() else {
-                    return None;
-                };
+                let mut w = w.try_borrow_mut().ok()?;
                 let (h, r) = w.custom_menu?;
                 if h != hwnd.0 as isize {
                     return None;
                 }
                 w.custom_menu = None;
-                let p = crate::util::pointer();
-                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                let picked =
-                    !esc && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
-                if !picked {
-                    w.dismissed = Some(Instant::now());
-                }
-                Some(picked)
+                Some(w.menu_gone(r))
             });
             if let Some(picked) = picked {
                 crate::util::post(fly, WM_FLY_MENU_END, picked as usize, 0);
@@ -847,12 +828,8 @@ fn cell_rect(i: usize) -> RectF {
 }
 
 fn paint_flyout() {
-    FLY.with(|f| {
-        let Ok(mut f) = f.try_borrow_mut() else {
-            return;
-        };
-        let Some(f) = f.as_mut() else { return };
-        let (icons, hover) = (f.icons.clone(), f.hover);
+    with_fly(|f| {
+        let (icons, hover) = (&f.icons, f.hover);
         let s = f.popup.scale();
         let (wd, hd) = (f.popup.size.0 as f32 / s, f.popup.size.1 as f32 / s);
         let theme = f.popup.theme;
@@ -892,64 +869,51 @@ fn paint_flyout() {
                 if hover == Some(i) {
                     p.fill_round_rect(c.inset(2.0, 2.0), 6.0, theme.hover);
                 }
-                let ir = RectF::new(
-                    c.x + (c.w - 16.0) / 2.0,
-                    c.y + (c.h - 16.0) / 2.0,
-                    16.0,
-                    16.0,
-                );
+                let ir = c.centered(16.0);
                 if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(16.0))
                 {
                     p.bitmap(&b, ir, 1.0);
                 }
-                tray::set_rect(
-                    icon.id,
-                    RECT {
-                        left: origin.x + (c.x * s) as i32,
-                        top: origin.y + (c.y * s) as i32,
-                        right: origin.x + ((c.x + c.w) * s) as i32,
-                        bottom: origin.y + ((c.y + c.h) * s) as i32,
-                    },
-                );
+                tray::set_rect(icon.id, c.to_screen((origin.x, origin.y), s));
             }
         });
     });
 }
 
+/// Runs `f` on the open flyout. None if there is none, or it is in use.
+fn with_fly<R>(f: impl FnOnce(&mut Flyout) -> R) -> Option<R> {
+    FLY.with(|fly| fly.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// An icon of the flyout is held down.
+fn fly_pressed() -> bool {
+    with_fly(|f| f.press.is_some()) == Some(true)
+}
+
 /// The pointer position of a flyout mouse message, in screen pixels.
 fn fly_screen_point(lparam: LPARAM) -> POINT {
     let POINT { x, y } = crate::util::lparam_point(lparam);
-    let origin = FLY.with(|f| {
-        f.try_borrow()
-            .ok()
-            .and_then(|f| f.as_ref().map(|f| f.origin))
-    });
-    let o = origin.unwrap_or_default();
+    let o = with_fly(|f| f.origin).unwrap_or_default();
     POINT {
         x: o.x + x,
         y: o.y + y,
     }
 }
 
-fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT, String)> {
+fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT)> {
     let (x, y) = crate::util::lparam_xy(lparam);
-    FLY.with(|f| {
-        let f = f.try_borrow().ok()?;
-        let f = f.as_ref()?;
+    with_fly(|f| {
         let s = f.popup.scale();
-        let i = f
-            .icons
-            .iter()
-            .enumerate()
-            .position(|(i, _)| cell_rect(i).contains(x / s, y / s))?;
+        let i = (0..f.icons.len()).find(|i| cell_rect(*i).contains(x / s, y / s))?;
         let c = cell_rect(i);
         // Top edge of the cell: tooltips open above it, clear of the pointer.
         let center = POINT {
             x: f.origin.x + ((c.x + c.w / 2.0) * s) as i32,
             y: f.origin.y + (c.y * s) as i32,
         };
-        Some((f.icons[i].id, center, f.icons[i].tip.clone()))
+        Some((f.icons[i].id, center))
     })
+    .flatten()
 }
 
 unsafe extern "system" fn fly_proc(
@@ -1017,16 +981,12 @@ unsafe extern "system" fn fly_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            if let Some((id, _, _)) = fly_hit(lparam) {
+            if let Some((id, _)) = fly_hit(lparam) {
                 if tray::can_move(id) {
                     let pt = fly_screen_point(lparam);
-                    FLY.with(|f| {
-                        if let Ok(mut f) = f.try_borrow_mut() {
-                            if let Some(f) = f.as_mut() {
-                                f.press = Some((id, pt));
-                                f.dragging = false;
-                            }
-                        }
+                    with_fly(|f| {
+                        f.press = Some((id, pt));
+                        f.dragging = false;
                     });
                     SetCapture(hwnd);
                 }
@@ -1035,28 +995,20 @@ unsafe extern "system" fn fly_proc(
         }
         WM_CAPTURECHANGED => {
             // Capture lost mid-drag (Esc, another window): cancel the drag.
-            let was = FLY.with(|f| {
-                let mut f = f.try_borrow_mut().ok()?;
-                let f = f.as_mut()?;
+            let was = with_fly(|f| {
                 let id = f.press.take().map(|(id, _)| id);
                 std::mem::take(&mut f.dragging).then_some(id).flatten()
-            });
+            })
+            .flatten();
             if let Some(id) = was {
                 crate::bar::tray_drag_over(id, None);
                 hide_tip();
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE
-            if FLY.with(|f| {
-                f.try_borrow()
-                    .is_ok_and(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
-            }) =>
-        {
+        WM_MOUSEMOVE if fly_pressed() => {
             let pt = fly_screen_point(lparam);
-            let drag = FLY.with(|f| {
-                let mut f = f.try_borrow_mut().ok()?;
-                let f = f.as_mut()?;
+            let drag = with_fly(|f| {
                 let (id, start) = f.press?;
                 if !f.dragging {
                     let s = f.popup.scale();
@@ -1068,7 +1020,8 @@ unsafe extern "system" fn fly_proc(
                     f.hover = None;
                 }
                 Some((id, f.popup.theme))
-            });
+            })
+            .flatten();
             if let Some((id, theme)) = drag {
                 if crate::bar::tray_drag_over(id, Some(pt)) {
                     show_tip("Keep on the bar", pt, true, theme);
@@ -1079,19 +1032,13 @@ unsafe extern "system" fn fly_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP
-            if FLY.with(|f| {
-                f.try_borrow()
-                    .is_ok_and(|f| f.as_ref().is_some_and(|f| f.press.is_some()))
-            }) =>
-        {
+        WM_LBUTTONUP if fly_pressed() => {
             let pt = fly_screen_point(lparam);
-            let pressed = FLY.with(|f| {
-                let mut f = f.try_borrow_mut().ok()?;
-                let f = f.as_mut()?;
+            let pressed = with_fly(|f| {
                 let (id, _) = f.press.take()?;
                 Some((id, std::mem::take(&mut f.dragging)))
-            });
+            })
+            .flatten();
             let _ = ReleaseCapture();
             match pressed {
                 Some((id, true)) => {
@@ -1113,23 +1060,20 @@ unsafe extern "system" fn fly_proc(
         }
         WM_MOUSEMOVE => {
             let hit = fly_hit(lparam);
-            let idx = FLY.with(|f| {
-                let mut f = f.try_borrow_mut().ok()?;
-                let f = f.as_mut()?;
+            let changed = with_fly(|f| {
                 if !f.tracking {
                     f.tracking = crate::util::track_leave(hwnd);
                 }
                 let new = hit
                     .as_ref()
-                    .and_then(|(id, _, _)| f.icons.iter().position(|i| i.id == *id));
+                    .and_then(|(id, _)| f.icons.iter().position(|i| i.id == *id));
                 let changed = new != f.hover;
                 f.hover = new;
-                Some((changed, f.popup.theme))
+                changed
             });
-            if let Some((true, theme)) = idx {
+            if changed == Some(true) {
                 // The hovered icon's tooltip is shown in the flyout's footer.
-                let _ = theme;
-                if let Some((id, center, _)) = &hit {
+                if let Some((id, center)) = &hit {
                     tray::click(*id, Click::Hover, *center);
                 }
                 paint_flyout();
@@ -1137,20 +1081,16 @@ unsafe extern "system" fn fly_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            FLY.with(|f| {
-                if let Ok(mut f) = f.try_borrow_mut() {
-                    if let Some(f) = f.as_mut() {
-                        f.hover = None;
-                        f.tracking = false;
-                    }
-                }
+            with_fly(|f| {
+                f.hover = None;
+                f.tracking = false;
             });
             hide_tip();
             paint_flyout();
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
-            if let Some((id, center, _)) = fly_hit(lparam) {
+            if let Some((id, center)) = fly_hit(lparam) {
                 hide_tip();
                 let kind = match msg {
                     WM_RBUTTONUP => Click::Right,
@@ -1159,14 +1099,8 @@ unsafe extern "system" fn fly_proc(
                 };
                 // The flyout stays up: it closes only once the click opens a
                 // window or runs a menu item (see `watch_app`).
-                let owner = FLY.with(|f| {
-                    let f = f.try_borrow().ok()?;
-                    f.as_ref()?
-                        .icons
-                        .iter()
-                        .find(|i| i.id == id)
-                        .map(|i| i.hwnd)
-                });
+                let owner =
+                    with_fly(|f| f.icons.iter().find(|i| i.id == id).map(|i| i.hwnd)).flatten();
                 if let Some(owner) = owner {
                     watch_app(hwnd, owner, kind == Click::Right);
                 }

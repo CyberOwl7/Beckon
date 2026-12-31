@@ -19,10 +19,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL};
 
 pub const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
@@ -401,31 +398,12 @@ pub fn paste(owner: HWND, clip: &Clip, target: HWND) {
         .spawn(|| {
             // Let the target window take focus first.
             std::thread::sleep(std::time::Duration::from_millis(80));
-            let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            KEYBD_EVENT_FLAGS(0)
-                        },
-                        time: 0,
-                        dwExtraInfo: crate::mouse::BECKON_INPUT_TAG,
-                    },
-                },
-            };
             let v = VIRTUAL_KEY(b'V' as u16);
-            let inputs = [
-                key(VK_CONTROL, false),
-                key(v, false),
-                key(v, true),
-                key(VK_CONTROL, true),
-            ];
-            unsafe {
-                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-            }
+            crate::winkey::send_keys(&[
+                (VK_CONTROL, false),
+                (v, false),
+                (v, true),
+                (VK_CONTROL, true),
+            ]);
         });
 }

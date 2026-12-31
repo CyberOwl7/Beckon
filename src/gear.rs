@@ -2,8 +2,8 @@
 //! a gear's teeth. Drawn here and not taken from a font or file, so it is
 //! sharp at every size and comes in the accent color.
 
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows::Win32::Graphics::Gdi::CreateBitmap;
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 use crate::render::Rgba;
 
@@ -77,21 +77,10 @@ pub fn pixels(px: u32, c: Rgba, premultiplied: bool) -> Vec<u8> {
 pub fn icon(px: u32, c: Rgba) -> Option<HICON> {
     let px = px.clamp(8, 256);
     let color = pixels(px, c, false);
-    // One bit per pixel, rows padded to 16 bits. Unused next to real alpha.
-    let mask = vec![0u8; (px.div_ceil(16) * 2 * px) as usize];
     let size = px as i32;
     unsafe {
         let color = CreateBitmap(size, size, 1, 32, Some(color.as_ptr().cast()));
-        let mask = CreateBitmap(size, size, 1, 1, Some(mask.as_ptr().cast()));
-        let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: true.into(),
-            hbmMask: mask,
-            hbmColor: color,
-            ..Default::default()
-        });
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        icon.ok()
+        crate::util::icon_from(color, size, size)
     }
 }
 
