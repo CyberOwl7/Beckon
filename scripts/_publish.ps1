@@ -218,8 +218,8 @@ if (-not $ok) { Undo 'the build failed.' }
 New-Item -ItemType Directory -Force $dist | Out-Null
 $exe = Join-Path $dist 'beckon.exe'
 Copy-Item 'target/publish/release/beckon.exe' $exe -Force
-# A Windows program doesn't wait for its output to be read unless it is piped.
-$said = (Quiet $exe @('--version') | Out-String).Trim()
+# PowerShell only waits for a windowed program that is piped right here (so not through Quiet).
+$said = (& $exe --version | Out-String).Trim()
 if ($said -notmatch "^Beckon $([regex]::Escape($Version)) \(" -or $said -match '\+changes') { Undo "the built program says '$said', not $Version." }
 $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
 if ($ascii.IndexOf($HOME, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Warn "the program has the path $HOME in it." }
