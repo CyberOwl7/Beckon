@@ -1381,6 +1381,12 @@ impl Settings {
                     "Volume icon",
                     "Click for the volume mixer, scroll to change the volume, middle-click to mute"
                 );
+                flag!(
+                    r,
+                    c.bar.wifi_signal,
+                    "Wi-Fi signal",
+                    "How strong the signal is, while Wi-Fi is on. Click for the Windows settings"
+                );
                 flag!(r, c.bar.batteries, "Batteries",
                     "Battery levels of connected devices, and the PC's own if it has one. Red at 20% or less. Click for the Windows settings");
                 flag!(

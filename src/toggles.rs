@@ -64,6 +64,15 @@ fn read_radios() -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Whether Wi-Fi is on, read now. None without a Wi-Fi radio. Takes a moment:
+/// not for the main thread.
+pub fn wifi_on() -> Option<bool> {
+    if let Err(e) = read_radios() {
+        tracing::warn!("radios not readable: {e}");
+    }
+    radio(RadioId::WiFi)
+}
+
 /// Reads the radio states on a worker thread; `done` runs there afterwards.
 pub fn refresh_radios(done: fn()) {
     let _ = crate::util::spawn_com("beckon-radios", move || match read_radios() {
