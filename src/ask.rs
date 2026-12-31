@@ -3,8 +3,9 @@
 
 use std::cell::Cell;
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_EDITCONTROL, SS_NOPREFIX};
@@ -228,7 +229,13 @@ fn wait(hwnd: HWND, dialog: &Dialog) -> i32 {
         let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
             dialog.kind.style() & MB_ICONMASK,
         );
+        // Windows shows a new window before it has painted, white inside. So
+        // it stays cloaked until all of it is there.
+        crate::panel::set(hwnd, DWMWA_CLOAK, BOOL::from(true));
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let all = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW;
+        let _ = RedrawWindow(Some(hwnd), None, None, all);
+        crate::panel::set(hwnd, DWMWA_CLOAK, BOOL::from(false));
         crate::winlist::activate(hwnd);
         focus(hwnd, dialog.focus.get());
         let mut m = MSG::default();
@@ -404,11 +411,8 @@ fn draw_button(dialog: &Dialog, d: &DRAWITEMSTRUCT) {
     }
 }
 
-fn paint(hwnd: HWND, dialog: &Dialog, hdc: HDC) {
+fn paint(dialog: &Dialog, hdc: HDC) {
     unsafe {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        FillRect(hdc, &rc, dialog.back);
         let old = SelectObject(hdc, dialog.fonts.get()[1].into());
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, colorref(dialog.theme.accent));
@@ -464,11 +468,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, true);
             LRESULT(0)
         }
-        WM_ERASEBKGND => LRESULT(1),
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            FillRect(HDC(wparam.0 as *mut _), &rc, dialog.back);
+            LRESULT(1)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint(hwnd, dialog, hdc);
+            paint(dialog, hdc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
