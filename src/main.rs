@@ -100,6 +100,7 @@ mod update;
 mod user;
 mod util;
 mod vdesk;
+mod wifi;
 mod winkey;
 mod winlist;
 mod zoned;

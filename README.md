@@ -246,6 +246,16 @@ menu or mixer opens, and every five minutes. Devices with their own USB receiver
 usually don't tell Windows their level and don't show. To stop reading Bluetooth
 levels, turn off **Bluetooth battery levels** (`[mixer] bluetooth_battery = false`).
 
+## Wi-Fi signal
+
+While Wi-Fi is on, a symbol next to the volume icon shows how strong the signal
+is, with one to four parts lit, and none while it isn't connected. Hover for the
+network's name and the strength in Windows' own steps, 0 to 5; click to open the
+Wi-Fi page of Windows' settings. The Wi-Fi button in quick settings shows the
+strength too. Beckon reads it when the network changes and every 15 seconds
+while connected, and needs no location permission for it. Turn the symbol off on
+the Bar page (`[bar] wifi_signal = false`).
+
 ## Microphone and camera in use
 
 While an app uses the microphone or camera, a microphone or camera icon with

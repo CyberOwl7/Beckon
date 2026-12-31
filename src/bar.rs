@@ -68,6 +68,8 @@ enum Hit {
     Bell,
     /// The volume icon: click opens the mixer.
     Volume,
+    /// How strong the Wi-Fi signal is.
+    Wifi,
     /// A battery level, by its place among those on the bar.
     Battery(usize),
     /// Centered bar: the button listing task icons that did not fit.
@@ -291,6 +293,7 @@ struct Layout {
     player: Option<PlayerRects>,
     perf: Option<RectF>,
     privacy: Option<RectF>,
+    wifi: Option<RectF>,
     batteries: Vec<RectF>,
     /// The settings window's button, and its window.
     settings: Option<(RectF, isize)>,
@@ -320,6 +323,7 @@ struct Model {
     tray_shown: Vec<crate::tray::TrayIcon>,
     tray_hidden: Vec<crate::tray::TrayIcon>,
     pins: Vec<crate::pins::Pin>,
+    wifi: Option<crate::wifi::Signal>,
     batteries: Vec<Battery>,
 }
 
@@ -1242,6 +1246,19 @@ pub fn open_mixer(pt: POINT) {
             crate::mixer::toggle(pt, pt.y > mid, theme, all);
         }
     }
+}
+
+/// The Wi-Fi symbol, lit as far as the signal is strong.
+fn draw_wifi(
+    p: &crate::render::Painter,
+    r: RectF,
+    signal: &crate::wifi::Signal,
+    press: f32,
+    theme: &Theme,
+) {
+    p.scaled(r, press, || {
+        crate::wifi::draw(p, r, 14.0 * ui_k(), signal, theme.text)
+    });
 }
 
 /// The volume icon: a speaker glyph for the default output's level.
@@ -2624,7 +2641,8 @@ impl Bar {
             .or_else(|| first(&[Hit::Desktops, Hit::Perf]))
             .or_else(|| first(&[Hit::MediaMore, Hit::MediaPlay, Hit::MediaInfo]))
             .or_else(|| tray().map(|(_, id)| Hit::Tray(*id)))
-            .or_else(|| first(&[Hit::Overflow, Hit::TaskMore, Hit::Bell, Hit::Volume]))
+            .or_else(|| first(&[Hit::Overflow, Hit::TaskMore, Hit::Bell]))
+            .or_else(|| first(&[Hit::Volume, Hit::Wifi]))
             .or_else(|| l.batteries.iter().position(on).map(Hit::Battery))
             .or_else(|| first(&[Hit::Privacy, Hit::Settings, Hit::Beckon, Hit::Clock]))
     }
@@ -2653,6 +2671,7 @@ impl Bar {
         let (tasks, members, pin_windows, settings) = self.grouped(&cfg, &pins);
         let m = std::rc::Rc::new(Model {
             desk: desktops_shown(&cfg),
+            wifi: crate::wifi::for_bar(&cfg),
             batteries: crate::battery::for_bar(&cfg).0,
             cfg,
             theme,
@@ -2800,6 +2819,14 @@ impl Bar {
                 p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
                 p.end_shift();
                 layout.volume = Some(r);
+            }
+            if let Some(s) = &m.wifi {
+                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+                x -= cell;
+                at(p, spot(Hit::Wifi), r);
+                draw_wifi(p, r, s, give(Hit::Wifi), &theme);
+                p.end_shift();
+                layout.wifi = Some(r);
             }
             for b in m.batteries.iter().rev() {
                 let bw = battery_width(p.measure(&battery_text(b), PERF_SIZE, 400));
@@ -2972,6 +2999,7 @@ impl Bar {
         let right_cells = has_overflow as usize
             + 1
             + cfg.volume_icon as usize
+            + m.wifi.is_some() as usize
             + privacy.is_some() as usize
             + m.settings.is_some() as usize;
         let divider = 9.0;
@@ -3223,6 +3251,14 @@ impl Bar {
                 p.end_shift();
                 layout.batteries.push(r);
             }
+            if let Some(s) = &m.wifi {
+                let r = RectF::new(x, pad, cell, cell);
+                x += cell;
+                at(p, spot(Hit::Wifi), r);
+                draw_wifi(p, r, s, give(Hit::Wifi), &theme);
+                p.end_shift();
+                layout.wifi = Some(r);
+            }
             if cfg.volume_icon {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
@@ -3272,6 +3308,7 @@ impl Bar {
             Hit::Pin(i) => shared(|s| s.pins.get(i).map(|p| p.name.clone())).flatten(),
             Hit::Bell => Some("Notifications".into()),
             Hit::Settings => Some("Beckon settings".into()),
+            Hit::Wifi => crate::wifi::current().map(|s| s.tip()),
             Hit::Battery(i) => shared(|s| crate::battery::tip(&s.cfg, i)).flatten(),
             Hit::Perf => Some(crate::perf::tip(&crate::perf::latest())),
             Hit::Privacy => {
@@ -3509,6 +3546,7 @@ impl Bar {
             Hit::Overflow => self.layout.overflow,
             Hit::Bell => Some(self.layout.bell),
             Hit::Volume => self.layout.volume,
+            Hit::Wifi => self.layout.wifi,
             Hit::Clock => Some(self.layout.clock),
             Hit::Beckon => Some(self.layout.beckon),
             Hit::TaskMore => self.layout.task_more,
@@ -3728,6 +3766,7 @@ fn run_click(plan: ClickPlan) {
         }
         Hit::MediaMore => post_action_at(Action::Menu(MenuSection::QuickSettings), anchor),
         Hit::Perf => crate::apps::open("taskmgr.exe"),
+        Hit::Wifi => crate::apps::open(crate::wifi::SETTINGS),
         Hit::Battery(i) => {
             let on_bar = shared(|s| crate::battery::for_bar(&s.cfg).0).unwrap_or_default();
             if let Some(b) = on_bar.get(i) {

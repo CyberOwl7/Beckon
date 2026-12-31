@@ -340,6 +340,12 @@ fn batteries_changed() {
     crate::menu::on_batteries();
 }
 
+/// Shows the new Wi-Fi signal everywhere.
+fn wifi_changed() {
+    crate::bar::repaint_all();
+    crate::menu::on_wifi();
+}
+
 fn recent_self_broadcast() -> bool {
     let now = util::now_ms();
     let at = SELF_BROADCAST_AT.with(|c| c.get());
@@ -490,6 +496,10 @@ impl App {
         crate::perf::set_network(self.config.bar.perf_network);
         crate::privacy::set_enabled(
             self.config.bar.privacy_dot && self.wants_taskbar_hidden() && crate::bar::count() > 0,
+        );
+        crate::wifi::set_enabled(
+            self.config.bar.wifi_signal && self.wants_taskbar_hidden() && crate::bar::count() > 0,
+            util::hwnd_to_isize(self.hwnd),
         );
         crate::badges::apply(
             self.config.bar.app_badges,
@@ -1275,6 +1285,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         crate::bt::WM_BECKON_BATTERIES => {
             batteries_changed();
             crate::mixer::paint();
+            LRESULT(0)
+        }
+        crate::wifi::WM_BECKON_WIFI => {
+            wifi_changed();
             LRESULT(0)
         }
         crate::media::WM_BECKON_MEDIA => {
