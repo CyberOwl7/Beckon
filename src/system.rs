@@ -9,9 +9,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -97,18 +95,12 @@ pub fn toggle_mute() {
 
 // ---------- Media keys ----------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Media {
-    PlayPause,
-    Next,
-    Previous,
-}
-
-pub fn media(key: Media) {
+pub fn media(key: crate::media::Cmd) {
+    use crate::media::Cmd;
     let vk = match key {
-        Media::PlayPause => VK_MEDIA_PLAY_PAUSE,
-        Media::Next => VK_MEDIA_NEXT_TRACK,
-        Media::Previous => VK_MEDIA_PREV_TRACK,
+        Cmd::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        Cmd::Next => VK_MEDIA_NEXT_TRACK,
+        Cmd::Previous => VK_MEDIA_PREV_TRACK,
     };
     let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -288,12 +280,8 @@ enum Job {
     Set(isize, u32),
 }
 
-struct Worker {
-    tx: mpsc::Sender<Job>,
-}
-
 thread_local! {
-    static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    static WORKER: RefCell<Option<mpsc::Sender<Job>>> = const { RefCell::new(None) };
     static KNOWN: RefCell<Vec<Brightness>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -338,53 +326,46 @@ fn write(monitor: isize, percent: u32) {
     });
 }
 
-fn worker(notify: isize) -> Worker {
+fn worker(notify: isize) -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
-    let _ = std::thread::Builder::new()
-        .name("brightness".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            while let Ok(job) = rx.recv() {
-                // Coalesce: while the user drags a slider only the newest value matters.
-                let mut jobs = vec![job];
-                while let Ok(j) = rx.try_recv() {
-                    jobs.push(j);
-                }
-                let mut latest_set: Vec<(isize, u32)> = Vec::new();
-                let mut queries: Vec<isize> = Vec::new();
-                for j in jobs {
-                    match j {
-                        Job::Set(m, p) => {
-                            latest_set.retain(|(x, _)| *x != m);
-                            latest_set.push((m, p));
-                        }
-                        Job::Query(ms) => queries = ms,
+    let _ = crate::util::spawn_com("brightness", move || {
+        while let Ok(job) = rx.recv() {
+            // Coalesce: while the user drags a slider only the newest value matters.
+            let mut latest_set: Vec<(isize, u32)> = Vec::new();
+            let mut queries: Vec<isize> = Vec::new();
+            let mut next = Some(job);
+            while let Some(j) = next {
+                match j {
+                    Job::Set(m, p) => {
+                        latest_set.retain(|(x, _)| *x != m);
+                        latest_set.push((m, p));
                     }
+                    Job::Query(ms) => queries = ms,
                 }
-                for (m, p) in latest_set {
-                    write(m, p);
-                }
-                if !queries.is_empty() {
-                    let results: Vec<Brightness> = queries
-                        .into_iter()
-                        .map(|m| Brightness {
-                            monitor: m,
-                            percent: read(m),
-                        })
-                        .collect();
-                    *RESULTS.lock().unwrap_or_else(|e| e.into_inner()) = results;
-                    crate::util::post(
-                        crate::util::isize_to_hwnd(notify),
-                        WM_BECKON_BRIGHTNESS,
-                        0,
-                        0,
-                    );
-                }
+                next = rx.try_recv().ok();
             }
-        });
-    Worker { tx }
+            for (m, p) in latest_set {
+                write(m, p);
+            }
+            if !queries.is_empty() {
+                let results: Vec<Brightness> = queries
+                    .into_iter()
+                    .map(|m| Brightness {
+                        monitor: m,
+                        percent: read(m),
+                    })
+                    .collect();
+                *RESULTS.lock().unwrap_or_else(|e| e.into_inner()) = results;
+                crate::util::post(
+                    crate::util::isize_to_hwnd(notify),
+                    WM_BECKON_BRIGHTNESS,
+                    0,
+                    0,
+                );
+            }
+        }
+    });
+    tx
 }
 
 fn send(notify: HWND, job: Job) {
@@ -393,8 +374,8 @@ fn send(notify: HWND, job: Job) {
         if w.is_none() {
             *w = Some(worker(notify.0 as isize));
         }
-        if let Some(w) = w.as_ref() {
-            let _ = w.tx.send(job);
+        if let Some(tx) = w.as_ref() {
+            let _ = tx.send(job);
         }
     });
 }

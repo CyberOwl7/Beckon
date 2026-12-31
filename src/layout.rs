@@ -170,7 +170,7 @@ fn place_once(hwnd: HWND, mut target: RECT) {
     // answers again: waiting for it would freeze Beckon.
     let busy = !crate::winlist::responsive(hwnd);
     unsafe {
-        let restore = IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool();
+        let restore = crate::zoned::away(hwnd);
         if restore && busy {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else if restore {

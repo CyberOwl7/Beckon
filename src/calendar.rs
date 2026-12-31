@@ -66,43 +66,29 @@ pub fn today() -> (i32, u32, u32) {
 
 /// The user's first day of the week: 0 = Monday … 6 = Sunday.
 pub fn first_weekday() -> u32 {
-    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
-    let mut buf = [0u16; 4];
-    let n = unsafe {
-        GetLocaleInfoEx(
-            windows::core::PCWSTR::null(),
-            LOCALE_IFIRSTDAYOFWEEK,
-            Some(&mut buf),
-        )
-    };
-    if n > 0 {
-        let s = String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]);
-        if let Ok(v) = s.trim().parse::<u32>() {
-            return v.min(6);
-        }
-    }
-    0
+    let day = locale_text(windows::Win32::Globalization::LOCALE_IFIRSTDAYOFWEEK);
+    day.trim().parse().map_or(0, |d: u32| d.min(6))
 }
 
 /// Local month and weekday names from Windows.
 pub fn month_name(m: u32) -> String {
-    locale_text(0x38 + m.clamp(1, 12) - 1, "") // LOCALE_SMONTHNAME1..12
+    locale_text(0x38 + m.clamp(1, 12) - 1) // LOCALE_SMONTHNAME1..12
 }
 
 /// Short weekday name, 0 = Monday.
 pub fn day_short(d: u32) -> String {
     // LOCALE_SSHORTESTDAYNAME1 (0x60) is Monday.
-    locale_text(0x60 + d.min(6), "")
+    locale_text(0x60 + d.min(6))
 }
 
-fn locale_text(lctype: u32, fallback: &str) -> String {
+fn locale_text(lctype: u32) -> String {
     use windows::Win32::Globalization::GetLocaleInfoEx;
     let mut buf = [0u16; 64];
     let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), lctype, Some(&mut buf)) };
     if n > 1 {
         String::from_utf16_lossy(&buf[..n as usize - 1])
     } else {
-        fallback.to_string()
+        String::new()
     }
 }
 

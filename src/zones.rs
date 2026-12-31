@@ -301,6 +301,27 @@ pub fn layout_for(m: &Monitor) -> Vec<Frac> {
         .unwrap_or_else(|| preset(auto_layout(m)).unwrap_or_default())
 }
 
+/// `zones` of a work area in pixels, with `gap` between them.
+pub fn rects(work: RECT, zones: &[Frac], gap: i32) -> Vec<RECT> {
+    zones.iter().map(|f| zone_rect(work, *f, gap)).collect()
+}
+
+/// The zones of a preset on a screen of 1200 x 1000.
+#[cfg(test)]
+pub fn test_rects(name: &str, gap: i32) -> Vec<RECT> {
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 1000,
+    };
+    rects(work, &preset(name).unwrap(), gap)
+}
+
+pub fn middle(r: &RECT) -> (i32, i32) {
+    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+}
+
 /// The zones windows are put in on monitor `m`, in pixels: its layout, or its
 /// two halves when that has only one zone.
 pub fn rects_for(m: &Monitor) -> Vec<RECT> {
@@ -309,7 +330,7 @@ pub fn rects_for(m: &Monitor) -> Vec<RECT> {
         fracs = vec![Frac(0.0, 0.0, 0.5, 1.0), Frac(0.5, 0.0, 0.5, 1.0)];
     }
     let gap = gap().min(64) as i32;
-    fracs.iter().map(|f| zone_rect(m.work, *f, gap)).collect()
+    rects(m.work, &fracs, gap)
 }
 
 /// Saves `zones` as the custom layout of monitor `m` and assigns it.

@@ -18,8 +18,8 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
-    AudioSessionStateExpired, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
@@ -78,13 +78,13 @@ impl Device {
                 let _ = self.volume.SetMute(false, std::ptr::null());
             }
         }
-        invalidate();
+        forget_cached();
     }
     pub fn set_muted(&self, m: bool) {
         unsafe {
             let _ = self.volume.SetMute(m, std::ptr::null());
         }
-        invalidate();
+        forget_cached();
     }
 }
 
@@ -219,18 +219,15 @@ fn apps_on(dev: &IMMDevice, id: &str) -> Vec<App> {
             let exe = if system {
                 None
             } else {
-                crate::util::exe_of_pid(pid)
+                // A session whose program has exited can't play again.
+                let Some(e) = crate::util::exe_of_pid(pid) else {
+                    continue;
+                };
+                Some(e)
             };
-            // A session whose program has exited can't play again.
-            if !system && exe.is_none() {
-                continue;
-            }
-            let key = if system {
-                "system".to_string()
-            } else {
-                exe.as_deref()
-                    .map_or_else(|| format!("pid:{pid}"), |e| e.to_lowercase())
-            };
+            let key = exe
+                .as_deref()
+                .map_or_else(|| "system".into(), str::to_lowercase);
             if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                 a.sessions.push((simple, meter));
                 a.session_pids.push(pid);
@@ -240,18 +237,14 @@ fn apps_on(dev: &IMMDevice, id: &str) -> Vec<App> {
                 }
                 continue;
             }
-            let name = if system {
-                "System sounds".to_string()
-            } else {
-                let shown = ctl
+            let name = match &exe {
+                None => "System sounds".into(),
+                Some(e) => ctl
                     .GetDisplayName()
                     .ok()
                     .and_then(crate::util::take_pwstr)
-                    .filter(|s| !s.is_empty() && !s.starts_with('@'));
-                shown.unwrap_or_else(|| match &exe {
-                    Some(e) => crate::pins::for_path(e).name,
-                    None => format!("Process {pid}"),
-                })
+                    .filter(|s| !s.is_empty() && !s.starts_with('@'))
+                    .unwrap_or_else(|| crate::pins::for_path(e).name),
             };
             apps.push(App {
                 key,
@@ -271,25 +264,36 @@ fn apps_on(dev: &IMMDevice, id: &str) -> Vec<App> {
     apps
 }
 
-/// The output devices (all active ones, or only the default) with their apps.
-pub fn devices(all: bool) -> Vec<Device> {
+/// The active devices one way: each with its id, and whether it is the default.
+fn active(flow: EDataFlow) -> Vec<(IMMDevice, String, bool)> {
     let Some(e) = enumerator() else {
         return Vec::new();
     };
     unsafe {
         let default_id = e
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
             .ok()
             .and_then(|d| device_id(&d));
-        let Ok(coll) = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        let Ok(coll) = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for i in 0..coll.GetCount().unwrap_or(0) {
-            let Ok(dev) = coll.Item(i) else { continue };
-            let Some(id) = device_id(&dev) else { continue };
-            let is_default = default_id.as_deref() == Some(id.as_str());
-            if !all && !is_default {
+        (0..coll.GetCount().unwrap_or(0))
+            .filter_map(|i| {
+                let dev = coll.Item(i).ok()?;
+                let id = device_id(&dev)?;
+                let default = default_id.as_ref() == Some(&id);
+                Some((dev, id, default))
+            })
+            .collect()
+    }
+}
+
+/// The output devices (all active ones, or only the default) with their apps.
+pub fn devices(all: bool) -> Vec<Device> {
+    let mut out = Vec::new();
+    unsafe {
+        for (dev, id, default) in active(eRender) {
+            if !all && !default {
                 continue;
             }
             let Ok(volume) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
@@ -302,7 +306,7 @@ pub fn devices(all: bool) -> Vec<Device> {
                 name: device_name(&dev),
                 apps: apps_on(&dev, &id),
                 id,
-                default: is_default,
+                default,
                 volume,
                 meter,
             });
@@ -320,16 +324,12 @@ thread_local! {
     static CACHE: Cell<Option<(std::time::Instant, u64, u32, bool)>> = const { Cell::new(None) };
 }
 
-fn invalidate() {
+/// Forgets the cached master volume (after setting it directly).
+pub fn forget_cached() {
     CACHE.with(|c| c.set(None));
     crate::audiowatch::bump_volume();
     // Every volume change Beckon makes passes here: no pop-up for those.
     crate::osd::note_own_change();
-}
-
-/// Forgets the cached master volume (after setting it directly).
-pub fn forget_cached() {
-    invalidate();
 }
 
 /// The default output's volume (0..=100) and mute. Cached until Windows
@@ -356,12 +356,12 @@ pub fn nudge_master(delta: i32) {
     if let Some(v) = crate::system::volume() {
         crate::system::set_volume((v as i32 + delta).clamp(0, 100) as u32);
     }
-    invalidate();
+    forget_cached();
 }
 
 pub fn toggle_master_mute() {
     crate::system::toggle_mute();
-    invalidate();
+    forget_cached();
 }
 
 /// Segoe Fluent glyph for a volume level.
@@ -428,7 +428,7 @@ pub fn set_default(id: &str) -> bool {
             }
         }
     };
-    invalidate();
+    forget_cached();
     ok
 }
 
@@ -604,20 +604,10 @@ pub fn key_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
 }
 
 /// Every session of the app with `key`, on every output.
-fn sessions_of(key: &str) -> (String, Vec<App>) {
-    let mut name = String::new();
-    let mut found = Vec::new();
-    for d in devices(true) {
-        for a in d.apps {
-            if a.key == key {
-                if name.is_empty() {
-                    name.clone_from(&a.name);
-                }
-                found.push(a);
-            }
-        }
-    }
-    (name, found)
+fn sessions_of(key: &str) -> Vec<App> {
+    let mut apps: Vec<App> = devices(true).into_iter().flat_map(|d| d.apps).collect();
+    apps.retain(|a| a.key == key);
+    apps
 }
 
 /// The app with `key`'s audio sessions on every output (not system sounds).
@@ -647,12 +637,6 @@ pub fn app_sessions(key: &str) -> Vec<App> {
     apps
 }
 
-/// Call after changing an app's volume or mute directly, so the bar's mute
-/// marks catch up.
-pub fn app_changed() {
-    invalidate_muted();
-}
-
 /// What the bar shows after an app's volume changed: name, percent, muted.
 pub struct AppLevel {
     pub name: String,
@@ -660,81 +644,65 @@ pub struct AppLevel {
     pub muted: bool,
 }
 
+impl AppLevel {
+    fn new(apps: &[App], volume: u32, muted: bool) -> AppLevel {
+        let name = apps.iter().map(|a| &a.name).find(|n| !n.is_empty());
+        AppLevel {
+            name: name.cloned().unwrap_or_default(),
+            volume,
+            muted,
+        }
+    }
+}
+
 /// `sessions_of` for wheel steps: finding an app's sessions lists every
 /// device and every session on it, and a turn of the wheel asks many times
 /// in a row. The answer is kept for two seconds, or until a session comes
 /// or goes.
-fn sessions_recent(key: &str) -> (String, std::rc::Rc<Vec<App>>) {
-    type Kept = (
-        String,
-        std::time::Instant,
-        u64,
-        String,
-        std::rc::Rc<Vec<App>>,
-    );
+fn sessions_recent(key: &str) -> std::rc::Rc<Vec<App>> {
+    type Kept = (String, std::time::Instant, u64, std::rc::Rc<Vec<App>>);
     thread_local! {
         static RECENT: RefCell<Option<Kept>> = const { RefCell::new(None) };
     }
     let gen = crate::audiowatch::sessions_gen();
-    let kept = RECENT.with(|r| {
-        r.borrow().as_ref().and_then(|(k, at, g, name, apps)| {
+    let kept = RECENT.with_borrow(|r| {
+        r.as_ref().and_then(|(k, at, g, apps)| {
             (k == key && *g == gen && at.elapsed() < std::time::Duration::from_secs(2))
-                .then(|| (name.clone(), apps.clone()))
+                .then(|| apps.clone())
         })
     });
-    if let Some(kept) = kept {
-        return kept;
-    }
-    let (name, apps) = sessions_of(key);
-    let apps = std::rc::Rc::new(apps);
-    RECENT.with(|r| {
-        *r.borrow_mut() = Some((
-            key.to_string(),
-            std::time::Instant::now(),
-            gen,
-            name.clone(),
-            apps.clone(),
-        ))
-    });
-    (name, apps)
+    kept.unwrap_or_else(|| {
+        let apps = std::rc::Rc::new(sessions_of(key));
+        let now = std::time::Instant::now();
+        RECENT.set(Some((key.to_string(), now, gen, apps.clone())));
+        apps
+    })
 }
 
 /// Changes the volume of the app with `key` by `delta` percent. None when the
 /// app has no audio session (it never opened a sound device).
 pub fn nudge_app(key: &str, delta: i32) -> Option<AppLevel> {
-    let (name, apps) = sessions_recent(key);
+    let apps = sessions_recent(key);
     let first = apps.first()?;
     let v = ((first.volume() * 100.0).round() as i32 + delta).clamp(0, 100);
     for a in apps.iter() {
         a.set_volume(v as f32 / 100.0);
     }
-    invalidate_muted();
-    Some(AppLevel {
-        name,
-        volume: v as u32,
-        muted: first.muted(),
-    })
+    app_changed();
+    Some(AppLevel::new(&apps, v as u32, first.muted()))
 }
 
 /// Mutes or unmutes the app with `key` everywhere.
 pub fn toggle_app_mute(key: &str) -> Option<AppLevel> {
-    let (name, apps) = sessions_of(key);
+    let apps = sessions_of(key);
     let first = apps.first()?;
     let m = !first.muted();
     for a in &apps {
         a.set_muted(m);
     }
-    invalidate_muted();
-    Some(AppLevel {
-        name,
-        volume: (first.volume() * 100.0).round() as u32,
-        muted: m,
-    })
-}
-
-thread_local! {
-    /// Session and level generations the muted list was read at.
-    static MUTED_GEN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    app_changed();
+    let volume = (first.volume() * 100.0).round() as u32;
+    Some(AppLevel::new(&apps, volume, m))
 }
 
 /// Whether the app with `key` is muted, from a list refreshed when sessions change.
@@ -746,12 +714,11 @@ pub fn app_muted(key: &str) -> bool {
         crate::audiowatch::levels_gen(),
     );
     let live = crate::audiowatch::live();
-    let stale = MUTED_GEN.with(|g| g.get()) != gen && live
-        || MUTED.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_none_or(|(t, _)| t.elapsed().as_millis() >= if live { 60_000 } else { 1500 })
-        });
+    let stale = MUTED.with_borrow(|m| {
+        m.as_ref().is_none_or(|(at, at_gen, _)| {
+            live && *at_gen != gen || at.elapsed().as_millis() >= if live { 60_000 } else { 1500 }
+        })
+    });
     if stale {
         let mut keys = Vec::new();
         // Mostly no app is muted. Only then is it worth opening every device
@@ -767,46 +734,44 @@ pub fn app_muted(key: &str) -> bool {
                 }
             }
         }
-        MUTED.with(|c| *c.borrow_mut() = Some((std::time::Instant::now(), keys)));
-        MUTED_GEN.with(|g| g.set(gen));
+        MUTED.set(Some((std::time::Instant::now(), gen, keys)));
     }
     MUTED.with(|c| {
         c.borrow()
             .as_ref()
-            .is_some_and(|(_, k)| k.iter().any(|x| x == key))
+            .is_some_and(|(.., k)| k.iter().any(|x| x == key))
     })
 }
 
 /// True if the muted-apps list changed since the last call (for repainting).
 pub fn muted_changed() -> bool {
-    let now: Vec<String> = {
-        app_muted("");
-        MUTED.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|(_, k)| k.clone())
-                .unwrap_or_default()
+    app_muted("");
+    MUTED.with_borrow(|m| {
+        let now = m.as_ref().map_or(&[][..], |(.., keys)| keys);
+        LAST_MUTED.with_borrow_mut(|last| {
+            let changed = last != now;
+            if changed {
+                *last = now.to_vec();
+            }
+            changed
         })
-    };
-    LAST_MUTED.with(|c| {
-        let mut last = c.borrow_mut();
-        if *last != now {
-            *last = now;
-            true
-        } else {
-            false
-        }
     })
 }
 
-fn invalidate_muted() {
+/// Call after changing an app's volume or mute directly, so the bar's mute
+/// marks catch up.
+pub fn app_changed() {
     MUTED.with(|c| *c.borrow_mut() = None);
 }
+
+/// The muted apps' keys, when they were read, and the session and level
+/// generations then.
+type Muted = (std::time::Instant, (u64, u64), Vec<String>);
 
 thread_local! {
     static KEYS: RefCell<std::collections::HashMap<(isize, u32), Option<String>>> =
         RefCell::new(std::collections::HashMap::new());
-    static MUTED: RefCell<Option<(std::time::Instant, Vec<String>)>> = const { RefCell::new(None) };
+    static MUTED: RefCell<Option<Muted>> = const { RefCell::new(None) };
     static LAST_MUTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -823,29 +788,14 @@ pub struct Endpoint {
 pub fn endpoints(input: bool) -> Vec<Endpoint> {
     use windows::Win32::Media::Audio::eCapture;
     let flow = if input { eCapture } else { eRender };
-    let Some(e) = enumerator() else {
-        return Vec::new();
-    };
-    unsafe {
-        let default_id = e
-            .GetDefaultAudioEndpoint(flow, eMultimedia)
-            .ok()
-            .and_then(|d| device_id(&d));
-        let Ok(coll) = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for i in 0..coll.GetCount().unwrap_or(0) {
-            let Ok(dev) = coll.Item(i) else { continue };
-            let Some(id) = device_id(&dev) else { continue };
-            out.push(Endpoint {
-                default: default_id.as_deref() == Some(id.as_str()),
-                name: device_name(&dev),
-                id,
-            });
-        }
-        out
-    }
+    active(flow)
+        .into_iter()
+        .map(|(dev, id, default)| Endpoint {
+            name: device_name(&dev),
+            id,
+            default,
+        })
+        .collect()
 }
 
 /// Programs recording from any microphone right now (active capture
@@ -932,15 +882,14 @@ pub fn set_mic_muted(m: bool) {
     }
 }
 
-/// The default output's volume as 0..=100, and sets it directly.
 /// One output's volume by device ID. False if the device isn't there.
 pub fn set_device_volume(id: &str, v: u32) -> bool {
     let ok = crate::system::set_device_volume(id, v);
-    invalidate();
+    forget_cached();
     ok
 }
 
 pub fn set_master(v: u32) {
     crate::system::set_volume(v.min(100));
-    invalidate();
+    forget_cached();
 }

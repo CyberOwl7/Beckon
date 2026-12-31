@@ -631,25 +631,14 @@ pub fn shift(desktop: HWND, dx: i32, dy: i32) {
     let origin = crate::shell::virtual_screen();
     let monitors: Vec<RECT> = crate::monitors::all().iter().map(|m| m.rect).collect();
     let mut moved = Vec::new();
-    let mut last = -1;
-    unsafe {
-        // S_FALSE with -1: no more.
-        while let Ok(n) = folder.GetSelectedItem(last) {
-            if n <= last {
-                break;
-            }
-            last = n;
-            let Ok(id) = folder.Item(n).map(Id::new) else {
-                continue;
-            };
-            let Ok(at) = folder.GetItemPosition(id.get()) else {
-                continue;
-            };
-            let to = (at.x + dx, at.y + dy);
-            // One that would end up where nobody can reach it stays.
-            if visible((to.0 + origin.left, to.1 + origin.top), &monitors) {
-                moved.push((id, POINT { x: to.0, y: to.1 }));
-            }
+    for id in selected(&folder) {
+        let Ok(at) = (unsafe { folder.GetItemPosition(id.get()) }) else {
+            continue;
+        };
+        let to = (at.x + dx, at.y + dy);
+        // One that would end up where nobody can reach it stays.
+        if visible((to.0 + origin.left, to.1 + origin.top), &monitors) {
+            moved.push((id, POINT { x: to.0, y: to.1 }));
         }
     }
     move_to(
@@ -680,8 +669,8 @@ pub fn shift(desktop: HWND, dx: i32, dy: i32) {
     used(desktop);
 }
 
-/// Full names of the selected icons.
-fn selected(folder: &IFolderView2) -> Vec<String> {
+/// The selected icons.
+fn selected(folder: &IFolderView2) -> Vec<Id> {
     let mut out = Vec::new();
     let mut last = -1;
     unsafe {
@@ -691,8 +680,7 @@ fn selected(folder: &IFolderView2) -> Vec<String> {
                 break;
             }
             last = n;
-            let id = folder.Item(n).map(Id::new);
-            out.extend(id.ok().and_then(|id| contents::name_of(id.get())));
+            out.extend(folder.Item(n).map(Id::new));
         }
     }
     out
@@ -706,7 +694,11 @@ pub fn expect_at(at: POINT, ours: bool) {
     };
     let known = places(&folder).into_iter().map(|x| x.0).collect();
     // A system icon ("::{...}") doesn't tell what its shortcut will be called.
-    let from = Some(selected(&folder))
+    let names: Vec<String> = selected(&folder)
+        .iter()
+        .filter_map(|id| contents::name_of(id.get()))
+        .collect();
+    let from = Some(names)
         .filter(|all| ours && !all.is_empty() && !all.iter().any(|n| n.starts_with("::")))
         .map(|all| all.iter().map(|n| stem(n)).collect());
     with(|i| {

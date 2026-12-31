@@ -357,13 +357,12 @@ pub fn stop() {
 }
 
 /// Handles WM_BECKON_AUDIO: renews registrations if devices or sessions came
-/// or went. Returns true when the caller should look at what changed.
-pub fn on_message() -> bool {
+/// or went.
+pub fn on_message() {
     POSTED.store(false, Ordering::Release);
     let _probe = crate::stats::probe("audio change");
     refresh();
     listen();
-    true
 }
 
 // ---------- Which apps made a sound lately ----------
