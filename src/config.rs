@@ -269,7 +269,7 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Start {
-            sections: vec!["pinned".into(), "all_apps".into()],
+            sections: words(&["pinned", "all_apps"]),
             show_user: true,
             show_media: true,
             width: 600,
@@ -340,16 +340,17 @@ pub struct Menu {
     pub quick_tiles: Vec<String>,
 }
 
+pub(crate) fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
 impl Default for Menu {
     fn default() -> Self {
         Menu {
             pinned: Vec::new(),
             width: 440,
-            sections: ["windows", "desktops", "quick", "apps", "search", "commands"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            quick_tiles: [
+            sections: words(&["windows", "desktops", "quick", "apps", "search", "commands"]),
+            quick_tiles: words(&[
                 "dark_mode",
                 "night_light",
                 "wifi",
@@ -357,10 +358,7 @@ impl Default for Menu {
                 "dnd",
                 "hdr",
                 "profiles",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            ]),
         }
     }
 }
@@ -469,7 +467,7 @@ pub struct Footer {
 impl Default for Footer {
     fn default() -> Self {
         Footer {
-            items: [
+            items: words(&[
                 "lock",
                 "sleep",
                 "sign_out",
@@ -477,11 +475,8 @@ impl Default for Footer {
                 "shut_down",
                 "settings",
                 "quit",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-            popup: [
+            ]),
+            popup: words(&[
                 "notes",
                 "windows_settings",
                 "mixer",
@@ -491,10 +486,7 @@ impl Default for Footer {
                 "lock",
                 "settings",
                 "quit",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            ]),
         }
     }
 }

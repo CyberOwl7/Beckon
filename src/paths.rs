@@ -2,15 +2,14 @@
 
 use std::path::PathBuf;
 
-fn env_dir(var: &str) -> PathBuf {
-    std::env::var_os(var)
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("Beckon")
+/// The folder an environment variable names, else the one for temporary files.
+pub fn env_folder(var: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
 /// Roaming settings folder: `%APPDATA%\Beckon`.
 pub fn config_dir() -> PathBuf {
-    env_dir("APPDATA")
+    env_folder("APPDATA").join("Beckon")
 }
 
 /// `%APPDATA%\Beckon\config.toml`.
@@ -20,7 +19,7 @@ pub fn config_file() -> PathBuf {
 
 /// Machine-local data folder: `%LOCALAPPDATA%\Beckon`.
 pub fn data_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA")
+    env_folder("LOCALAPPDATA").join("Beckon")
 }
 
 /// `%LOCALAPPDATA%\Beckon\state.toml`, the crash-safety state file.

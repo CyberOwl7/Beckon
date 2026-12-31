@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::Rgba;
 use crate::theme::Theme;
+use crate::util::{colorref, draw_text, font};
 
 const CLASS: PCWSTR = w!("Beckon.Report");
 const TIMER_LOOK: usize = 1;
@@ -79,35 +80,9 @@ fn mix(a: Rgba, b: Rgba, part: f32) -> Rgba {
     Rgba(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2), 1.0)
 }
 
-fn colorref(c: Rgba) -> COLORREF {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-    COLORREF(b(c.0) | (b(c.1) << 8) | (b(c.2) << 16))
-}
-
 /// The text boxes stand out a little from the window.
 fn box_color(t: &Theme) -> Rgba {
     mix(t.bar_bg, t.text, 0.06)
-}
-
-fn font(px: i32, weight: FONT_WEIGHT, face: PCWSTR) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -px,
-            0,
-            0,
-            0,
-            weight.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            face,
-        )
-    }
 }
 
 fn fonts(dpi: u32) -> [HFONT; 3] {
@@ -474,18 +449,6 @@ fn command(id: usize) {
             focus(NOTE);
         }
         _ => {}
-    }
-}
-
-fn draw_text(hdc: HDC, text: &str, mut r: RECT, how: DRAW_TEXT_FORMAT) {
-    // DrawTextW reads the first unit even when the length is 0, and an empty
-    // Vec points nowhere.
-    if text.is_empty() {
-        return;
-    }
-    let mut t: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
-        DrawTextW(hdc, &mut t, &mut r, how | DT_NOPREFIX);
     }
 }
 
