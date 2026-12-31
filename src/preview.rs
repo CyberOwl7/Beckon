@@ -830,35 +830,26 @@ fn paint() {
         let s = p.popup.scale();
         let (wd, hd) = (w as f32 / s, h as f32 / s);
         let theme = p.popup.theme;
-        let cells: Vec<(RectF, RectF, String, HWND, bool)> = p
-            .cells
-            .iter()
-            .map(|c| (c.rect, c.close, c.title.clone(), c.hwnd, c.thumb == 0))
-            .collect();
-        let extra: Vec<(RectF, Option<&'static str>)> =
-            p.cells.iter().map(|c| (c.thumb_rect, c.tag)).collect();
         let sound = sounds(p);
-        let audio_hover = p.audio_hover;
-        let btn_hover = p.btn_hover;
-        let btn_tip = p.btn_tip.clone();
-        let rows: Vec<Option<RectF>> = p.cells.iter().map(|c| c.btn_row).collect();
-        let hover = p.hover;
+        let (hover, audio_hover, btn_hover) = (p.hover, p.audio_hover, p.btn_hover);
         let active = crate::winlist::active();
         let dpi = p.popup.dpi;
+        let (cells, btn_tip) = (&p.cells, &p.btn_tip);
         if let Some(surf) = p.popup.surface() {
             surf.draw(dpi as f32, |pt| {
                 let r = RectF::new(0.0, 0.0, wd, hd);
                 pt.fill_round_rect(r, 8.0, trayui::panel(&theme));
                 pt.stroke_round_rect(r, 8.0, theme.bar_border, 1.0);
                 let many = cells.len() > 1;
-                for (i, (cell, close, title, hwnd, no_thumb)) in cells.iter().enumerate() {
+                for (i, c) in cells.iter().enumerate() {
+                    let (cell, close, hwnd) = (c.rect, c.close, c.hwnd);
                     let hovered = hover.map(|(h, _)| h) == Some(i);
                     if many && hovered {
                         pt.fill_round_rect(cell.inset(2.0, 2.0), 6.0, theme.hover);
-                    } else if many && active == Some(*hwnd) {
+                    } else if many && active == Some(hwnd) {
                         pt.fill_round_rect(cell.inset(2.0, 2.0), 6.0, theme.hover.fade(0.5));
                     }
-                    let icon = crate::icons::for_window(*hwnd, pt.px(16.0));
+                    let icon = crate::icons::for_window(hwnd, pt.px(16.0));
                     let mut tx = cell.x + PAD + 2.0;
                     if let Some(b) = &icon {
                         pt.bitmap(b, RectF::new(tx, (TITLE_H - 16.0) / 2.0, 16.0, 16.0), 1.0);
@@ -872,9 +863,9 @@ fn paint() {
                         pt.glyph(g, gr, 11.0, theme.accent);
                         title_right = gr.x - 2.0;
                     }
-                    let title = match (&btn_tip, btn_hover) {
+                    let title = match (btn_tip, btn_hover) {
                         (Some(t), Some((bi, _))) if bi == i => t,
-                        _ => title,
+                        _ => &c.title,
                     };
                     pt.text(
                         title,
@@ -885,20 +876,20 @@ fn paint() {
                         theme.text,
                     );
                     if hover == Some((i, true)) {
-                        pt.fill_round_rect(*close, 4.0, crate::render::Rgba::hex(0xC42B1C, 1.0));
+                        pt.fill_round_rect(close, 4.0, crate::render::Rgba::hex(0xC42B1C, 1.0));
                     }
                     if !many || hovered {
-                        pt.glyph('\u{E8BB}', *close, 10.0, theme.text);
+                        pt.glyph('\u{E8BB}', close, 10.0, theme.text);
                     }
-                    let (tr, tag) = extra[i];
+                    let (tr, tag) = (c.thumb_rect, c.tag);
                     // The saved picture sits under a live thumbnail too, so a
                     // window that draws nothing into DWM still shows something.
-                    let pictured = crate::snapshot::draw(pt, *hwnd, tr);
+                    let pictured = crate::snapshot::draw(pt, hwnd, tr);
                     if let (true, Some(tag)) = (pictured, tag) {
                         crate::snapshot::draw_tag(pt, tag, tr);
                     }
-                    if let Some(row) = rows[i] {
-                        for (r, b) in button_rects(row, *hwnd) {
+                    if let Some(row) = c.btn_row {
+                        for (r, b) in button_rects(row, hwnd) {
                             use crate::thumbbar::{
                                 THBF_DISABLED, THBF_NOBACKGROUND, THBF_NONINTERACTIVE,
                             };
@@ -909,12 +900,7 @@ fn paint() {
                             } else if !plain {
                                 pt.stroke_round_rect(r, 4.0, theme.bar_border, 1.0);
                             }
-                            let ir = RectF::new(
-                                r.x + (r.w - 16.0) / 2.0,
-                                r.y + (r.h - 16.0) / 2.0,
-                                16.0,
-                                16.0,
-                            );
+                            let ir = r.centered(16.0);
                             let bmp = (b.icon != 0)
                                 .then(|| {
                                     crate::icons::for_hicon(
@@ -938,7 +924,7 @@ fn paint() {
                         }
                     }
                     if let Some((v, m, peak, _, media)) = sound[i] {
-                        let row = audio_rect(*cell);
+                        let row = audio_rect(cell);
                         let parts = part_rects(row, media.is_some());
                         let hov = |k: Part| audio_hover == Some((i, k));
                         let (mr, sr, pr, nr) = (parts[0].1, parts[1].1, parts[2].1, parts[3].1);
@@ -988,14 +974,14 @@ fn paint() {
                             pt.text(&pct, tr, 11.0, 400, true, theme.text_dim);
                         }
                     }
-                    if (*no_thumb || tag.is_some()) && !pictured {
+                    if (c.thumb == 0 || tag.is_some()) && !pictured {
                         let b = tr;
                         pt.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         if let Some(tag) = tag {
                             crate::snapshot::draw_tag(pt, tag, b);
                         }
                         let sz = 32.0f32.min(b.h - 4.0).max(12.0);
-                        let ir = RectF::new(b.x + (b.w - sz) / 2.0, b.y + (b.h - sz) / 2.0, sz, sz);
+                        let ir = b.centered(sz);
                         if let Some(bm) = &icon {
                             pt.bitmap(bm, ir, 0.8);
                         }
@@ -1006,8 +992,13 @@ fn paint() {
     });
 }
 
-fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
-    with(|p| p.popup.dip(lparam))
+/// Runs `f` on the preview with a mouse message's point in it.
+fn at<R>(lparam: LPARAM, f: impl FnOnce(&mut Preview, f32, f32) -> Option<R>) -> Option<R> {
+    with(|p| {
+        let (x, y) = p.popup.dip(lparam);
+        f(p, x, y)
+    })
+    .flatten()
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1074,23 +1065,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let started = dip(lparam)
-                .and_then(|(x, y)| {
-                    with(|p| match audio_hit(p, x, y) {
-                        Some((i, Part::Slider)) => {
-                            p.drag = Some(i);
-                            end_peek(p);
-                            let v = slider_value(&p.cells[i], x);
-                            if let Some(a) = p.cells[i].audio.as_ref() {
-                                a.set_volume(v);
-                            }
-                            true
-                        }
-                        _ => false,
-                    })
-                })
-                .unwrap_or(false);
-            if started {
+            let started = at(lparam, |p, x, y| match audio_hit(p, x, y) {
+                Some((i, Part::Slider)) => {
+                    p.drag = Some(i);
+                    end_peek(p);
+                    let v = slider_value(&p.cells[i], x);
+                    if let Some(a) = p.cells[i].audio.as_ref() {
+                        a.set_volume(v);
+                    }
+                    Some(())
+                }
+                _ => None,
+            });
+            if started.is_some() {
                 SetCapture(hwnd);
                 paint();
             }
@@ -1122,55 +1109,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(Some(hwnd), TIMER_SHOW);
                 with(|p| p.pending = None);
             }
-            let dragged = dip(lparam)
-                .and_then(|(x, _)| {
-                    with(|p| {
-                        let i = p.drag?;
-                        let v = slider_value(&p.cells[i], x);
-                        p.cells[i].audio.as_ref()?.set_volume(v);
-                        Some(())
-                    })
-                })
-                .flatten();
+            let dragged = at(lparam, |p, x, _| {
+                let i = p.drag?;
+                let v = slider_value(&p.cells[i], x);
+                p.cells[i].audio.as_ref()?.set_volume(v);
+                Some(())
+            });
             if dragged.is_some() {
                 paint();
                 return LRESULT(0);
             }
-            let changed = dip(lparam).and_then(|(x, y)| {
-                with(|p| {
-                    let bh = button_hit(p, x, y)
-                        .filter(|(_, _, f)| {
-                            f & (crate::thumbbar::THBF_DISABLED
-                                | crate::thumbbar::THBF_NONINTERACTIVE)
-                                == 0
-                        })
-                        .map(|(i, id, _)| (i, id));
-                    let btn_moved = std::mem::replace(&mut p.btn_hover, bh) != bh;
-                    if btn_moved {
-                        let tip = bh.and_then(|(i, id)| {
-                            crate::thumbbar::buttons(p.cells[i].hwnd)
-                                .into_iter()
-                                .find(|b| b.id == id)
-                                .map(|b| b.tip)
-                        });
-                        p.btn_tip = tip.filter(|t| !t.is_empty());
-                    }
-                    let ah = audio_hit(p, x, y);
-                    let audio_moved = std::mem::replace(&mut p.audio_hover, ah) != ah;
-                    if !p.tracking {
-                        p.tracking = crate::util::track_leave(hwnd);
-                    }
-                    let on = p
-                        .cells
-                        .iter()
-                        .position(|c| c.rect.contains(x, y))
-                        .map(|i| (i, p.cells[i].close.contains(x, y)));
-                    let moved = std::mem::replace(&mut p.hover, on) != on;
-                    if moved || btn_moved || audio_moved {
-                        peek_hover(p);
-                    }
-                    moved | audio_moved | btn_moved
-                })
+            let changed = at(lparam, |p, x, y| {
+                let bh = button_hit(p, x, y)
+                    .filter(|(_, _, f)| {
+                        f & (crate::thumbbar::THBF_DISABLED | crate::thumbbar::THBF_NONINTERACTIVE)
+                            == 0
+                    })
+                    .map(|(i, id, _)| (i, id));
+                let btn_moved = std::mem::replace(&mut p.btn_hover, bh) != bh;
+                if btn_moved {
+                    let tip = bh.and_then(|(i, id)| {
+                        crate::thumbbar::buttons(p.cells[i].hwnd)
+                            .into_iter()
+                            .find(|b| b.id == id)
+                            .map(|b| b.tip)
+                    });
+                    p.btn_tip = tip.filter(|t| !t.is_empty());
+                }
+                let ah = audio_hit(p, x, y);
+                let audio_moved = std::mem::replace(&mut p.audio_hover, ah) != ah;
+                if !p.tracking {
+                    p.tracking = crate::util::track_leave(hwnd);
+                }
+                let on = p
+                    .cells
+                    .iter()
+                    .position(|c| c.rect.contains(x, y))
+                    .map(|i| (i, p.cells[i].close.contains(x, y)));
+                let moved = std::mem::replace(&mut p.hover, on) != on;
+                if moved || btn_moved || audio_moved {
+                    peek_hover(p);
+                }
+                Some(moved | audio_moved | btn_moved)
             });
             if changed == Some(true) {
                 paint();
@@ -1201,11 +1181,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             // The app's own buttons go to the app.
-            let btn = dip(lparam)
-                .and_then(|(x, y)| {
-                    with(|p| button_hit(p, x, y).map(|(i, id, f)| (p.cells[i].hwnd, id, f)))
-                })
-                .flatten();
+            let btn = at(lparam, |p, x, y| {
+                button_hit(p, x, y).map(|(i, id, f)| (p.cells[i].hwnd, id, f))
+            });
             if let Some((target, id, flags)) = btn {
                 use crate::thumbbar::{THBF_DISABLED, THBF_DISMISSONCLICK, THBF_NONINTERACTIVE};
                 if msg == WM_LBUTTONUP && flags & (THBF_DISABLED | THBF_NONINTERACTIVE) == 0 {
@@ -1217,9 +1195,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             // The audio row never switches or closes windows.
-            let part = dip(lparam)
-                .and_then(|(x, y)| with(|p| audio_hit(p, x, y)))
-                .flatten();
+            let part = at(lparam, |p, x, y| audio_hit(p, x, y));
             if let Some((i, part)) = part {
                 if msg == WM_LBUTTONUP {
                     match part {
@@ -1248,15 +1224,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 return LRESULT(0);
             }
-            let hit = dip(lparam)
-                .and_then(|(x, y)| {
-                    with(|p| {
-                        let i = p.cells.iter().position(|c| c.rect.contains(x, y))?;
-                        let c = &p.cells[i];
-                        Some((i, c.hwnd, c.close.contains(x, y)))
-                    })
-                })
-                .flatten();
+            let hit = at(lparam, |p, x, y| {
+                let i = p.cells.iter().position(|c| c.rect.contains(x, y))?;
+                let c = &p.cells[i];
+                Some((i, c.hwnd, c.close.contains(x, y)))
+            });
             let Some((cell, target, on_close)) = hit else {
                 return LRESULT(0);
             };
@@ -1303,14 +1275,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let hit = dip(lparam)
-                .and_then(|(x, y)| {
-                    with(|p| {
-                        let c = p.cells.iter().find(|c| c.rect.contains(x, y))?;
-                        Some((c.hwnd, p.popup.theme))
-                    })
-                })
-                .flatten();
+            let hit = at(lparam, |p, x, y| {
+                let c = p.cells.iter().find(|c| c.rect.contains(x, y))?;
+                Some((c.hwnd, p.popup.theme))
+            });
             if let Some((target, theme)) = hit {
                 crate::bar::window_menu(target, theme);
             }

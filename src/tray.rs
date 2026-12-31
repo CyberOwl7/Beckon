@@ -398,18 +398,18 @@ pub fn stop() {
     let tray = TRAY.with(|t| t.borrow_mut().take());
     if let Some(t) = tray {
         for i in &t.icons {
-            crate::icons::forget_key(i.cache_key());
-            if i.icon != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(i.icon as *mut _));
-                }
-            }
+            drop_icon(i);
         }
         unsafe {
             let _ = DestroyWindow(t.hwnd);
         }
         tracing::info!("tray host stopped");
     }
+}
+
+fn restack(hwnd: HWND, after: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
 }
 
 /// Sends an app-bar message straight to Explorer. Beckon's own bars and taskbar
@@ -422,17 +422,7 @@ pub fn appbar(msg: u32, data: &mut windows::Win32::UI::Shell::APPBARDATA) -> usi
     }
     let ours = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
     if let Some(h) = ours {
-        unsafe {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        restack(h, HWND_BOTTOM);
     }
     let r = unsafe { windows::Win32::UI::Shell::SHAppBarMessage(msg, data) };
     if ours.is_some() {
@@ -444,17 +434,7 @@ pub fn appbar(msg: u32, data: &mut windows::Win32::UI::Shell::APPBARDATA) -> usi
 /// Keeps our window ahead of Explorer's, so apps find ours first.
 pub fn raise() {
     if let Some(h) = with(|t| t.hwnd) {
-        unsafe {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        restack(h, HWND_TOPMOST);
     }
 }
 
@@ -462,14 +442,7 @@ fn create_window() -> windows::core::Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("Shell_TrayWnd");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+        util::register_class("Shell_TrayWnd", Some(wndproc), Default::default())?;
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class,
@@ -730,12 +703,7 @@ fn apply_inner(
             Some(p) => {
                 let i = t.icons.remove(p);
                 t.rects.retain(|(id, _)| *id != i.id);
-                crate::icons::forget_key(i.cache_key());
-                if i.icon != 0 {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(i.icon as *mut _));
-                    }
-                }
+                drop_icon(&i);
                 true
             }
             None => false,
@@ -831,17 +799,18 @@ fn icon_hash(h: isize) -> u64 {
     }
 }
 
-fn replace_icon(i: &mut TrayIcon, new: isize) {
-    {
-        if i.icon != 0 {
-            crate::icons::forget_key(i.cache_key());
-            unsafe {
-                let _ = DestroyIcon(HICON(i.icon as *mut _));
-            }
-        }
-        i.icon = new;
-        i.icon_rev += 1;
+/// Lets go of an icon's picture.
+fn drop_icon(i: &TrayIcon) {
+    crate::icons::forget_key(i.cache_key());
+    if i.icon != 0 {
+        let _ = unsafe { DestroyIcon(HICON(i.icon as *mut _)) };
     }
+}
+
+fn replace_icon(i: &mut TrayIcon, new: isize) {
+    drop_icon(i);
+    i.icon = new;
+    i.icon_rev += 1;
 }
 
 fn icon_rect(id: &IconIdentifier) -> Option<RECT> {
@@ -1070,12 +1039,7 @@ pub fn prune() -> bool {
         t.icons.retain(|i| {
             let alive = unsafe { IsWindow(Some(util::isize_to_hwnd(i.hwnd))).as_bool() };
             if !alive {
-                crate::icons::forget_key(i.cache_key());
-            }
-            if !alive && i.icon != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(i.icon as *mut _));
-                }
+                drop_icon(i);
             }
             alive
         });

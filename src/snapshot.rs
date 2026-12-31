@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -222,20 +220,6 @@ fn full_screen_busy() -> bool {
     )
 }
 
-fn cloaked(hwnd: HWND) -> bool {
-    let mut v = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut v as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && v != 0
-    }
-}
-
 fn capture(h: isize, own_pid: u32) {
     let _probe = crate::stats::probe("window picture");
     if !ENABLED.load(Ordering::Relaxed) {
@@ -248,7 +232,7 @@ fn capture(h: isize, own_pid: u32) {
             || !IsWindowVisible(hwnd).as_bool()
             || IsIconic(hwnd).as_bool()
             || IsHungAppWindow(hwnd).as_bool()
-            || cloaked(hwnd)
+            || crate::winlist::is_cloaked(hwnd)
         {
             return;
         }

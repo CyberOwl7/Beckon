@@ -423,12 +423,8 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         if ours && wparam.0 as u32 == WM_RBUTTONDOWN {
             own_right_down();
         }
-        if !ours {
-            if let Some(eat) = handle(wparam.0 as u32, info) {
-                if eat {
-                    return LRESULT(1);
-                }
-            }
+        if !ours && handle(wparam.0 as u32, info) {
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -455,8 +451,8 @@ pub fn hook_calls() -> u32 {
     HOOK_CALLS.load(Relaxed)
 }
 
-/// Returns Some(true) when the event must be swallowed.
-fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
+/// Returns true when the event must be swallowed.
+fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
     match msg {
         WM_LBUTTONDOWN => {
             LEFT_DOWN.with(|c| c.set(true));
@@ -496,10 +492,10 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                 // Second click of a double-click: swallow it and its release.
                 SWALLOW_MUP.with(|c| c.set(true));
                 post(Action::Menu(crate::app::MenuSection::Full), info.pt);
-                return Some(true);
+                return true;
             }
         }
-        WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return Some(true),
+        WM_MBUTTONUP if SWALLOW_MUP.with(|c| c.replace(false)) => return true,
         WM_RBUTTONDOWN => {
             if ZONES_ENABLED.load(Relaxed)
                 && left_really_down()
@@ -508,7 +504,7 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
             {
                 SWALLOW_RUP.with(|c| c.set(true));
                 post(Action::ZonesToggle, info.pt);
-                return Some(true);
+                return true;
             }
             if DESKTOP_RIGHT.load(Relaxed) {
                 // Shift+right-click on Explorer's desktop is left to Explorer,
@@ -526,7 +522,7 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                         *held() = (Held::Down, (info.pt.x, info.pt.y));
                         post(Action::DesktopRightClick, info.pt);
                     }
-                    return Some(true);
+                    return true;
                 }
             }
             if opens_menu(MenuClick::Right)
@@ -537,20 +533,20 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
                 // its context menu): swallow the second and its release.
                 SWALLOW_RUP.with(|c| c.set(true));
                 post(Action::MenuFromRightClick, info.pt);
-                return Some(true);
+                return true;
             }
         }
         WM_RBUTTONUP => {
             if let Some(eat) = held_right_up() {
-                return Some(eat);
+                return eat;
             }
             if SWALLOW_RUP.with(|c| c.replace(false)) {
-                return Some(true);
+                return true;
             }
         }
         _ => {}
     }
-    None
+    false
 }
 
 unsafe extern "system" fn movesize_proc(

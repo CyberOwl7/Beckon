@@ -214,11 +214,11 @@ fn pick_launcher(exe: &str, parents: &[String], windir: &str) -> String {
         let Some(dir) = folder_of(p) else { break };
         let system = !windir.is_empty() && crate::util::strip_prefix_ci(p, windir).is_some();
         let root = dir.matches('\\').count() < 2;
-        if system || root || p == exe || !exe.starts_with(dir) {
-            if p == exe {
-                // Another copy of the same program (helpers start helpers).
-                continue;
-            }
+        if p == exe {
+            // Another copy of the same program (helpers start helpers).
+            continue;
+        }
+        if system || root || !exe.starts_with(dir) {
             break;
         }
         found.clone_from(p);
@@ -227,38 +227,13 @@ fn pick_launcher(exe: &str, parents: &[String], windir: &str) -> String {
 }
 
 fn process_times(pid: u32) -> Option<(u64, String)> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let created = crate::util::process_started(h);
-        let name = crate::util::process_image(h);
-        let _ = CloseHandle(h);
-        Some((created?, name?.to_lowercase()))
-    }
-}
-
-/// Parent ids of every process, from one snapshot.
-fn parent_ids() -> HashMap<u32, u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    let mut map = HashMap::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return map;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut ok = Process32FirstW(snap, &mut e).is_ok();
-        while ok {
-            map.insert(e.th32ProcessID, e.th32ParentProcessID);
-            ok = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    map
+    let (created, name) = crate::util::with_process(pid, |h| {
+        (
+            crate::util::process_started(h),
+            crate::util::process_image(h),
+        )
+    })?;
+    Some((created?, name?.to_lowercase()))
 }
 
 /// The launcher of the program behind `hwnd` (see `pick_launcher`).
@@ -273,7 +248,10 @@ fn window_launcher(hwnd: HWND, exe: &str) -> String {
     }
     let launcher = (|| {
         let (mut created, _) = process_times(pid)?;
-        let parents_of = parent_ids();
+        let parents_of: HashMap<u32, u32> = crate::util::processes()
+            .iter()
+            .map(|p| (p.pid, p.parent))
+            .collect();
         let mut chain = Vec::new();
         let mut cur = pid;
         for _ in 0..LAUNCHER_DEPTH {
@@ -564,12 +542,6 @@ pub fn build(
     pins: &[crate::pins::Pin],
     group: bool,
 ) -> Grouping {
-    let mru = crate::winlist::windows_mru();
-    let rank = |h: isize| {
-        mru.iter()
-            .position(|w| w.hwnd.0 as isize == h)
-            .unwrap_or(usize::MAX)
-    };
     if !group {
         return Grouping {
             tasks: windows
@@ -582,6 +554,8 @@ pub fn build(
             pinned: vec![Vec::new(); pins.len()],
         };
     }
+    let mru = crate::winlist::handles_mru();
+    let rank = |h: isize| mru.iter().position(|x| *x == h).unwrap_or(usize::MAX);
     let pin_ids: Vec<AppId> = pins.iter().map(of_pin).collect();
     let mut pinned: Vec<Vec<isize>> = vec![Vec::new(); pins.len()];
     let mut taken: Vec<isize> = Vec::new();

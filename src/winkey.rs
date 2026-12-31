@@ -130,29 +130,31 @@ pub struct WinKeyHook(HHOOK);
 /// VK 0xE8 is unassigned; pressing it cancels the Start menu like any other key.
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
-pub fn send_mask() {
-    let make = |up: bool| INPUT {
+/// Sends key presses and releases (true), tagged as Beckon's own.
+pub fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
+    let input = |&(vk, up): &(VIRTUAL_KEY, bool)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: MASK_KEY,
-                wScan: 0,
+                wVk: vk,
                 dwFlags: if up {
                     KEYEVENTF_KEYUP
                 } else {
                     KEYBD_EVENT_FLAGS(0)
                 },
-                time: 0,
                 dwExtraInfo: crate::mouse::BECKON_INPUT_TAG,
+                ..Default::default()
             },
         },
     };
+    let inputs: Vec<INPUT> = keys.iter().map(input).collect();
     unsafe {
-        SendInput(
-            &[make(false), make(true)],
-            std::mem::size_of::<INPUT>() as i32,
-        );
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+pub fn send_mask() {
+    send_keys(&[(MASK_KEY, false), (MASK_KEY, true)]);
 }
 
 /// What a Windows key shortcut asks Beckon to do; posted to the main window
@@ -190,7 +192,7 @@ impl Shortcut {
 pub const WM_BECKON_WINKEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 44;
 
 /// Which shortcuts are on (see `config::WindowsShortcuts`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Overrides {
     pub start: bool,
     pub notifications: bool,
@@ -231,27 +233,12 @@ impl Overrides {
     }
 
     pub fn any(&self) -> bool {
-        self.start
-            || self.notifications
-            || self.quick_settings
-            || self.search
-            || self.numbers
-            || self.tray
-            || self.tasks
-            || self.calendar
-            || self.clipboard
-            || self.alt_tab
-            || self.volume
-            || self.shell
+        *self != Overrides::default()
     }
 }
 
 thread_local! {
-    static OVERRIDES: Cell<Overrides> = const { Cell::new(Overrides {
-        start: false, notifications: false, quick_settings: false, search: false,
-        numbers: false, tray: false, tasks: false, calendar: false, clipboard: false,
-        alt_tab: false, volume: false, shell: false,
-    }) };
+    static OVERRIDES: Cell<Overrides> = Cell::new(Overrides::default());
     /// Shift was pressed during Alt+Tab and kept from apps (its release is kept too).
     static TAB_SHIFT: Cell<bool> = const { Cell::new(false) };
     /// The key of a Win+<key> shortcut Beckon took, so its release is kept from Windows too.
@@ -292,19 +279,27 @@ pub fn end_alt_tab() {
     ALT_TABBING.store(false, Relaxed);
 }
 
+fn stop_tabbing() {
+    ALT_TABBING.store(false, Relaxed);
+    TAB_SHIFT.with(|c| c.set(false));
+}
+
+fn win_held() -> bool {
+    key_held(VK_LWIN) || key_held(VK_RWIN)
+}
+
 fn is_alt(vk: VIRTUAL_KEY) -> bool {
     vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
 }
 
-/// Alt+Tab handling. Returns Some to keep the key from Windows and apps.
-fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
+/// Alt+Tab handling. True keeps the key from Windows and apps.
+fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> bool {
     use crate::alttab::{Op, WM_BECKON_ALTTAB};
     let mut tabbing = ALT_TABBING.load(Relaxed);
     if tabbing && !is_alt(vk) && !key_held(VK_MENU) {
         // Alt was released where the hook couldn't see it (e.g. the secure
         // desktop): end the switcher instead of swallowing keys system-wide.
-        ALT_TABBING.store(false, Relaxed);
-        TAB_SHIFT.with(|c| c.set(false));
+        stop_tabbing();
         post(WM_BECKON_ALTTAB, Op::Cancel as usize, 0);
         tabbing = false;
     }
@@ -317,8 +312,7 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
         if down
             && key_held(VK_MENU)
             && !key_held(VK_CONTROL)
-            && !key_held(VK_LWIN)
-            && !key_held(VK_RWIN)
+            && !win_held()
             && !WIN_DOWN.with(|c| c.get())
         {
             if !tabbing {
@@ -331,63 +325,60 @@ fn alt_tab_key(vk: VIRTUAL_KEY, down: bool) -> Option<LRESULT> {
                     )
                 };
                 if !fg.is_invalid() && crate::gamemode::active_on(mon) {
-                    return None;
+                    return false;
                 }
                 ALT_TABBING.store(true, Relaxed);
                 // Keeps the app from entering its menu bar mode when Alt is released.
                 send_mask();
             }
             post(WM_BECKON_ALTTAB, Op::Step as usize, shift as isize);
-            return Some(LRESULT(1));
+            return true;
         }
-        return tabbing.then_some(LRESULT(1));
+        return tabbing;
     }
     if !tabbing {
-        return None;
+        return false;
     }
     if is_alt(vk) {
         if !down {
-            ALT_TABBING.store(false, Relaxed);
-            TAB_SHIFT.with(|c| c.set(false));
+            stop_tabbing();
             post(WM_BECKON_ALTTAB, Op::Commit as usize, 0);
         }
-        return None;
+        return false;
     }
     if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
         if down {
             if !key_held(VK_SHIFT) {
                 TAB_SHIFT.with(|c| c.set(true));
-                return Some(LRESULT(1));
+                return true;
             }
-            return None;
+            return false;
         }
         if TAB_SHIFT.with(|c| c.replace(false)) {
-            return Some(LRESULT(1));
+            return true;
         }
-        return None;
+        return false;
     }
-    let op = match vk {
-        VK_ESCAPE => Some((Op::Cancel, 0)),
-        VK_LEFT => Some((Op::Move, 0)),
-        VK_RIGHT => Some((Op::Move, 1)),
-        VK_UP => Some((Op::Move, 2)),
-        VK_DOWN => Some((Op::Move, 3)),
-        VK_DELETE => Some((Op::CloseSelected, 0)),
-        VK_RETURN => Some((Op::Commit, 0)),
-        VIRTUAL_KEY(0x44) => Some((Op::ToggleDesktops, 0)), // D
-        _ => None,
+    let (op, arg) = match vk {
+        VK_ESCAPE => (Op::Cancel, 0),
+        VK_LEFT => (Op::Move, 0),
+        VK_RIGHT => (Op::Move, 1),
+        VK_UP => (Op::Move, 2),
+        VK_DOWN => (Op::Move, 3),
+        VK_DELETE => (Op::CloseSelected, 0),
+        VK_RETURN => (Op::Commit, 0),
+        VIRTUAL_KEY(0x44) => (Op::ToggleDesktops, 0), // D
+        _ => return false,
     };
-    let (op, arg) = op?;
     if down {
         if matches!(op, Op::Cancel | Op::Commit) {
-            ALT_TABBING.store(false, Relaxed);
-            TAB_SHIFT.with(|c| c.set(false));
+            stop_tabbing();
             // Its release comes after tabbing ended: keep that from apps too.
             swallow(vk);
         }
         post(WM_BECKON_ALTTAB, op as usize, arg);
     }
-    Some(LRESULT(1))
+    true
 }
 
 /// Keyboards repeat a held key within a second at the slowest setting.
@@ -419,13 +410,12 @@ fn win_lost() {
 /// releases that happened on the lock screen never reach the hook. On the
 /// hook's thread (`hooks::forget_keys` gets it there).
 pub fn reset_held() {
-    if WIN_DOWN.with(|c| c.get()) && !key_held(VK_LWIN) && !key_held(VK_RWIN) {
+    if WIN_DOWN.with(|c| c.get()) && !win_held() {
         win_lost();
     }
     SWALLOWED.with(|c| c.set(0));
     if ALT_TABBING.load(Relaxed) && !key_held(VK_MENU) {
-        ALT_TABBING.store(false, Relaxed);
-        TAB_SHIFT.with(|c| c.set(false));
+        stop_tabbing();
         post(
             crate::alttab::WM_BECKON_ALTTAB,
             crate::alttab::Op::Cancel as usize,
@@ -459,143 +449,146 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     HOOK_CALLS.fetch_add(1, Relaxed);
     if code >= 0 {
         let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let injected_by_us = k.dwExtraInfo == crate::mouse::BECKON_INPUT_TAG;
         let vk = VIRTUAL_KEY(k.vkCode as u16);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if down {
             crate::system::note_press(k.flags.0 & LLKHF_INJECTED.0 != 0);
         }
-        if down && !injected_by_us && SWALLOWED.with(|c| c.get()) == vk.0 {
-            let since = k
-                .time
-                .wrapping_sub(SWALLOWED_AT.with(|c| c.replace(k.time)));
-            if since <= REPEAT_MS && !may_repeat(vk) {
-                // Still held down: once is enough.
-                return LRESULT(1);
-            }
-            // Pressed again: the release it waited for went to an admin window
-            // or the lock screen. Don't take this press's release instead.
-            SWALLOWED.with(|c| c.set(0));
-        }
-        let is_win = vk == VK_LWIN || vk == VK_RWIN;
-        if !injected_by_us
-            && down
-            && !is_win
-            && TYPE_DESKTOP.with(|c| c.get())
-            && !WIN_DOWN.with(|c| c.get())
-            && !key_held(VK_CONTROL)
-            && !key_held(VK_MENU)
-            && !key_held(VK_LWIN)
-            && !key_held(VK_RWIN)
-            && may_type(vk)
-            && desktop_focused()
-        {
-            let shift = key_held(VK_SHIFT);
-            if typed_char(vk, k.scanCode, shift, false).is_some() {
-                let key = vk.0 as usize | (shift as usize) << 16;
-                post(WM_BECKON_TYPED, key, k.scanCode as isize);
-                return LRESULT(1);
-            }
-        }
-        let o = OVERRIDES.with(|c| c.get());
-        if !injected_by_us && o.volume {
-            let which = match vk {
-                VK_VOLUME_UP => Some(0),
-                VK_VOLUME_DOWN => Some(1),
-                VK_VOLUME_MUTE => Some(2),
-                _ => None,
-            };
-            if let Some(w) = which {
-                // Keep the key from Windows so its own pop-up never shows.
-                if down {
-                    post(WM_BECKON_VOLKEY, w, 0);
-                }
-                return LRESULT(1);
-            }
-        }
-        if !injected_by_us && o.alt_tab {
-            if let Some(r) = alt_tab_key(vk, down) {
-                return r;
-            }
-        }
-        if !injected_by_us && o.any() {
-            let win_held = key_held(VK_LWIN) || key_held(VK_RWIN);
-            if !is_win && WIN_DOWN.with(|c| c.get()) && !win_held {
-                // Win was released where the hook couldn't see it (the lock
-                // screen after Win+L, a UAC prompt, an admin window, sleep):
-                // without this every key typed afterwards would count as a
-                // Win+ shortcut until Win is pressed again.
-                win_lost();
-            }
-            if is_win && down {
-                // A press while Windows doesn't show the key as held is a new
-                // press (a repeat shows it held): forget a stale earlier one.
-                if !WIN_DOWN.with(|c| c.get()) || !win_held {
-                    WIN_DOWN.with(|c| c.set(true));
-                    OTHER.with(|c| c.set(false));
-                    STEPPING.with(|c| c.set(false));
-                }
-            } else if is_win {
-                let was_down = WIN_DOWN.with(|c| c.replace(false));
-                let alone = was_down && !OTHER.with(|c| c.get());
-                if STEPPING.with(|c| c.replace(false)) {
-                    post(WM_BECKON_WINKEY, Shortcut::TaskCommit as usize, 0);
-                }
-                if alone && o.start {
-                    send_mask();
-                    let pt = crate::util::pointer();
-                    post(
-                        WM_BECKON_ACTION,
-                        Action::StartFromKey.to_wparam(),
-                        crate::app::pack_point(pt).0,
-                    );
-                }
-            } else if down && WIN_DOWN.with(|c| c.get()) {
-                OTHER.with(|c| c.set(true));
-                // As the shell Beckon answers every Win+ key Explorer would.
-                // Win+M / Win+Shift+M always: Explorer's undo (Win+Shift+M)
-                // does nothing while its taskbar is hidden.
-                let ctrl_alt = key_held(VK_CONTROL) && key_held(VK_MENU) && !key_held(VK_SHIFT);
-                let shell_key =
-                    ((o.shell || vk.0 == 0x4D) && !key_held(VK_CONTROL) && !key_held(VK_MENU))
-                        .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
-                        .flatten()
-                        .or_else(|| crate::shellkeys::stretch_key(vk).filter(|_| ctrl_alt));
-                if let Some(k) = shell_key {
-                    swallow(vk);
-                    send_mask();
-                    post(crate::shellkeys::WM_BECKON_SHELLKEY, k as usize, 0);
-                    return LRESULT(1);
-                }
-                if let Some((s, n)) = shortcut_for(vk, &o) {
-                    // Keep the key from Windows, and press the unassigned mask key
-                    // so releasing Win doesn't open Windows Start.
-                    swallow(vk);
-                    send_mask();
-                    if s == Shortcut::TaskStep {
-                        STEPPING.with(|c| c.set(true));
-                    }
-                    post(WM_BECKON_WINKEY, s as usize, n);
-                    return LRESULT(1);
-                }
-            } else if !down && SWALLOWED.with(|c| c.get()) == vk.0 {
-                SWALLOWED.with(|c| c.set(0));
-                return LRESULT(1);
-            }
-        }
-        // Here the key goes on to the app in front: a bar may be in the way.
-        if !injected_by_us
-            && down
-            && HIDE_TYPING.with(|c| c.get())
-            && edits_text(vk)
-            && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-                .into_iter()
-                .any(key_held)
-        {
-            post(WM_BECKON_TYPING, 0, 0);
+        // Keys Beckon itself sends go straight on.
+        if k.dwExtraInfo != crate::mouse::BECKON_INPUT_TAG && on_key(k, vk, down) {
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// A key press or release. True keeps it from Windows and apps.
+fn on_key(k: &KBDLLHOOKSTRUCT, vk: VIRTUAL_KEY, down: bool) -> bool {
+    if down && SWALLOWED.with(|c| c.get()) == vk.0 {
+        let since = k
+            .time
+            .wrapping_sub(SWALLOWED_AT.with(|c| c.replace(k.time)));
+        if since <= REPEAT_MS && !may_repeat(vk) {
+            // Still held down: once is enough.
+            return true;
+        }
+        // Pressed again: the release it waited for went to an admin window
+        // or the lock screen. Don't take this press's release instead.
+        SWALLOWED.with(|c| c.set(0));
+    }
+    let is_win = vk == VK_LWIN || vk == VK_RWIN;
+    if down
+        && !is_win
+        && TYPE_DESKTOP.with(|c| c.get())
+        && !WIN_DOWN.with(|c| c.get())
+        && !key_held(VK_CONTROL)
+        && !key_held(VK_MENU)
+        && !win_held()
+        && may_type(vk)
+        && desktop_focused()
+    {
+        let shift = key_held(VK_SHIFT);
+        if typed_char(vk, k.scanCode, shift, false).is_some() {
+            let key = vk.0 as usize | (shift as usize) << 16;
+            post(WM_BECKON_TYPED, key, k.scanCode as isize);
+            return true;
+        }
+    }
+    let o = OVERRIDES.with(|c| c.get());
+    if o.volume {
+        let which = match vk {
+            VK_VOLUME_UP => Some(0),
+            VK_VOLUME_DOWN => Some(1),
+            VK_VOLUME_MUTE => Some(2),
+            _ => None,
+        };
+        if let Some(w) = which {
+            // Keep the key from Windows so its own pop-up never shows.
+            if down {
+                post(WM_BECKON_VOLKEY, w, 0);
+            }
+            return true;
+        }
+    }
+    if o.alt_tab && alt_tab_key(vk, down) {
+        return true;
+    }
+    if o.any() {
+        let win_held = win_held();
+        if !is_win && WIN_DOWN.with(|c| c.get()) && !win_held {
+            // Win was released where the hook couldn't see it (the lock
+            // screen after Win+L, a UAC prompt, an admin window, sleep):
+            // without this every key typed afterwards would count as a
+            // Win+ shortcut until Win is pressed again.
+            win_lost();
+        }
+        if is_win && down {
+            // A press while Windows doesn't show the key as held is a new
+            // press (a repeat shows it held): forget a stale earlier one.
+            if !WIN_DOWN.with(|c| c.get()) || !win_held {
+                WIN_DOWN.with(|c| c.set(true));
+                OTHER.with(|c| c.set(false));
+                STEPPING.with(|c| c.set(false));
+            }
+        } else if is_win {
+            let was_down = WIN_DOWN.with(|c| c.replace(false));
+            let alone = was_down && !OTHER.with(|c| c.get());
+            if STEPPING.with(|c| c.replace(false)) {
+                post(WM_BECKON_WINKEY, Shortcut::TaskCommit as usize, 0);
+            }
+            if alone && o.start {
+                send_mask();
+                let pt = crate::util::pointer();
+                post(
+                    WM_BECKON_ACTION,
+                    Action::StartFromKey.to_wparam(),
+                    crate::app::pack_point(pt).0,
+                );
+            }
+        } else if down && WIN_DOWN.with(|c| c.get()) {
+            OTHER.with(|c| c.set(true));
+            // As the shell Beckon answers every Win+ key Explorer would.
+            // Win+M / Win+Shift+M always: Explorer's undo (Win+Shift+M)
+            // does nothing while its taskbar is hidden.
+            let ctrl_alt = key_held(VK_CONTROL) && key_held(VK_MENU) && !key_held(VK_SHIFT);
+            let shell_key =
+                ((o.shell || vk.0 == 0x4D) && !key_held(VK_CONTROL) && !key_held(VK_MENU))
+                    .then(|| crate::shellkeys::key_for(vk, key_held(VK_SHIFT)))
+                    .flatten()
+                    .or_else(|| crate::shellkeys::stretch_key(vk).filter(|_| ctrl_alt));
+            if let Some(k) = shell_key {
+                swallow(vk);
+                send_mask();
+                post(crate::shellkeys::WM_BECKON_SHELLKEY, k as usize, 0);
+                return true;
+            }
+            if let Some((s, n)) = shortcut_for(vk, &o) {
+                // Keep the key from Windows, and press the unassigned mask key
+                // so releasing Win doesn't open Windows Start.
+                swallow(vk);
+                send_mask();
+                if s == Shortcut::TaskStep {
+                    STEPPING.with(|c| c.set(true));
+                }
+                post(WM_BECKON_WINKEY, s as usize, n);
+                return true;
+            }
+        } else if !down && SWALLOWED.with(|c| c.get()) == vk.0 {
+            SWALLOWED.with(|c| c.set(0));
+            return true;
+        }
+    }
+    // Here the key goes on to the app in front: a bar may be in the way.
+    if down
+        && HIDE_TYPING.with(|c| c.get())
+        && edits_text(vk)
+        && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(key_held)
+    {
+        post(WM_BECKON_TYPING, 0, 0);
+    }
+    false
 }
 
 /// What the keyboard hook is for.
@@ -624,8 +617,7 @@ impl WinKeyHook {
         WIN_DOWN.with(|c| c.set(false));
         SWALLOWED.with(|c| c.set(0));
         STEPPING.with(|c| c.set(false));
-        ALT_TABBING.store(false, Relaxed);
-        TAB_SHIFT.with(|c| c.set(false));
+        stop_tabbing();
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), None, 0)? };
         HOOK_LIVE.store(true, Relaxed);
         Ok(WinKeyHook(hook))

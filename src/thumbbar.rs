@@ -116,32 +116,7 @@ fn u32_at(d: &[u8], at: usize) -> Option<u32> {
 
 fn set_buttons(hwnd: isize, data: &[u8], add: bool) {
     let Some(count) = u32_at(data, 0) else { return };
-    let count = (count as usize).min(MAX_BUTTONS);
-    let mut parsed = Vec::new();
-    for i in 0..count {
-        let at = 4 + i * BUTTON_SIZE;
-        let Some(b) = data.get(at..at + BUTTON_SIZE) else {
-            break;
-        };
-        let mask = u32_at(b, 0).unwrap_or(0);
-        let id = u32_at(b, 4).unwrap_or(0);
-        let bitmap = u32_at(b, 8).unwrap_or(0);
-        let icon = u32_at(b, 12).unwrap_or(0) as i32 as isize;
-        let tip: Vec<u16> = b[16..16 + 520]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|c| *c != 0)
-            .collect();
-        let flags = u32_at(b, 536).unwrap_or(0);
-        parsed.push((
-            mask,
-            id,
-            bitmap,
-            icon,
-            String::from_utf16_lossy(&tip),
-            flags,
-        ));
-    }
+    let slots = data[4..].chunks_exact(BUTTON_SIZE);
     with(|bars| {
         let bar = bars.entry(hwnd).or_default();
         if add {
@@ -149,7 +124,9 @@ fn set_buttons(hwnd: isize, data: &[u8], add: bool) {
                 destroy(b.icon);
             }
         }
-        for (mask, id, bitmap, icon, tip, flags) in parsed {
+        for b in slots.take((count as usize).min(MAX_BUTTONS)) {
+            let value = |at| u32_at(b, at).unwrap_or(0);
+            let (mask, id) = (value(0), value(4));
             let idx = match bar.buttons.iter().position(|b| b.id == id) {
                 Some(i) => i,
                 None if add => {
@@ -163,17 +140,17 @@ fn set_buttons(hwnd: isize, data: &[u8], add: bool) {
             };
             let btn = &mut bar.buttons[idx];
             if mask & THB_BITMAP != 0 {
-                btn.bitmap = Some(bitmap);
+                btn.bitmap = Some(value(8));
             }
             if mask & THB_ICON != 0 {
                 destroy(btn.icon);
-                btn.icon = copy(icon);
+                btn.icon = copy(value(12) as i32 as isize);
             }
             if mask & THB_TOOLTIP != 0 {
-                btn.tip = tip;
+                btn.tip = crate::util::from_wide_bytes(&b[16..16 + 520]);
             }
             if mask & THB_FLAGS != 0 {
-                btn.flags = flags;
+                btn.flags = value(536);
             }
         }
     });

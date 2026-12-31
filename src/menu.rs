@@ -1938,12 +1938,7 @@ impl Menu {
                         p.fill_round_rect(r, 6.0, theme.hover.fade(0.6));
                     }
                     crate::badges::draw_attention(p, r, running);
-                    let ir = RectF::new(
-                        r.x + (r.w - 24.0) / 2.0,
-                        r.y + (r.h - 24.0) / 2.0,
-                        24.0,
-                        24.0,
-                    );
+                    let ir = r.centered(24.0);
                     if pin.group {
                         p.glyph('\u{E8B7}', ir, 20.0, theme.text);
                     } else {
