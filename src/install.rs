@@ -373,6 +373,19 @@ pub fn swap_exe(new: &Path, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Who starts the new version.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Starts {
+    /// It has been started, or Windows did.
+    Now,
+    /// The hidden PowerShell that registers the package first, which takes a while.
+    Helper,
+    /// The Beckon that runs didn't quit: the new exe is in place for its next start.
+    Later,
+}
+
+const LATER: &str = "Beckon did not quit; the update applies the next time it starts";
+
 /// The update while Beckon is the shell. The running exe can't be overwritten,
 /// and Windows may restart the shell (from the same path) the moment it exits,
 /// so: move the running exe aside (allowed for a running exe), put the new one
@@ -380,7 +393,7 @@ pub fn swap_exe(new: &Path, exe: &Path) -> Result<(), String> {
 /// does without bringing Explorer back. Whichever starts the shell next, the
 /// updater or Windows, starts the new version. The moved-aside copy is deleted
 /// at the next start.
-fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
+fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<Starts, String> {
     tracing::info!("updating while Beckon is the shell");
     // Beckon may be running from somewhere else, with nothing installed yet.
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -391,12 +404,12 @@ fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
     if crate::app::find_running().is_some() {
         // Still there after 15 s: the new exe is in place, so it is the next one
         // that starts; leave this one running rather than end the shell.
-        return Err("Beckon did not quit; the update applies the next time it starts".into());
+        return Ok(Starts::Later);
     }
     const SHELL_ARGS: [&str; 2] = ["--shell", "--session"];
     if developer_mode() && !package_current(dir) && register_and_start(dir, exe, &SHELL_ARGS) {
         tracing::info!("package helper starts the new shell Beckon");
-        return Ok(());
+        return Ok(Starts::Helper);
     }
     // Windows may restart the shell by itself; give it a moment, then start it
     // here. If both start, the second one sees the first and exits.
@@ -421,7 +434,7 @@ fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<(), String> {
             .map_err(|e| format!("updated, but could not start Beckon: {e}"))?;
         tracing::info!("started the new Beckon as the shell");
     }
-    Ok(())
+    Ok(Starts::Now)
 }
 
 /// Deletes copies an update moved aside while Beckon was the shell, and the
@@ -467,8 +480,8 @@ pub fn self_update(at_start: Option<bool>) -> Result<(), String> {
         )
     {
         // Once the exe is replaced, the trial goes on whatever else failed.
-        crate::trial::start_watch();
-        return done;
+        crate::trial::start_watch(done == Ok(Starts::Helper));
+        return started(done);
     }
     // The version before goes on, also if the copy stopped halfway.
     let previous = crate::trial::previous_exe();
@@ -488,7 +501,15 @@ pub fn self_update(at_start: Option<bool>) -> Result<(), String> {
             .args(args)
             .spawn();
     }
-    done
+    started(done)
+}
+
+/// For the caller, an update that has to wait is an error to show.
+fn started(done: Result<Starts, String>) -> Result<(), String> {
+    match done? {
+        Starts::Later => Err(LATER.into()),
+        Starts::Now | Starts::Helper => Ok(()),
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -497,7 +518,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Nothing runs yet but the Beckon that waits for this one.
-fn install_at_start(shell: bool) -> Result<(), String> {
+fn install_at_start(shell: bool) -> Result<Starts, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let (dir, exe) = (install_dir(), installed_exe());
     unsafe {
@@ -511,12 +532,12 @@ fn install_at_start(shell: bool) -> Result<(), String> {
     let state = crate::state::State::load();
     let same = state.package_manifest.as_deref() == Some(&*manifest_hash());
     if developer_mode() && !same && register_and_start(&dir, &exe, args) {
-        return Ok(());
+        return Ok(Starts::Helper);
     }
     std::process::Command::new(&exe)
         .args(args)
         .spawn()
-        .map(|_| ())
+        .map(|_| Starts::Now)
         .map_err(|e| format!("updated, but could not start Beckon: {e}"))
 }
 
@@ -525,10 +546,10 @@ fn install_at_start(shell: bool) -> Result<(), String> {
 pub fn install(quiet: bool) -> Result<(), String> {
     // Installed by hand: nothing to go back to by itself.
     crate::trial::cancel();
-    put_in_place(quiet)
+    started(put_in_place(quiet))
 }
 
-fn put_in_place(quiet: bool) -> Result<(), String> {
+fn put_in_place(quiet: bool) -> Result<Starts, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = install_dir();
     let exe = installed_exe();
@@ -590,7 +611,7 @@ fn put_in_place(quiet: bool) -> Result<(), String> {
         }
         message(&text, Kind::Info);
     }
-    Ok(())
+    Ok(if helper { Starts::Helper } else { Starts::Now })
 }
 
 /// `beckon --uninstall`: quits Beckon (which brings the Windows taskbar back),

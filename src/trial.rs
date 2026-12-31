@@ -23,12 +23,20 @@ use crate::state::State;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long the new version has to run before it is kept.
 pub const PASS_MS: u32 = 30_000;
-/// It has to get there within this time.
+/// It has to get there within this time after its first start.
 const WATCH: Duration = Duration::from_secs(180);
 /// Or be without its main window for no longer than this,
 const GONE: Duration = Duration::from_secs(45);
 /// and without any process at all for no longer than this.
 const DEAD: Duration = Duration::from_secs(10);
+/// The same before its first start, when Windows registers the package first.
+const REGISTERING: Duration = Duration::from_secs(120);
+/// How long to wait for the version before to quit, if it didn't in time.
+const OLD_STAYS: Duration = Duration::from_secs(300);
+/// Once it quit, how long whoever starts Beckon next gets to do it.
+const OLD_GONE: Duration = Duration::from_secs(5);
+/// How often the watch looks.
+const LOOK: Duration = Duration::from_secs(1);
 /// Starts without passing after which it goes back.
 const MAX_STARTS: u32 = 3;
 const KEEP_BACKUPS: usize = 5;
@@ -57,11 +65,22 @@ pub fn begin(shell: bool) -> Result<(), String> {
         return Ok(()); // nothing to go back to
     }
     let previous = previous_exe();
-    std::fs::copy(&exe, &previous)
-        .map_err(|e| format!("could not keep a copy of the current version: {e}"))?;
+    // An earlier update that is installed but never started: the version to go
+    // back to is still the one before that.
+    let kept = State::load()
+        .trial
+        .filter(|t| t.starts == 0 && !t.quit && previous.exists());
+    let from = match kept {
+        Some(t) => t.from,
+        None => {
+            std::fs::copy(&exe, &previous)
+                .map_err(|e| format!("could not keep a copy of the current version: {e}"))?;
+            crate::install::installed_version().unwrap_or_default()
+        }
+    };
     back_up_settings();
     let trial = Trial {
-        from: crate::install::installed_version().unwrap_or_default(),
+        from,
         to: VERSION.into(),
         shell,
         ..Default::default()
@@ -82,12 +101,19 @@ pub fn cancel() {
 
 /// Started as the previous version: see [`watch`].
 pub const WATCH_ARG: &str = "--update-watch";
+/// After it: the package is being registered, so the first start takes longer.
+pub const REGISTERING_ARG: &str = "--registering";
 
-pub fn start_watch() {
+pub fn start_watch(registering: bool) {
     if State::load().trial.is_none() {
         return;
     }
-    if let Err(e) = spawn(&previous_exe(), &[WATCH_ARG]) {
+    let args: &[&str] = if registering {
+        &[WATCH_ARG, REGISTERING_ARG]
+    } else {
+        &[WATCH_ARG]
+    };
+    if let Err(e) = spawn(&previous_exe(), args) {
         tracing::warn!("nobody watches the new version start: {e}");
     }
 }
@@ -251,31 +277,124 @@ fn end_installed() {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Look {
+    Wait,
+    /// The version before is gone and nobody started the new one yet.
+    Start,
+    GoBack(&'static str),
+    /// The version before keeps running: the trial begins at the next start.
+    Leave,
+}
+
+/// What the watch has seen so far. It adds up the time between its looks
+/// instead of reading a clock, which goes on while the PC sleeps.
+struct Watch {
+    /// How long the new version may take to start for the first time.
+    first: Duration,
+    /// Since the first start.
+    ran: Duration,
+    /// Without a main window, and without a process.
+    gone: Duration,
+    dead: Duration,
+    /// How long the version before still ran.
+    old: Duration,
+    started: bool,
+}
+
+impl Watch {
+    fn new(registering: bool) -> Watch {
+        Watch {
+            first: if registering { REGISTERING } else { DEAD },
+            ran: Duration::ZERO,
+            gone: Duration::ZERO,
+            dead: Duration::ZERO,
+            old: Duration::ZERO,
+            started: false,
+        }
+    }
+
+    /// `starts` of the new version so far, and whether a Beckon has its main
+    /// window up and the installed exe runs. `passed` since the last look.
+    fn look(&mut self, passed: Duration, starts: u32, window: bool, process: bool) -> Look {
+        // Much more than a look apart: the PC slept.
+        let passed = passed.min(LOOK * 3);
+        if starts == 0 && window {
+            // A start is counted before the window is there: this is the old one.
+            self.old += passed;
+            (self.gone, self.dead) = (Duration::ZERO, Duration::ZERO);
+            return if self.old > OLD_STAYS {
+                Look::Leave
+            } else {
+                Look::Wait
+            };
+        }
+        if starts > 0 && !self.started {
+            self.started = true;
+            (self.gone, self.dead) = (Duration::ZERO, Duration::ZERO);
+        }
+        self.gone = if window {
+            Duration::ZERO
+        } else {
+            self.gone + passed
+        };
+        self.dead = if process {
+            Duration::ZERO
+        } else {
+            self.dead + passed
+        };
+        if !self.started {
+            if !self.old.is_zero() && self.gone > OLD_GONE {
+                self.old = Duration::ZERO;
+                (self.gone, self.dead) = (Duration::ZERO, Duration::ZERO);
+                return Look::Start;
+            }
+            if self.dead > self.first || self.gone > self.first.max(GONE) {
+                return Look::GoBack("it didn't come up");
+            }
+            return Look::Wait;
+        }
+        self.ran += passed;
+        if self.gone > GONE || self.dead > DEAD {
+            Look::GoBack("it didn't come up")
+        } else if self.ran > WATCH {
+            Look::GoBack("it didn't get ready")
+        } else {
+            Look::Wait
+        }
+    }
+}
+
 /// `beckon.previous.exe --update-watch`: waits until the new version passed.
-pub fn watch() {
-    let begun = Instant::now();
-    let (mut seen, mut alive) = (begun, begun);
-    let why = loop {
-        std::thread::sleep(Duration::from_secs(1));
-        match State::load().trial {
+pub fn watch(registering: bool) {
+    let mut watch = Watch::new(registering);
+    let mut last = Instant::now();
+    let (why, shell) = loop {
+        std::thread::sleep(LOOK);
+        let trial = match State::load().trial {
             None => return,
             Some(t) if t.quit => return,
-            Some(_) => {}
-        }
-        if crate::app::find_running().is_some() {
-            seen = Instant::now();
-        }
-        if !installed_pids().is_empty() {
-            alive = Instant::now();
-        }
-        if seen.elapsed() > GONE || alive.elapsed() > DEAD {
-            break "it didn't come up";
-        }
-        if begun.elapsed() > WATCH {
-            break "it didn't get ready";
+            Some(t) => t,
+        };
+        let passed = last.elapsed();
+        last = Instant::now();
+        let window = crate::app::find_running().is_some();
+        let process = !installed_pids().is_empty();
+        match watch.look(passed, trial.starts, window, process) {
+            Look::Wait => {}
+            Look::Leave => {
+                tracing::info!("the version before keeps running; the update starts next time");
+                return;
+            }
+            Look::Start => {
+                tracing::info!("the version before quit; starting the new one");
+                if let Err(e) = spawn(&crate::install::installed_exe(), start_args(trial.shell)) {
+                    tracing::error!("could not start the new version: {e}");
+                }
+            }
+            Look::GoBack(why) => break (why, trial.shell),
         }
     };
-    let shell = State::load().trial.is_some_and(|t| t.shell);
     if go_back(why, true) {
         if let Err(e) = spawn(&crate::install::installed_exe(), start_args(shell)) {
             tracing::error!("could not start the previous version: {e}");
@@ -336,5 +455,63 @@ mod tests {
         assert_eq!(count_start(&mut t, "1.2.0"), Start::Go);
         assert_eq!(t, None);
         assert_eq!(count_start(&mut t, "1.1.0"), Start::Go);
+    }
+
+    /// Looks `n` times, a second apart; the last answer, or the first that isn't Wait.
+    fn looks(w: &mut Watch, n: u32, starts: u32, window: bool, process: bool) -> Look {
+        for _ in 0..n {
+            match w.look(LOOK, starts, window, process) {
+                Look::Wait => {}
+                other => return other,
+            }
+        }
+        Look::Wait
+    }
+
+    #[test]
+    fn sleep_does_not_count_as_a_failed_start() {
+        let mut w = Watch::new(false);
+        assert_eq!(looks(&mut w, 20, 1, true, true), Look::Wait);
+        let night = Duration::from_secs(8 * 3600);
+        assert_eq!(w.look(night, 1, true, true), Look::Wait);
+        assert_eq!(w.look(night, 1, false, false), Look::Wait);
+        assert_eq!(looks(&mut w, 20, 1, true, true), Look::Wait);
+    }
+
+    #[test]
+    fn goes_back_when_the_new_version_does_not_work() {
+        let back =
+            |starts, window, process| looks(&mut Watch::new(false), 400, starts, window, process);
+        assert_eq!(back(0, false, false), Look::GoBack("it didn't come up"));
+        assert_eq!(back(1, false, false), Look::GoBack("it didn't come up"));
+        assert_eq!(back(1, false, true), Look::GoBack("it didn't come up"));
+        assert_eq!(back(1, true, true), Look::GoBack("it didn't get ready"));
+    }
+
+    #[test]
+    fn waits_for_the_package() {
+        let mut w = Watch::new(true);
+        assert_eq!(looks(&mut w, 100, 0, false, false), Look::Wait);
+        // From its first start on, it has the usual time.
+        assert_eq!(looks(&mut w, 40, 1, false, true), Look::Wait);
+        assert_eq!(looks(&mut w, 30, 1, true, true), Look::Wait);
+        assert_ne!(
+            looks(&mut Watch::new(true), 130, 0, false, false),
+            Look::Wait
+        );
+    }
+
+    #[test]
+    fn an_old_version_that_stays_is_not_a_failure() {
+        assert_eq!(
+            looks(&mut Watch::new(false), 400, 0, true, false),
+            Look::Leave
+        );
+        // It quits late, and nobody starts the new one.
+        let mut w = Watch::new(false);
+        assert_eq!(looks(&mut w, 60, 0, true, false), Look::Wait);
+        assert_eq!(looks(&mut w, 8, 0, false, false), Look::Start);
+        assert_eq!(looks(&mut w, 8, 0, false, false), Look::Wait);
+        assert_eq!(looks(&mut w, 30, 1, true, true), Look::Wait);
     }
 }

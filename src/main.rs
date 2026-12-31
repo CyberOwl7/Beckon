@@ -139,7 +139,9 @@ enum Mode {
         /// Started in place of an installed Beckon that waits; true: the shell.
         at_start: Option<bool>,
     },
-    UpdateWatch,
+    UpdateWatch {
+        registering: bool,
+    },
     Version,
     Uninstall,
     Apps {
@@ -199,7 +201,9 @@ fn parse_args() -> Result<Mode, String> {
                 .map(|i| args.get(i + 1).is_some_and(|a| a == "shell")),
         }),
         Some("--update") => Ok(Mode::Update),
-        Some(trial::WATCH_ARG) => Ok(Mode::UpdateWatch),
+        Some(trial::WATCH_ARG) => Ok(Mode::UpdateWatch {
+            registering: args.get(1).is_some_and(|a| a == trial::REGISTERING_ARG),
+        }),
         Some("--version") => Ok(Mode::Version),
         Some("--uninstall") => Ok(Mode::Uninstall),
         Some("--apps") => Ok(Mode::Apps {
@@ -347,9 +351,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Mode::UpdateWatch => {
+        Mode::UpdateWatch { registering } => {
             let _log = logging::init("install");
-            trial::watch();
+            trial::watch(registering);
             ExitCode::SUCCESS
         }
         Mode::Version => {
