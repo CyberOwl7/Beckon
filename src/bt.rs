@@ -22,7 +22,6 @@ use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
 use windows::Win32::Foundation::DEVPROPKEY;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::battery::{Battery, Kind};
 
@@ -169,76 +168,71 @@ pub fn set_enabled(on: bool, main: isize) {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("bt-battery".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            let watchers = [
-                BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
-                    .and_then(|s| watch(&s, true)),
-                BluetoothDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
-                    .and_then(|s| watch(&s, false)),
-            ];
-            for e in watchers.iter().filter_map(|w| w.as_ref().err()) {
-                tracing::warn!("not told when Bluetooth devices connect: {e}");
-            }
-            let mut follow_ups = Vec::new();
-            // What the connected devices said themselves.
-            let mut told = Vec::new();
-            let mut silent = BTreeSet::new();
-            while ENABLED.load(Ordering::SeqCst) {
-                let read_at = Instant::now();
-                if let Some(mut list) = crate::battery::simulated() {
-                    list.retain(|b| b.kind != Kind::ThisPc);
-                    publish(list, main);
-                } else {
-                    let nodes = {
-                        let _probe = crate::stats::probe("bluetooth battery scan");
-                        read()
-                    };
-                    let connected = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
-                    told.retain(|t: &Told| connected.contains(&t.id));
-                    publish(connected_batteries(&nodes, &told), main);
-                    // Asking takes a moment, over the air.
-                    if !connected.is_empty() {
-                        for id in &connected {
-                            match ask(id) {
-                                Ok(Some(t)) => {
-                                    told.retain(|old| old.id != t.id);
-                                    told.push(t);
-                                }
-                                Ok(None) => {}
-                                // Said once for each device.
-                                Err(e) => {
-                                    if silent.insert(id.clone()) {
-                                        tracing::info!(
-                                            "a Bluetooth device didn't tell its battery level: {e}"
-                                        );
-                                    }
+    let _ = crate::util::spawn_com("bt-battery", move || {
+        let watchers = [
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
+                .and_then(|s| watch(&s, true)),
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(Status::Connected)
+                .and_then(|s| watch(&s, false)),
+        ];
+        for e in watchers.iter().filter_map(|w| w.as_ref().err()) {
+            tracing::warn!("not told when Bluetooth devices connect: {e}");
+        }
+        let mut follow_ups = Vec::new();
+        // What the connected devices said themselves.
+        let mut told = Vec::new();
+        let mut silent = BTreeSet::new();
+        while ENABLED.load(Ordering::SeqCst) {
+            let read_at = Instant::now();
+            if let Some(mut list) = crate::battery::simulated() {
+                list.retain(|b| b.kind != Kind::ThisPc);
+                publish(list, main);
+            } else {
+                let nodes = {
+                    let _probe = crate::stats::probe("bluetooth battery scan");
+                    read()
+                };
+                let connected = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
+                told.retain(|t: &Told| connected.contains(&t.id));
+                publish(connected_batteries(&nodes, &told), main);
+                // Asking takes a moment, over the air.
+                if !connected.is_empty() {
+                    for id in &connected {
+                        match ask(id) {
+                            Ok(Some(t)) => {
+                                told.retain(|old| old.id != t.id);
+                                told.push(t);
+                            }
+                            Ok(None) => {}
+                            // Said once for each device.
+                            Err(e) => {
+                                if silent.insert(id.clone()) {
+                                    tracing::info!(
+                                        "a Bluetooth device didn't tell its battery level: {e}"
+                                    );
                                 }
                             }
                         }
-                        let still = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
-                        told.retain(|t| still.contains(&t.id));
-                        publish(connected_batteries(&nodes, &told), main);
                     }
+                    let still = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
+                    told.retain(|t| still.contains(&t.id));
+                    publish(connected_batteries(&nodes, &told), main);
                 }
-                sleep_until_wanted(read_at, &mut follow_ups);
             }
-            for w in watchers.iter().flatten() {
-                let _ = w.Stop();
-            }
-            if let Ok(mut c) = CONNECTED_LE.lock() {
-                c.clear();
-            }
-            RUNNING.store(false, Ordering::SeqCst);
-            // Turned back on while we were finishing: keep going.
-            if ENABLED.load(Ordering::SeqCst) {
-                set_enabled(true, main);
-            }
-        });
+            sleep_until_wanted(read_at, &mut follow_ups);
+        }
+        for w in watchers.iter().flatten() {
+            let _ = w.Stop();
+        }
+        if let Ok(mut c) = CONNECTED_LE.lock() {
+            c.clear();
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+        // Turned back on while we were finishing: keep going.
+        if ENABLED.load(Ordering::SeqCst) {
+            set_enabled(true, main);
+        }
+    });
 }
 
 /// Watches the devices `selector` finds: the connected ones, so one that
@@ -374,8 +368,9 @@ pub fn devices() -> Vec<Battery> {
 /// ("Headphones (WH-1000XM4)" matches "WH-1000XM4").
 pub fn battery_for(name: &str) -> Option<u8> {
     let lower = name.to_lowercase();
-    devices()
-        .into_iter()
+    LIST.lock()
+        .ok()?
+        .iter()
         .filter(|d| d.name.len() >= 3 && lower.contains(&d.name.to_lowercase()))
         .max_by_key(|d| d.name.len())
         .map(|d| d.percent)
@@ -399,12 +394,7 @@ unsafe fn container(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<GUID> {
     let (_, b, 16) = property::<16>(set, data, &DEVPKEY_Device_ContainerId)? else {
         return None;
     };
-    let id = GUID {
-        data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        data2: u16::from_le_bytes([b[4], b[5]]),
-        data3: u16::from_le_bytes([b[6], b[7]]),
-        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
-    };
+    let id = crate::util::guid_from(&b);
     (id != THIS_PC && id != GUID::zeroed()).then_some(id)
 }
 

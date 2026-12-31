@@ -1,6 +1,6 @@
 //! Small Win32 helpers shared by the modules.
 
-use windows::core::{Param, HSTRING, PCWSTR, PWSTR};
+use windows::core::{Param, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, COLORREF, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
@@ -438,6 +438,32 @@ pub fn draw_text(hdc: HDC, text: &str, mut r: RECT, how: DRAW_TEXT_FORMAT) {
     unsafe {
         DrawTextW(hdc, &mut t, &mut r, how | DT_NOPREFIX);
     }
+}
+
+/// A thread that may use COM (and Windows Runtime) objects.
+pub fn spawn_com(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            f()
+        })
+}
+
+/// A GUID from its 16 bytes.
+pub fn guid_from(b: &[u8]) -> GUID {
+    GUID::from_values(
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    )
 }
 
 /// Registers window class `class` (a no-op if it already exists) with the

@@ -365,9 +365,9 @@ pub fn text_bytes(s: &str) -> Vec<u8> {
 
 /// Puts a clip back on the clipboard.
 pub fn set(owner: HWND, clip: &Clip) -> bool {
-    let (fmt, bytes): (u32, Vec<u8>) = match clip {
-        Clip::Text(t) => (CF_UNICODETEXT, text_bytes(t)),
-        Clip::Image { dib, .. } => (CF_DIB, dib.as_ref().clone()),
+    let (fmt, bytes) = match clip {
+        Clip::Text(t) => (CF_UNICODETEXT, text_bytes(t).into()),
+        Clip::Image { dib, .. } => (CF_DIB, std::borrow::Cow::Borrowed(dib.as_slice())),
     };
     if !open(Some(owner)) {
         return false;

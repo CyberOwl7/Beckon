@@ -88,11 +88,6 @@ fn with<R>(f: impl FnOnce(&mut Mixer) -> R) -> Option<R> {
     MIXER.with(|m| m.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// Icons read in the background have arrived, or the batteries changed.
-pub fn repaint() {
-    paint();
-}
-
 /// Opens the mixer from `anchor` (a point on a bar's inner edge, or the
 /// pointer), above it when `above`. Closes it if it is open.
 pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
@@ -262,15 +257,13 @@ impl Mixer {
             if y < ry || y >= ry + rh {
                 continue;
             }
-            let (name, mute, slider) = self.parts(row, ry, rh);
+            let (_, mute, slider) = self.parts(row, ry, rh);
             let part = if mute.contains(x, y) {
                 Part::Mute
             } else if x >= slider.x - 6.0 && x <= slider.x + slider.w + 6.0 {
                 Part::Slider
-            } else if name.contains(x, y) {
-                Part::Name
             } else {
-                return Some((row, Part::Name));
+                Part::Name
             };
             return Some((row, part));
         }
@@ -282,14 +275,14 @@ impl Mixer {
         ((x - s.x - 8.0) / (s.w - 16.0)).clamp(0.0, 1.0)
     }
 
+    fn app(&self, d: usize, a: usize) -> Option<&audio::App> {
+        self.devices.get(d)?.apps.get(a)
+    }
+
     fn volume(&self, row: Row) -> f32 {
         match row {
             Row::Device(d) => self.devices.get(d).map_or(0.0, |x| x.volume()),
-            Row::App(d, a) => self
-                .devices
-                .get(d)
-                .and_then(|x| x.apps.get(a))
-                .map_or(0.0, |x| x.volume()),
+            Row::App(d, a) => self.app(d, a).map_or(0.0, |x| x.volume()),
         }
     }
 
@@ -301,7 +294,7 @@ impl Mixer {
                 }
             }
             Row::App(d, a) => {
-                if let Some(x) = self.devices.get(d).and_then(|x| x.apps.get(a)) {
+                if let Some(x) = self.app(d, a) {
                     x.set_volume(v)
                 }
             }
@@ -316,7 +309,7 @@ impl Mixer {
                 }
             }
             Row::App(d, a) => {
-                if let Some(x) = self.devices.get(d).and_then(|x| x.apps.get(a)) {
+                if let Some(x) = self.app(d, a) {
                     x.set_muted(!x.muted())
                 }
             }
@@ -346,17 +339,14 @@ impl Mixer {
     /// Re-reads devices and apps, keeping the selection where it can.
     fn reload(&mut self) -> bool {
         let keep = self.selected.map(|r| self.row_key(r));
-        let before: Vec<(String, Vec<String>)> = self
-            .devices
-            .iter()
-            .map(|d| (d.id.clone(), d.apps.iter().map(|a| a.key.clone()).collect()))
-            .collect();
+        let list = |all: &[audio::Device]| -> Vec<(String, Vec<String>)> {
+            all.iter()
+                .map(|d| (d.id.clone(), d.apps.iter().map(|a| a.key.clone()).collect()))
+                .collect()
+        };
+        let before = list(&self.devices);
         self.devices = audio::devices(self.all_devices);
-        let after: Vec<(String, Vec<String>)> = self
-            .devices
-            .iter()
-            .map(|d| (d.id.clone(), d.apps.iter().map(|a| a.key.clone()).collect()))
-            .collect();
+        let after = list(&self.devices);
         self.selected = keep.and_then(|k| self.find_key(&k));
         if self.dragging.is_some() && before != after {
             self.dragging = None;
@@ -442,7 +432,7 @@ fn panel(theme: &Theme) -> Rgba {
     crate::panel::fill(c, theme.dark)
 }
 
-fn paint() {
+pub fn paint() {
     MIXER.with(|m| {
         let Ok(mut m) = m.try_borrow_mut() else {
             return;
@@ -470,8 +460,7 @@ fn paint() {
             // Title, with a link to Windows' sound settings.
             let tr = RectF::new(PAD + 8.0, 0.0, wd - 2.0 * PAD, TITLE_H);
             p.text("Volume mixer", tr, 14.0, 600, false, theme.text);
-            let settings_r = RectF::new(wd - PAD - 32.0, (TITLE_H - 32.0) / 2.0, 32.0, 32.0);
-            p.glyph('\u{E713}', settings_r, 13.0, theme.text_dim);
+            p.glyph('\u{E713}', SETTINGS, 13.0, theme.text_dim);
             p.fill_round_rect(
                 RectF::new(PAD, TITLE_H - 1.0, wd - 2.0 * PAD, 1.0),
                 0.0,
@@ -710,10 +699,13 @@ fn paint() {
     });
 }
 
-fn settings_hit(x: f32, y: f32) -> bool {
-    let wd = WIDTH;
-    RectF::new(wd - PAD - 32.0, (TITLE_H - 32.0) / 2.0, 32.0, 32.0).contains(x, y)
-}
+/// The button for Windows' sound settings.
+const SETTINGS: RectF = RectF {
+    x: WIDTH - PAD - 32.0,
+    y: (TITLE_H - 32.0) / 2.0,
+    w: 32.0,
+    h: 32.0,
+};
 
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     with(|m| crate::util::lparam_dip(lparam, m.scale()))
@@ -756,9 +748,14 @@ fn row_menu(row: Row) {
                 items.push(
                     Item::new(MUTE, if app.muted() { "Unmute" } else { "Mute" }).icon('\u{E74F}'),
                 );
-                if audio::can_route_apps() && !app.system && !app.pids.is_empty() {
-                    let all = audio::devices(true);
+                // System sounds have neither menu.
+                let (all, routed) = if app.system {
+                    Default::default()
+                } else {
                     let routed = app.pids.first().and_then(|p| audio::routed_to(*p));
+                    (audio::devices(true), routed)
+                };
+                if audio::can_route_apps() && !app.system && !app.pids.is_empty() {
                     let mut sub =
                         vec![Item::new(FOLLOW, "Default device").checked(routed.is_none())];
                     for (i, dev) in all.iter().enumerate() {
@@ -774,12 +771,10 @@ fn row_menu(row: Row) {
                 if !app.system {
                     let vol = (app.volume() * 100.0).round() as u32;
                     // Where it plays: a device it was sent to, else the row's device.
-                    let routed = app.pids.first().and_then(|p| audio::routed_to(*p));
-                    let all = audio::devices(true);
-                    let here = match routed {
+                    let here = match &routed {
                         Some(r) => all
                             .iter()
-                            .find(|d| audio::same_device(&r, &d.id))
+                            .find(|d| audio::same_device(r, &d.id))
                             .map(|d| (d.id.clone(), d.name.clone())),
                         None => m.devices.get(d).map(|x| (x.id.clone(), x.name.clone())),
                     };
@@ -844,20 +839,8 @@ fn row_menu(row: Row) {
         Some(c @ (RULE_MUTE | RULE_VOL | RULE_DEV | RULE_CLEAR)) => {
             if let Some((key, name, vol, here)) = rule_ctx {
                 crate::apprules::edit(&key, &name, |r| match c {
-                    RULE_MUTE => {
-                        r.mute = if r.mute == Some(true) {
-                            None
-                        } else {
-                            Some(true)
-                        }
-                    }
-                    RULE_VOL => {
-                        r.volume = if r.volume == Some(vol) {
-                            None
-                        } else {
-                            Some(vol)
-                        }
-                    }
+                    RULE_MUTE => r.mute = (r.mute != Some(true)).then_some(true),
+                    RULE_VOL => r.volume = (r.volume != Some(vol)).then_some(vol),
                     RULE_DEV => {
                         let same = here
                             .as_ref()
@@ -1093,7 +1076,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             if let Some((x, y)) = dip(lparam) {
-                if settings_hit(x, y) {
+                if SETTINGS.contains(x, y) {
                     close();
                     crate::apps::open("ms-settings:sound");
                     return LRESULT(0);

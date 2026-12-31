@@ -1071,13 +1071,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         crate::audiowatch::WM_BECKON_AUDIO => {
-            if crate::audiowatch::on_message() {
-                crate::osd::on_audio_changed();
-                crate::bar::on_audio_changed();
-                // An app that just opened its sound gets its rule now.
-                let _probe = crate::stats::probe("app rules");
-                crate::apprules::tick();
-            }
+            crate::audiowatch::on_message();
+            crate::osd::poll();
+            crate::bar::on_audio_changed();
+            // An app that just opened its sound gets its rule now.
+            let _probe = crate::stats::probe("app rules");
+            crate::apprules::tick();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == crate::audiowatch::TIMER_LISTEN => {
@@ -1219,7 +1218,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::preview::repaint();
                     crate::menu::repaint_if_visible();
                     crate::start::repaint_if_visible();
-                    crate::mixer::repaint();
+                    crate::mixer::paint();
                     crate::folders::icons_ready();
                     crate::popup::repaint_all();
                     crate::alttab::repaint();
@@ -1269,7 +1268,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         crate::bt::WM_BECKON_BATTERIES => {
             batteries_changed();
-            crate::mixer::repaint();
+            crate::mixer::paint();
             LRESULT(0)
         }
         crate::media::WM_BECKON_MEDIA => {

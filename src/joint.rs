@@ -177,20 +177,7 @@ impl Joint {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rects(name: &str, gap: i32) -> Vec<RECT> {
-        let a = RECT {
-            left: 0,
-            top: 0,
-            right: 1200,
-            bottom: 1000,
-        };
-        zones::preset(name)
-            .unwrap()
-            .into_iter()
-            .map(|f| zones::zone_rect(a, f, gap))
-            .collect()
-    }
+    use crate::zones::test_rects as rects;
 
     #[test]
     fn the_windows_along_an_edge_move_with_it() {

@@ -403,11 +403,7 @@ impl Overlay {
 
     fn update_rects(&mut self) {
         let work = self.monitor.work;
-        self.rects = self
-            .zones
-            .iter()
-            .map(|f| zones::zone_rect(work, *f, self.gap))
-            .collect();
+        self.rects = zones::rects(work, &self.zones, self.gap);
     }
 
     /// Screen pixels to DIPs relative to the overlay.
@@ -458,6 +454,18 @@ impl Overlay {
     /// Call before changing the zones.
     fn remember(&mut self) {
         self.undo.push((self.zones.clone(), self.preset));
+    }
+
+    /// Changes the zones, or says why it `failed`.
+    fn edit(&mut self, change: impl FnOnce(&mut Vec<Frac>) -> bool, failed: &str) {
+        let before = (self.zones.clone(), self.preset);
+        if change(&mut self.zones) {
+            self.undo.push(before);
+            self.preset = None;
+            self.update_rects();
+        } else {
+            self.flash(failed);
+        }
     }
 
     fn undo(&mut self) {
@@ -954,14 +962,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(i) = o.zone_at_frac(p) {
                     let at = o.line_at(p, !shift, Some(i));
-                    let before = (o.zones.clone(), o.preset);
-                    if zones::split(&mut o.zones, i, at, !shift) {
-                        o.undo.push(before);
-                        o.preset = None;
-                        o.update_rects();
-                    } else {
-                        o.flash("Too small to split there");
-                    }
+                    o.edit(
+                        |z| zones::split(z, i, at, !shift),
+                        "Too small to split there",
+                    );
                 }
                 false
             });
@@ -988,16 +992,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         (WM_RBUTTONUP, Some(Mode::Editor)) => {
             let p = screen_point(hwnd, lparam);
             with(|o| match o.divider_at(p) {
-                Some(d) => {
-                    let before = (o.zones.clone(), o.preset);
-                    if zones::merge_at(&mut o.zones, d) {
-                        o.undo.push(before);
-                        o.preset = None;
-                        o.update_rects();
-                    } else {
-                        o.flash("These zones don't line up, so they can't be merged here");
-                    }
-                }
+                Some(d) => o.edit(
+                    |z| zones::merge_at(z, d),
+                    "These zones don't line up, so they can't be merged here",
+                ),
                 None => o.flash("Right-click a line between two zones to merge them"),
             });
             paint(hwnd);
@@ -1013,10 +1011,7 @@ pub fn zones_for_window(hwnd: HWND, gap: u32) -> Option<(Vec<Frac>, Vec<RECT>)> 
         unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let m = crate::monitors::all().into_iter().find(|m| m.handle == h)?;
     let fr = zones::layout_for(&m);
-    let rects = fr
-        .iter()
-        .map(|f| zones::zone_rect(m.work, *f, gap.min(64) as i32))
-        .collect();
+    let rects = zones::rects(m.work, &fr, gap.min(64) as i32);
     Some((fr, rects))
 }
 

@@ -21,8 +21,7 @@ pub struct Desktop {
     pub name: String,
 }
 
-const KEY: windows::core::PCWSTR =
-    windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
+const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 
 fn read_binary(sub: &str, value: &str) -> Option<Vec<u8>> {
     let key = windows::core::HSTRING::from(sub);
@@ -36,37 +35,23 @@ fn read_string(sub: &str, value: &str) -> Option<String> {
     crate::util::reg_string(HKEY_CURRENT_USER, &key, &val)
 }
 
-fn guid_from(b: &[u8]) -> GUID {
-    GUID::from_values(
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        u16::from_le_bytes([b[4], b[5]]),
-        u16::from_le_bytes([b[6], b[7]]),
-        [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
-    )
-}
-
-fn key_path() -> String {
-    String::from_utf16_lossy(unsafe { KEY.as_wide() })
-}
-
 /// All desktops in order, and the index of the current one.
 pub fn list() -> (Vec<Desktop>, usize) {
-    let base = key_path();
-    let ids = read_binary(&base, "VirtualDesktopIDs").unwrap_or_default();
+    let ids = read_binary(KEY, "VirtualDesktopIDs").unwrap_or_default();
     let desktops: Vec<Desktop> = ids
         .chunks_exact(16)
         .enumerate()
         .map(|(i, c)| {
-            let id = guid_from(c);
-            let name = read_string(&format!("{base}\\Desktops\\{{{id:?}}}"), "Name")
+            let id = crate::util::guid_from(c);
+            let name = read_string(&format!("{KEY}\\Desktops\\{{{id:?}}}"), "Name")
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("Desktop {}", i + 1));
             Desktop { id, name }
         })
         .collect();
-    let current = read_binary(&base, "CurrentVirtualDesktop")
+    let current = read_binary(KEY, "CurrentVirtualDesktop")
         .filter(|b| b.len() >= 16)
-        .map(|b| guid_from(&b))
+        .map(|b| crate::util::guid_from(&b))
         .and_then(|g| desktops.iter().position(|d| d.id == g))
         .unwrap_or(0);
     (desktops, current)
@@ -240,16 +225,20 @@ mod internal {
 
     const SID_PINNED_APPS: GUID = GUID::from_u128(0xB5A399E7_1C87_46B8_88E9_FC5747B171BD);
 
+    fn view_of(sp: &IServiceProvider, hwnd: HWND) -> windows::core::Result<IUnknown> {
+        unsafe {
+            let views: IApplicationViewCollection =
+                sp.QueryService(&IApplicationViewCollection::IID)?;
+            let mut view: *mut c_void = std::ptr::null_mut();
+            views.GetViewForHwnd(hwnd, &mut view).ok()?;
+            Ok(IUnknown::from_raw(view))
+        }
+    }
+
     fn pinned_view(hwnd: HWND) -> windows::core::Result<(IVirtualDesktopPinnedApps, IUnknown)> {
         let sp = shell()?;
         let pins: IVirtualDesktopPinnedApps = unsafe { sp.QueryService(&SID_PINNED_APPS)? };
-        let views: IApplicationViewCollection =
-            unsafe { sp.QueryService(&IApplicationViewCollection::IID)? };
-        unsafe {
-            let mut view: *mut c_void = std::ptr::null_mut();
-            views.GetViewForHwnd(hwnd, &mut view).ok()?;
-            Ok((pins, IUnknown::from_raw(view)))
-        }
+        Ok((pins, view_of(&sp, hwnd)?))
     }
 
     /// Whether the window shows on every desktop.
@@ -331,14 +320,8 @@ mod internal {
     pub fn move_view(hwnd: HWND, index: usize) -> windows::core::Result<()> {
         let sp = shell()?;
         let m = manager(&sp)?;
-        let views: IApplicationViewCollection =
-            unsafe { sp.QueryService(&IApplicationViewCollection::IID)? };
         let d = desktop_at(&m, index)?;
-        unsafe {
-            let mut view: *mut c_void = std::ptr::null_mut();
-            views.GetViewForHwnd(hwnd, &mut view).ok()?;
-            let view = IUnknown::from_raw(view);
-            m.MoveViewToDesktop(view.as_raw(), d.as_raw()).ok()
-        }
+        let view = view_of(&sp, hwnd)?;
+        unsafe { m.MoveViewToDesktop(view.as_raw(), d.as_raw()).ok() }
     }
 }

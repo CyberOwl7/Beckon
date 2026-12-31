@@ -17,12 +17,12 @@ use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
     QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY};
 
 // ---------- Wi-Fi and Bluetooth ----------
@@ -45,7 +45,8 @@ pub fn radio(id: RadioId) -> Option<bool> {
     }
 }
 
-fn read_radios() -> windows::core::Result<(Option<bool>, Option<bool>)> {
+/// Reads the radios' states into `RADIOS`.
+fn read_radios() -> windows::core::Result<()> {
     let list = Radio::GetRadiosAsync()?.join()?;
     let (mut wifi, mut bt) = (None, None);
     for i in 0..list.Size()? {
@@ -57,27 +58,18 @@ fn read_radios() -> windows::core::Result<(Option<bool>, Option<bool>)> {
             _ => {}
         }
     }
-    Ok((wifi, bt))
+    if let Ok(mut r) = RADIOS.lock() {
+        *r = (wifi, bt);
+    }
+    Ok(())
 }
 
 /// Reads the radio states on a worker thread; `done` runs there afterwards.
 pub fn refresh_radios(done: fn()) {
-    let _ = std::thread::Builder::new()
-        .name("beckon-radios".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            match read_radios() {
-                Ok(s) => {
-                    if let Ok(mut r) = RADIOS.lock() {
-                        *r = s;
-                    }
-                    done();
-                }
-                Err(e) => tracing::warn!("radios not readable: {e}"),
-            }
-        });
+    let _ = crate::util::spawn_com("beckon-radios", move || match read_radios() {
+        Ok(()) => done(),
+        Err(e) => tracing::warn!("radios not readable: {e}"),
+    });
 }
 
 /// Switches a radio on or off on a worker thread. The cached state flips at
@@ -90,42 +82,33 @@ pub fn toggle_radio(id: RadioId, done: fn()) {
             RadioId::Bluetooth => r.1 = Some(want),
         }
     }
-    let _ = std::thread::Builder::new()
-        .name("beckon-radios".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            let kind = match id {
-                RadioId::WiFi => RadioKind::WiFi,
-                RadioId::Bluetooth => RadioKind::Bluetooth,
-            };
-            let state = if want {
-                RadioState::On
-            } else {
-                RadioState::Off
-            };
-            let result = (|| -> windows::core::Result<()> {
-                let _ = Radio::RequestAccessAsync()?.join();
-                let list = Radio::GetRadiosAsync()?.join()?;
-                for i in 0..list.Size()? {
-                    let r = list.GetAt(i)?;
-                    if r.Kind()? == kind {
-                        let _ = r.SetStateAsync(state)?.join()?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                tracing::warn!("radio toggle failed: {e}");
-            }
-            if let Ok(s) = read_radios() {
-                if let Ok(mut r) = RADIOS.lock() {
-                    *r = s;
+    let _ = crate::util::spawn_com("beckon-radios", move || {
+        let kind = match id {
+            RadioId::WiFi => RadioKind::WiFi,
+            RadioId::Bluetooth => RadioKind::Bluetooth,
+        };
+        let state = if want {
+            RadioState::On
+        } else {
+            RadioState::Off
+        };
+        let result = (|| -> windows::core::Result<()> {
+            let _ = Radio::RequestAccessAsync()?.join();
+            let list = Radio::GetRadiosAsync()?.join()?;
+            for i in 0..list.Size()? {
+                let r = list.GetAt(i)?;
+                if r.Kind()? == kind {
+                    let _ = r.SetStateAsync(state)?.join()?;
                 }
             }
-            done();
-        });
+            Ok(())
+        })();
+        if let Err(e) = result {
+            tracing::warn!("radio toggle failed: {e}");
+        }
+        let _ = read_radios();
+        done();
+    });
 }
 
 // ---------- Night light ----------
@@ -295,6 +278,20 @@ pub struct HdrDisplay {
     id: u32,
 }
 
+/// What a question or an order `T` about a display starts with.
+fn info_header<T>(
+    kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    adapter: LUID,
+    id: u32,
+) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: std::mem::size_of::<T>() as u32,
+        adapterId: adapter,
+        id,
+    }
+}
+
 /// Monitors that support HDR, with whether it is on.
 pub fn hdr_displays() -> Vec<HdrDisplay> {
     let mut out = Vec::new();
@@ -320,23 +317,21 @@ pub fn hdr_displays() -> Vec<HdrDisplay> {
         for p in &paths {
             let (adapter, id) = (p.targetInfo.adapterId, p.targetInfo.id);
             let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-                    adapterId: adapter,
+                header: info_header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    adapter,
                     id,
-                },
+                ),
                 ..Default::default()
             };
             // Windows 11 24H2+: the _2 query tells HDR apart from SDR wide colour
             // (Auto Color Management), which also sets "advanced color".
             let mut info2 = AdvancedColorInfo2 {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(15),
-                    size: std::mem::size_of::<AdvancedColorInfo2>() as u32,
-                    adapterId: adapter,
+                header: info_header::<AdvancedColorInfo2>(
+                    DISPLAYCONFIG_DEVICE_INFO_TYPE(15),
+                    adapter,
                     id,
-                },
+                ),
                 bits: 0,
                 color_encoding: 0,
                 bits_per_channel: 0,
@@ -357,12 +352,11 @@ pub fn hdr_displays() -> Vec<HdrDisplay> {
                 continue;
             }
             let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                    adapterId: adapter,
+                header: info_header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    adapter,
                     id,
-                },
+                ),
                 ..Default::default()
             };
             let label = if DisplayConfigGetDeviceInfo(&mut name.header) == 0 {
@@ -391,24 +385,18 @@ pub fn set_hdr(d: &HdrDisplay, on: bool) -> bool {
     // Windows 11 24H2+: DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE switches HDR
     // itself (the older call can mean SDR colour management there).
     let hdr = SetHdrState {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(16),
-            size: std::mem::size_of::<SetHdrState>() as u32,
-            adapterId: d.adapter,
-            id: d.id,
-        },
+        header: info_header::<SetHdrState>(DISPLAYCONFIG_DEVICE_INFO_TYPE(16), d.adapter, d.id),
         enable: on as u32,
     };
     if unsafe { DisplayConfigSetDeviceInfo(&hdr.header) } == 0 {
         return true;
     }
     let mut set = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-            size: std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32,
-            adapterId: d.adapter,
-            id: d.id,
-        },
+        header: info_header::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(
+            DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+            d.adapter,
+            d.id,
+        ),
         ..Default::default()
     };
     set.Anonymous.value = on as u32;
@@ -418,7 +406,7 @@ pub fn set_hdr(d: &HdrDisplay, on: bool) -> bool {
 /// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (not in windows-rs yet).
 #[repr(C)]
 struct AdvancedColorInfo2 {
-    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     bits: u32,
     color_encoding: u32,
     bits_per_channel: u32,
@@ -428,7 +416,7 @@ struct AdvancedColorInfo2 {
 /// DISPLAYCONFIG_SET_HDR_STATE (not in windows-rs yet).
 #[repr(C)]
 struct SetHdrState {
-    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     enable: u32,
 }
 
