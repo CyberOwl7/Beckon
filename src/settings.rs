@@ -6,9 +6,6 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -80,7 +77,7 @@ enum Ctl {
     /// A zone layout preview with previous/next/edit buttons.
     Zones(Vec<crate::layout::Frac>),
     /// A text field being edited (renaming a pin).
-    Edit(String),
+    Edit,
 }
 
 /// What a row changes.
@@ -91,7 +88,7 @@ enum Act {
     Set(Vec<String>),
     /// Like Set, but the first option removes the key ("same as default").
     SetOrRemove(Vec<String>),
-    Number(Vec<String>, i64, i64, i64),
+    Number(Vec<String>, std::ops::RangeInclusive<i64>, i64),
     Hotkey(String),
     StartPin(usize),
     StartPinAdd,
@@ -231,8 +228,15 @@ fn header(title: &str) -> Row {
     row(title, "", Ctl::Header, Act::None)
 }
 
-fn path(p: &[&str]) -> Vec<String> {
-    p.iter().map(|s| s.to_string()).collect()
+use crate::config::words as path;
+
+/// A row that only says something.
+fn note(title: &str, desc: &str) -> Row {
+    row(title, desc, Ctl::Note, Act::None)
+}
+
+fn buttons(labels: &[&str]) -> Ctl {
+    Ctl::Buttons(path(labels))
 }
 
 fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -254,23 +258,35 @@ fn choice(title: &str, desc: &str, o: &[(&str, &str)], cur: &str, p: &[&str]) ->
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn number(
-    title: &str,
-    desc: &str,
-    v: i64,
-    unit: &'static str,
-    p: &[&str],
-    min: i64,
-    max: i64,
-    step: i64,
-) -> Row {
-    row(
-        title,
-        desc,
-        Ctl::Number { value: v, unit },
-        Act::Number(path(p), min, max, step),
-    )
+/// Adds a switch for a field of the config, `c.section.key`.
+macro_rules! flag {
+    ($rows:ident, $c:ident.$section:ident.$key:ident, $title:expr, $desc:expr) => {
+        $rows.push(toggle(
+            $title,
+            $desc,
+            $c.$section.$key,
+            &[stringify!($section), stringify!($key)],
+        ))
+    };
+}
+
+/// The same for a number, with its unit, limits and step.
+macro_rules! amount {
+    ($rows:ident, $c:ident.$section:ident.$key:ident, $title:expr, $desc:expr, $unit:expr, $range:expr, $step:expr) => {
+        $rows.push(row(
+            $title,
+            $desc,
+            Ctl::Number {
+                value: $c.$section.$key as i64,
+                unit: $unit,
+            },
+            Act::Number(
+                path(&[stringify!($section), stringify!($key)]),
+                $range,
+                $step,
+            ),
+        ))
+    };
 }
 
 /// serde's lowercase name of an enum value ("centered", "bottom", ...).
@@ -427,11 +443,16 @@ pub fn is_open() -> bool {
 /// True while Settings is open with its "Show bar" switch on: the bars stay
 /// visible so changes to their look can be seen as they are made.
 pub fn keeps_bar() -> bool {
-    SHOW_BAR.with(|c| c.get()) && with_settings(|_| ()).is_some()
+    SHOW_BAR.with(|c| c.get()) && is_open()
 }
 
 fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     SETTINGS.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Whether the window is open and `f` says yes to it.
+fn holds(f: impl FnOnce(&mut Settings) -> bool) -> bool {
+    with_settings(f) == Some(true)
 }
 
 /// Closes the settings window, if it is open.
@@ -471,25 +492,27 @@ pub fn open(main: HWND) {
     }
 }
 
-/// Opens settings on the Pins page.
-/// Opens Settings on the App rules page (from the mixer).
-pub fn open_rules() {
-    let main = crate::app::main_hwnd();
+fn open_page(main: HWND, page: Page) {
     open(main);
-    with_settings(|s| s.set_page(Page::Rules));
+    with_settings(|s| s.set_page(page));
     paint();
 }
 
 pub fn open_pins(main: HWND) {
-    open(main);
-    with_settings(|s| s.set_page(Page::Pins));
-    paint();
+    open_page(main, Page::Pins);
+}
+
+/// Opens Settings on the App rules page (from the mixer).
+pub fn open_rules() {
+    open_page(crate::app::main_hwnd(), Page::Rules);
 }
 
 pub fn open_startup() {
-    open(crate::app::main_hwnd());
-    with_settings(|s| s.set_page(Page::Startup));
-    paint();
+    open_page(crate::app::main_hwnd(), Page::Startup);
+}
+
+pub fn open_profiles() {
+    open_page(crate::app::main_hwnd(), Page::Profiles);
 }
 
 /// Re-reads the config and repaints (it changed on disk, maybe by hand).
@@ -531,18 +554,7 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
         };
         RegisterClassExW(&wc);
         // Open centered on the monitor under the pointer.
-        let pt = crate::util::pointer();
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let work = mi.rcWork;
-        let dpi = monitors::all()
-            .into_iter()
-            .find(|m| m.handle == mon)
-            .map_or(96, |m| m.dpi);
+        let (_, work, dpi) = monitors::at(util::pointer());
         let s = dpi as f32 / 96.0;
         let (w, h) = (
             ((960.0 * s) as i32).min(work.right - work.left),
@@ -663,7 +675,7 @@ fn list_rows(r: &mut Vec<Row>, p: &[&str], known: &[(&str, &str)], cur: &[String
             r.push(row(
                 &l,
                 "",
-                Ctl::Buttons(vec!["Up".into(), "Down".into(), "Hide".into()]),
+                buttons(&["Up", "Down", "Hide"]),
                 Act::ListItem(path(p), v.clone(), true),
             ));
         }
@@ -673,7 +685,7 @@ fn list_rows(r: &mut Vec<Row>, p: &[&str], known: &[(&str, &str)], cur: &[String
             r.push(row(
                 l,
                 "Hidden",
-                Ctl::Buttons(vec!["Show".into()]),
+                buttons(&["Show"]),
                 Act::ListItem(path(p), k.to_string(), false),
             ));
         }
@@ -696,7 +708,7 @@ fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
     let both = |v: &str| row_items.iter().any(|x| x == v) && popup.iter().any(|x| x == v);
     // Beckon settings can't be hidden from both: it is the way back here.
     let keep = |v: &str| v == crate::footer::KEEP && !both(v);
-    let buttons = |v: &str, to: &str| {
+    let moves = |v: &str, to: &str| {
         let mut b = vec!["Up".to_string(), "Down".to_string(), to.to_string()];
         if !keep(v) {
             b.push("Hide".into());
@@ -718,7 +730,7 @@ fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
             r.push(row(
                 l,
                 desc(v, "Also in the ☰ menu"),
-                buttons(v, "To menu"),
+                moves(v, "To menu"),
                 Act::Footer(v.clone(), FooterPlace::Row),
             ));
         }
@@ -729,7 +741,7 @@ fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
             r.push(row(
                 l,
                 desc(v, "Also on the bottom row"),
-                buttons(v, "To row"),
+                moves(v, "To row"),
                 Act::Footer(v.clone(), FooterPlace::Popup),
             ));
         }
@@ -744,7 +756,7 @@ fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
             r.push(row(
                 it.label(),
                 "",
-                Ctl::Buttons(vec!["Add to row".into(), "Add to menu".into()]),
+                buttons(&["Add to row", "Add to menu"]),
                 Act::Footer(n.to_string(), FooterPlace::Hidden),
             ));
         }
@@ -1004,9 +1016,7 @@ const HOTKEYS: [(&str, &str, &str); 10] = [
 
 fn hotkey_value(cfg: &Config, key: &str) -> String {
     if let Some(name) = key.strip_prefix("profile:") {
-        return crate::profiles::list()
-            .into_iter()
-            .find(|p| p.name == name)
+        return crate::profiles::find(name)
             .map(|p| p.hotkey)
             .unwrap_or_default();
     }
@@ -1083,14 +1093,30 @@ impl Settings {
             }
         }
         if out.is_empty() {
-            out.push(row(
-                "No settings match",
-                "Try another word",
-                Ctl::Note,
-                Act::None,
-            ));
+            out.push(note("No settings match", "Try another word"));
         }
         out
+    }
+
+    /// The text field of `target` while it is edited, else its buttons.
+    fn edit_or(&self, target: &EditTarget, labels: &[&str]) -> Ctl {
+        match &self.editing {
+            Some((t, _)) if t == target => Ctl::Edit,
+            _ => buttons(labels),
+        }
+    }
+
+    fn hotkey_row(&self, title: &str, desc: &str, key: &str, current: String) -> Row {
+        let desc = match &self.hotkey_warn {
+            Some((k, problem)) if k == key => problem,
+            _ => desc,
+        };
+        let shown = if self.recording.as_deref() == Some(key) {
+            "Press keys…".into()
+        } else {
+            current
+        };
+        row(title, desc, Ctl::Hotkey(shown), Act::Hotkey(key.into()))
     }
 
     fn page_rows(&self, page: Page) -> Vec<Row> {
@@ -1207,55 +1233,36 @@ impl Settings {
                         ));
                     }
                 }
-                r.push(number(
-                    "Height",
-                    "24 to 64",
-                    c.bar.height as i64,
-                    "px",
-                    &["bar", "height"],
-                    24,
-                    64,
-                    2,
-                ));
-                r.push(number(
+                amount!(r, c.bar.height, "Height", "24 to 64", "px", 24..=64, 2);
+                amount!(
+                    r,
+                    c.bar.centered_max_width_pct,
                     "Centered bar width limit",
                     "Past this share of the monitor, icons shrink and then overflow",
-                    c.bar.centered_max_width_pct as i64,
                     "%",
-                    &["bar", "centered_max_width_pct"],
-                    20,
-                    100,
-                    5,
-                ));
+                    20..=100,
+                    5
+                );
                 r.push(header("Hiding"));
-                r.push(toggle(
-                    "Hide when not in use",
-                    "Centered and floating bars slide away; touch the screen edge to bring them back",
-                    c.bar.auto_hide,
-                    &["bar", "auto_hide"],
-                ));
-                r.push(toggle(
-                    "Only hide when a window overlaps the bar",
-                    "Smart hide: stays visible over an empty desktop",
+                flag!(r, c.bar.auto_hide, "Hide when not in use",
+                    "Centered and floating bars slide away; touch the screen edge to bring them back");
+                flag!(
+                    r,
                     c.bar.smart_hide,
-                    &["bar", "smart_hide"],
-                ));
-                r.push(number(
+                    "Only hide when a window overlaps the bar",
+                    "Smart hide: stays visible over an empty desktop"
+                );
+                amount!(
+                    r,
+                    c.bar.hide_delay_ms,
                     "Hide after",
                     "How long after the pointer leaves",
-                    c.bar.hide_delay_ms as i64,
                     "ms",
-                    &["bar", "hide_delay_ms"],
-                    100,
-                    5000,
-                    50,
-                ));
-                r.push(toggle(
-                    "Hide while typing",
-                    "Typing in another app slides a centered or floating bar on that monitor away at once",
-                    c.bar.hide_while_typing,
-                    &["bar", "hide_while_typing"],
-                ));
+                    100..=5000,
+                    50
+                );
+                flag!(r, c.bar.hide_while_typing, "Hide while typing",
+                    "Typing in another app slides a centered or floating bar on that monitor away at once");
                 r.push(header("Look"));
                 r.push(choice(
                     "Theme",
@@ -1264,109 +1271,73 @@ impl Settings {
                     &name_of(&c.bar.theme),
                     &["bar", "theme"],
                 ));
-                r.push(toggle(
-                    "Blur behind the bar",
-                    "Needs Windows transparency effects",
+                flag!(
+                    r,
                     c.bar.blur,
-                    &["bar", "blur"],
-                ));
-                r.push(toggle(
-                    "Show the date",
-                    "Docked and floating bars; the centered bar shows it on hover",
+                    "Blur behind the bar",
+                    "Needs Windows transparency effects"
+                );
+                flag!(
+                    r,
                     c.bar.show_date,
-                    &["bar", "show_date"],
-                ));
-                r.push(toggle(
-                    "Microphone and camera in use",
-                    "A microphone or camera icon with an orange dot while an app uses them. Click mutes the microphone",
-                    c.bar.privacy_dot,
-                    &["bar", "privacy_dot"],
-                ));
+                    "Show the date",
+                    "Docked and floating bars; the centered bar shows it on hover"
+                );
+                flag!(r, c.bar.privacy_dot, "Microphone and camera in use",
+                    "A microphone or camera icon with an orange dot while an app uses them. Click mutes the microphone");
                 r.push(header("Tasks"));
-                r.push(toggle(
-                    "Performance widget",
-                    "CPU, graphics and memory use on the bar, updated every 2 seconds. Click for Task Manager",
-                    c.bar.perf_widget,
-                    &["bar", "perf_widget"],
-                ));
-                r.push(toggle(
-                    "Network speed in the widget",
-                    "Adds download and upload speed of your network adapters",
+                flag!(r, c.bar.perf_widget, "Performance widget",
+                    "CPU, graphics and memory use on the bar, updated every 2 seconds. Click for Task Manager");
+                flag!(
+                    r,
                     c.bar.perf_network,
-                    &["bar", "perf_network"],
-                ));
-                r.push(toggle(
-                    "Group windows of the same app",
-                    "One button per app with a window count; a pinned app's windows show on its pin. Click steps through them, middle-click opens a new one",
-                    c.bar.group_windows,
-                    &["bar", "group_windows"],
-                ));
-                r.push(toggle(
-                    "Live previews",
-                    "Hover a window's button to see it (all its windows when grouped)",
+                    "Network speed in the widget",
+                    "Adds download and upload speed of your network adapters"
+                );
+                flag!(r, c.bar.group_windows, "Group windows of the same app",
+                    "One button per app with a window count; a pinned app's windows show on its pin. Click steps through them, middle-click opens a new one");
+                flag!(
+                    r,
                     c.bar.previews,
-                    &["bar", "previews"],
-                ));
-                r.push(toggle(
-                    "Keep window snapshots for previews",
-                    "Remembers a small picture of each window (in memory only) so previews of minimized windows and windows on other desktops aren't blank",
-                    c.bar.snapshots,
-                    &["bar", "snapshots"],
-                ));
-                r.push(toggle(
-                    "Audio controls on previews",
-                    "Mute, volume and a level meter on the preview of a window whose app is playing sound (the whole app's volume)",
-                    c.bar.preview_audio,
-                    &["bar", "preview_audio"],
-                ));
-                r.push(toggle(
-                    "Peek at windows",
-                    "Rest on a preview for a second to see that window alone; the others turn to glass until you move away",
-                    c.bar.peek,
-                    &["bar", "peek"],
-                ));
-                r.push(toggle(
-                    "Show unread badges from apps",
-                    "The marker apps put on their taskbar button, like Discord's red dot or ping count",
-                    c.bar.app_badges,
-                    &["bar", "app_badges"],
-                ));
-                r.push(toggle(
-                    "Show progress on buttons",
-                    "Downloads, copies and installs show their progress on the app's button: green, yellow when paused, red on error",
-                    c.bar.app_progress,
-                    &["bar", "app_progress"],
-                ));
-                r.push(toggle(
-                    "Highlight windows asking for attention",
-                    "An orange tint on a window that flashes for attention until you switch to it",
+                    "Live previews",
+                    "Hover a window's button to see it (all its windows when grouped)"
+                );
+                flag!(r, c.bar.snapshots, "Keep window snapshots for previews",
+                    "Remembers a small picture of each window (in memory only) so previews of minimized windows and windows on other desktops aren't blank");
+                flag!(r, c.bar.preview_audio, "Audio controls on previews",
+                    "Mute, volume and a level meter on the preview of a window whose app is playing sound (the whole app's volume)");
+                flag!(r, c.bar.peek, "Peek at windows",
+                    "Rest on a preview for a second to see that window alone; the others turn to glass until you move away");
+                flag!(r, c.bar.app_badges, "Show unread badges from apps",
+                    "The marker apps put on their taskbar button, like Discord's red dot or ping count");
+                flag!(r, c.bar.app_progress, "Show progress on buttons",
+                    "Downloads, copies and installs show their progress on the app's button: green, yellow when paused, red on error");
+                flag!(
+                    r,
                     c.bar.attention,
-                    &["bar", "attention"],
-                ));
-                r.push(toggle(
-                    "Compact player on the bar",
-                    "Cover, song and play/pause while something plays",
+                    "Highlight windows asking for attention",
+                    "An orange tint on a window that flashes for attention until you switch to it"
+                );
+                flag!(
+                    r,
                     c.bar.media_player,
-                    &["bar", "media_player"],
-                ));
-                r.push(toggle(
-                    "Virtual desktop button",
-                    "Shows when you have two or more desktops; click to switch, scroll to step through them",
-                    c.bar.show_desktops,
-                    &["bar", "show_desktops"],
-                ));
-                r.push(toggle(
-                    "Windows from every desktop",
-                    "Off: each bar lists only the current desktop's windows",
+                    "Compact player on the bar",
+                    "Cover, song and play/pause while something plays"
+                );
+                flag!(r, c.bar.show_desktops, "Virtual desktop button",
+                    "Shows when you have two or more desktops; click to switch, scroll to step through them");
+                flag!(
+                    r,
                     c.bar.all_desktops,
-                    &["bar", "all_desktops"],
-                ));
-                r.push(toggle(
-                    "Window titles on task buttons",
-                    "Docked and floating bars; the centered bar is always icons only",
+                    "Windows from every desktop",
+                    "Off: each bar lists only the current desktop's windows"
+                );
+                flag!(
+                    r,
                     c.bar.task_labels,
-                    &["bar", "task_labels"],
-                ));
+                    "Window titles on task buttons",
+                    "Docked and floating bars; the centered bar is always icons only"
+                );
                 r.push(choice(
                     "Windows on each bar",
                     "",
@@ -1374,93 +1345,66 @@ impl Settings {
                     &name_of(&c.bar.task_scope),
                     &["bar", "task_scope"],
                 ));
-                r.push(toggle(
-                    "Tray icons on every bar",
-                    "Off: only on the main monitor",
+                flag!(
+                    r,
                     c.bar.tray_on_all_monitors,
-                    &["bar", "tray_on_all_monitors"],
-                ));
-                r.push(toggle(
-                    "Volume icon",
-                    "Click for the volume mixer, scroll to change the volume, middle-click to mute",
+                    "Tray icons on every bar",
+                    "Off: only on the main monitor"
+                );
+                flag!(
+                    r,
                     c.bar.volume_icon,
-                    &["bar", "volume_icon"],
-                ));
-                r.push(toggle(
-                    "Batteries",
-                    "Battery levels of connected devices, and the PC's own if it has one. Red at 20% or less. Click for the Windows settings",
-                    c.bar.batteries,
-                    &["bar", "batteries"],
-                ));
-                r.push(toggle(
-                    "Mixer shows every output device",
-                    "Off: only the default device and its apps",
+                    "Volume icon",
+                    "Click for the volume mixer, scroll to change the volume, middle-click to mute"
+                );
+                flag!(r, c.bar.batteries, "Batteries",
+                    "Battery levels of connected devices, and the PC's own if it has one. Red at 20% or less. Click for the Windows settings");
+                flag!(
+                    r,
                     c.mixer.all_devices,
-                    &["mixer", "all_devices"],
-                ));
-                r.push(toggle(
-                    "App volumes in quick settings",
-                    "A slider for each app that made sound in the last 30 seconds. Alt+wheel over a window button changes its app's volume",
-                    c.mixer.quick_apps,
-                    &["mixer", "quick_apps"],
-                ));
-                r.push(toggle(
-                    "Bluetooth battery levels",
-                    "Reads the battery of connected Bluetooth devices, for the bar, the cursor menu and the mixer",
-                    c.mixer.bluetooth_battery,
-                    &["mixer", "bluetooth_battery"],
-                ));
+                    "Mixer shows every output device",
+                    "Off: only the default device and its apps"
+                );
+                flag!(r, c.mixer.quick_apps, "App volumes in quick settings",
+                    "A slider for each app that made sound in the last 30 seconds. Alt+wheel over a window button changes its app's volume");
+                flag!(r, c.mixer.bluetooth_battery, "Bluetooth battery levels",
+                    "Reads the battery of connected Bluetooth devices, for the bar, the cursor menu and the mixer");
             }
             Page::Start => {
-                r.push(toggle(
-                    "Windows key opens Beckon's start menu",
-                    "Off: the Windows key keeps opening Windows Start",
+                flag!(
+                    r,
                     c.windows_shortcuts.start,
-                    &["windows_shortcuts", "start"],
-                ));
-                r.push(row(
+                    "Windows key opens Beckon's start menu",
+                    "Off: the Windows key keeps opening Windows Start"
+                );
+                r.push(note(
                     "Pinned shortcuts",
                     "Add, reorder, rename and remove them on the Pins page",
-                    Ctl::Note,
-                    Act::None,
                 ));
-                r.push(toggle(
-                    "Show what's playing",
-                    "Song, cover and play/pause above the footer while music or video plays",
+                flag!(
+                    r,
                     c.start.show_media,
-                    &["start", "show_media"],
-                ));
+                    "Show what's playing",
+                    "Song, cover and play/pause above the footer while music or video plays"
+                );
                 r.push(header("Search"));
-                r.push(toggle(
-                    "Start typing on the desktop to search",
-                    "When the desktop is in front, letters and digits open the start menu with what you type",
-                    c.search.type_on_desktop,
-                    &["search", "type_on_desktop"],
-                ));
-                r.push(toggle(
-                    "Search files",
-                    "Your folders, through the Windows Search index and Beckon's own index",
+                flag!(r, c.search.type_on_desktop, "Start typing on the desktop to search",
+                    "When the desktop is in front, letters and digits open the start menu with what you type");
+                flag!(
+                    r,
                     c.search.files,
-                    &["search", "files"],
-                ));
-                r.push(toggle(
-                    "Search browser tabs",
-                    "Edge, Chrome, Brave, Vivaldi, Opera and Firefox",
+                    "Search files",
+                    "Your folders, through the Windows Search index and Beckon's own index"
+                );
+                flag!(
+                    r,
                     c.search.tabs,
-                    &["search", "tabs"],
-                ));
-                r.push(toggle(
-                    "Search Settings pages",
-                    "",
-                    c.search.settings,
-                    &["search", "settings"],
-                ));
-                r.push(toggle(
-                    "Learn from what you open",
-                    "Apps and files you use often or used lately come first. Kept on this PC, without window titles or what you type",
-                    c.search.learn,
-                    &["search", "learn"],
-                ));
+                    "Search browser tabs",
+                    "Edge, Chrome, Brave, Vivaldi, Opera and Firefox"
+                );
+                flag!(r, c.search.settings, "Search Settings pages", "");
+                flag!(r, c.search.learn, "Learn from what you open",
+                    "Apps and files you use often or used lately come first. Kept on this PC, without window titles or what you type");
                 let learned = match crate::learn::count() {
                     0 => "Nothing yet".to_string(),
                     1 => "1 app, file or page so far".to_string(),
@@ -1469,63 +1413,46 @@ impl Settings {
                 r.push(row(
                     "What it learned",
                     &learned,
-                    Ctl::Buttons(vec!["Forget".into()]),
+                    buttons(&["Forget"]),
                     Act::ForgetOpened,
                 ));
                 footer_rows(&mut r, &c.footer);
             }
             Page::Pins => {
                 let pins = crate::pins::Pins::load();
-                let edit = |t: EditTarget| {
-                    self.editing
-                        .as_ref()
-                        .filter(|(e, _)| *e == t)
-                        .map(|(_, text)| Ctl::Edit(text.to_string()))
-                };
-                let pin_buttons = || {
-                    Ctl::Buttons(vec![
-                        "Up".into(),
-                        "Down".into(),
-                        "Rename".into(),
-                        "Remove".into(),
-                    ])
-                };
+                const PIN: [&str; 4] = ["Up", "Down", "Rename", "Remove"];
                 r.push(header("Start menu"));
                 if pins.start.is_empty() {
-                    r.push(row(
+                    r.push(note(
                         "Nothing pinned yet",
                         "Right-click an app in the start menu and choose Pin to Start",
-                        Ctl::Note,
-                        Act::None,
                     ));
                 }
                 for (i, p) in pins.start.iter().enumerate() {
                     r.push(row(
                         &p.name,
                         &p.target,
-                        edit(EditTarget::Start(i)).unwrap_or_else(pin_buttons),
+                        self.edit_or(&EditTarget::Start(i), &PIN),
                         Act::StartPin(i),
                     ));
                 }
                 r.push(row(
                     "Add to the start menu",
                     "Any file, folder or shortcut",
-                    Ctl::Buttons(vec!["Add file…".into(), "Add folder…".into()]),
+                    buttons(&["Add file…", "Add folder…"]),
                     Act::StartPinAdd,
                 ));
                 r.push(header("Bar"));
-                r.push(toggle(
-                    "Open folder lists on hover",
-                    "Off: click a folder or group on the bar to open its list",
+                flag!(
+                    r,
                     c.bar.folder_open_on_hover,
-                    &["bar", "folder_open_on_hover"],
-                ));
+                    "Open folder lists on hover",
+                    "Off: click a folder or group on the bar to open its list"
+                );
                 if pins.bar.is_empty() {
-                    r.push(row(
+                    r.push(note(
                         "Nothing pinned to the bar yet",
                         "Pin a folder to get a list of its shortcuts right on the bar",
-                        Ctl::Note,
-                        Act::None,
                     ));
                 }
                 for (i, p) in pins.bar.iter().enumerate() {
@@ -1537,7 +1464,7 @@ impl Settings {
                     r.push(row(
                         &p.name,
                         &desc,
-                        edit(EditTarget::Bar(i)).unwrap_or_else(pin_buttons),
+                        self.edit_or(&EditTarget::Bar(i), &PIN),
                         Act::BarPin(i),
                     ));
                     if p.group {
@@ -1545,14 +1472,14 @@ impl Settings {
                             r.push(row(
                                 &format!("      {}", item.name),
                                 &item.target,
-                                Ctl::Buttons(vec!["Remove".into()]),
+                                buttons(&["Remove"]),
                                 Act::GroupItem(i, k),
                             ));
                         }
                         r.push(row(
                             &format!("      Add to {}", p.name),
                             "Or drop files on the group's icon on the bar",
-                            Ctl::Buttons(vec!["Add file…".into(), "Add folder…".into()]),
+                            buttons(&["Add file…", "Add folder…"]),
                             Act::GroupAdd(i),
                         ));
                     }
@@ -1560,7 +1487,7 @@ impl Settings {
                 r.push(row(
                     "Add to the bar",
                     "A folder opens as a list of its shortcuts; a group is a list you fill yourself",
-                    Ctl::Buttons(vec!["Add folder…".into(), "Add file…".into(), "New group".into()]),
+                    buttons(&["Add folder…", "Add file…", "New group"]),
                     Act::BarAdd,
                 ));
             }
@@ -1576,28 +1503,13 @@ impl Settings {
                     c.mouse.menu_click().as_str(),
                     &["mouse", "menu_click"],
                 ));
-                r.push(toggle(
-                    "Right-click the desktop to open the menu",
-                    "One right-click on empty desktop is enough. Shift+right-click still opens Explorer's desktop menu",
-                    c.mouse.desktop_right_click,
-                    &["mouse", "desktop_right_click"],
-                ));
-                r.push(number(
-                    "Menu width",
-                    "",
-                    c.menu.width as i64,
-                    "px",
-                    &["menu", "width"],
-                    320,
-                    800,
-                    20,
-                ));
+                flag!(r, c.mouse.desktop_right_click, "Right-click the desktop to open the menu",
+                    "One right-click on empty desktop is enough. Shift+right-click still opens Explorer's desktop menu");
+                amount!(r, c.menu.width, "Menu width", "", "px", 320..=800, 20);
                 r.push(header("Pinned apps"));
-                r.push(row(
+                r.push(note(
                     "The bar's pins",
                     "The menu shows the bar's pins at the bottom; pin, unpin and reorder them on the bar or the Bar page",
-                    Ctl::Note,
-                    Act::None,
                 ));
                 footer_rows(&mut r, &c.footer);
             }
@@ -1614,21 +1526,13 @@ impl Settings {
                     &c.theme.accent,
                     &["theme", "accent"],
                 ));
-                let color_ctl = self
-                    .editing
-                    .as_ref()
-                    .filter(|(e, _)| *e == EditTarget::CustomColor)
-                    .map_or_else(
-                        || Ctl::Buttons(vec!["Change".into(), "Reset".into()]),
-                        |(_, t)| Ctl::Edit(t.to_string()),
-                    );
                 r.push(row(
                     "Custom colour",
                     &format!(
                         "{} (hex, used when the accent is Custom)",
                         c.theme.custom_color
                     ),
-                    color_ctl,
+                    self.edit_or(&EditTarget::CustomColor, &["Change", "Reset"]),
                     Act::CustomColor,
                 ));
                 r.push(choice(
@@ -1662,83 +1566,76 @@ impl Settings {
                     &name_of(&c.general.density),
                     &["general", "density"],
                 ));
-                r.push(number(
+                amount!(
+                    r,
+                    c.general.text_scale,
                     "Text size",
                     "In menus, the start menu and the bar",
-                    c.general.text_scale as i64,
                     "%",
-                    &["general", "text_scale"],
-                    80,
-                    150,
-                    5,
-                ));
-                r.push(toggle(
-                    "Bar icons fit the bar",
-                    "Icons grow with the bar height; turn off to pick a size below",
+                    80..=150,
+                    5
+                );
+                flag!(
+                    r,
                     c.bar.auto_icon_size,
-                    &["bar", "auto_icon_size"],
-                ));
-                r.push(number(
+                    "Bar icons fit the bar",
+                    "Icons grow with the bar height; turn off to pick a size below"
+                );
+                amount!(
+                    r,
+                    c.bar.icon_size,
                     "Bar icon size",
                     "Used when icons don't fit the bar automatically",
-                    c.bar.icon_size as i64,
                     "px",
-                    &["bar", "icon_size"],
-                    12,
-                    48,
-                    2,
-                ));
-                r.push(number(
+                    12..=48,
+                    2
+                );
+                amount!(
+                    r,
+                    c.bar.button_width,
                     "Bar button width",
                     "0 sizes buttons to the bar height",
-                    c.bar.button_width as i64,
                     "px",
-                    &["bar", "button_width"],
-                    0,
-                    160,
-                    4,
-                ));
-                r.push(number(
+                    0..=160,
+                    4
+                );
+                amount!(
+                    r,
+                    c.menu.width,
                     "Cursor menu width",
                     "",
-                    c.menu.width as i64,
                     "px",
-                    &["menu", "width"],
-                    320,
-                    800,
-                    20,
-                ));
-                r.push(number(
+                    320..=800,
+                    20
+                );
+                amount!(
+                    r,
+                    c.start.width,
                     "Start menu width",
                     "",
-                    c.start.width as i64,
                     "px",
-                    &["start", "width"],
-                    400,
-                    1200,
-                    20,
-                ));
-                r.push(number(
+                    400..=1200,
+                    20
+                );
+                amount!(
+                    r,
+                    c.start.height,
                     "Start menu height",
                     "",
-                    c.start.height as i64,
                     "px",
-                    &["start", "height"],
-                    400,
-                    1200,
-                    20,
-                ));
+                    400..=1200,
+                    20
+                );
                 r.push(header("Safety"));
-                r.push(number(
+                amount!(
+                    r,
+                    c.general.confirm_presses,
                     "Presses to lock, sign out, restart, shut down or quit",
                     "3 means two confirmations; presses closer than 0.3 s count once",
-                    c.general.confirm_presses as i64,
                     "",
-                    &["general", "confirm_presses"],
-                    1,
-                    5,
-                    1,
-                ));
+                    1..=5,
+                    1
+                );
                 r.push(header("Cursor menu sections"));
                 list_rows(
                     &mut r,
@@ -1770,12 +1667,7 @@ impl Settings {
                     &c.menu.quick_tiles,
                 );
                 r.push(header("Start menu"));
-                r.push(toggle(
-                    "Show your name and picture",
-                    "",
-                    c.start.show_user,
-                    &["start", "show_user"],
-                ));
+                flag!(r, c.start.show_user, "Show your name and picture", "");
                 list_rows(
                     &mut r,
                     &["start", "sections"],
@@ -1784,50 +1676,25 @@ impl Settings {
                 );
             }
             Page::Hotkeys => {
-                r.push(row(
+                r.push(note(
                     "Click a shortcut, then press the new keys",
                     "Esc cancels, Backspace turns a shortcut off",
-                    Ctl::Note,
-                    Act::None,
                 ));
                 for (key, title, desc) in HOTKEYS {
-                    let warn = self
-                        .hotkey_warn
-                        .as_ref()
-                        .filter(|(k, _)| k == key)
-                        .map(|(_, t)| t.clone());
-                    let shown = if self.recording.as_deref() == Some(key) {
-                        "Press keys…".to_string()
-                    } else {
-                        hotkey_value(c, key)
-                    };
-                    r.push(row(
-                        title,
-                        &warn.unwrap_or_else(|| desc.to_string()),
-                        Ctl::Hotkey(shown),
-                        Act::Hotkey(key.to_string()),
-                    ));
+                    r.push(self.hotkey_row(title, desc, key, hotkey_value(c, key)));
                 }
                 r.push(header("Clipboard"));
-                r.push(toggle(
-                    "Clipboard history",
-                    "Keep the last 50 copies (in memory only, cleared when Beckon quits). Copies that apps mark as private are skipped",
-                    c.clipboard.history,
-                    &["clipboard", "history"],
-                ));
+                flag!(r, c.clipboard.history, "Clipboard history",
+                    "Keep the last 50 copies (in memory only, cleared when Beckon quits). Copies that apps mark as private are skipped");
                 r.push(header("Alt+Tab"));
-                r.push(toggle(
-                    "Beckon's Alt+Tab",
-                    "Live previews of every window, grouped by monitor. Arrows move, Delete closes, D switches desktops, Esc cancels. Full-screen games keep Windows' Alt+Tab",
-                    c.windows_shortcuts.alt_tab,
-                    &["windows_shortcuts", "alt_tab"],
-                ));
-                r.push(toggle(
-                    "Show windows from all desktops",
-                    "Otherwise only this desktop's windows are listed at first; press D to switch",
+                flag!(r, c.windows_shortcuts.alt_tab, "Beckon's Alt+Tab",
+                    "Live previews of every window, grouped by monitor. Arrows move, Delete closes, D switches desktops, Esc cancels. Full-screen games keep Windows' Alt+Tab");
+                flag!(
+                    r,
                     c.windows_shortcuts.alt_tab_all_desktops,
-                    &["windows_shortcuts", "alt_tab_all_desktops"],
-                ));
+                    "Show windows from all desktops",
+                    "Otherwise only this desktop's windows are listed at first; press D to switch"
+                );
                 r.push(choice(
                     "Windows key opens Start",
                     "Where the start menu and the bar come up when you press the Windows key",
@@ -1839,18 +1706,12 @@ impl Settings {
                     &c.windows_shortcuts.start_position,
                     &["windows_shortcuts", "start_position"],
                 ));
-                r.push(toggle(
-                    "Beckon volume pop-up (replaces Windows')",
-                    "The volume keys change the volume in 2% steps and show Beckon's pop-up above the bar; it also shows for changes made elsewhere",
-                    c.windows_shortcuts.volume_osd,
-                    &["windows_shortcuts", "volume_osd"],
-                ));
+                flag!(r, c.windows_shortcuts.volume_osd, "Beckon volume pop-up (replaces Windows')",
+                    "The volume keys change the volume in 2% steps and show Beckon's pop-up above the bar; it also shows for changes made elsewhere");
                 r.push(header("Windows shortcuts"));
-                r.push(row(
+                r.push(note(
                     "Beckon answers these instead of Windows",
                     "Turn one off to give it back. Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows",
-                    Ctl::Note,
-                    Act::None,
                 ));
                 let w = &c.windows_shortcuts;
                 for (on, title, desc, key) in [
@@ -1915,22 +1776,9 @@ impl Settings {
                     c.mouse.zone_trigger().as_str(),
                     &["mouse", "zone_trigger"],
                 ));
-                r.push(number(
-                    "Gap between zones",
-                    "",
-                    c.zones.gap as i64,
-                    "px",
-                    &["zones", "gap"],
-                    0,
-                    32,
-                    2,
-                ));
-                r.push(toggle(
-                    "Resize neighbors together",
-                    "Dragging the edge between two windows in zones resizes both. The layout stays as it is",
-                    c.zones.resize_together,
-                    &["zones", "resize_together"],
-                ));
+                amount!(r, c.zones.gap, "Gap between zones", "", "px", 0..=32, 2);
+                flag!(r, c.zones.resize_together, "Resize neighbors together",
+                    "Dragging the edge between two windows in zones resizes both. The layout stays as it is");
                 r.push(header("Layouts"));
                 for m in monitors::all() {
                     let name = zones::layout_name(&m);
@@ -1947,18 +1795,14 @@ impl Settings {
                 }
             }
             Page::Tray => {
-                r.push(toggle(
-                    "Show tray icons on the bar",
-                    "Turn off if an app's tray icon misbehaves",
+                flag!(
+                    r,
                     c.tray.enabled,
-                    &["tray", "enabled"],
-                ));
-                r.push(toggle(
-                    "Show every icon",
-                    "Off: only the icons below that are on, the rest behind the ^ button. You can also drag icons between the bar and the ^ pop-up",
-                    c.tray.show_all,
-                    &["tray", "show_all"],
-                ));
+                    "Show tray icons on the bar",
+                    "Turn off if an app's tray icon misbehaves"
+                );
+                flag!(r, c.tray.show_all, "Show every icon",
+                    "Off: only the icons below that are on, the rest behind the ^ button. You can also drag icons between the bar and the ^ pop-up");
                 r.push(header("Icons on the bar"));
                 let (a, b) = crate::tray::icons();
                 let mut seen = std::collections::BTreeMap::new();
@@ -1980,11 +1824,9 @@ impl Settings {
                     ));
                 }
                 if seen.is_empty() {
-                    r.push(row(
+                    r.push(note(
                         "No tray icons yet",
                         "Icons show up here while their apps run",
-                        Ctl::Note,
-                        Act::None,
                     ));
                 }
                 for (lower, (exe, tip, promoted)) in seen {
@@ -2003,16 +1845,14 @@ impl Settings {
                 }
             }
             Page::Profiles => {
-                r.push(row(
+                r.push(note(
                     "Switch everything at once",
                     "A profile keeps the bar layout, game mode, volume, default output and input devices and app sound rules. Switch from quick settings, the Beckon button's right-click menu or a hotkey",
-                    Ctl::Note,
-                    Act::None,
                 ));
                 r.push(row(
                     "Save the current setup as a new profile",
                     "",
-                    Ctl::Buttons(vec!["Save".into()]),
+                    buttons(&["Save"]),
                     Act::ProfileSave,
                 ));
                 let active = crate::profiles::active();
@@ -2023,58 +1863,29 @@ impl Settings {
                     } else {
                         p.name.clone()
                     }));
-                    let ctl = self
-                        .editing
-                        .as_ref()
-                        .filter(|(e, _)| matches!(e, EditTarget::Profile(n) if *n == p.name))
-                        .map_or_else(
-                            || {
-                                Ctl::Buttons(vec![
-                                    "Switch".into(),
-                                    "Update".into(),
-                                    "Rename".into(),
-                                    "Delete".into(),
-                                ])
-                            },
-                            |(_, t)| Ctl::Edit(t.to_string()),
-                        );
                     r.push(row(
                         &p.name,
                         &p.describe(),
-                        ctl,
+                        self.edit_or(
+                            &EditTarget::Profile(p.name.clone()),
+                            &["Switch", "Update", "Rename", "Delete"],
+                        ),
                         Act::Profile(p.name.clone()),
                     ));
                     let key = format!("profile:{}", p.name);
-                    let shown = if self.recording.as_deref() == Some(key.as_str()) {
-                        "Press keys…".to_string()
-                    } else {
-                        p.hotkey.clone()
-                    };
-                    let warn = self
-                        .hotkey_warn
-                        .as_ref()
-                        .filter(|(k, _)| *k == key)
-                        .map(|(_, w)| w.clone());
-                    r.push(row(
-                        "Hotkey",
-                        &warn.unwrap_or_else(|| "Switches to this profile".into()),
-                        Ctl::Hotkey(shown),
-                        Act::Hotkey(key),
-                    ));
+                    r.push(self.hotkey_row("Hotkey", "Switches to this profile", &key, p.hotkey));
                 }
             }
             Page::Startup => self.startup_rows(&mut r),
             Page::Rules => {
-                r.push(row(
+                r.push(note(
                     "When an app opens its sound",
                     "Rules start an app muted, at a set volume or on another device. Make one in the volume mixer: right-click an app, Always do this",
-                    Ctl::Note,
-                    Act::None,
                 ));
                 crate::apprules::reload();
                 let rules = crate::apprules::rules();
                 if rules.is_empty() {
-                    r.push(row("No rules yet", "", Ctl::Note, Act::None));
+                    r.push(note("No rules yet", ""));
                 }
                 for (i, rule) in rules.iter().enumerate() {
                     let name = if rule.name.is_empty() {
@@ -2089,39 +1900,27 @@ impl Settings {
                     r.push(row(
                         &name,
                         &rule.describe(),
-                        Ctl::Buttons(vec!["Remove".into()]),
+                        buttons(&["Remove"]),
                         Act::RuleRemove(i),
                     ));
                 }
                 r.push(row(
                     "Rules file",
                     "app_rules.toml in Beckon's settings folder, for editing by hand",
-                    Ctl::Buttons(vec!["Open".into()]),
+                    buttons(&["Open"]),
                     Act::RuleRemove(usize::MAX),
                 ));
             }
             Page::Notifications => {
                 r.push(header("Clock panel"));
-                r.push(toggle(
-                    "Calendar",
-                    "A month calendar under your notifications (click the clock or the bell)",
+                flag!(
+                    r,
                     c.clock.calendar,
-                    &["clock", "calendar"],
-                ));
-                r.push(toggle(
-                    "Calendar events",
-                    "The selected day's events from Windows' calendar. Windows asks once for access",
-                    c.clock.events,
-                    &["clock", "events"],
-                ));
-                let city_ctl = self
-                    .editing
-                    .as_ref()
-                    .filter(|(e, _)| *e == EditTarget::WeatherCity)
-                    .map_or_else(
-                        || Ctl::Buttons(vec!["Change".into(), "Clear".into()]),
-                        |(_, t)| Ctl::Edit(t.to_string()),
-                    );
+                    "Calendar",
+                    "A month calendar under your notifications (click the clock or the bell)"
+                );
+                flag!(r, c.clock.events, "Calendar events",
+                    "The selected day's events from Windows' calendar. Windows asks once for access");
                 r.push(row(
                     "Weather city",
                     &if c.clock.weather_city.trim().is_empty() {
@@ -2130,15 +1929,15 @@ impl Settings {
                     } else {
                         format!("{} (weather from Open-Meteo)", c.clock.weather_city)
                     },
-                    city_ctl,
+                    self.edit_or(&EditTarget::WeatherCity, &["Change", "Clear"]),
                     Act::WeatherCity,
                 ));
-                r.push(toggle(
-                    "Fahrenheit",
-                    "Off: temperatures in °C",
+                flag!(
+                    r,
                     c.clock.fahrenheit,
-                    &["clock", "fahrenheit"],
-                ));
+                    "Fahrenheit",
+                    "Off: temperatures in °C"
+                );
                 r.push(header("Do not disturb"));
                 let times: Vec<(String, String)> = (0..48)
                     .map(|i| {
@@ -2146,25 +1945,20 @@ impl Settings {
                         (t.clone(), t)
                     })
                     .collect();
-                let time_opts: Vec<(&str, &str)> = times
-                    .iter()
-                    .map(|(a, b)| (a.as_str(), b.as_str()))
-                    .collect();
-                r.push(toggle(
-                    "On a schedule",
-                    "Turns Windows' Do not disturb on and off at set times. Changing it by hand in between is kept",
-                    c.dnd.schedule,
-                    &["dnd", "schedule"],
-                ));
+                flag!(r, c.dnd.schedule, "On a schedule",
+                    "Turns Windows' Do not disturb on and off at set times. Changing it by hand in between is kept");
                 if c.dnd.schedule {
-                    r.push(choice(
-                        "From",
-                        "",
-                        &time_opts,
-                        &c.dnd.start,
-                        &["dnd", "start"],
-                    ));
-                    r.push(choice("Until", "", &time_opts, &c.dnd.end, &["dnd", "end"]));
+                    for (title, cur, key) in [
+                        ("From", &c.dnd.start, "start"),
+                        ("Until", &c.dnd.end, "end"),
+                    ] {
+                        r.push(row(
+                            title,
+                            "",
+                            Ctl::Choice(times.clone(), cur.clone()),
+                            Act::Set(path(&["dnd", key])),
+                        ));
+                    }
                     r.push(choice(
                         "Days",
                         "A span past midnight counts for the day it starts",
@@ -2177,45 +1971,37 @@ impl Settings {
                         &["dnd", "days"],
                     ));
                 }
-                r.push(toggle(
-                    "During full-screen apps and games",
-                    "Do not disturb while a full-screen app has the focus",
+                flag!(
+                    r,
                     c.dnd.fullscreen,
-                    &["dnd", "fullscreen"],
-                ));
+                    "During full-screen apps and games",
+                    "Do not disturb while a full-screen app has the focus"
+                );
                 r.push(header("Notifications"));
                 let identity = crate::notify::has_identity();
-                r.push(row(
-                    "Package identity",
-                    if identity {
-                        "Registered: Beckon can read your notifications"
-                    } else {
-                        "Not registered. Install Beckon, or run packaging\\register.ps1, to see notifications in Beckon"
-                    },
-                    Ctl::Note,
-                    Act::None,
-                ));
-                let (status, buttons) = match crate::notify::access() {
-                    crate::notify::Access::Allowed => {
-                        ("Allowed", vec!["Open Windows settings".to_string()])
+                let status = if identity {
+                    "Registered: Beckon can read your notifications"
+                } else {
+                    "Not registered. Install Beckon, or run packaging\\register.ps1, to see notifications in Beckon"
+                };
+                r.push(note("Package identity", status));
+                let (status, labels) = match crate::notify::access() {
+                    crate::notify::Access::Allowed => ("Allowed", &["Open Windows settings"][..]),
+                    crate::notify::Access::Denied => {
+                        ("Denied", &["Ask again", "Open Windows settings"][..])
                     }
-                    crate::notify::Access::Denied => (
-                        "Denied",
-                        vec!["Ask again".into(), "Open Windows settings".into()],
-                    ),
                     crate::notify::Access::NotAsked => (
                         "Not asked yet",
-                        vec!["Allow access".into(), "Open Windows settings".into()],
+                        &["Allow access", "Open Windows settings"][..],
                     ),
-                    crate::notify::Access::NoIdentity => (
-                        "Needs package identity",
-                        vec!["Open Windows settings".into()],
-                    ),
+                    crate::notify::Access::NoIdentity => {
+                        ("Needs package identity", &["Open Windows settings"][..])
+                    }
                 };
                 r.push(row(
                     "Notification access",
                     status,
-                    Ctl::Buttons(buttons),
+                    buttons(labels),
                     Act::NotifyAccess,
                 ));
             }
@@ -2225,7 +2011,7 @@ impl Settings {
                     r.push(row(
                         "Installed",
                         &crate::install::install_dir().display().to_string(),
-                        Ctl::Buttons(vec!["Uninstall…".into()]),
+                        buttons(&["Uninstall…"]),
                         Act::About(AboutAct::Uninstall),
                     ));
                 } else {
@@ -2237,46 +2023,46 @@ impl Settings {
                     r.push(row(
                         title,
                         desc,
-                        Ctl::Buttons(vec!["Install".into()]),
+                        buttons(&["Install"]),
                         Act::About(AboutAct::Install),
                     ));
                 }
-                r.push(toggle(
+                flag!(
+                    r,
+                    c.general.start_with_windows,
                     "Start Beckon when you sign in",
                     if crate::install::running_installed() {
                         ""
                     } else {
                         "Takes effect for the installed copy"
-                    },
-                    c.general.start_with_windows,
-                    &["general", "start_with_windows"],
-                ));
+                    }
+                );
                 r.push(header("Taskbar"));
-                r.push(toggle(
-                    "Replace the Windows taskbar",
-                    "Off: the Windows taskbar stays and Beckon's bar sits beside it",
+                flag!(
+                    r,
                     c.general.replace_taskbar,
-                    &["general", "replace_taskbar"],
-                ));
-                r.push(toggle(
-                    "Restart Beckon after a crash",
-                    "Up to twice in 5 minutes",
+                    "Replace the Windows taskbar",
+                    "Off: the Windows taskbar stays and Beckon's bar sits beside it"
+                );
+                flag!(
+                    r,
                     c.general.restart_after_crash,
-                    &["general", "restart_after_crash"],
-                ));
+                    "Restart Beckon after a crash",
+                    "Up to twice in 5 minutes"
+                );
                 r.push(header("Shell"));
                 if crate::shell::active() {
                     r.push(row(
                         "Beckon is your shell",
                         "Explorer is closed. Bring it back here or with Ctrl+Win+Alt+E",
-                        Ctl::Buttons(vec!["Bring back Explorer".into()]),
+                        buttons(&["Bring back Explorer"]),
                         Act::About(AboutAct::Shell),
                     ));
                 } else {
                     r.push(row(
                         "Try Beckon as your shell",
                         "Closes Explorer until you sign out to save its memory and CPU. Ctrl+Win+Alt+E brings Explorer back",
-                        Ctl::Buttons(vec!["Try now…".into()]),
+                        buttons(&["Try now…"]),
                         Act::About(AboutAct::Shell),
                     ));
                 }
@@ -2288,15 +2074,11 @@ impl Settings {
                     } else {
                         "Start Beckon instead of Explorer every time you sign in (installed copy only)"
                     },
-                    Ctl::Buttons(vec![if on { "Turn off…".into() } else { "Turn on…".into() }]),
+                    buttons(&[if on { "Turn off…" } else { "Turn on…" }]),
                     Act::About(AboutAct::ShellAtSignIn),
                 ));
-                r.push(toggle(
-                    "Desktop wallpaper",
-                    "While Beckon is your shell: shows your Windows wallpaper instead of plain black, using a second small Beckon process. Off costs nothing",
-                    c.desktop.wallpaper,
-                    &["desktop", "wallpaper"],
-                ));
+                flag!(r, c.desktop.wallpaper, "Desktop wallpaper",
+                    "While Beckon is your shell: shows your Windows wallpaper instead of plain black, using a second small Beckon process. Off costs nothing");
                 let monitors = crate::monitors::all();
                 if c.desktop.wallpaper && monitors.len() > 1 {
                     for m in &monitors {
@@ -2317,47 +2099,27 @@ impl Settings {
                                 ),
                                 None => "Your Windows wallpaper".to_string(),
                             },
-                            Ctl::Buttons(if own.is_some() {
-                                vec!["Choose…".into(), "Reset".into()]
+                            buttons(if own.is_some() {
+                                &["Choose…", "Reset"]
                             } else {
-                                vec!["Choose…".into()]
+                                &["Choose…"]
                             }),
                             Act::Picture(name),
                         ));
                     }
                 }
-                r.push(toggle(
-                    "Desktop icons",
-                    "While Beckon is your shell: shows the files, folders and shortcuts on your desktop, in the same second process. Shift+right-click empty space for Windows' desktop menu",
-                    c.desktop.icons,
-                    &["desktop", "icons"],
-                ));
+                flag!(r, c.desktop.icons, "Desktop icons",
+                    "While Beckon is your shell: shows the files, folders and shortcuts on your desktop, in the same second process. Shift+right-click empty space for Windows' desktop menu");
                 r.push(header("Games"));
-                r.push(toggle(
-                    "Stay hidden in full-screen apps and games",
-                    "The bar stays down and the menu's double-click goes to the game. The Windows key still opens Beckon",
-                    c.general.hide_in_fullscreen,
-                    &["general", "hide_in_fullscreen"],
-                ));
-                r.push(toggle(
-                    "The menu's double-click works in games",
-                    "Off: games get every right and middle click, windowed ones too (games Windows' Game Bar knows, or installed from Steam, Epic, GOG, Xbox and other stores)",
-                    c.general.middle_click_in_games,
-                    &["general", "middle_click_in_games"],
-                ));
+                flag!(r, c.general.hide_in_fullscreen, "Stay hidden in full-screen apps and games",
+                    "The bar stays down and the menu's double-click goes to the game. The Windows key still opens Beckon");
+                flag!(r, c.general.middle_click_in_games, "The menu's double-click works in games",
+                    "Off: games get every right and middle click, windowed ones too (games Windows' Game Bar knows, or installed from Steam, Epic, GOG, Xbox and other stores)");
                 r.push(header("Quiet background apps while gaming"));
-                r.push(toggle(
-                    "Quiet these apps while gaming",
-                    "While a game or other full-screen app has the focus, the apps below run in efficiency mode (like Task Manager's leaf): slower CPU, lower priority. They're back to normal 15 seconds after the game",
-                    c.general.quiet_while_gaming,
-                    &["general", "quiet_while_gaming"],
-                ));
-                r.push(toggle(
-                    "Strong",
-                    "Idle priority, exactly like Task Manager's efficiency mode. Off: Below normal priority",
-                    c.general.quiet_strong,
-                    &["general", "quiet_strong"],
-                ));
+                flag!(r, c.general.quiet_while_gaming, "Quiet these apps while gaming",
+                    "While a game or other full-screen app has the focus, the apps below run in efficiency mode (like Task Manager's leaf): slower CPU, lower priority. They're back to normal 15 seconds after the game");
+                flag!(r, c.general.quiet_strong, "Strong",
+                    "Idle priority, exactly like Task Manager's efficiency mode. Off: Below normal priority");
                 let admin = crate::quiet::needs_admin();
                 for exe in &c.general.quiet_apps {
                     let k = crate::quiet::key(exe);
@@ -2371,7 +2133,7 @@ impl Settings {
                     r.push(row(
                         exe,
                         &desc,
-                        Ctl::Buttons(vec!["Remove".into()]),
+                        buttons(&["Remove"]),
                         Act::QuietRemove(exe.clone()),
                     ));
                 }
@@ -2383,14 +2145,14 @@ impl Settings {
                     } else {
                         "Pick a running app, or browse for its program. Voice chat apps can stutter when quieted".to_string()
                     },
-                    Ctl::Buttons(vec!["Running apps…".into(), "Browse…".into()]),
+                    buttons(&["Running apps…", "Browse…"]),
                     Act::QuietAdd,
                 ));
                 r.push(header("Help"));
                 r.push(row(
                     "Report a problem",
                     "Makes one text file about Beckon and this PC for someone who can help. You read it first; Beckon doesn't send it",
-                    Ctl::Buttons(vec!["Report…".into()]),
+                    buttons(&["Report…"]),
                     Act::About(AboutAct::Problem),
                 ));
                 r.push(header("Performance"));
@@ -2406,36 +2168,32 @@ impl Settings {
                         m.working_mb,
                         m.peak_working_mb
                     ),
-                    Ctl::Buttons(vec!["Copy report".into()]),
+                    buttons(&["Copy report"]),
                     Act::About(AboutAct::Report),
                 ));
                 r.push(header("Files"));
                 r.push(row(
                     "Settings and logs",
                     "config.toml, pins.toml and zones.toml, and the log files",
-                    Ctl::Buttons(vec![
-                        "Edit config.toml".into(),
-                        "Settings folder".into(),
-                        "Logs folder".into(),
-                    ]),
+                    buttons(&["Edit config.toml", "Settings folder", "Logs folder"]),
                     Act::About(AboutAct::Folders),
                 ));
                 r.push(row(
                     "Back up or move your settings",
                     "Saves config, pins and zones to beckon-settings.zip; importing keeps the old files as .before-import",
-                    Ctl::Buttons(vec!["Export…".into(), "Import…".into()]),
+                    buttons(&["Export…", "Import…"]),
                     Act::About(AboutAct::Backup),
                 ));
                 r.push(header("Beckon"));
                 let (title, desc, button) = crate::update::about();
-                let mut buttons = vec![button.to_string()];
+                let mut labels = vec![button];
                 if crate::update::available().is_some() {
-                    buttons.push("What's new".into());
+                    labels.push("What's new");
                 }
                 r.push(row(
                     &title,
                     &desc,
-                    Ctl::Buttons(buttons),
+                    buttons(&labels),
                     Act::About(AboutAct::Update),
                 ));
                 r.push(choice(
@@ -2452,7 +2210,7 @@ impl Settings {
                 r.push(row(
                     "Pause Beckon",
                     "Brings back the Windows taskbar; the escape hatch hotkey resumes",
-                    Ctl::Buttons(vec!["Pause".into(), "Quit Beckon".into()]),
+                    buttons(&["Pause", "Quit Beckon"]),
                     Act::About(AboutAct::Pause),
                 ));
             }
@@ -2467,11 +2225,9 @@ impl Settings {
         use crate::startwin::Rule;
         let programs = startup_programs();
         r.push(header("Apps that start at sign-in"));
-        r.push(row(
+        r.push(note(
             "Off always wins when Beckon is your shell",
             "Apps you turn off here stay off, even if they add themselves again. Windows' own switch is set too, except for apps installed for all users",
-            Ctl::Note,
-            Act::None,
         ));
         for p in &programs {
             let k = p.name.to_lowercase();
@@ -2495,7 +2251,7 @@ impl Settings {
             r.push(row(&p.name, &desc, Ctl::Toggle(on), Act::StartupApp(k)));
         }
         if programs.is_empty() {
-            r.push(row("No startup apps found", "", Ctl::Note, Act::None));
+            r.push(note("No startup apps found", ""));
         }
         let off = |exe: &str| {
             let k = crate::quiet::key(exe);
@@ -2507,11 +2263,9 @@ impl Settings {
         };
         r.push(header("Their windows"));
         let rules = &self.cfg.startup.apps;
-        r.push(row(
+        r.push(note(
             "Windows that open at sign-in",
             "What Beckon does with each app's first window in the 5 minutes after you sign in, when Beckon is your shell. Apps you open yourself are left alone",
-            Ctl::Note,
-            Act::None,
         ));
         let seen = crate::startwin::last_sign_in();
         let mut apps: Vec<String> = programs
@@ -2562,7 +2316,7 @@ impl Settings {
         r.push(row(
             "Add an app",
             "For apps that something else starts, like a scheduled task. It starts as Minimized. Close to tray is for apps that keep running when you close their window",
-            Ctl::Buttons(vec!["Running apps…".into(), "Browse…".into()]),
+            buttons(&["Running apps…", "Browse…"]),
             Act::StartupAdd,
         ));
     }
@@ -2574,6 +2328,16 @@ impl Settings {
             Ctl::Zones(..) => ROW_H + 8.0,
             _ => ROW_H,
         }
+    }
+
+    /// From the top of a row to the top of the next.
+    fn row_step(r: &Row) -> f32 {
+        let gap = if matches!(r.ctl, Ctl::Header) {
+            0.0
+        } else {
+            4.0
+        };
+        Self::row_height(r) + gap
     }
 
     fn render(&mut self) -> bool {
@@ -2597,26 +2361,14 @@ impl Settings {
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
-        let bg = if theme.dark {
-            Rgba::hex(0x202020, 1.0)
-        } else {
-            Rgba::hex(0xF3F3F3, 1.0)
+        let shade = |dark: (u32, f32), light: (u32, f32)| {
+            let (rgb, a) = if theme.dark { dark } else { light };
+            Rgba::hex(rgb, a)
         };
-        let card = if theme.dark {
-            Rgba::hex(0x2B2B2B, 1.0)
-        } else {
-            Rgba::hex(0xFFFFFF, 1.0)
-        };
-        let field = if theme.dark {
-            Rgba::hex(0xFFFFFF, 0.08)
-        } else {
-            Rgba::hex(0x000000, 0.05)
-        };
-        let on_accent = if theme.dark {
-            Rgba::hex(0x000000, 1.0)
-        } else {
-            Rgba::hex(0xFFFFFF, 1.0)
-        };
+        let bg = shade((0x202020, 1.0), (0xF3F3F3, 1.0));
+        let card = shade((0x2B2B2B, 1.0), (0xFFFFFF, 1.0));
+        let field = shade((0xFFFFFF, 0.08), (0x000000, 0.05));
+        let on_accent = shade((0x000000, 1.0), (0xFFFFFF, 1.0));
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
@@ -2633,6 +2385,13 @@ impl Settings {
         let flash = &self.flash;
         let mut bar = self.bar;
         let mut content_h = 0.0;
+        let style = |caret: bool| crate::textbox::Style {
+            size: 13.0,
+            weight: 400,
+            text: theme.text,
+            selection: crate::textbox::selection_color(theme.accent),
+            caret: caret.then_some(theme.text),
+        };
         let ok = surface.draw(self.dpi as f32, |p| {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 0.0, bg);
 
@@ -2652,14 +2411,7 @@ impl Settings {
             if search.as_str().is_empty() && !search_focus {
                 p.text("Type to find a setting", st, 13.0, 400, false, theme.text_dim);
             } else {
-                let style = crate::textbox::Style {
-                    size: 13.0,
-                    weight: 400,
-                    text: theme.text,
-                    selection: crate::textbox::selection_color(theme.accent),
-                    caret: search_focus.then_some(theme.text),
-                };
-                crate::textbox::draw(p, search, st, &style);
+                crate::textbox::draw(p, search, st, &style(search_focus));
             }
             hits.push((sb, Hit::Search));
 
@@ -2689,13 +2441,7 @@ impl Settings {
             }
             p.text("Show bar", RectF::new(sr.x + 10.0, sr.y, sr.w - 70.0, sr.h), 13.0, 400, false, theme.text);
             let tr = RectF::new(sr.x + sr.w - 54.0, sr.y + 10.0, 44.0, 20.0);
-            if show {
-                p.fill_round_rect(tr, 10.0, theme.accent);
-                p.fill_circle(tr.x + tr.w - 10.0, tr.y + 10.0, 6.0, on_accent);
-            } else {
-                p.stroke_round_rect(tr, 10.0, theme.text_dim, 1.0);
-                p.fill_circle(tr.x + 10.0, tr.y + 10.0, 5.0, theme.text_dim);
-            }
+            draw_switch(p, tr, show, false, &theme, on_accent);
             hits.push((sr, Hit::ShowBar));
 
             // Page content.
@@ -2712,9 +2458,8 @@ impl Settings {
             p.text(title, RectF::new(cx, y, cw, 44.0), 26.0, 600, false, theme.text);
             y += 64.0;
             for (i, row) in rows.iter().enumerate() {
-                let rh = Settings::row_height(row);
-                let r = RectF::new(cx, y, cw, rh);
-                y += rh + if matches!(row.ctl, Ctl::Header) { 0.0 } else { 4.0 };
+                let r = RectF::new(cx, y, cw, Settings::row_height(row));
+                y += Settings::row_step(row);
                 if r.y > h || r.y + r.h < 0.0 {
                     continue;
                 }
@@ -2743,19 +2488,23 @@ impl Settings {
                 }
                 let cr = RectF::new(r.x + r.w - 18.0 - ctl_w, r.y + (r.h - CTL_H) / 2.0, ctl_w, CTL_H);
                 let hov = |part: i32| hover == Some(Hit::Ctl(i, part));
+                let mut draw_buttons = |labels: &[&str], mut x: f32, pad: f32| {
+                    for (k, label) in labels.iter().enumerate() {
+                        let bw = p.measure(label, 13.0, 400) + pad;
+                        let br = RectF::new(x, cr.y, bw, cr.h);
+                        x += bw + 6.0;
+                        p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
+                        p.text(label, br, 13.0, 400, true, theme.text);
+                        hits.push((br, Hit::Ctl(i, k as i32)));
+                    }
+                };
                 match &row.ctl {
                     Ctl::Header | Ctl::Note => {}
                     Ctl::Toggle(on) => {
                         let tr = RectF::new(cr.x + cr.w - 44.0, cr.y + 5.0, 44.0, 20.0);
                         let label = if *on { "On" } else { "Off" };
                         p.text(label, RectF::new(cr.x, cr.y, cr.w - 52.0, cr.h), 13.0, 400, false, theme.text);
-                        if *on {
-                            p.fill_round_rect(tr, 10.0, theme.accent);
-                            p.fill_circle(tr.x + tr.w - 10.0, tr.y + 10.0, if hov(0) { 7.0 } else { 6.0 }, on_accent);
-                        } else {
-                            p.stroke_round_rect(tr, 10.0, theme.text_dim, 1.0);
-                            p.fill_circle(tr.x + 10.0, tr.y + 10.0, if hov(0) { 6.0 } else { 5.0 }, theme.text_dim);
-                        }
+                        draw_switch(p, tr, *on, hov(0), &theme, on_accent);
                         hits.push((cr, Hit::Ctl(i, 0)));
                     }
                     Ctl::Choice(options, cur) if options.len() > MAX_INLINE => {
@@ -2810,30 +2559,15 @@ impl Settings {
                         hits.push((xr, Hit::Ctl(i, 1)));
                     }
                     Ctl::Buttons(labels) => {
-                        let mut x = cr.x;
-                        for (k, label) in labels.iter().enumerate() {
-                            let bw = p.measure(label, 13.0, 400) + 28.0;
-                            let br = RectF::new(x, cr.y, bw, cr.h);
-                            x += bw + 6.0;
-                            p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
-                            p.text(label, br, 13.0, 400, true, theme.text);
-                            hits.push((br, Hit::Ctl(i, k as i32)));
-                        }
+                        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        draw_buttons(&labels, cr.x, 28.0);
                     }
-                    Ctl::Edit(text) => {
+                    Ctl::Edit => {
                         p.fill_round_rect(cr, 5.0, field);
                         p.stroke_round_rect(cr, 5.0, theme.accent, 2.0);
                         let tr = cr.inset(10.0, 0.0);
-                        let style = crate::textbox::Style {
-                            size: 13.0,
-                            weight: 400,
-                            text: theme.text,
-                            selection: crate::textbox::selection_color(theme.accent),
-                            caret: Some(theme.text),
-                        };
-                        match edit_field {
-                            Some(f) => crate::textbox::draw(p, f, tr, &style),
-                            None => p.text(text, tr, 13.0, 400, false, theme.text),
+                        if let Some(f) = edit_field {
+                            crate::textbox::draw(p, f, tr, &style(true));
                         }
                         hits.push((cr, Hit::Ctl(i, 0)));
                     }
@@ -2844,15 +2578,7 @@ impl Settings {
                             let z = RectF::new(pv.x + 3.0 + f.0 * (pv.w - 6.0), pv.y + 3.0 + f.1 * (pv.h - 6.0), f.2 * (pv.w - 6.0), f.3 * (pv.h - 6.0)).inset(1.5, 1.5);
                             p.fill_round_rect(z, 2.0, theme.accent.with_alpha(0.55));
                         }
-                        let mut x = pv.x + pv.w + 10.0;
-                        for (k, label) in ["Previous", "Next", "Edit zones"].iter().enumerate() {
-                            let bw = p.measure(label, 13.0, 400) + 24.0;
-                            let br = RectF::new(x, cr.y, bw, cr.h);
-                            x += bw + 6.0;
-                            p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
-                            p.text(label, br, 13.0, 400, true, theme.text);
-                            hits.push((br, Hit::Ctl(i, k as i32)));
-                        }
+                        draw_buttons(&ZONE_BUTTONS, pv.x + pv.w + 10.0, 24.0);
                     }
                 }
             }
@@ -2865,6 +2591,13 @@ impl Settings {
         self.content_h = content_h;
         self.hits = hits;
         ok
+    }
+
+    /// What is searched for changed.
+    fn search_changed(&mut self) {
+        self.coast.stop();
+        self.scroll = 0.0;
+        self.rebuild();
     }
 
     fn scroll_by(&mut self, by: f32) {
@@ -2911,6 +2644,19 @@ impl Settings {
     }
 }
 
+const ZONE_BUTTONS: [&str; 3] = ["Previous", "Next", "Edit zones"];
+
+fn draw_switch(p: &Painter, r: RectF, on: bool, hov: bool, theme: &Theme, on_accent: Rgba) {
+    let grow = if hov { 1.0 } else { 0.0 };
+    if on {
+        p.fill_round_rect(r, 10.0, theme.accent);
+        p.fill_circle(r.x + r.w - 10.0, r.y + 10.0, 6.0 + grow, on_accent);
+    } else {
+        p.stroke_round_rect(r, 10.0, theme.text_dim, 1.0);
+        p.fill_circle(r.x + 10.0, r.y + 10.0, 5.0 + grow, theme.text_dim);
+    }
+}
+
 /// A choice with more options than this is a button that opens a list.
 const MAX_INLINE: usize = 12;
 /// The part of a control that is that button.
@@ -2948,10 +2694,10 @@ fn control_width(p: &Painter, ctl: &Ctl) -> f32 {
                 .sum::<f32>()
                 - 6.0
         }
-        Ctl::Edit(_) => 260.0,
+        Ctl::Edit => 260.0,
         Ctl::Zones(..) => {
             114.0
-                + ["Previous", "Next", "Edit zones"]
+                + ZONE_BUTTONS
                     .iter()
                     .map(|l| p.measure(l, 13.0, 400) + 30.0)
                     .sum::<f32>()
@@ -2982,7 +2728,7 @@ fn pick_with(owner: HWND, folder: bool, types: &[(&str, &str)]) -> Option<String
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
-        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FOS_PICKFOLDERS,
     };
     unsafe {
         let dlg: IFileOpenDialog =
@@ -2996,10 +2742,16 @@ fn pick_with(owner: HWND, folder: bool, types: &[(&str, &str)]) -> Option<String
         if !specs.is_empty() {
             dlg.SetFileTypes(&specs).ok()?;
         }
-        dlg.Show(Some(owner)).ok()?;
-        let item = dlg.GetResult().ok()?;
-        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?)
+        chosen(&dlg, owner)
     }
+}
+
+/// Shows a file dialog and gives the path that was picked in it.
+unsafe fn chosen(dlg: &windows::Win32::UI::Shell::IFileDialog, owner: HWND) -> Option<String> {
+    dlg.Show(Some(owner)).ok()?;
+    let item = dlg.GetResult().ok()?;
+    let path = item.GetDisplayName(windows::Win32::UI::Shell::SIGDN_FILESYSPATH);
+    crate::util::take_pwstr(path.ok()?)
 }
 
 const ZIP_FILTER: [(&str, &str); 1] = [("Beckon settings", "*.zip")];
@@ -3038,9 +2790,7 @@ pub fn save_as(
     name: &str,
 ) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::{
-        FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
-    };
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT};
     unsafe {
         let dlg: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -3050,78 +2800,100 @@ pub fn save_as(
         dlg.SetFileName(&util::wide(name)).ok()?;
         let o = dlg.GetOptions().ok()? | FOS_OVERWRITEPROMPT;
         dlg.SetOptions(o).ok()?;
-        dlg.Show(Some(owner)).ok()?;
-        let item = dlg.GetResult().ok()?;
-        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?).map(Into::into)
+        chosen(&dlg, owner).map(Into::into)
     }
 }
 
 /// Asks for a settings zip to import.
 fn open_zip(owner: HWND) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog};
     unsafe {
         let dlg: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let (_keep, specs) = file_types(&ZIP_FILTER);
         dlg.SetFileTypes(&specs).ok()?;
-        dlg.Show(Some(owner)).ok()?;
-        let item = dlg.GetResult().ok()?;
-        crate::util::take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?).map(Into::into)
+        chosen(&dlg, owner).map(Into::into)
     }
 }
 
-/// Saves the name typed into the rename field.
+/// Saves what was typed into the text field of a row.
 fn commit_edit() {
     let Some((target, text)) = with_settings(|s| s.editing.take()).flatten() else {
         return;
     };
     let name = text.trim();
-    if target == EditTarget::WeatherCity {
-        write_value(&path(&["clock", "weather_city"]), Some(name.into()));
-        return;
-    }
-    if target == EditTarget::CustomColor {
-        if crate::theme::parse_color(name).is_some() {
-            let v = if name.starts_with('#') {
-                name.to_string()
-            } else {
-                format!("#{name}")
-            };
-            write_value(&path(&["theme", "custom_color"]), Some(v.into()));
+    match target {
+        EditTarget::WeatherCity => {
+            write_value(&path(&["clock", "weather_city"]), Some(name.into()));
         }
-        return;
+        EditTarget::CustomColor => {
+            if crate::theme::parse_color(name).is_some() {
+                let v = format!("#{}", name.strip_prefix('#').unwrap_or(name));
+                write_value(&path(&["theme", "custom_color"]), Some(v.into()));
+            }
+        }
+        _ if name.is_empty() => {}
+        EditTarget::Profile(old) => crate::profiles::rename(&old, name),
+        EditTarget::Start(i) => rename_pin(false, i, name),
+        EditTarget::Bar(i) => rename_pin(true, i, name),
     }
-    if name.is_empty() {
-        return;
-    }
+}
+
+fn rename_pin(bar: bool, i: usize, name: &str) {
     let mut pins = crate::pins::Pins::load();
-    let pin = match target {
-        EditTarget::Start(i) => pins.start.get_mut(i),
-        EditTarget::Bar(i) => pins.bar.get_mut(i),
-        EditTarget::Profile(old) => {
-            crate::profiles::rename(&old, name);
-            return;
-        }
-        EditTarget::WeatherCity | EditTarget::CustomColor => return,
-    };
-    if let Some(p) = pin {
+    let list = if bar { &mut pins.bar } else { &mut pins.start };
+    if let Some(p) = list.get_mut(i) {
         p.name = name.to_string();
-        pins.save();
-        crate::bar::reload_pins();
+        save_pins(&pins);
     }
+}
+
+fn save_pins(pins: &crate::pins::Pins) {
+    pins.save();
+    crate::bar::reload_pins();
+}
+
+/// Turns the row of `target` into a text field with `text` in it.
+fn start_edit(hwnd: HWND, target: EditTarget, text: &str) {
+    with_settings(|s| s.editing = Some((target, crate::textbox::TextField::new(text))));
+    unsafe {
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// A program picked from the running apps that aren't `listed`, or by browsing.
+/// Says that it `cant` be if it is part of Windows or Beckon.
+fn pick_program(
+    part: i32,
+    cfg: &Config,
+    hwnd: HWND,
+    listed: impl FnOnce() -> Vec<String>,
+    cant: &str,
+) -> Option<String> {
+    let picked = if part == 0 {
+        pick_running_app(cfg, &listed())
+    } else {
+        pick(hwnd, false)
+    };
+    let k = crate::quiet::key(&picked?);
+    if crate::quiet::allowed(&k) {
+        return Some(k);
+    }
+    crate::install::show_message(&format!("{k} is part of Windows or Beckon, so {cant}."));
+    None
 }
 
 fn click(mut hit: Hit) {
     // Clicking anywhere but the rename field saves the new name.
     let in_field = match hit {
         Hit::Ctl(i, _) => {
-            with_settings(|s| matches!(s.rows.get(i).map(|r| &r.ctl), Some(Ctl::Edit(_))))
+            with_settings(|s| matches!(s.rows.get(i).map(|r| &r.ctl), Some(Ctl::Edit)))
                 == Some(true)
         }
         _ => false,
     };
-    if !in_field && with_settings(|s| s.editing.is_some()) == Some(true) {
+    if !in_field && holds(|s| s.editing.is_some()) {
         let row = |s: &Settings, i: usize| s.rows.get(i).map(|r| r.act.clone());
         let was = match hit {
             Hit::Ctl(i, _) => with_settings(|s| row(s, i)).flatten(),
@@ -3153,7 +2925,7 @@ fn click(mut hit: Hit) {
     }
     // A search result heading: open its page with the matches highlighted.
     if let Hit::Ctl(i, _) = hit {
-        let jumped = with_settings(|s| {
+        let jumped = holds(|s| {
             let Some(Act::GoTo(pi)) = s.rows.get(i).map(|r| r.act.clone()) else {
                 return false;
             };
@@ -3171,18 +2943,13 @@ fn click(mut hit: Hit) {
                     s.scroll = (y - 120.0f32).max(0.0);
                     break;
                 }
-                y += Settings::row_height(r)
-                    + if matches!(r.ctl, Ctl::Header) {
-                        0.0
-                    } else {
-                        4.0
-                    };
+                y += Settings::row_step(r);
             }
             s.content_h = s.content_h.max(y + 400.0);
             s.clamp_scroll();
             true
         });
-        if jumped == Some(true) {
+        if jumped {
             paint();
             return;
         }
@@ -3248,8 +3015,8 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
             }
         },
-        (Act::Number(p, min, max, step), Ctl::Number { value, .. }) => {
-            let v = (value + step * part as i64).clamp(*min, *max);
+        (Act::Number(p, range, step), Ctl::Number { value, .. }) => {
+            let v = (value + step * part as i64).clamp(*range.start(), *range.end());
             if v != *value {
                 write_value(p, Some(v.into()));
             }
@@ -3268,7 +3035,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 }
             }
         }
-        (_, Ctl::Edit(_)) => {}
+        (_, Ctl::Edit) => {}
         (Act::StartPin(i), _) | (Act::BarPin(i), _) => {
             let bar = matches!(row.act, Act::BarPin(_));
             let mut pins = crate::pins::Pins::load();
@@ -3281,30 +3048,24 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
             let n = list.len();
             match part {
-                0 if *i > 0 && *i < n => list.swap(*i, i - 1),
+                0 if *i > 0 => list.swap(*i, i - 1),
                 1 if *i + 1 < n => list.swap(*i, i + 1),
-                2 if *i < n => {
+                2 => {
                     let target = if bar {
                         EditTarget::Bar(*i)
                     } else {
                         EditTarget::Start(*i)
                     };
                     let name = list[*i].name.clone();
-                    with_settings(|s| {
-                        s.editing = Some((target, crate::textbox::TextField::new(&name)))
-                    });
-                    unsafe {
-                        let _ = SetFocus(Some(hwnd));
-                    }
+                    start_edit(hwnd, target, &name);
                     return;
                 }
-                3 if *i < n => {
+                3 => {
                     list.remove(*i);
                 }
                 _ => return,
             }
-            pins.save();
-            crate::bar::reload_pins();
+            save_pins(&pins);
         }
         (Act::BarAdd, _) => {
             let mut pins = crate::pins::Pins::load();
@@ -3315,16 +3076,12 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 _ => {
                     let g = pins.new_group();
                     let name = pins.bar[g].name.clone();
-                    with_settings(|s| {
-                        s.editing =
-                            Some((EditTarget::Bar(g), crate::textbox::TextField::new(&name)))
-                    });
+                    start_edit(hwnd, EditTarget::Bar(g), &name);
                     true
                 }
             };
             if changed {
-                pins.save();
-                crate::bar::reload_pins();
+                save_pins(&pins);
             }
         }
         (Act::GroupItem(g, k), _) => {
@@ -3339,8 +3096,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                     on_pins_changed();
                 } else {
                     grp.items.remove(*k);
-                    pins.save();
-                    crate::bar::reload_pins();
+                    save_pins(&pins);
                 }
             }
         }
@@ -3349,8 +3105,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 let mut pins = crate::pins::Pins::load();
                 if let Some(grp) = pins.bar.get_mut(*g) {
                     grp.items.push(crate::pins::for_path(&path));
-                    pins.save();
-                    crate::bar::reload_pins();
+                    save_pins(&pins);
                 }
             }
         }
@@ -3416,15 +3171,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 write_value(&path(&["clock", "weather_city"]), Some("".into()));
             } else {
                 let city = cfg.clock.weather_city.clone();
-                with_settings(|s| {
-                    s.editing = Some((
-                        EditTarget::WeatherCity,
-                        crate::textbox::TextField::new(&city),
-                    ))
-                });
-                unsafe {
-                    let _ = SetFocus(Some(hwnd));
-                }
+                start_edit(hwnd, EditTarget::WeatherCity, &city);
             }
         }
         (Act::PickMonitor, Ctl::Choice(o, _)) => {
@@ -3452,15 +3199,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 write_value(&path(&["theme", "custom_color"]), Some("#4CC2FF".into()));
             } else {
                 let color = cfg.theme.custom_color.clone();
-                with_settings(|s| {
-                    s.editing = Some((
-                        EditTarget::CustomColor,
-                        crate::textbox::TextField::new(&color),
-                    ))
-                });
-                unsafe {
-                    let _ = SetFocus(Some(hwnd));
-                }
+                start_edit(hwnd, EditTarget::CustomColor, &color);
             }
         }
         (Act::ProfileSave, _) => {
@@ -3472,15 +3211,7 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 crate::profiles::save_current(Some(name));
             }
             2 => {
-                with_settings(|s| {
-                    s.editing = Some((
-                        EditTarget::Profile(name.clone()),
-                        crate::textbox::TextField::new(name),
-                    ))
-                });
-                unsafe {
-                    let _ = SetFocus(Some(hwnd));
-                }
+                start_edit(hwnd, EditTarget::Profile(name.clone()), name);
             }
             3 => crate::profiles::delete(name),
             _ => {}
@@ -3503,20 +3234,9 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         }
         (Act::QuietRemove(exe), _) => set_quiet_app(exe, false),
         (Act::QuietAdd, _) => {
-            let picked = if part == 0 {
-                pick_running_app(cfg, &cfg.general.quiet_apps)
-            } else {
-                pick(hwnd, false)
-            };
-            if let Some(p) = picked {
-                let k = crate::quiet::key(&p);
-                if crate::quiet::allowed(&k) {
-                    set_quiet_app(&k, true);
-                } else {
-                    crate::install::show_message(&format!(
-                        "{k} is part of Windows or Beckon, so it can't be quieted."
-                    ));
-                }
+            let listed = || cfg.general.quiet_apps.clone();
+            if let Some(k) = pick_program(part, cfg, hwnd, listed, "it can't be quieted") {
+                set_quiet_app(&k, true);
             }
         }
         (Act::StartupApp(app), Ctl::Toggle(on)) => {
@@ -3537,26 +3257,18 @@ fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         (Act::StartupAdd, _) => {
-            let picked = if part == 0 {
+            let listed = || {
                 let mut listed: Vec<String> =
                     startup_programs().into_iter().map(|p| p.name).collect();
                 listed.extend(cfg.startup.apps.keys().cloned());
                 listed.extend(crate::startwin::last_sign_in().into_iter().map(|s| s.exe));
-                pick_running_app(cfg, &listed)
-            } else {
-                pick(hwnd, false)
+                listed
             };
-            if let Some(p) = picked {
-                let k = crate::quiet::key(&p);
-                if crate::quiet::allowed(&k) {
-                    let listed = cfg.startup.apps.keys().any(|a| crate::quiet::key(a) == k);
-                    if !listed {
-                        write_value(&path(&["startup", "apps", &k]), Some("minimized".into()));
-                    }
-                } else {
-                    crate::install::show_message(&format!(
-                        "{k} is part of Windows or Beckon, so its window can't be changed."
-                    ));
+            let picked = pick_program(part, cfg, hwnd, listed, "its window can't be changed");
+            if let Some(k) = picked {
+                let listed = cfg.startup.apps.keys().any(|a| crate::quiet::key(a) == k);
+                if !listed {
+                    write_value(&path(&["startup", "apps", &k]), Some("minimized".into()));
                 }
             }
         }
@@ -3726,13 +3438,6 @@ fn set_hotkey(key: &str, text: &str) {
     }
 }
 
-/// Opens Settings on the Profiles page.
-pub fn open_profiles() {
-    open(crate::app::main_hwnd());
-    with_settings(|s| s.set_page(Page::Profiles));
-    paint();
-}
-
 fn paint() {
     let ok = with_settings(|s| {
         s.rebuild_hotkeys();
@@ -3835,7 +3540,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             if let Some((x, y)) = dip_point(lparam) {
-                let held = with_settings(|s| {
+                let held = holds(|s| {
                     if !s.bar.press(x, y) {
                         return false;
                     }
@@ -3844,12 +3549,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     s.hover = None;
                     true
                 });
-                if held == Some(true) {
+                if held {
                     SetCapture(hwnd);
                     paint();
                     return LRESULT(0);
                 }
-                let in_search = with_settings(|s| {
+                let in_search = holds(|s| {
                     if s.hit(x, y) != Some(Hit::Search) {
                         return false;
                     }
@@ -3859,11 +3564,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     true
                 });
-                if in_search == Some(true) {
+                if in_search {
                     paint();
                     return LRESULT(0);
                 }
-                let in_box = with_settings(|s| {
+                let in_box = holds(|s| {
                     let Some((_, f)) = s.editing.as_mut() else {
                         return false;
                     };
@@ -3874,7 +3579,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     s.selecting = true;
                     true
                 });
-                if in_box == Some(true) {
+                if in_box {
                     SetCapture(hwnd);
                     paint();
                 }
@@ -3910,7 +3615,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip_point(lparam) {
-                let selected = with_settings(|s| {
+                let selected = holds(|s| {
                     if let Some(to) = s.bar.drag(y) {
                         s.scroll = to;
                         return true;
@@ -3923,11 +3628,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     true
                 });
-                if selected == Some(true) {
+                if selected {
                     paint();
                     return LRESULT(0);
                 }
-                let changed = with_settings(|s| {
+                let changed = holds(|s| {
                     if !s.tracking {
                         s.tracking = crate::util::track_leave(hwnd);
                     }
@@ -3935,7 +3640,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let bar = s.bar.hover(Some((x, y)));
                     std::mem::replace(&mut s.hover, h) != h || bar
                 });
-                if changed == Some(true) {
+                if changed {
                     paint();
                 }
             }
@@ -3951,7 +3656,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if with_settings(|s| s.bar.release()) == Some(true) {
+            if holds(|s| s.bar.release()) {
                 let _ = ReleaseCapture();
                 with_settings(|s| {
                     s.tracking = crate::util::track_leave_after_drag(hwnd);
@@ -3962,7 +3667,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 paint();
                 return LRESULT(0);
             }
-            if with_settings(|s| std::mem::take(&mut s.selecting)) == Some(true) {
+            if holds(|s| std::mem::take(&mut s.selecting)) {
                 let _ = ReleaseCapture();
                 return LRESULT(0);
             }
@@ -3971,12 +3676,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Some(h) => click(h),
                     None => {
-                        if with_settings(|s| s.editing.is_some()) == Some(true) {
+                        if holds(|s| s.editing.is_some()) {
                             commit_edit();
                             with_settings(|s| s.rebuild());
                             paint();
                         }
-                        if with_settings(|s| s.recording.take().is_some()) == Some(true) {
+                        if holds(|s| s.recording.take().is_some()) {
                             paint();
                         }
                     }
@@ -3987,9 +3692,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KEYDOWN
             if VIRTUAL_KEY(wparam.0 as u16) == VK_F
                 && down(VK_CONTROL)
-                && with_settings(|s| s.recording.is_none()) == Some(true) =>
+                && holds(|s| s.recording.is_none()) =>
         {
-            if with_settings(|s| s.editing.is_some()) == Some(true) {
+            if holds(|s| s.editing.is_some()) {
                 commit_edit();
             }
             with_settings(|s| {
@@ -4001,16 +3706,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
-        WM_KEYDOWN if with_settings(|s| s.search_focus) == Some(true) => {
+        WM_KEYDOWN if holds(|s| s.search_focus) => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let edited = with_settings(|s| crate::textbox::key(&mut s.search, vk, true)).flatten();
             match edited {
                 Some(changed) => {
                     if changed {
                         with_settings(|s| {
-                            s.coast.stop();
-                            s.scroll = 0.0;
-                            s.rebuild();
+                            s.search_changed();
                         });
                     }
                 }
@@ -4019,9 +3722,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         s.search_focus = false;
                     }
                     s.search.clear();
-                    s.coast.stop();
-                    s.scroll = 0.0;
-                    s.rebuild();
+                    s.search_changed();
                 })
                 .unwrap_or(()),
                 None => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4029,30 +3730,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
-        WM_CHAR if with_settings(|s| s.search_focus) == Some(true) => {
+        WM_CHAR if holds(|s| s.search_focus) => {
             let ch = wparam.0 as u32;
-            let changed = with_settings(|s| crate::textbox::char_in(&mut s.search, ch));
-            if changed == Some(true) {
+            let changed = holds(|s| crate::textbox::char_in(&mut s.search, ch));
+            if changed {
                 with_settings(|s| {
-                    s.coast.stop();
-                    s.scroll = 0.0;
-                    s.rebuild();
+                    s.search_changed();
                 });
             }
             paint();
             LRESULT(0)
         }
-        WM_KEYDOWN if with_settings(|s| s.editing.is_some()) == Some(true) => {
+        WM_KEYDOWN if holds(|s| s.editing.is_some()) => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let edited = with_settings(|s| {
                 let (_, f) = s.editing.as_mut()?;
                 crate::textbox::key(f, vk, true)
             })
             .flatten();
-            if let Some(changed) = edited {
-                if changed {
-                    with_settings(|s| s.rebuild());
-                }
+            if edited.is_some() {
                 paint();
                 return LRESULT(0);
             }
@@ -4067,16 +3763,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
-        WM_CHAR if with_settings(|s| s.editing.is_some()) == Some(true) => {
+        WM_CHAR if holds(|s| s.editing.is_some()) => {
             let ch = wparam.0 as u32;
-            let changed = with_settings(|s| {
+            with_settings(|s| {
                 s.editing
                     .as_mut()
-                    .is_some_and(|(_, f)| crate::textbox::char_in(f, ch))
+                    .map(|(_, f)| crate::textbox::char_in(f, ch))
             });
-            if changed == Some(true) {
-                with_settings(|s| s.rebuild());
-            }
             paint();
             LRESULT(0)
         }
@@ -4093,27 +3786,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // Typing anywhere else starts a search.
         WM_CHAR => {
             let ch = wparam.0 as u32;
-            let typed = with_settings(|s| {
+            let typed = holds(|s| {
                 if s.recording.is_some() || s.recorded_key || !starts_search(ch) {
                     return false;
                 }
                 s.search_focus = true;
                 s.search.select_all();
                 if crate::textbox::char_in(&mut s.search, ch) {
-                    s.coast.stop();
-                    s.scroll = 0.0;
-                    s.rebuild();
+                    s.search_changed();
                 }
                 true
             });
-            if typed == Some(true) {
+            if typed {
                 paint();
             }
             LRESULT(0)
         }
-        WM_SYSCHAR | WM_SYSKEYUP if with_settings(|s| s.recording.is_some()) == Some(true) => {
-            LRESULT(0)
-        }
+        WM_SYSCHAR | WM_SYSKEYUP if holds(|s| s.recording.is_some()) => LRESULT(0),
         WM_DESTROY => {
             crate::trail::note("Settings closes");
             SETTINGS.with(|s| {

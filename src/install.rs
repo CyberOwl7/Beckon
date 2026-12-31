@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_STYLE,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = windows::Win32::System::Threading::CREATE_NO_WINDOW.0;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const WINLOGON_KEY: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Beckon");
@@ -43,8 +43,7 @@ const ASSETS: [(&str, &[u8]); 3] = [
 
 /// `%LOCALAPPDATA%\Programs\Beckon`.
 pub fn install_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
+    crate::paths::env_folder("LOCALAPPDATA")
         .join("Programs")
         .join("Beckon")
 }
@@ -85,67 +84,28 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
     unsafe { MessageBoxW(None, &t, w!("Beckon"), style | MB_SETFOREGROUND) == IDYES }
 }
 
-// ---------- Registry ----------
+// ---------- Registry (the account's own part) ----------
 
-fn set_string(root: HKEY, key: PCWSTR, name: &str, value: &str) {
-    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-    unsafe {
-        let mut h = HKEY::default();
-        if RegCreateKeyExW(
-            root,
-            key,
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut h,
-            None,
-        )
-        .is_ok()
-        {
-            let _ = RegSetValueExW(h, &HSTRING::from(name), None, REG_SZ, Some(bytes));
-            let _ = RegCloseKey(h);
-        }
-    }
+fn set_string(key: PCWSTR, name: &str, value: &str) {
+    let bytes: Vec<u8> = value
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let _ = crate::util::reg_set(key, name, REG_SZ, &bytes);
 }
 
-fn set_dword(root: HKEY, key: PCWSTR, name: &str, value: u32) {
-    unsafe {
-        let mut h = HKEY::default();
-        if RegCreateKeyExW(
-            root,
-            key,
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut h,
-            None,
-        )
-        .is_ok()
-        {
-            let _ = RegSetValueExW(
-                h,
-                &HSTRING::from(name),
-                None,
-                REG_DWORD,
-                Some(&value.to_le_bytes()),
-            );
-            let _ = RegCloseKey(h);
-        }
-    }
+fn set_dword(key: PCWSTR, name: &str, value: u32) {
+    let _ = crate::util::reg_set(key, name, REG_DWORD, &value.to_le_bytes());
 }
 
-fn get_string(root: HKEY, key: PCWSTR, name: &str) -> Option<String> {
-    crate::util::reg_string(root, key, &HSTRING::from(name))
+fn get_string(key: PCWSTR, name: &str) -> Option<String> {
+    crate::util::reg_string(HKEY_CURRENT_USER, key, &HSTRING::from(name))
 }
 
-fn delete_value(root: HKEY, key: PCWSTR, name: &str) {
+fn delete_value(key: PCWSTR, name: &str) {
     unsafe {
-        let _ = RegDeleteKeyValueW(root, key, &HSTRING::from(name));
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(name));
     }
 }
 
@@ -167,32 +127,36 @@ pub fn apply_autostart(on: bool) {
         return;
     }
     let cmd = format!("\"{}\"", installed_exe().display());
-    let current = get_string(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+    let current = get_string(RUN_KEY, "Beckon");
     if on && current.as_deref() != Some(cmd.as_str()) {
-        set_string(HKEY_CURRENT_USER, RUN_KEY, "Beckon", &cmd);
+        set_string(RUN_KEY, "Beckon", &cmd);
         tracing::info!("autostart on");
     } else if !on && current.is_some() {
-        delete_value(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+        delete_value(RUN_KEY, "Beckon");
         tracing::info!("autostart off");
     }
 }
 
 // ---------- Helpers ----------
 
+/// PowerShell running `script`, with no window.
+fn powershell_command(script: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("powershell.exe");
+    c.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
 /// Runs PowerShell with no window and waits up to `timeout`.
 fn powershell(script: &str, timeout: Duration) -> bool {
-    let child = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    let Ok(mut child) = child else {
+    let Ok(mut child) = powershell_command(script).spawn() else {
         return false;
     };
     let start = Instant::now();
@@ -340,18 +304,7 @@ fn register_and_start(dir: &Path, exe: &Path, args: &[&str]) -> bool {
     state.package_dir = Some(dir.display().to_string());
     state.package_manifest = Some(manifest_hash());
     state.save();
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &full,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+    powershell_command(&full).spawn().is_ok()
 }
 
 /// Apps & features entry, Start menu shortcut and autostart for the installed
@@ -360,36 +313,24 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
     // Apps & features.
     let exe_s = exe.display().to_string();
     let size_kb = std::fs::metadata(exe).map_or(0, |m| (m.len() / 1024) as u32);
-    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayName", "Beckon");
+    set_string(UNINSTALL_KEY, "DisplayName", "Beckon");
+    set_string(UNINSTALL_KEY, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    set_string(UNINSTALL_KEY, "Publisher", "Beckon");
+    set_string(UNINSTALL_KEY, "DisplayIcon", &exe_s);
+    set_string(UNINSTALL_KEY, "InstallLocation", &dir.display().to_string());
     set_string(
-        HKEY_CURRENT_USER,
-        UNINSTALL_KEY,
-        "DisplayVersion",
-        env!("CARGO_PKG_VERSION"),
-    );
-    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "Publisher", "Beckon");
-    set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayIcon", &exe_s);
-    set_string(
-        HKEY_CURRENT_USER,
-        UNINSTALL_KEY,
-        "InstallLocation",
-        &dir.display().to_string(),
-    );
-    set_string(
-        HKEY_CURRENT_USER,
         UNINSTALL_KEY,
         "UninstallString",
         &format!("\"{exe_s}\" --uninstall"),
     );
     set_string(
-        HKEY_CURRENT_USER,
         UNINSTALL_KEY,
         "QuietUninstallString",
         &format!("\"{exe_s}\" --uninstall"),
     );
-    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "NoModify", 1);
-    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "NoRepair", 1);
-    set_dword(HKEY_CURRENT_USER, UNINSTALL_KEY, "EstimatedSize", size_kb);
+    set_dword(UNINSTALL_KEY, "NoModify", 1);
+    set_dword(UNINSTALL_KEY, "NoRepair", 1);
+    set_dword(UNINSTALL_KEY, "EstimatedSize", size_kb);
 
     if let Err(e) = create_shortcut(&start_menu_shortcut(), exe) {
         tracing::warn!("start menu shortcut not created: {e}");
@@ -398,24 +339,19 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
     // Start on sign-in, unless turned off in settings.
     let autostart = crate::config::Config::load().map_or(true, |c| c.general.start_with_windows);
     if autostart {
-        set_string(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            "Beckon",
-            &format!("\"{exe_s}\""),
-        );
+        set_string(RUN_KEY, "Beckon", &format!("\"{exe_s}\""));
     }
     autostart
 }
 
 /// The version of the installed copy, as Apps & features shows it.
 pub fn installed_version() -> Option<String> {
-    get_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayVersion")
+    get_string(UNINSTALL_KEY, "DisplayVersion")
 }
 
 pub fn set_installed_version(version: &str) {
     if !version.is_empty() {
-        set_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "DisplayVersion", version);
+        set_string(UNINSTALL_KEY, "DisplayVersion", version);
     }
 }
 
@@ -676,9 +612,9 @@ pub fn uninstall() {
     if state.taskbar_hidden {
         crate::taskbar::restore(&mut state);
     }
-    delete_value(HKEY_CURRENT_USER, RUN_KEY, "Beckon");
+    delete_value(RUN_KEY, "Beckon");
     if shell_at_sign_in() {
-        delete_value(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell");
+        delete_value(WINLOGON_KEY, "Shell");
     }
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
@@ -786,7 +722,7 @@ pub fn spawn_uninstaller() {
 
 /// The account's own shell setting (HKCU ... Winlogon\Shell), if any.
 fn user_shell() -> Option<String> {
-    get_string(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell")
+    get_string(WINLOGON_KEY, "Shell")
 }
 
 /// True when Windows starts Beckon instead of Explorer when this account signs in.
@@ -798,9 +734,7 @@ pub fn shell_at_sign_in() -> bool {
 /// sign-in shell and starts it. Run it from Task Manager (Run new task) if
 /// ever needed.
 pub fn restore_script() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("restore-explorer-shell.cmd")
+    crate::paths::env_folder("USERPROFILE").join("restore-explorer-shell.cmd")
 }
 
 const RESTORE_SCRIPT: &str = "@echo off\r\n\
@@ -819,7 +753,7 @@ start \"\" %SystemRoot%\\explorer.exe\r\n";
 pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
     if !on {
         if shell_at_sign_in() {
-            delete_value(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell");
+            delete_value(WINLOGON_KEY, "Shell");
             tracing::info!("sign-in shell: Explorer");
         }
         return Ok(());
@@ -834,7 +768,7 @@ pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
     }
     let _ = std::fs::write(restore_script(), RESTORE_SCRIPT);
     let cmd = format!("\"{}\" --shell", installed_exe().display());
-    set_string(HKEY_CURRENT_USER, WINLOGON_KEY, "Shell", &cmd);
+    set_string(WINLOGON_KEY, "Shell", &cmd);
     if user_shell().as_deref() != Some(cmd.as_str()) {
         return Err("Windows did not accept the setting.".into());
     }

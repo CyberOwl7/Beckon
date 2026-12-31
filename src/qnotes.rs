@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::theme::Theme;
+use crate::util::{colorref, draw_text, font};
 
 const CLASS: PCWSTR = w!("Beckon.QuickNotes");
 const ID_EDIT: usize = 1;
@@ -153,11 +154,6 @@ fn load() -> Loaded {
     compose(main, whole, added)
 }
 
-fn colorref(c: crate::render::Rgba) -> COLORREF {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-    COLORREF(b(c.0) | (b(c.1) << 8) | (b(c.2) << 16))
-}
-
 /// Opens the note at the pointer, or closes it when it is already open.
 pub fn is_open() -> bool {
     STATE.with(|s| s.try_borrow().map_or(true, |s| s.is_some()))
@@ -209,38 +205,8 @@ fn open(theme: Theme) {
         crate::panel::dark_frame(hwnd, theme.dark);
         crate::panel::set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
 
-        let font = CreateFontW(
-            -((14.0 * k) as i32),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let title_font = CreateFontW(
-            -((13.0 * k) as i32),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let text_font = font((14.0 * k) as i32, FW_NORMAL, w!("Segoe UI"));
+        let title_font = font((13.0 * k) as i32, FW_SEMIBOLD, w!("Segoe UI"));
         let pad = (12.0 * k) as i32;
         let top = (HEADER as f32 * k) as i32;
         let edit = CreateWindowExW(
@@ -266,7 +232,7 @@ fn open(theme: Theme) {
         SendMessageW(
             edit,
             WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
+            Some(WPARAM(text_font.0 as usize)),
             Some(LPARAM(1)),
         );
         // Windows stops a multi-line box at about 30,000 typed characters
@@ -301,7 +267,7 @@ fn open(theme: Theme) {
             *s.borrow_mut() = Some(State {
                 hwnd,
                 edit,
-                font,
+                font: text_font,
                 title_font,
                 bg,
                 theme,
@@ -462,26 +428,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let old = SelectObject(hdc, st.title_font.into());
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, colorref(st.theme.text_dim));
-                    let mut tr = RECT {
+                    let tr = RECT {
                         left: (12.0 * k) as i32,
                         top: 0,
                         right: rc.right - (12.0 * k) as i32,
                         bottom: (HEADER as f32 * k) as i32,
                     };
-                    let mut title: Vec<u16> = "Quick notes".encode_utf16().collect();
-                    DrawTextW(
-                        hdc,
-                        &mut title,
-                        &mut tr,
-                        DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-                    );
-                    let mut hint: Vec<u16> = hint(st).encode_utf16().collect();
-                    DrawTextW(
-                        hdc,
-                        &mut hint,
-                        &mut tr,
-                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-                    );
+                    let how = DT_SINGLELINE | DT_VCENTER;
+                    draw_text(hdc, "Quick notes", tr, how | DT_LEFT);
+                    draw_text(hdc, hint(st), tr, how | DT_RIGHT);
                     SelectObject(hdc, old);
                 }
             });

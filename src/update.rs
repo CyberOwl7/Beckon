@@ -17,7 +17,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, WPARAM};
@@ -71,16 +71,16 @@ pub fn last_error() -> Option<String> {
     LAST_ERROR.lock().ok()?.clone()
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+fn set_last_error(e: Option<String>) {
+    if let Ok(mut last) = LAST_ERROR.lock() {
+        *last = e;
+    }
 }
 
 /// Checks if the last check is a day old (or `force`), on a background thread.
 pub fn check(notify: HWND, force: bool) {
     let state = State::load();
-    if !force && now().saturating_sub(state.last_update_check) < DAY {
+    if !force && crate::util::now_secs().saturating_sub(state.last_update_check) < DAY {
         return;
     }
     let notify = notify.0 as isize;
@@ -91,10 +91,8 @@ pub fn check(notify: HWND, force: bool) {
             let found = match result {
                 Ok(r) => {
                     // Only now: a failed check is tried again at the next chance.
-                    State::change(|s| s.last_update_check = now());
-                    if let Ok(mut e) = LAST_ERROR.lock() {
-                        *e = None;
-                    }
+                    State::change(|s| s.last_update_check = crate::util::now_secs());
+                    set_last_error(None);
                     let newer = is_newer(&r.version, VERSION);
                     tracing::info!(latest = %r.version, newer, "update check");
                     if let Ok(mut a) = AVAILABLE.lock() {
@@ -104,9 +102,7 @@ pub fn check(notify: HWND, force: bool) {
                 }
                 Err(e) => {
                     tracing::warn!("update check failed: {e}");
-                    if let Ok(mut le) = LAST_ERROR.lock() {
-                        *le = Some(e);
-                    }
+                    set_last_error(Some(e));
                     false
                 }
             };
@@ -118,25 +114,15 @@ pub fn check(notify: HWND, force: bool) {
 
 /// "v1.2.3" > "1.2.0"? Compares dot-separated numbers; ignores a leading v and suffixes.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.trim()
+    let parse = |s: &str| {
+        let mut parts = s
+            .trim()
             .trim_start_matches(['v', 'V'])
             .split(['.', '-', '+'])
-            .take(3)
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
+            .map(|p| p.parse::<u64>().unwrap_or(0));
+        [(); 3].map(|()| parts.next().unwrap_or(0))
     };
-    let (a, b) = (parse(candidate), parse(current));
-    for i in 0..3 {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    parse(candidate) > parse(current)
 }
 
 fn latest() -> Result<Release, String> {
@@ -372,11 +358,10 @@ fn staged_is_good(version: &str) -> Result<(), String> {
 
 /// Whether the new exe starts at all on this PC, and is the version it says.
 fn starts(exe: &Path, version: &str) -> Result<(), String> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = std::process::Command::new(exe)
         .arg("--version")
         .stdout(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|e| format!("the new version doesn't start: {e}"))?;
     let begun = Instant::now();
@@ -455,19 +440,20 @@ pub fn install(r: Release) {
             let result =
                 if ready { Ok(()) } else { fetch(&r) }.and_then(|()| install_staged(false));
             DOWNLOADING.store(false, Ordering::Relaxed);
-            if let Err(e) = result {
-                tracing::error!("update failed: {e}");
-                crate::install::show_message(&format!("Beckon could not update: {e}"));
-            }
+            say_if_failed(result);
         });
+}
+
+fn say_if_failed(result: Result<(), String>) {
+    if let Err(e) = result {
+        tracing::error!("update failed: {e}");
+        crate::install::show_message(&format!("Beckon could not update: {e}"));
+    }
 }
 
 /// The same with what is downloaded already.
 pub fn install_downloaded() {
-    if let Err(e) = install_staged(false) {
-        tracing::error!("update failed: {e}");
-        crate::install::show_message(&format!("Beckon could not update: {e}"));
-    }
+    say_if_failed(install_staged(false));
 }
 
 /// The next step of an automatic update: download it, or install it if nobody
@@ -519,9 +505,7 @@ fn fetch_in_background(notify: HWND, r: Release) {
                 tracing::warn!("update not downloaded: {e}");
                 // The next look (in a few hours) tries again.
                 State::change(|s| s.last_update_check = 0);
-                if let Ok(mut le) = LAST_ERROR.lock() {
-                    *le = Some(e);
-                }
+                set_last_error(Some(e));
             }
             let what = if failed { SHOW_ONLY } else { 0 };
             crate::util::post(
@@ -538,7 +522,6 @@ fn fetch_in_background(notify: HWND, r: Release) {
 
 /// Milliseconds since the last key press or mouse move.
 fn idle_ms() -> u32 {
-    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut li = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -549,7 +532,7 @@ fn idle_ms() -> u32 {
             return 0;
         }
         // Both are the low half of the same clock.
-        (GetTickCount64() as u32).wrapping_sub(li.dwTime)
+        (crate::util::now_ms() as u32).wrapping_sub(li.dwTime)
     }
 }
 

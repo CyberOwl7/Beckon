@@ -132,13 +132,9 @@ struct Switch {
 
 impl Switch {
     fn read(list: &str, name: &str) -> Switch {
-        let byte = |root| {
-            let k = open(root, &format!(r"{APPROVED}\{list}"), KEY_READ)?;
-            values(&k)
-                .into_iter()
-                .find(|(n, ..)| n.eq_ignore_ascii_case(name))
-                .and_then(|(_, _, d)| d.first().copied())
-        };
+        let key = HSTRING::from(format!(r"{APPROVED}\{list}"));
+        let name = HSTRING::from(name);
+        let byte = |root| crate::util::reg_binary(root, &key, &name)?.first().copied();
         Switch {
             user: byte(HKEY_CURRENT_USER),
             machine: byte(HKEY_LOCAL_MACHINE),
@@ -179,8 +175,9 @@ impl Switch {
 
 /// Now, as Windows counts time.
 fn filetime() -> u64 {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+    crate::util::filetime(unsafe {
+        windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime()
+    })
 }
 
 /// The value Task Manager writes: on, or off since `now`.
@@ -194,30 +191,11 @@ fn switch_value(on: bool, now: u64) -> [u8; 12] {
 }
 
 fn write(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> bool {
-    let mut h = HKEY::default();
-    let r = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(path),
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut h,
-            None,
-        )
-    };
-    if r != ERROR_SUCCESS {
-        tracing::warn!("startup switch not written ({r:?})");
-        return false;
+    let r = crate::util::reg_set(&HSTRING::from(path), name, kind, data);
+    if let Err(e) = &r {
+        tracing::warn!("startup switch not written ({e})");
     }
-    let k = Key(h);
-    let r = unsafe { RegSetValueExW(k.0, &HSTRING::from(name), None, kind, Some(data)) };
-    if r != ERROR_SUCCESS {
-        tracing::warn!("startup switch not written ({r:?})");
-    }
-    r == ERROR_SUCCESS
+    r.is_ok()
 }
 
 /// Starts a Run-key command line the way Windows does: CreateProcess, which

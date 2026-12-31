@@ -1,10 +1,17 @@
 //! Small Win32 helpers shared by the modules.
 
 use windows::core::{Param, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DrawTextW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DT_NOPREFIX, FONT_WEIGHT, HDC, HFONT, OUT_DEFAULT_PRECIS,
+};
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
-    RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -183,9 +190,13 @@ pub fn process_image(h: HANDLE) -> Option<String> {
     ))
 }
 
+/// A FILETIME as one number: 100 ns steps.
+pub fn filetime(t: FILETIME) -> u64 {
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
+
 /// When a process started (as a FILETIME): with its id, that names it for good.
 pub fn process_started(h: HANDLE) -> Option<u64> {
-    use windows::Win32::Foundation::FILETIME;
     let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
     unsafe {
         windows::Win32::System::Threading::GetProcessTimes(
@@ -197,7 +208,7 @@ pub fn process_started(h: HANDLE) -> Option<u64> {
         )
     }
     .ok()?;
-    Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+    Some(filetime(created))
 }
 
 /// Full path of process `pid`'s exe.
@@ -303,32 +314,27 @@ fn reg_read(
     Some(size)
 }
 
+/// A number in the registry; `T` is as long as `kind` says.
+fn reg_number<T: Default>(
+    root: HKEY,
+    key: impl Param<PCWSTR>,
+    name: impl Param<PCWSTR>,
+    kind: REG_ROUTINE_FLAGS,
+) -> Option<T> {
+    let mut v = T::default();
+    let size = std::mem::size_of::<T>() as u32;
+    reg_read(root, key, name, kind, &mut v as *mut T as *mut _, size)?;
+    Some(v)
+}
+
 /// A REG_DWORD value.
 pub fn reg_dword(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<u32> {
-    let mut v = 0u32;
-    reg_read(
-        root,
-        key,
-        name,
-        RRF_RT_REG_DWORD,
-        &mut v as *mut u32 as *mut _,
-        4,
-    )?;
-    Some(v)
+    reg_number(root, key, name, RRF_RT_REG_DWORD)
 }
 
 /// A REG_QWORD value.
 pub fn reg_qword(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<u64> {
-    let mut v = 0u64;
-    reg_read(
-        root,
-        key,
-        name,
-        RRF_RT_REG_QWORD,
-        &mut v as *mut u64 as *mut _,
-        8,
-    )?;
-    Some(v)
+    reg_number(root, key, name, RRF_RT_REG_QWORD)
 }
 
 /// A REG_SZ value of up to 1023 characters.
@@ -364,6 +370,74 @@ pub fn reg_binary(
     )?;
     buf.truncate(got as usize);
     Some(buf)
+}
+
+/// Writes a value of the account's own registry, and makes its key if needed.
+pub fn reg_set(
+    key: impl Param<PCWSTR>,
+    name: &str,
+    kind: REG_VALUE_TYPE,
+    data: &[u8],
+) -> windows::core::Result<()> {
+    let mut h = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut h,
+            None,
+        )
+        .ok()?;
+        let r = RegSetValueExW(h, &HSTRING::from(name), None, kind, Some(data));
+        let _ = RegCloseKey(h);
+        r.ok()
+    }
+}
+
+/// A color as GDI wants it, without its opacity.
+pub fn colorref(c: crate::render::Rgba) -> COLORREF {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    COLORREF(b(c.0) | (b(c.1) << 8) | (b(c.2) << 16))
+}
+
+/// A GDI font, `px` high.
+pub fn font(px: i32, weight: FONT_WEIGHT, face: PCWSTR) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            face,
+        )
+    }
+}
+
+/// Text with GDI, in the font and color that `hdc` has.
+pub fn draw_text(hdc: HDC, text: &str, mut r: RECT, how: DRAW_TEXT_FORMAT) {
+    // DrawTextW reads the first unit even when the length is 0, and an empty
+    // Vec points nowhere.
+    if text.is_empty() {
+        return;
+    }
+    let mut t: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        DrawTextW(hdc, &mut t, &mut r, how | DT_NOPREFIX);
+    }
 }
 
 /// Registers window class `class` (a no-op if it already exists) with the

@@ -32,34 +32,26 @@ pub fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         let offset = out.len() as u32;
         let crc = crc32(data);
         let n = name.as_bytes();
-        let local = |v: &mut Vec<u8>| {
-            v.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            v.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
-            v.extend_from_slice(&0u16.to_le_bytes()); // stored
-            v.extend_from_slice(&0u16.to_le_bytes()); // time
-            v.extend_from_slice(&0x21u16.to_le_bytes()); // date: 1980-01-01
-            v.extend_from_slice(&crc.to_le_bytes());
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&(n.len() as u16).to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes());
-        };
-        local(&mut out);
+        // Both headers have these: version needed, UTF-8 names, stored, time,
+        // date (1980-01-01), checksum, both sizes and the length of the name.
+        let mut common = Vec::new();
+        for v in [20u16, 0x0800, 0, 0, 0x21] {
+            common.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, data.len() as u32, data.len() as u32] {
+            common.extend_from_slice(&v.to_le_bytes());
+        }
+        common.extend_from_slice(&(n.len() as u16).to_le_bytes());
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&common);
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
         out.extend_from_slice(n);
         out.extend_from_slice(data);
 
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&0x0800u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0x21u16.to_le_bytes());
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        central.extend_from_slice(&common);
         central.extend_from_slice(&[0u8; 8]); // extra, comment, disk, internal attrs
         central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
         central.extend_from_slice(&offset.to_le_bytes());

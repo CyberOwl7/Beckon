@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -52,12 +53,12 @@ pub fn memory() -> Memory {
             ..Default::default()
         };
         let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
-        let ok = GetProcessMemoryInfo(proc, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, m.cb)
-            .is_ok();
+        // It stays zero if this fails.
+        let _ = GetProcessMemoryInfo(proc, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, m.cb);
         Memory {
-            working_mb: if ok { mb(m.WorkingSetSize) } else { 0.0 },
-            peak_working_mb: if ok { mb(m.PeakWorkingSetSize) } else { 0.0 },
-            private_mb: if ok { mb(m.PrivateUsage) } else { 0.0 },
+            working_mb: mb(m.WorkingSetSize),
+            peak_working_mb: mb(m.PeakWorkingSetSize),
+            private_mb: mb(m.PrivateUsage),
             gdi: GetGuiResources(proc, GR_GDIOBJECTS),
             user: GetGuiResources(proc, GR_USEROBJECTS),
         }
@@ -67,6 +68,7 @@ pub fn memory() -> Memory {
 /// Logs memory use (from the main window's timer).
 pub fn log_memory() {
     let m = memory();
+    let (pictures, kb) = crate::snapshot::count();
     tracing::info!(
         "memory: working set {:.1} MB (peak {:.1}), private {:.1} MB, {} GDI / {} USER objects, {} window snapshots ({} KB), up {} min",
         m.working_mb,
@@ -74,8 +76,8 @@ pub fn log_memory() {
         m.private_mb,
         m.gdi,
         m.user,
-        crate::snapshot::count().0,
-        crate::snapshot::count().1,
+        pictures,
+        kb,
         elapsed_ms() / 60_000
     );
     tracing::info!("cpu counters:\n{}\n{}", counters(), threads());
@@ -84,6 +86,7 @@ pub fn log_memory() {
 /// A plain-text report for "Copy report".
 pub fn report() -> String {
     let m = memory();
+    let (pictures, kb) = crate::snapshot::count();
     let mut s = format!("Beckon {}\n", crate::report::BUILD);
     s.push_str("Startup:\n");
     if let Ok(p) = PHASES.lock() {
@@ -98,8 +101,8 @@ pub fn report() -> String {
         m.private_mb,
         m.gdi,
         m.user,
-        crate::snapshot::count().0,
-        crate::snapshot::count().1,
+        pictures,
+        kb,
         elapsed_ms() / 60_000
     ));
     s.push_str(&counters());
@@ -199,23 +202,25 @@ fn add(name: &'static str, calls: u64, cycles: u64, wall_us: u64) {
     }
 }
 
+/// The CPU time (user + kernel) in ms that a `Get...Times` function gives.
+fn cpu_ms(
+    read: impl FnOnce(
+        *mut FILETIME,
+        *mut FILETIME,
+        *mut FILETIME,
+        *mut FILETIME,
+    ) -> windows::core::Result<()>,
+) -> Option<u64> {
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    read(&mut start, &mut end, &mut kernel, &mut user).ok()?;
+    let ms = |t| crate::util::filetime(t) / 10_000;
+    Some(ms(kernel) + ms(user))
+}
+
 /// Process CPU time (user + kernel) in ms since start.
 fn process_cpu_ms() -> u64 {
-    use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetProcessTimes;
-    let (mut a, mut b, mut k, mut u) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
-    unsafe {
-        if GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).is_err() {
-            return 0;
-        }
-    }
-    ft(k) + ft(u)
+    cpu_ms(|s, e, k, u| unsafe { GetProcessTimes(GetCurrentProcess(), s, e, k, u) }).unwrap_or(0)
 }
 
 /// The counters as text lines, busiest first.
@@ -281,7 +286,7 @@ pub struct Bill(usize, u32);
 /// Call when GetMessage came back with `msg`, before handling it (its window
 /// may be gone afterwards).
 pub fn message_got(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Bill {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassLongPtrW, GetClassNameW, GCW_ATOM};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassLongPtrW, GCW_ATOM};
     let class = match msg.hwnd.is_invalid() {
         true => 0,
         false => unsafe { GetClassLongPtrW(msg.hwnd, GCW_ATOM) },
@@ -291,17 +296,12 @@ pub fn message_got(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Bill {
         m.wait += now.saturating_sub(m.at);
         m.at = now;
         m.at_time = Instant::now();
-        m.names.entry(class).or_insert_with(|| {
-            let mut buf = [0u16; 128];
-            let n = match class {
-                0 => 0,
-                _ => unsafe { GetClassNameW(msg.hwnd, &mut buf) },
-            };
-            match n {
-                0 => "(no window)".into(),
-                n => String::from_utf16_lossy(&buf[..n as usize]),
-            }
-        });
+        m.names
+            .entry(class)
+            .or_insert_with(|| match crate::util::class_name(msg.hwnd) {
+                n if n.is_empty() => "(no window)".into(),
+                n => n,
+            });
     });
     Bill(class, msg.message)
 }
@@ -398,7 +398,7 @@ fn start_module(thread: windows::Win32::Foundation::HANDLE) -> Option<String> {
 
 /// CPU time of each live thread, grouped by name (or start module), busiest first.
 pub fn threads() -> String {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
@@ -408,7 +408,6 @@ pub fn threads() -> String {
     };
     let pid = unsafe { GetCurrentProcessId() };
     let me = unsafe { GetCurrentThreadId() };
-    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
     let mut groups: Vec<(String, u64, u32)> = Vec::new();
     let mut live_ms = 0u64;
     unsafe {
@@ -423,14 +422,7 @@ pub fn threads() -> String {
         while ok {
             if e.th32OwnerProcessID == pid {
                 if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
-                    let (mut a, mut b, mut k, mut u) = (
-                        FILETIME::default(),
-                        FILETIME::default(),
-                        FILETIME::default(),
-                        FILETIME::default(),
-                    );
-                    if GetThreadTimes(h, &mut a, &mut b, &mut k, &mut u).is_ok() {
-                        let ms = ft(k) + ft(u);
+                    if let Some(ms) = cpu_ms(|s, e, k, u| GetThreadTimes(h, s, e, k, u)) {
                         live_ms += ms;
                         let named = GetThreadDescription(h)
                             .ok()

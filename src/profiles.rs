@@ -137,6 +137,10 @@ fn write(p: &Profile) -> bool {
     }
 }
 
+pub fn find(name: &str) -> Option<Profile> {
+    list().into_iter().find(|p| p.name == name)
+}
+
 /// Captures the current setup as a profile named `name` (replacing one with
 /// that name, keeping its hotkey). Returns the name used.
 pub fn save_current(name: Option<&str>) -> Option<String> {
@@ -154,23 +158,17 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
         .find(|p| p.name.eq_ignore_ascii_case(&name));
     let cfg = crate::config::Config::load().ok()?;
     let mut table = toml::Table::new();
-    if let Ok(toml::Value::Table(t)) = toml::Value::try_from(&cfg.bar) {
-        table.insert("bar".into(), toml::Value::Table(t));
+    if let Ok(t) = toml::Table::try_from(&cfg.bar) {
+        table.insert("bar".into(), t.into());
     }
-    let mut general = toml::Table::new();
-    general.insert(
-        "hide_in_fullscreen".into(),
-        toml::Value::Boolean(cfg.general.hide_in_fullscreen),
-    );
-    general.insert(
-        "middle_click_in_games".into(),
-        toml::Value::Boolean(cfg.general.middle_click_in_games),
-    );
-    general.insert(
-        "quiet_while_gaming".into(),
-        toml::Value::Boolean(cfg.general.quiet_while_gaming),
-    );
-    table.insert("general".into(), toml::Value::Table(general));
+    let mut general = toml::Table::try_from(&cfg.general).unwrap_or_default();
+    general.retain(|k, _| {
+        matches!(
+            k,
+            "hide_in_fullscreen" | "middle_click_in_games" | "quiet_while_gaming"
+        )
+    });
+    table.insert("general".into(), general.into());
     // A [theme] section, when there is one, goes along as written.
     if let Ok(raw) = std::fs::read_to_string(crate::paths::config_file()) {
         if let Ok(doc) = toml::from_str::<toml::Table>(&raw) {
@@ -182,8 +180,8 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
     // Without one, the defaults: switching to this profile then undoes a
     // custom theme another profile set.
     if !table.contains_key("theme") {
-        if let Ok(toml::Value::Table(t)) = toml::Value::try_from(&cfg.theme) {
-            table.insert("theme".into(), toml::Value::Table(t));
+        if let Ok(t) = toml::Table::try_from(&cfg.theme) {
+            table.insert("theme".into(), t.into());
         }
     }
     let out = crate::audio::endpoints(false)
@@ -213,7 +211,7 @@ pub fn save_current(name: Option<&str>) -> Option<String> {
 
 /// Switches to the profile named `name`.
 pub fn apply(name: &str) {
-    let Some(p) = list().into_iter().find(|p| p.name == name) else {
+    let Some(p) = find(name) else {
         return;
     };
     tracing::info!(profile = %p.name, "switching profile");
@@ -242,7 +240,7 @@ pub fn apply(name: &str) {
 }
 
 pub fn delete(name: &str) {
-    if let Some(p) = list().into_iter().find(|p| p.name == name) {
+    if let Some(p) = find(name) {
         let _ = std::fs::remove_file(&p.file);
     }
     if active().as_deref() == Some(name) {
@@ -288,7 +286,7 @@ pub fn rename(old: &str, new: &str) {
 }
 
 pub fn set_hotkey(name: &str, hotkey: &str) {
-    if let Some(mut p) = list().into_iter().find(|p| p.name == name) {
+    if let Some(mut p) = find(name) {
         p.hotkey = hotkey.to_string();
         write(&p);
         crate::app::reapply_soon();

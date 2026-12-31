@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -55,7 +55,7 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// How many pictures are kept, and their size in KB.
 pub fn count() -> (usize, usize) {
-    store().lock().map_or((0, 0), |s| {
+    STORE.lock().map_or((0, 0), |s| {
         (
             s.len(),
             s.values().map(|v| v.bgra.len()).sum::<usize>() / 1024,
@@ -63,38 +63,40 @@ pub fn count() -> (usize, usize) {
     })
 }
 
-fn store() -> &'static Mutex<HashMap<isize, Snap>> {
-    static S: OnceLock<Mutex<HashMap<isize, Snap>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static STORE: LazyLock<Mutex<HashMap<isize, Snap>>> = LazyLock::new(Mutex::default);
 
 /// When each window was last pictured, also if nothing useful came out.
-fn tried() -> &'static Mutex<HashMap<isize, Instant>> {
-    static T: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static TRIED: LazyLock<Mutex<HashMap<isize, Instant>>> = LazyLock::new(Mutex::default);
 
 fn tried_within(h: isize, gap: Duration) -> bool {
-    tried()
+    TRIED
         .lock()
         .is_ok_and(|t| t.get(&h).is_some_and(|at| at.elapsed() < gap))
+}
+
+/// Whether the last picture of a window is newer than `gap`.
+fn pictured_within(h: isize, gap: Duration) -> bool {
+    STORE
+        .lock()
+        .is_ok_and(|s| s.get(&h).is_some_and(|x| x.taken.elapsed() < gap))
+}
+
+fn alive(h: isize) -> bool {
+    unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() }
 }
 
 /// A capture request: window and when to take it.
 type Job = (isize, Instant);
 
-fn worker() -> &'static Mutex<Option<Sender<Job>>> {
-    static W: OnceLock<Mutex<Option<Sender<Job>>>> = OnceLock::new();
-    W.get_or_init(|| Mutex::new(None))
-}
+static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
 /// Drops the pictures of windows that were closed.
 pub fn prune() {
-    if let Ok(mut t) = tried().lock() {
-        t.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    if let Ok(mut t) = TRIED.lock() {
+        t.retain(|k, _| alive(*k));
     }
-    if let Ok(mut s) = store().lock() {
-        s.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    if let Ok(mut s) = STORE.lock() {
+        s.retain(|k, _| alive(*k));
     }
 }
 
@@ -104,17 +106,17 @@ pub fn set_enabled(on: bool) {
     if on {
         start();
     } else {
-        if let Ok(mut s) = store().lock() {
+        if let Ok(mut s) = STORE.lock() {
             s.clear();
         }
-        if let Ok(mut t) = tried().lock() {
+        if let Ok(mut t) = TRIED.lock() {
             t.clear();
         }
     }
 }
 
 fn start() {
-    let Ok(mut w) = worker().lock() else { return };
+    let Ok(mut w) = WORKER.lock() else { return };
     if w.is_some() {
         return;
     }
@@ -181,7 +183,7 @@ fn request_at(hwnd: HWND, at: Instant) {
     if !ENABLED.load(Ordering::Relaxed) || hwnd.is_invalid() {
         return;
     }
-    if let Ok(w) = worker().lock() {
+    if let Ok(w) = WORKER.lock() {
         if let Some(tx) = w.as_ref() {
             let _ = tx.send((hwnd.0 as isize, at));
         }
@@ -200,11 +202,7 @@ pub fn on_foreground(hwnd: HWND) {
     }
     // And the new one once it has drawn itself, so it has a picture even if
     // it is minimized soon (a minimized window can't be pictured).
-    let recent = store().lock().is_ok_and(|s| {
-        s.get(&(hwnd.0 as isize))
-            .is_some_and(|x| x.taken.elapsed() < FOCUS_GAP)
-    });
-    if !recent {
+    if !pictured_within(hwnd.0 as isize, FOCUS_GAP) {
         request_at(hwnd, Instant::now() + AFTER_FOCUS);
     }
 }
@@ -241,15 +239,10 @@ fn capture(h: isize, own_pid: u32) {
             return;
         }
     }
-    let recent = store()
-        .lock()
-        .ok()
-        .and_then(|s| s.get(&h).map(|x| x.taken.elapsed() < MIN_GAP))
-        .unwrap_or(false);
-    if recent {
+    if pictured_within(h, MIN_GAP) {
         return;
     }
-    if let Ok(mut t) = tried().lock() {
+    if let Ok(mut t) = TRIED.lock() {
         t.insert(h, Instant::now());
     }
     let Some((bgra, w, h_px)) = (unsafe { grab(hwnd) }) else {
@@ -259,13 +252,13 @@ fn capture(h: isize, own_pid: u32) {
         // A black or empty picture is worse than an older real one.
         return;
     }
-    if let Ok(mut s) = store().lock() {
+    if let Ok(mut s) = STORE.lock() {
         // Turned off while this picture was taken: keep nothing.
         if !ENABLED.load(Ordering::Relaxed) {
             s.clear();
             return;
         }
-        s.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+        s.retain(|k, _| alive(*k));
         s.insert(
             h,
             Snap {
@@ -421,7 +414,7 @@ pub fn normal_size(hwnd: HWND) -> Option<(i32, i32)> {
 
 /// The saved picture's size, if there is one.
 pub fn size_of(hwnd: HWND) -> Option<(u32, u32)> {
-    store()
+    STORE
         .lock()
         .ok()
         .and_then(|s| s.get(&(hwnd.0 as isize)).map(|x| (x.w, x.h)))
@@ -437,7 +430,7 @@ thread_local! {
 pub fn bitmap(hwnd: HWND) -> Option<(ID2D1Bitmap, f32, f32)> {
     let key = hwnd.0 as isize;
     let (bgra, w, h, seq) = {
-        let s = store().lock().ok()?;
+        let s = STORE.lock().ok()?;
         let x = s.get(&key)?;
         (x.bgra.clone(), x.w, x.h, x.seq)
     };
@@ -454,7 +447,7 @@ pub fn bitmap(hwnd: HWND) -> Option<(ID2D1Bitmap, f32, f32)> {
     let b = gfx.bitmap_from_bgra(w, h, &bgra)?;
     BITMAPS.with(|m| {
         let mut m = m.borrow_mut();
-        m.retain(|k, _| store().lock().is_ok_and(|s| s.contains_key(k)));
+        m.retain(|k, _| STORE.lock().is_ok_and(|s| s.contains_key(k)));
         m.insert(key, (gid, seq, b.clone()));
     });
     Some((b, w as f32, h as f32))
@@ -500,9 +493,9 @@ mod tests {
     fn a_window_counts_as_pictured_for_a_while() {
         let h = 0x7FFF_0001;
         assert!(!tried_within(h, PREVIEW_GAP));
-        tried().lock().unwrap().insert(h, Instant::now());
+        TRIED.lock().unwrap().insert(h, Instant::now());
         assert!(tried_within(h, PREVIEW_GAP));
         assert!(!tried_within(h, Duration::ZERO));
-        tried().lock().unwrap().remove(&h);
+        TRIED.lock().unwrap().remove(&h);
     }
 }

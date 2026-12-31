@@ -81,6 +81,26 @@ fn notify(bar: &Bar, code: usize, l: isize) {
     }
 }
 
+/// Notifies every bar but `me`.
+fn tell_others(me: isize, code: usize, l: isize) {
+    BARS.with(|b| {
+        b.borrow()
+            .iter()
+            .filter(|b| b.hwnd != me)
+            .for_each(|b| notify(b, code, l))
+    });
+}
+
+/// Takes bars off the list; true if there were any.
+fn drop_bars(gone: impl Fn(&Bar) -> bool) -> bool {
+    BARS.with(|b| {
+        let mut bars = b.borrow_mut();
+        let n = bars.len();
+        bars.retain(|b| !gone(b));
+        n != bars.len()
+    })
+}
+
 /// Moves `rc` off the space other bars on the same edge of the same monitor
 /// already hold, where they overlap it. A bar on a monitor above or beside is
 /// no reason to move: pushing it would push back, without end.
@@ -166,13 +186,7 @@ fn update_work_area_soon() {
 /// rectangle, written back.
 pub fn handle(msg: u32, abd: &mut APPBARDATA) -> usize {
     let me = crate::util::hwnd_to_isize(abd.hWnd);
-    let dropped = BARS.with(|b| {
-        let mut bars = b.borrow_mut();
-        let n = bars.len();
-        bars.retain(|b| alive(b.hwnd));
-        n != bars.len()
-    });
-    if dropped {
+    if drop_bars(|b| !alive(b.hwnd)) {
         // An app closed without removing its bar: give its space back.
         update_work_area_soon();
     }
@@ -191,15 +205,10 @@ pub fn handle(msg: u32, abd: &mut APPBARDATA) -> usize {
             1
         }),
         ABM_REMOVE => {
-            let removed = BARS.with(|b| {
-                let mut bars = b.borrow_mut();
-                let n = bars.len();
-                bars.retain(|b| b.hwnd != me);
-                n != bars.len()
-            });
+            let removed = drop_bars(|b| b.hwnd == me);
             if removed {
                 update_work_area_soon();
-                BARS.with(|b| b.borrow().iter().for_each(|b| notify(b, ABN_POSCHANGED, 0)));
+                tell_others(0, ABN_POSCHANGED, 0);
             }
             removed as usize
         }
@@ -210,8 +219,7 @@ pub fn handle(msg: u32, abd: &mut APPBARDATA) -> usize {
         ABM_SETPOS => {
             let known = BARS.with(|b| {
                 let mut bars = b.borrow_mut();
-                let snapshot = bars.clone();
-                adjust(&snapshot, me, abd.uEdge, &mut abd.rc);
+                adjust(&bars, me, abd.uEdge, &mut abd.rc);
                 match bars.iter_mut().find(|b| b.hwnd == me) {
                     Some(bar) => {
                         let changed = bar.rect != abd.rc || bar.edge != abd.uEdge;
@@ -225,12 +233,7 @@ pub fn handle(msg: u32, abd: &mut APPBARDATA) -> usize {
             match known {
                 Some(true) => {
                     update_work_area_soon();
-                    BARS.with(|b| {
-                        b.borrow()
-                            .iter()
-                            .filter(|b| b.hwnd != me)
-                            .for_each(|b| notify(b, ABN_POSCHANGED, 0))
-                    });
+                    tell_others(me, ABN_POSCHANGED, 0);
                     1
                 }
                 Some(false) => 1,
@@ -359,11 +362,7 @@ fn view_holds<T>(p: *const std::ffi::c_void) -> bool {
 pub fn tick() {
     let now = crate::gamemode::fullscreen_now();
     if FULLSCREEN.with(|f| f.replace(now)) != now {
-        BARS.with(|b| {
-            b.borrow()
-                .iter()
-                .for_each(|b| notify(b, ABN_FULLSCREENAPP, now as isize))
-        });
+        tell_others(0, ABN_FULLSCREENAPP, now as isize);
     }
 }
 

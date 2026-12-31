@@ -594,11 +594,7 @@ pub fn from_outside(hide_apps: bool) -> String {
 pub fn command(file: Option<String>, hide_apps: bool) -> bool {
     let quiet = file.is_some();
     let path = file.map_or_else(
-        || {
-            std::env::var_os("USERPROFILE")
-                .map_or_else(std::env::temp_dir, PathBuf::from)
-                .join("beckon-report.txt")
-        },
+        || crate::paths::env_folder("USERPROFILE").join("beckon-report.txt"),
         PathBuf::from,
     );
     let saved = save(&path, &from_outside(hide_apps));
