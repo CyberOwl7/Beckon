@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::ZoneTrigger;
@@ -45,6 +45,8 @@ struct Drag {
     auto: bool,
     /// A right-click showed or hid the zones; that wins from then on.
     manual: Option<bool>,
+    /// Where the pointer was when last looked at.
+    at: Option<POINT>,
     timer: usize,
 }
 
@@ -235,6 +237,7 @@ pub fn started(hwnd: HWND, press: POINT, options: Options) {
             restored,
             auto,
             manual: None,
+            at: None,
             timer,
         })
     });
@@ -296,6 +299,16 @@ fn tick() {
             }
             return None;
         }
+        // These keys end the move, and Windows then puts the pointer back
+        // where it was before it. Looked at after the pointer, so a place
+        // from before the key still counts.
+        if [VK_RETURN, VK_ESCAPE]
+            .into_iter()
+            .any(crate::winkey::key_held)
+        {
+            return None;
+        }
+        d.at = Some(p);
         let now = outer(d.hwnd);
         let has_moved = moved(&d.start, &now);
         let auto = d.auto
@@ -384,7 +397,10 @@ pub fn ended(p: POINT) {
         return;
     };
     mouse::set_resizing(false);
-    let cancelled = mouse::drag_cancelled();
+    let by_key = mouse::ended_by_key();
+    // Esc may be up again by now, but the window is back.
+    let cancelled = mouse::drag_cancelled() || (by_key && outer(d.hwnd) == d.start);
+    let p = d.at.filter(|_| by_key).unwrap_or(p);
     let mut target = None;
     let mut fading = false;
     if overlay::drag_active() {
@@ -545,6 +561,49 @@ mod tests {
         pump(400);
         assert_eq!(outer(h), rect(200, 100, 500, 300));
         assert!(zoned::size_before(h).is_none());
+        close(h);
+    }
+
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_keyboard_move_lands_where_the_zones_were_lit() {
+        use crate::zoned::test_window::{close, open_app, pump, rect};
+        let go = |x, y| unsafe { SetCursorPos(x, y).unwrap() };
+        let o = Options {
+            theme: Theme::current(crate::config::ThemeMode::Dark, false),
+            gap: 0,
+            trigger: ZoneTrigger::Click,
+            together: true,
+        };
+        let h = open_app(rect(50, 50, 350, 250), 100);
+        let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 40;
+        go(60, 60);
+        started(h, util::pointer(), o);
+        // By hand: the test's own window is no app's.
+        toggle();
+        layout::move_outer(h, rect(right - 200, 100, right + 100, 300));
+        go(right, 300);
+        pump(100);
+        let lit = overlay::drag_target().expect("the zones are up");
+        assert!(lit.left > 60);
+        // Enter: Windows puts the pointer back first.
+        go(60, 60);
+        mouse::test_ended_by_key(true);
+        ended(util::pointer());
+        pump(400);
+        assert_eq!(layout::visible_frame(h), lit);
+        // Esc: the window is back too, and stays there.
+        let was = outer(h);
+        started(h, util::pointer(), o);
+        toggle();
+        layout::move_outer(h, rect(50, 50, 350, 250));
+        pump(100);
+        layout::move_outer(h, was);
+        ended(util::pointer());
+        pump(400);
+        assert_eq!(outer(h), was);
+        assert!(zoned::size_before(h).is_some());
+        mouse::test_ended_by_key(false);
         close(h);
     }
 

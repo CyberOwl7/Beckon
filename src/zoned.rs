@@ -509,7 +509,10 @@ pub mod test_window {
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
             let mut m = MSG::default();
-            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // Without a desktop to draw on, a fade asks for frames forever.
+            while Instant::now() < end
+                && unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool()
+            {
                 unsafe { DispatchMessageW(&m) };
             }
             std::thread::sleep(Duration::from_millis(5));
