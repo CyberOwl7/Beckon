@@ -55,9 +55,11 @@ thread_local! {
     static SWALLOW_MUP: Cell<bool> = const { Cell::new(false) };
     static SWALLOW_RUP: Cell<bool> = const { Cell::new(false) };
     static LEFT_DOWN: Cell<bool> = const { Cell::new(false) };
-    /// Where the left button last went down, and was let go since.
-    static LEFT_AT: Cell<(POINT, Option<POINT>)> =
+    /// Where the left button last went down, and was let go since, and when.
+    static LEFT_AT: Cell<(POINT, Option<(POINT, u32)>)> =
         const { Cell::new((POINT { x: 0, y: 0 }, None)) };
+    /// When the last window move began.
+    static MOVE_BEGAN: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The window the left button last went down on, as it was then.
@@ -464,7 +466,7 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
         }
         WM_LBUTTONUP => {
             LEFT_DOWN.with(|c| c.set(false));
-            LEFT_AT.with(|c| c.set((c.get().0, Some(info.pt))));
+            LEFT_AT.with(|c| c.set((c.get().0, Some((info.pt, info.time)))));
             ARMED.store(false, Relaxed);
             if let Some(p) = press().as_mut() {
                 p.up = true;
@@ -549,6 +551,14 @@ fn handle(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
     false
 }
 
+/// Where the button was let go, if that was after the move began: a window can
+/// also be moved with the keyboard, long after the last click.
+fn let_go_in_move(let_go: Option<(POINT, u32)>, began: u32) -> Option<POINT> {
+    let (at, when) = let_go?;
+    // Both are the clock of messages, which starts over after 49 days.
+    ((when.wrapping_sub(began) as i32) > 0).then_some(at)
+}
+
 unsafe extern "system" fn movesize_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -556,7 +566,7 @@ unsafe extern "system" fn movesize_proc(
     id_object: i32,
     _id_child: i32,
     _thread: u32,
-    _time: u32,
+    time: u32,
 ) {
     if id_object != OBJID_WINDOW.0 {
         return;
@@ -566,6 +576,7 @@ unsafe extern "system" fn movesize_proc(
             RESIZING.store(false, Relaxed);
             ARMED.store(false, Relaxed);
             MOVING.store(hwnd.0 as isize, Relaxed);
+            MOVE_BEGAN.with(|c| c.set(time));
             let at = if left_really_down() {
                 LEFT_AT.with(|c| c.get().0)
             } else {
@@ -578,8 +589,8 @@ unsafe extern "system" fn movesize_proc(
             // Letting go ends a drag; still holding, it was Esc.
             DRAG_CANCELLED.store(left_really_down(), Relaxed);
             // Where the button was let go: the pointer may have moved on.
-            let at = LEFT_AT
-                .with(|c| c.get().1)
+            let let_go = LEFT_AT.with(|c| c.get().1);
+            let at = let_go_in_move(let_go, MOVE_BEGAN.with(Cell::get))
                 .unwrap_or_else(crate::util::pointer);
             post(Action::DragEnded, at);
         }
@@ -684,5 +695,16 @@ mod tests {
         }
         // Explorer still gets the release it is owed.
         assert!(after_lost_release(Held::Handed) == Held::UpOwed);
+    }
+
+    #[test]
+    fn an_old_click_does_not_end_a_keyboard_move() {
+        let p = POINT { x: 5, y: 6 };
+        assert_eq!(let_go_in_move(Some((p, 900)), 1000), None);
+        assert_eq!(let_go_in_move(Some((p, 1200)), 1000), Some(p));
+        assert_eq!(let_go_in_move(None, 1000), None);
+        // The clock starts over in between.
+        assert_eq!(let_go_in_move(Some((p, 20)), u32::MAX - 20), Some(p));
+        assert_eq!(let_go_in_move(Some((p, u32::MAX - 20)), 20), None);
     }
 }
