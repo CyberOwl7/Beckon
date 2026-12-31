@@ -4,9 +4,7 @@
 //! each belongs to are kept, in `%LOCALAPPDATA%\Beckon\badges.toml`.
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Badges from before a longer break are not shown again: the app may have
@@ -96,30 +94,11 @@ fn just_now(stopped: u64, now: u64) -> bool {
 /// The process of a window and when it started; None if the window is gone.
 fn owner(window: isize) -> Option<(u32, u64)> {
     let pid = crate::util::pid_of(crate::util::isize_to_hwnd(window));
-    unsafe {
-        if pid == 0 {
-            return None;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let started = crate::util::process_started(process);
-        let _ = CloseHandle(process);
-        Some((pid, started?))
+    if pid == 0 {
+        return None;
     }
-}
-
-fn header(width: i32, height: i32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // from the top row down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    let started = crate::util::with_process(pid, crate::util::process_started)??;
+    Some((pid, started))
 }
 
 fn picture_of(icon: HICON) -> Option<Picture> {
@@ -147,7 +126,7 @@ fn picture_of(icon: HICON) -> Option<Picture> {
                 0,
                 h as u32,
                 Some(pixels.as_mut_ptr() as *mut _),
-                &mut header(w, h),
+                &mut crate::util::top_down_bgra(w, h),
                 DIB_RGB_COLORS,
             );
             ReleaseDC(None, dc);
@@ -182,7 +161,7 @@ fn icon_of(p: &Picture) -> Option<HICON> {
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(
             None,
-            &header(p.width, p.height),
+            &crate::util::top_down_bgra(p.width, p.height),
             DIB_RGB_COLORS,
             &mut bits,
             None,
@@ -190,18 +169,7 @@ fn icon_of(p: &Picture) -> Option<HICON> {
         )
         .ok()?;
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        // The alpha says what shows: the mask is only there because it must be.
-        let none = vec![0u8; ((p.width + 15) / 16 * 2 * p.height) as usize];
-        let mask = CreateBitmap(p.width, p.height, 1, 1, Some(none.as_ptr() as *const _));
-        let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: true.into(),
-            hbmMask: mask,
-            hbmColor: color,
-            ..Default::default()
-        });
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        icon.ok()
+        crate::util::icon_from(color, p.width, p.height)
     }
 }
 

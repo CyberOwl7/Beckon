@@ -38,8 +38,6 @@ const TIMER_SAVE: usize = 3;
 const SAVE_AFTER_MS: u32 = 2000;
 const TBL_FIRST: u32 = WM_USER + 50;
 const TBL_LAST: u32 = WM_USER + 90;
-/// Thumbnail toolbar messages: add buttons, update buttons, set image list,
-/// tooltip, clip (undocumented; see thumbbar.rs).
 /// Our own: repaint the bars once after a burst of changes.
 const WM_REPAINT: u32 = WM_APP + 1;
 const TIMER_CHECK: usize = 1;
@@ -55,6 +53,13 @@ struct Badge {
     icon: HICON,
     /// Icon cache key; also orders badges (newest wins).
     key: u64,
+}
+
+impl Badge {
+    fn destroy(self) {
+        let _ = unsafe { DestroyIcon(self.icon) };
+        crate::icons::forget_key(self.key);
+    }
 }
 
 #[derive(Default)]
@@ -296,14 +301,7 @@ fn ensure_window() -> Option<HWND> {
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None).ok()?;
         let class = w!("BeckonTaskBand");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+        crate::util::register_class("BeckonTaskBand", Some(wndproc), Default::default()).ok()?;
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
@@ -352,10 +350,7 @@ fn destroy_window() {
 fn clear_badges() {
     let old: Vec<Badge> = with(|s| s.badges.drain().map(|(_, b)| b).collect());
     for b in old {
-        unsafe {
-            let _ = DestroyIcon(b.icon);
-            crate::icons::forget_key(b.key);
-        }
+        b.destroy();
     }
 }
 
@@ -400,18 +395,7 @@ fn restore_badges() {
 
 /// Every taskbar window (Explorer's and Beckon's tray host).
 fn tray_windows() -> Vec<HWND> {
-    let mut out = Vec::new();
-    let mut after: Option<HWND> = None;
-    unsafe {
-        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
-            if h.is_invalid() {
-                break;
-            }
-            out.push(h);
-            after = Some(h);
-        }
-    }
-    out
+    crate::util::windows_of_class(w!("Shell_TrayWnd")).collect()
 }
 
 /// Explorer's own task band window inside its taskbar.
@@ -517,11 +501,8 @@ fn request_repaint() {
 fn ask_repaint(full: bool) {
     let post = with(|s| {
         s.repaint_full |= full;
-        let p = !s.repaint_posted && s.hwnd.is_some();
-        if p {
-            s.repaint_posted = true;
-        }
-        s.hwnd.filter(|_| p)
+        s.hwnd
+            .filter(|_| !std::mem::replace(&mut s.repaint_posted, true))
     });
     if let Some(h) = post {
         crate::util::post(h, WM_REPAINT, 0, 0);
@@ -538,27 +519,19 @@ fn set_overlay(target: isize, icon: HICON) {
     } else {
         unsafe { CopyIcon(icon).ok() }
     };
-    let old = with(|s| {
-        if !s.badges_on {
-            return None;
+    let old = with(|s| match copy {
+        Some(c) => {
+            s.seq += 1;
+            let key = BADGE_KEY | s.seq;
+            s.badges.insert(target, Badge { icon: c, key })
         }
-        match copy {
-            Some(c) => {
-                s.seq += 1;
-                let key = BADGE_KEY | s.seq;
-                s.badges.insert(target, Badge { icon: c, key })
-            }
-            None => s.badges.remove(&target),
-        }
+        None => s.badges.remove(&target),
     });
     if !icon.is_invalid() || old.is_some() {
         badges_changed();
     }
     if let Some(b) = old {
-        unsafe {
-            let _ = DestroyIcon(b.icon);
-            crate::icons::forget_key(b.key);
-        }
+        b.destroy();
     }
     request_repaint();
 }
@@ -595,10 +568,7 @@ fn check() {
     }
     let changed = !gone.is_empty();
     for b in gone {
-        unsafe {
-            let _ = DestroyIcon(b.icon);
-            crate::icons::forget_key(b.key);
-        }
+        b.destroy();
     }
     if let (true, Some(ours)) = with(|s| (s.taken, s.hwnd)) {
         let lost = tray_windows()
@@ -694,8 +664,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     request_repaint();
                 }
                 if let Some(b) = with(|s| s.badges.remove(&target)) {
-                    let _ = DestroyIcon(b.icon);
-                    crate::icons::forget_key(b.key);
+                    b.destroy();
                     badges_changed();
                     request_repaint();
                 }

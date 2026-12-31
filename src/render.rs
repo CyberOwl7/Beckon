@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use windows::core::{Interface, HSTRING};
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::{
@@ -893,6 +893,20 @@ impl RectF {
     }
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+    /// A square of `size` in the middle.
+    pub fn centered(&self, size: f32) -> RectF {
+        let (x, y) = ((self.w - size) / 2.0, (self.h - size) / 2.0);
+        RectF::new(self.x + x, self.y + y, size, size)
+    }
+    /// Where it is on the screen, in a window at `origin` with `scale`.
+    pub fn to_screen(self, origin: (i32, i32), scale: f32) -> RECT {
+        RECT {
+            left: origin.0 + (self.x * scale) as i32,
+            top: origin.1 + (self.y * scale) as i32,
+            right: origin.0 + ((self.x + self.w) * scale) as i32,
+            bottom: origin.1 + ((self.y + self.h) * scale) as i32,
+        }
     }
     pub fn inset(&self, dx: f32, dy: f32) -> RectF {
         RectF::new(

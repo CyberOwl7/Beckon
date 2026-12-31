@@ -10,24 +10,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::state::State;
+use crate::util::{pid_of, windows_of_class};
 
 /// Every Explorer taskbar window: the primary one and one per extra monitor.
 pub fn taskbar_windows() -> Vec<HWND> {
-    let mut out = Vec::new();
-    unsafe {
-        if let Some(h) = primary() {
-            out.push(h);
-        }
-        let mut after: Option<HWND> = None;
-        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
-            if h.is_invalid() {
-                break;
-            }
-            out.push(h);
-            after = Some(h);
-        }
-    }
-    out
+    primary()
+        .into_iter()
+        .chain(windows_of_class(w!("Shell_SecondaryTrayWnd")))
+        .collect()
 }
 
 /// True if `hwnd` is one of Explorer's taskbar windows.
@@ -40,42 +30,17 @@ pub fn is_taskbar_window(hwnd: HWND) -> bool {
 /// tray host window of a running Beckon (same class name), whichever
 /// Beckon process asks. Used by the updater, a separate process.
 pub fn explorer_primary() -> Option<HWND> {
-    let beckon = crate::app::find_running().map(|h| crate::util::pid_of(h));
-    let me = std::process::id();
-    let mut after: Option<HWND> = None;
-    unsafe {
-        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
-            if h.is_invalid() {
-                break;
-            }
-            let pid = crate::util::pid_of(h);
-            if pid != me && Some(pid) != beckon {
-                return Some(h);
-            }
-            after = Some(h);
-        }
-    }
-    None
+    let beckon = crate::app::find_running().map(pid_of);
+    windows_of_class(w!("Shell_TrayWnd")).find(|h| {
+        let pid = pid_of(*h);
+        pid != std::process::id() && Some(pid) != beckon
+    })
 }
 
 /// Explorer's primary taskbar window. Beckon's own tray host uses the same
 /// class name, so windows of this process are skipped.
 pub fn primary() -> Option<HWND> {
-    let me = std::process::id();
-    let mut after: Option<HWND> = None;
-    unsafe {
-        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
-            if h.is_invalid() {
-                break;
-            }
-            let pid = crate::util::pid_of(h);
-            if pid != me {
-                return Some(h);
-            }
-            after = Some(h);
-        }
-    }
-    None
+    windows_of_class(w!("Shell_TrayWnd")).find(|h| pid_of(*h) != std::process::id())
 }
 
 fn appbar_data() -> APPBARDATA {

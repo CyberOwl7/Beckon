@@ -228,10 +228,10 @@ pub fn go_back(why: &str, end: bool) -> bool {
 /// The processes of the installed exe: Beckon and its guard.
 fn installed_pids() -> Vec<u32> {
     let exe = crate::install::installed_exe();
-    crate::quiet::processes()
+    crate::util::processes()
         .into_iter()
-        .filter(|(pid, name)| name == "beckon.exe" && *pid != std::process::id())
-        .map(|(pid, _)| pid)
+        .filter(|p| p.exe == "beckon.exe" && p.pid != std::process::id())
+        .map(|p| p.pid)
         .filter(|pid| {
             crate::util::exe_of_pid(*pid)
                 .is_some_and(|p| p.eq_ignore_ascii_case(&exe.to_string_lossy()))

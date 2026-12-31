@@ -532,7 +532,7 @@ fn outcome(hwnd: HWND, j: &Job) -> Outcome {
         unsafe { IsWindowVisible(hwnd).as_bool() } && !unsafe { IsIconic(hwnd).as_bool() };
     if on_screen {
         Outcome::Stayed
-    } else if !crate::quiet::processes().iter().any(|(_, e)| *e == j.exe) {
+    } else if !crate::util::processes().iter().any(|p| p.exe == j.exe) {
         Outcome::Quit
     } else if j.rule == Rule::Tray {
         Outcome::Tray

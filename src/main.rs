@@ -150,19 +150,24 @@ enum Mode {
     Help,
 }
 
+fn number<T: std::str::FromStr>(args: &[String], i: usize, missing: &str) -> Result<T, String> {
+    let n = args.get(i).and_then(|s| s.parse().ok());
+    n.ok_or_else(|| missing.to_string())
+}
+
+/// Ends the process now, not through the normal exit.
+fn end_now(code: u32) {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+}
+
 fn parse_args() -> Result<Mode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => Ok(Mode::Normal),
         Some("--guard") => {
-            let pid = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or("--guard needs a pid")?;
-            let hwnd = args
-                .get(2)
-                .and_then(|s| s.parse().ok())
-                .ok_or("--guard needs a window handle")?;
+            let pid = number(&args, 1, "--guard needs a pid")?;
+            let hwnd = number(&args, 2, "--guard needs a window handle")?;
             let shell = args.get(3).is_some_and(|s| s == "shell");
             Ok(Mode::Guard { pid, hwnd, shell })
         }
@@ -174,18 +179,12 @@ fn parse_args() -> Result<Mode, String> {
         Some("--shell-off") => Ok(Mode::ShellOff),
         Some("--explorer") => Ok(Mode::Explorer),
         Some("--explorer-helper") => {
-            let pid = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or("--explorer-helper needs a pid")?;
+            let pid = number(&args, 1, "--explorer-helper needs a pid")?;
             let restart = args.get(2).is_some_and(|s| s == "1");
             Ok(Mode::ExplorerHelper { pid, restart })
         }
         Some("--desktop") => Ok(Mode::Desktop {
-            pid: args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or("--desktop needs a pid")?,
+            pid: number(&args, 1, "--desktop needs a pid")?,
         }),
         Some("--restore") => Ok(Mode::Restore),
         Some("--quit") => Ok(Mode::Quit),
@@ -290,12 +289,7 @@ fn main() -> ExitCode {
             drop(_log);
             // Not the normal exit: unloading every program's menu add-ons
             // takes seconds, and any of them can hang there.
-            unsafe {
-                let _ = windows::Win32::System::Threading::TerminateProcess(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                    code,
-                );
-            }
+            end_now(code);
             ExitCode::FAILURE
         }
         Mode::Restore => {
@@ -431,12 +425,7 @@ fn main() -> ExitCode {
             // Windows tears the process down and can hang there for good.
             tracing::info!("exiting");
             drop(_log);
-            unsafe {
-                let _ = windows::Win32::System::Threading::TerminateProcess(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                    code,
-                );
-            }
+            end_now(code);
             if code == 0 {
                 ExitCode::SUCCESS
             } else {

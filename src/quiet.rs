@@ -16,9 +16,6 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessInformation, OpenProcess, ProcessMemoryPriority,
     ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS,
@@ -299,7 +296,7 @@ fn scan() {
     let mut added = 0;
     let mut denied: BTreeSet<String> = BTreeSet::new();
     let mut seen_alive: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for (pid, exe) in processes() {
+    for crate::util::Process { pid, exe, .. } in crate::util::processes() {
         seen_alive.insert(pid);
         if pid == me || known.contains(&pid) || !apps.contains(&exe) || !allowed(&exe) {
             continue;
@@ -332,32 +329,6 @@ fn scan() {
         tracing::info!(added, total = quieted_count(), "quiet: apps quieted");
         save_file();
     }
-}
-
-/// Running processes as (pid, lower-case file name).
-pub(crate) fn processes() -> Vec<(u32, String)> {
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-                let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
-                out.push((e.th32ProcessID, name));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
-    out
 }
 
 struct Denied;

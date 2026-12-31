@@ -123,55 +123,42 @@ pub enum Action {
 }
 
 impl Action {
+    /// The number of each action is its place here. Another version of Beckon
+    /// may be the one that posts them, so the places must stay.
+    const NUMBERED: [Action; 20] = [
+        Action::None,
+        Action::Menu(MenuSection::Full),
+        Action::Menu(MenuSection::Windows),
+        Action::Menu(MenuSection::QuickSettings),
+        Action::Menu(MenuSection::Apps),
+        Action::Menu(MenuSection::Layout),
+        Action::ZonesToggle,
+        Action::DragEnded,
+        Action::EscapeHatch,
+        Action::ZoneEditor,
+        Action::Start,
+        Action::StartFromKey,
+        Action::Mixer,
+        Action::Menu(MenuSection::Clipboard),
+        Action::Notes,
+        Action::MenuFromRightClick,
+        Action::DesktopRightClick,
+        Action::DesktopIcon,
+        Action::DragStarted,
+        Action::ZonedPress,
+    ];
+
     pub fn to_wparam(self) -> usize {
         match self {
-            Action::None => 0,
-            Action::Menu(MenuSection::Full) => 1,
-            Action::Menu(MenuSection::Windows) => 2,
-            Action::Menu(MenuSection::QuickSettings) => 3,
-            Action::Menu(MenuSection::Apps) => 4,
-            Action::Menu(MenuSection::Layout) => 5,
-            Action::ZonesToggle => 6,
-            Action::DragEnded => 7,
-            Action::EscapeHatch => 8,
-            Action::ZoneEditor => 9,
-            Action::Start => 10,
-            Action::StartFromKey => 11,
-            Action::Mixer => 12,
-            Action::Menu(MenuSection::Clipboard) => 13,
-            Action::Notes => 14,
-            Action::MenuFromRightClick => 15,
-            Action::DesktopRightClick => 16,
-            Action::DesktopIcon => 17,
-            Action::DragStarted => 18,
-            Action::ZonedPress => 19,
             Action::Profile(i) => 100 + i,
+            _ => Self::NUMBERED.iter().position(|a| *a == self).unwrap_or(0),
         }
     }
 
     pub fn from_wparam(v: usize) -> Action {
         match v {
-            1 => Action::Menu(MenuSection::Full),
-            2 => Action::Menu(MenuSection::Windows),
-            3 => Action::Menu(MenuSection::QuickSettings),
-            4 => Action::Menu(MenuSection::Apps),
-            5 => Action::Menu(MenuSection::Layout),
-            6 => Action::ZonesToggle,
-            7 => Action::DragEnded,
-            8 => Action::EscapeHatch,
-            9 => Action::ZoneEditor,
-            10 => Action::Start,
-            11 => Action::StartFromKey,
-            12 => Action::Mixer,
-            13 => Action::Menu(MenuSection::Clipboard),
-            14 => Action::Notes,
-            15 => Action::MenuFromRightClick,
-            16 => Action::DesktopRightClick,
-            17 => Action::DesktopIcon,
-            18 => Action::DragStarted,
-            19 => Action::ZonedPress,
-            n if (100..200).contains(&n) => Action::Profile(n - 100),
-            _ => Action::None,
+            100..200 => Action::Profile(v - 100),
+            _ => Self::NUMBERED.get(v).copied().unwrap_or(Action::None),
         }
     }
 }
@@ -324,6 +311,12 @@ pub fn main_hwnd() -> HWND {
     util::isize_to_hwnd(MAIN_HWND.with(|c| c.get()))
 }
 
+/// The lock screen, or sleep, kept key releases and pointer moves from the hooks.
+fn keys_forgotten() {
+    crate::hooks::forget_keys();
+    with_app(App::hooks_unseen);
+}
+
 /// Opens Beckon's settings.
 pub fn open_settings(main: HWND) {
     crate::settings::open(main);
@@ -335,7 +328,7 @@ thread_local! {
 
 /// Call before broadcasting TaskbarCreated ourselves, so we don't react to it.
 pub fn note_self_broadcast() {
-    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let now = util::now_ms();
     SELF_BROADCAST_AT.with(|c| c.set(now));
 }
 
@@ -346,7 +339,7 @@ fn batteries_changed() {
 }
 
 fn recent_self_broadcast() -> bool {
-    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let now = util::now_ms();
     let at = SELF_BROADCAST_AT.with(|c| c.get());
     at != 0 && now.saturating_sub(at) < 3000
 }
@@ -390,6 +383,12 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 impl App {
+    /// The hook watchdog starts over.
+    fn hooks_unseen(&mut self) {
+        self.hook_seen = None;
+        self.hook_blind = false;
+    }
+
     fn wants_taskbar_hidden(&self) -> bool {
         self.config.general.replace_taskbar && !self.paused && !self.bars_broken
     }
@@ -554,8 +553,7 @@ impl App {
         // is up. That is no move, and their input is hidden from the hooks.
         let pos = (!util::admin_in_front()).then(try_cursor_pos).flatten();
         let Some(pos) = pos else {
-            self.hook_seen = None;
-            self.hook_blind = false;
+            self.hooks_unseen();
             return;
         };
         let mut li = LASTINPUTINFO {
@@ -611,8 +609,7 @@ impl App {
         crate::trail::note("input was missed: the hooks are installed again");
         crate::hooks::renew_mouse();
         self.register_hooks();
-        self.hook_seen = None;
-        self.hook_blind = false;
+        self.hooks_unseen();
     }
 
     fn register_hooks(&mut self) {
@@ -1498,11 +1495,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // reached the keyboard hook.
         WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
             crate::trail::note("PC unlocked");
-            crate::hooks::forget_keys();
-            with_app(|a| {
-                a.hook_seen = None;
-                a.hook_blind = false;
-            });
+            keys_forgotten();
             LRESULT(0)
         }
         WM_POWERBROADCAST
@@ -1515,11 +1508,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if crate::battery::refresh_pc() {
                 batteries_changed();
             }
-            crate::hooks::forget_keys();
-            with_app(|a| {
-                a.hook_seen = None;
-                a.hook_blind = false;
-            });
+            keys_forgotten();
             LRESULT(1)
         }
         // The PC's own battery: its level, or the charger.
@@ -1689,16 +1678,7 @@ fn create_main_window() -> windows::core::Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = util::wide(util::MAIN_CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        if RegisterClassExW(&wc) == 0 {
-            return Err(windows::core::Error::from_thread());
-        }
+        util::register_class(util::MAIN_CLASS, Some(wndproc), Default::default())?;
         // A real (hidden) top-level window, not message-only: it must receive
         // broadcasts such as TaskbarCreated and WM_ENDSESSION.
         CreateWindowExW(
@@ -1918,26 +1898,24 @@ pub fn request_restore() {
     println!("Windows taskbar restored.");
 }
 
-/// `beckon --quit`: ask a running Beckon to shut down cleanly.
+fn post_quit(why: usize) -> bool {
+    find_running().is_some_and(|h| unsafe {
+        PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(why), LPARAM(0)).is_ok()
+    })
+}
+
 /// Asks a running Beckon to quit. Returns false if none is running.
 pub fn request_quit_quiet() -> bool {
-    match find_running() {
-        Some(h) => unsafe { PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(0), LPARAM(0)).is_ok() },
-        None => false,
-    }
+    post_quit(0)
 }
 
 /// The updater: asks a running Beckon to exit for the new version. A shell
 /// Beckon then exits without bringing Explorer back.
 pub fn request_quit_for_update() -> bool {
-    match find_running() {
-        Some(h) => unsafe {
-            PostMessageW(Some(h), WM_BECKON_QUIT, WPARAM(QUIT_FOR_UPDATE), LPARAM(0)).is_ok()
-        },
-        None => false,
-    }
+    post_quit(QUIT_FOR_UPDATE)
 }
 
+/// `beckon --quit`: ask a running Beckon to shut down cleanly.
 pub fn request_quit() {
     match find_running() {
         Some(h) => {

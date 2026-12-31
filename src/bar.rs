@@ -4,13 +4,13 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, MutexGuard};
 
-use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -262,7 +262,7 @@ fn draw_player(
 /// The virtual desktop button: the current desktop's number in a small frame.
 fn draw_desktops(p: &crate::render::Painter, r: RectF, current: usize, theme: &Theme) {
     let s = (r.h * 0.5).round();
-    let f = RectF::new(r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0, s, s);
+    let f = r.centered(s);
     p.stroke_round_rect(f, 3.0, theme.text_dim, 1.2);
     p.text(&(current + 1).to_string(), f, 10.5, 600, true, theme.text);
 }
@@ -410,6 +410,16 @@ enum DragItem {
     Task(isize),
     /// A tray icon, by tray id: from this bar, or from the ^ flyout.
     Tray(u64),
+}
+
+impl DragItem {
+    fn hit(self) -> Hit {
+        match self {
+            DragItem::Pin(i) => Hit::Pin(i),
+            DragItem::Task(h) => Hit::Task(h),
+            DragItem::Tray(id) => Hit::Tray(id),
+        }
+    }
 }
 
 /// Where a drag would drop if released now.
@@ -600,12 +610,17 @@ fn draw_settings(
     let color = theme.accent.fade(if w.minimized { 0.6 } else { 1.0 });
     let size = crate::render::bar_icon();
     p.scaled(r, press, || p.glyph(crate::gear::GLYPH, r, size, color));
-    let py = if edge_bottom {
+    let py = indicator_y(r, edge_bottom);
+    draw_running(p, r, py, 1, active, active_w, active_w * 0.35, theme);
+}
+
+/// Where the running indicator of a button goes, on the bar's screen-edge side.
+fn indicator_y(r: RectF, edge_bottom: bool) -> f32 {
+    if edge_bottom {
         r.y + r.h - 2.5
     } else {
         r.y - 0.5
-    };
-    draw_running(p, r, py, 1, active, active_w, active_w * 0.35, theme);
+    }
 }
 
 /// Running state of a pinned app: the indicator line under it (accent when in
@@ -623,18 +638,9 @@ fn draw_pin_running(
         return;
     }
     let icon = crate::render::bar_icon();
-    let ir = RectF::new(
-        r.x + (r.w - icon) / 2.0,
-        r.y + (r.h - icon) / 2.0,
-        icon,
-        icon,
-    );
+    let ir = r.centered(icon);
     crate::badges::draw(p, ir, windows, theme.bar_bg);
-    let py = if edge_bottom {
-        r.y + r.h - 2.5
-    } else {
-        r.y - 0.5
-    };
+    let py = indicator_y(r, edge_bottom);
     draw_running(
         p,
         r,
@@ -665,7 +671,6 @@ fn tray_slot() -> f32 {
     tray_icon() + 8.0
 }
 
-/// Draws a bar pin's icon in `r`.
 /// A window button's icon with its badges, in `ir`.
 fn draw_task_icon(
     p: &crate::render::Painter,
@@ -683,13 +688,9 @@ fn draw_task_icon(
     crate::badges::draw(p, ir, group, theme.bar_bg);
 }
 
+/// Draws a bar pin's icon in `r`.
 fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme: &Theme) {
-    let ir = RectF::new(
-        r.x + (r.w - crate::render::bar_icon()) / 2.0,
-        r.y + (r.h - crate::render::bar_icon()) / 2.0,
-        crate::render::bar_icon(),
-        crate::render::bar_icon(),
-    );
+    let ir = r.centered(crate::render::bar_icon());
     let bmp = if pin.group || crate::pins::is_url(&pin.target) {
         None
     } else {
@@ -702,10 +703,83 @@ fn draw_pin(p: &crate::render::Painter, pin: &crate::pins::Pin, r: RectF, theme:
     }
 }
 
+/// A bar pin's button, with the state of its app.
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_button(
+    p: &crate::render::Painter,
+    pin: &crate::pins::Pin,
+    r: RectF,
+    press: f32,
+    open: bool,
+    windows: &[isize],
+    active: Option<HWND>,
+    edge_bottom: bool,
+    active_w: f32,
+    theme: &Theme,
+) {
+    if open {
+        p.fill_round_rect(r, 6.0, theme.pressed);
+    }
+    if group_active(windows, active) {
+        p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    crate::badges::draw_attention(p, r, windows);
+    p.scaled(r, press, || draw_pin(p, pin, r, theme));
+    draw_pin_running(p, r, windows, active, edge_bottom, active_w, theme);
+}
+
+/// The Beckon button, with a dot while an update waits.
+fn draw_beckon(p: &crate::render::Painter, r: RectF, press: f32, theme: &Theme) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    p.scaled(r, press, || {
+        p.stroke_circle(cx, cy, r.h * 0.27, theme.accent, 1.8);
+        p.fill_circle(cx, cy, r.h * 0.10, theme.accent);
+    });
+    if crate::update::available().is_some() {
+        p.fill_circle(r.x + r.w - 6.0, r.y + 6.0, 3.5, theme.accent);
+    }
+}
+
+/// The bell, with a dot while there are notifications.
+fn draw_bell(p: &crate::render::Painter, r: RectF, press: f32, theme: &Theme) {
+    p.scaled(r, press, || {
+        p.glyph('\u{E7E7}', r, 14.0 * ui_k(), theme.text)
+    });
+    if crate::notes::count() > 0 {
+        let (x, y) = (r.x + r.w / 2.0 + 6.0, r.y + r.h / 2.0 - 6.0);
+        p.fill_circle(x, y, 3.5, theme.accent);
+    }
+}
+
+fn draw_tray_icon(p: &crate::render::Painter, icon: &crate::tray::TrayIcon, r: RectF, press: f32) {
+    let ir = r.centered(tray_icon());
+    if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ir.w)) {
+        p.scaled(ir, press, || p.bitmap(&b, ir, 1.0));
+    }
+}
+
+/// The button for the tray icons that are hidden.
+fn draw_overflow(
+    p: &crate::render::Painter,
+    r: RectF,
+    press: f32,
+    edge_bottom: bool,
+    theme: &Theme,
+) {
+    let g = if edge_bottom { '\u{E70E}' } else { '\u{E70D}' };
+    p.scaled(r, press, || p.glyph(g, r, 11.0, theme.text));
+}
+
+/// How wide `text` is on the bar; None without a graphics device.
+fn text_width(text: &str, size: f32) -> Option<f32> {
+    let g = crate::render::gfx()?;
+    let f = g.text_format(size, 400, true)?;
+    Some(g.measure(text, &f))
+}
+
 thread_local! {
     static BARS: RefCell<Vec<Bar>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
-    static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// The mixer lists every output device (config `[mixer] all_devices`).
     static MIXER_ALL: Cell<bool> = const { Cell::new(true) };
     /// The volume icon's last drawn state, to repaint when it changes elsewhere.
@@ -771,10 +845,21 @@ fn wake(which: impl Fn(isize, &Wake) -> bool) {
         !wakes
     });
     for h in woken {
-        unsafe {
-            SetTimer(Some(HWND(h as *mut _)), TIMER_POLL, POLL_FAST_MS, None);
-        }
+        poll_in(util::isize_to_hwnd(h), POLL_FAST_MS);
     }
+}
+
+/// Has a bar look at what it should do in `ms` milliseconds.
+fn poll_in(hwnd: HWND, ms: u32) {
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_POLL, ms, None);
+    }
+}
+
+/// Puts a bar above the other windows, without moving it.
+fn on_top(hwnd: HWND, also: SET_WINDOW_POS_FLAGS) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | also;
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
 }
 
 /// Wakes every sleeping bar (a reveal is pending for one of them).
@@ -862,14 +947,7 @@ fn keeps_up(r: RECT, m: RECT, bottom: bool, pt: POINT) -> bool {
         (m.top, r.bottom + 2)
     };
     let inside = pt.x >= r.left - 2 && pt.x < r.right + 2 && pt.y >= top && pt.y < bot;
-    let at_edge = pt.x >= m.left
-        && pt.x < m.right
-        && if bottom {
-            pt.y >= m.bottom - 1 && pt.y < m.bottom
-        } else {
-            pt.y == m.top
-        };
-    inside || at_edge
+    inside || in_edge_strip(m, bottom, 1, pt)
 }
 
 /// Whether `pt` is within `px` pixels of the bar's screen edge.
@@ -1044,9 +1122,7 @@ pub fn pointer_moved(pt: POINT) {
 fn woken(hwnd: HWND, why: usize, at: POINT) {
     // It may have gone back to sleep since the hook looked.
     sleeping().retain(|(h, _)| *h != hwnd.0 as isize);
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
-    }
+    poll_in(hwnd, POLL_FAST_MS);
     let now = std::time::Instant::now();
     if why == Woken::Left as usize {
         // It was on the bar until this move.
@@ -1219,13 +1295,14 @@ fn app_volume(hwnd: HWND, h: isize, delta: Option<i32>) {
         None => "This app hasn't played sound yet".to_string(),
     };
     repaint_all();
-    if let (Some(theme), Some(anchor)) = (
-        shared(|s| s.theme),
-        with_bar(hwnd, |b| {
-            (b.anchor_for(Hit::Task(h)), b.edge == Edge::Bottom)
-        }),
-    ) {
-        crate::trayui::show_tip(&tip, anchor.0, anchor.1, theme);
+    show_tip_on(hwnd, Hit::Task(h), &tip);
+}
+
+/// Shows a tip on one of a bar's buttons.
+fn show_tip_on(hwnd: HWND, hit: Hit, text: &str) {
+    let at = with_bar(hwnd, |b| (b.anchor_for(hit), b.edge == Edge::Bottom));
+    if let (Some(theme), Some((anchor, above))) = (shared(|s| s.theme), at) {
+        crate::trayui::show_tip(text, anchor, above, theme);
     }
 }
 
@@ -1264,9 +1341,7 @@ pub fn retract_all() {
                 bar.last_inside = long_ago;
                 bar.held_until = long_ago;
                 if bar.show_target > 0.0 {
-                    unsafe {
-                        SetTimer(Some(bar.hwnd), TIMER_POLL, USER_TIMER_MINIMUM, None);
-                    }
+                    poll_in(bar.hwnd, USER_TIMER_MINIMUM);
                 }
             }
         }
@@ -1336,7 +1411,7 @@ pub fn rebuild(cfg: &config::Bar, main: HWND) {
             pins: crate::pins::Pins::load().bar,
         })
     });
-    if let Err(e) = register_class() {
+    if let Err(e) = util::register_class(CLASS, Some(wndproc), CS_DBLCLKS) {
         tracing::error!("bar class registration failed: {e}");
         return;
     }
@@ -1460,21 +1535,16 @@ unsafe extern "system" fn repaint_timer(_: HWND, _: u32, _: usize, _: u32) {
 /// Today's date in full, the way Windows writes it, always with the weekday.
 fn full_date() -> String {
     let st = unsafe { GetLocalTime() };
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetDateFormatEx(None, DATE_LONGDATE, Some(&st), None, Some(&mut buf), None) };
-    let long = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
-    let n = unsafe {
-        GetDateFormatEx(
-            None,
-            ENUM_DATE_FORMATS_FLAGS(0),
-            Some(&st),
-            w!("dddd"),
-            Some(&mut buf),
-            None,
-        )
-    };
-    let weekday = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+    let long = date_text(&st, DATE_LONGDATE, PCWSTR::null());
+    let weekday = date_text(&st, ENUM_DATE_FORMATS_FLAGS(0), w!("dddd"));
     with_weekday(&long, &weekday)
+}
+
+/// A date the way Windows writes it, or in the `picture` given.
+fn date_text(st: &SYSTEMTIME, flags: ENUM_DATE_FORMATS_FLAGS, picture: PCWSTR) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetDateFormatEx(None, flags, Some(st), picture, Some(&mut buf), None) };
+    String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
 }
 
 /// Not every country's long date names the day.
@@ -1484,30 +1554,6 @@ fn with_weekday(date: &str, weekday: &str) -> String {
     } else {
         format!("{weekday}, {date}")
     }
-}
-
-fn register_class() -> windows::core::Result<()> {
-    if CLASS_REGISTERED.with(|c| c.get()) {
-        return Ok(());
-    }
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = util::wide(CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: util::pcwstr(&class),
-            ..Default::default()
-        };
-        if RegisterClassExW(&wc) == 0 {
-            return Err(windows::core::Error::from_thread());
-        }
-    }
-    CLASS_REGISTERED.with(|c| c.set(true));
-    Ok(())
 }
 
 fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::Result<Bar> {
@@ -1541,24 +1587,11 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     } else {
         DWMWCP_DONOTROUND
     };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        // No window border either: Windows 11 draws a 1 px outline on rounded
-        // windows, which stays put while the bar's content slides (it lagged
-        // behind the bar). DWMWA_BORDER_COLOR (34) = DWMWA_COLOR_NONE.
-        let none: u32 = 0xFFFF_FFFE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34),
-            &none as *const _ as *const _,
-            4,
-        );
-    }
+    crate::panel::set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner);
+    // No window border either: Windows 11 draws a 1 px outline on rounded
+    // windows, which stays put while the bar's content slides (it lagged
+    // behind the bar).
+    crate::panel::set(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
     apply_dark_mode(hwnd);
     if blur {
         enable_blur(hwnd);
@@ -1615,9 +1648,7 @@ fn create(monitor: Monitor, mode: BarMode, cfg: &config::Bar) -> windows::core::
     };
     bar.position(cfg);
     // Docked bars too: `pace_poll` slows the check down where little changes.
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_POLL, POLL_FAST_MS, None);
-    }
+    poll_in(hwnd, POLL_FAST_MS);
     let (w, h) = (
         bar.rect.right - bar.rect.left,
         bar.rect.bottom - bar.rect.top,
@@ -1650,15 +1681,7 @@ fn unregister_appbar(hwnd: HWND) {
 }
 
 fn apply_dark_mode(hwnd: HWND) {
-    let dark = BOOL::from(shared(|s| s.theme.dark).unwrap_or(true));
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-    }
+    crate::panel::dark_frame(hwnd, shared(|s| s.theme.dark).unwrap_or(true));
 }
 
 /// Blur behind the bar. Two methods exist; which one renders correctly on a
@@ -1775,14 +1798,13 @@ impl Bar {
             };
         }
         let pins = &self.layout.pins;
-        let groups = shared(|s| s.pins.clone()).unwrap_or_default();
         // Onto a group or folder pin (its middle half).
         for (r, i) in pins {
             if item == DragItem::Pin(*i) || x < r.x + r.w * 0.25 || x > r.x + r.w * 0.75 {
                 continue;
             }
             // Asked only for the pin under the pointer: it can touch the disk.
-            if groups.get(*i).is_some_and(|p| p.group || p.is_folder()) {
+            if shared(|s| s.pins.get(*i).is_some_and(|p| p.group || p.is_folder())) == Some(true) {
                 return (DropAt::Group(*i), None);
             }
             // Onto the middle of a plain pin: the two become a group.
@@ -1853,6 +1875,7 @@ impl Bar {
     fn grouped(
         &self,
         cfg: &crate::config::Bar,
+        pins: &[crate::pins::Pin],
     ) -> (
         Vec<crate::winlist::WindowInfo>,
         Vec<(isize, Vec<isize>)>,
@@ -1871,12 +1894,7 @@ impl Bar {
         let mut tasks: Vec<crate::winlist::WindowInfo> =
             all.iter().filter(|t| on_bar(t)).cloned().collect();
         apply_task_order(&mut tasks);
-        let pins = if cfg.hide_pins {
-            Vec::new()
-        } else {
-            shared(|s| s.pins.clone()).unwrap_or_default()
-        };
-        let g = crate::appgroup::build(&tasks, &all, &pins, cfg.group_windows);
+        let g = crate::appgroup::build(&tasks, &all, pins, cfg.group_windows);
         let members = g
             .tasks
             .iter()
@@ -1926,40 +1944,23 @@ impl Bar {
                 crate::tray::appbar(ABM_SETPOS, &mut abd);
                 abd.rc
             }
-            BarMode::Centered => {
+            BarMode::Centered | BarMode::Floating => {
                 let work = self.monitor.work;
                 let margin = (cfg.floating_margin as f32 * s).round() as i32;
                 let space = work.right - work.left;
-                let need = self.bar_px();
-                let width = if self.roomy {
+                let width = if self.mode == BarMode::Floating {
+                    let avail = space - 2 * margin;
+                    match cfg.floating_max_width {
+                        0 => avail,
+                        most => avail.min((most as f32 * s).round() as i32),
+                    }
+                } else if self.roomy {
                     let most = (m.right - m.left) * max_width_pct(cfg) / 100;
-                    roomy_width(space, most, need)
+                    roomy_width(space, most, self.bar_px())
                 } else {
-                    need
+                    self.bar_px()
                 };
                 let left = work.left + (space - width) / 2;
-                let top = if self.edge == Edge::Top {
-                    work.top + margin
-                } else {
-                    work.bottom - margin - h
-                };
-                RECT {
-                    left,
-                    top,
-                    right: left + width,
-                    bottom: top + h,
-                }
-            }
-            BarMode::Floating => {
-                let work = self.monitor.work;
-                let margin = (cfg.floating_margin as f32 * s).round() as i32;
-                let avail = (work.right - work.left) - 2 * margin;
-                let width = if cfg.floating_max_width > 0 {
-                    avail.min((cfg.floating_max_width as f32 * s).round() as i32)
-                } else {
-                    avail
-                };
-                let left = work.left + ((work.right - work.left) - width) / 2;
                 let top = if self.edge == Edge::Top {
                     work.top + margin
                 } else {
@@ -2229,17 +2230,7 @@ impl Bar {
             self.animating = true;
             // Sliding only moves the drawing, so raise the bar above other
             // topmost windows once, here.
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            on_top(self.hwnd, SET_WINDOW_POS_FLAGS(0));
         }
         crate::util::post(self.hwnd, WM_BAR_SLIDE, 0, 0);
     }
@@ -2345,17 +2336,7 @@ impl Bar {
         // Bars that don't auto-hide keep show_target at 1, so `reveal` leaves
         // them alone: this shows them.
         self.visible = true;
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        on_top(self.hwnd, SWP_SHOWWINDOW);
     }
 
     /// Auto-hide check, every 100 ms. Returns true if the bar started moving.
@@ -2523,9 +2504,7 @@ impl Bar {
         } else if self.show_target <= 0.0 {
             if self.edge_since.is_some() {
                 // The pointer is resting at a shared edge.
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_POLL, POLL_FAST_MS, None);
-                }
+                poll_in(self.hwnd, POLL_FAST_MS);
                 return;
             }
             Wake::AtEdge {
@@ -2547,9 +2526,7 @@ impl Bar {
                     },
                     |(next, _)| next,
                 );
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_POLL, next, None);
-                }
+                poll_in(self.hwnd, next);
                 return;
             }
             Wake::Leaves {
@@ -2575,9 +2552,7 @@ impl Bar {
             sleeping().retain(|x| x.0 != h);
         }
         let ms = if missed { POLL_FAST_MS } else { POLL_SLOW_MS };
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_POLL, ms, None);
-        }
+        poll_in(self.hwnd, ms);
     }
 
     /// Smart hide: does any app window on this monitor cover the bar's spot?
@@ -2602,17 +2577,7 @@ impl Bar {
         let mut buf = [0u16; 64];
         let n = unsafe { GetTimeFormatEx(None, TIME_NOSECONDS, Some(&st), None, Some(&mut buf)) };
         self.time = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
-        let n = unsafe {
-            GetDateFormatEx(
-                None,
-                ENUM_DATE_FORMATS_FLAGS(0),
-                Some(&st),
-                w!("ddd d MMM"),
-                Some(&mut buf),
-                None,
-            )
-        };
-        self.date = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+        self.date = date_text(&st, ENUM_DATE_FORMATS_FLAGS(0), w!("ddd d MMM"));
         // Fire again just after the next minute starts.
         let ms = (60 - st.wSecond as u32) * 1000 - st.wMilliseconds as u32 + 50;
         unsafe {
@@ -2645,63 +2610,25 @@ impl Bar {
         let left = (self.full_rect.left - self.rect.left) as f32 / s;
         let right = (self.full_rect.right - self.rect.left) as f32 / s;
         let x = off_the_ends(x, left, right);
-        if let Some((_, h)) = self.layout.tasks.iter().find(|(r, _)| r.contains(x, y)) {
-            return Some(Hit::Task(*h));
-        }
-        if let Some((_, i)) = self.layout.pins.iter().find(|(r, _)| r.contains(x, y)) {
-            return Some(Hit::Pin(*i));
-        }
-        if self.layout.desktops.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Desktops);
-        }
-        if self.layout.perf.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Perf);
-        }
-        if let Some(pl) = self.layout.player {
-            if pl.more.is_some_and(|r| r.contains(x, y)) {
-                return Some(Hit::MediaMore);
-            }
-            if pl.play.contains(x, y) {
-                return Some(Hit::MediaPlay);
-            }
-            if pl.info.contains(x, y) {
-                return Some(Hit::MediaInfo);
-            }
-        }
-        if let Some((_, id)) = self.layout.tray.iter().find(|(r, _)| r.contains(x, y)) {
-            return Some(Hit::Tray(*id));
-        }
-        if self.layout.overflow.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Overflow);
-        }
-        if self.layout.task_more.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::TaskMore);
-        }
-        if self.layout.bell.contains(x, y) {
-            return Some(Hit::Bell);
-        }
-        if self.layout.volume.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Volume);
-        }
-        if let Some(i) = self.layout.batteries.iter().position(|r| r.contains(x, y)) {
-            return Some(Hit::Battery(i));
-        }
-        if self.layout.privacy.is_some_and(|r| r.contains(x, y)) {
-            return Some(Hit::Privacy);
-        }
-        if self.layout.settings.is_some_and(|(r, _)| r.contains(x, y)) {
-            return Some(Hit::Settings);
-        }
-        if self.layout.beckon.contains(x, y) {
-            Some(Hit::Beckon)
-        } else if self.layout.clock.contains(x, y) {
-            Some(Hit::Clock)
-        } else {
-            None
-        }
+        let l = &self.layout;
+        let on = |r: &RectF| r.contains(x, y);
+        let first = |hits: &[Hit]| {
+            let mut hits = hits.iter().copied();
+            hits.find(|hit| self.hit_rect(*hit).is_some_and(|r| on(&r)))
+        };
+        let task = l.tasks.iter().find(|(r, _)| on(r));
+        let pin = || l.pins.iter().find(|(r, _)| on(r));
+        let tray = || l.tray.iter().find(|(r, _)| on(r));
+        task.map(|(_, h)| Hit::Task(*h))
+            .or_else(|| pin().map(|(_, i)| Hit::Pin(*i)))
+            .or_else(|| first(&[Hit::Desktops, Hit::Perf]))
+            .or_else(|| first(&[Hit::MediaMore, Hit::MediaPlay, Hit::MediaInfo]))
+            .or_else(|| tray().map(|(_, id)| Hit::Tray(*id)))
+            .or_else(|| first(&[Hit::Overflow, Hit::TaskMore, Hit::Bell, Hit::Volume]))
+            .or_else(|| l.batteries.iter().position(on).map(Hit::Battery))
+            .or_else(|| first(&[Hit::Privacy, Hit::Settings, Hit::Beckon, Hit::Clock]))
     }
 
-    /// Lays out and draws the bar. Returns false on GPU device loss.
     /// What the bar shows, from the last change (see `Model`).
     fn model(&mut self) -> Option<std::rc::Rc<Model>> {
         if let Some(m) = &self.model {
@@ -2713,7 +2640,6 @@ impl Bar {
                 s.theme,
             )
         })?;
-        let (tasks, members, pin_windows, settings) = self.grouped(&cfg);
         let (tray_shown, tray_hidden) = if !cfg.hide_tray {
             crate::tray::icons()
         } else {
@@ -2724,6 +2650,7 @@ impl Bar {
         } else {
             shared(|s| s.pins.clone()).unwrap_or_default()
         };
+        let (tasks, members, pin_windows, settings) = self.grouped(&cfg, &pins);
         let m = std::rc::Rc::new(Model {
             desk: desktops_shown(&cfg),
             batteries: crate::battery::for_bar(&cfg).0,
@@ -2741,6 +2668,7 @@ impl Bar {
         Some(m)
     }
 
+    /// Lays out and draws the bar. Returns false on GPU device loss.
     fn render(&mut self) -> bool {
         self.step_press();
         if self.mode == BarMode::Centered {
@@ -2788,74 +2716,54 @@ impl Bar {
         };
         let press = self.press;
         let give = |hit: Hit| press_scale(press, hit);
-        let date = self.date.clone();
-        let mut clock = RectF::default();
-        let mut task_rects: Vec<(RectF, isize)> = Vec::new();
-        let mut tray_rects: Vec<(RectF, u64)> = Vec::new();
-        let mut overflow_rect: Option<RectF> = None;
-        let mut bell = RectF::default();
-        let mut volume_rect = None;
-        let mut privacy_rect = None;
-        let mut battery_rects: Vec<RectF> = Vec::new();
-        let mut settings_rect = None;
+        let edge_bottom = self.edge == Edge::Bottom;
+        let mut layout = Layout {
+            beckon,
+            ..Default::default()
+        };
         let privacy = privacy_shown(cfg);
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
-        let mut pin_rects: Vec<(RectF, usize)> = Vec::new();
         let desk = m.desk;
-        let mut desk_rect: Option<RectF> = None;
         let player = player_shown(cfg);
-        let mut player_rects: Option<PlayerRects> = None;
         let perf = perf_shown(cfg);
-        let mut perf_rect: Option<RectF> = None;
         let ok = surface.draw(self.monitor.dpi as f32, |p| {
             let bg = RectF::new(0.0, 0.0, w, h);
             let radius = if floating { 8.0 } else { 0.0 };
             // No outline: Yae doesn't want one.
             p.fill_round_rect(bg, radius, theme.bar_bg);
 
-            let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
-            p.scaled(beckon, give(Hit::Beckon), || {
-                p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
-                p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
-            });
-            if crate::update::available().is_some() {
-                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
-            }
+            draw_beckon(p, beckon, give(Hit::Beckon), &theme);
             let mut pins_end = beckon.x + beckon.w;
             for (i, pin) in bar_pins.iter().enumerate() {
                 let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
                 pins_end = r.x + r.w;
-                if open_pin == Some(i) {
-                    p.fill_round_rect(r, 6.0, theme.pressed);
-                }
                 let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                if group_active(running, active) {
-                    p.fill_round_rect(r, 6.0, theme.hover);
-                }
-                crate::badges::draw_attention(p, r, running);
-                p.scaled(r, give(Hit::Pin(i)), || draw_pin(p, pin, r, &theme));
-                draw_pin_running(
+                let (press, open) = (give(Hit::Pin(i)), open_pin == Some(i));
+                draw_pin_button(
                     p,
+                    pin,
                     r,
+                    press,
+                    open,
                     running,
                     active,
-                    self.edge == Edge::Bottom,
+                    edge_bottom,
                     16.0,
                     &theme,
                 );
-                pin_rects.push((r, i));
+                layout.pins.push((r, i));
             }
             if let Some((_, cur)) = desk {
                 let r = RectF::new(pins_end + 2.0, pad, beckon.w, beckon.h);
                 pins_end = r.x + r.w;
                 p.scaled(r, give(Hit::Desktops), || draw_desktops(p, r, cur, &theme));
-                desk_rect = Some(r);
+                layout.desktops = Some(r);
             }
 
             let text_w = if two_lines {
                 p.measure(&self.time, time_size, 400)
-                    .max(p.measure(&date, date_size, 400))
+                    .max(p.measure(&self.date, date_size, 400))
             } else {
                 p.measure(&clock_text, time_size, 400)
             };
@@ -2864,7 +2772,8 @@ impl Bar {
             } else {
                 text_w.ceil() + 20.0
             };
-            clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
+            let clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
+            layout.clock = clock;
 
             // Right group, right to left: Beckon's settings while open, bell,
             // tray icons, overflow chevron.
@@ -2874,24 +2783,14 @@ impl Bar {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
                 at(p, spot(Hit::Settings), r);
-                let bottom = self.edge == Edge::Bottom;
-                draw_settings(p, r, win, give(Hit::Settings), bottom, 16.0, &theme);
+                draw_settings(p, r, win, give(Hit::Settings), edge_bottom, 16.0, &theme);
                 p.end_shift();
-                settings_rect = Some((r, win.hwnd.0 as isize));
+                layout.settings = Some((r, win.hwnd.0 as isize));
             }
-            bell = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+            let bell = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
+            layout.bell = bell;
             at(p, spot(Hit::Bell), bell);
-            p.scaled(bell, give(Hit::Bell), || {
-                p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
-            });
-            if crate::notes::count() > 0 {
-                p.fill_circle(
-                    bell.x + bell.w / 2.0 + 6.0,
-                    bell.y + bell.h / 2.0 - 6.0,
-                    3.5,
-                    theme.accent,
-                );
-            }
+            draw_bell(p, bell, give(Hit::Bell), &theme);
             p.end_shift();
             x = bell.x - 4.0;
             if cfg.volume_icon {
@@ -2900,7 +2799,7 @@ impl Bar {
                 at(p, spot(Hit::Volume), r);
                 p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
                 p.end_shift();
-                volume_rect = Some(r);
+                layout.volume = Some(r);
             }
             for b in m.batteries.iter().rev() {
                 let bw = battery_width(p.measure(&battery_text(b), PERF_SIZE, 400));
@@ -2909,54 +2808,40 @@ impl Bar {
                 at(p, battery_spot(b), r);
                 draw_battery(p, r, b, &theme);
                 p.end_shift();
-                battery_rects.push(r);
+                layout.batteries.push(r);
             }
-            battery_rects.reverse();
+            layout.batteries.reverse();
             if let Some(u) = &privacy {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
                 at(p, spot(Hit::Privacy), r);
                 draw_privacy(p, r, u, &theme);
                 p.end_shift();
-                privacy_rect = Some(r);
+                layout.privacy = Some(r);
             }
             let tw = tray_slot();
             for icon in tray_shown.iter().rev() {
                 let r = RectF::new(x - tw, pad, tw, h - 2.0 * pad);
                 x -= tw;
                 at(p, spot(Hit::Tray(icon.id)), r);
-                let ti = tray_icon();
-                let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
-                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
-                    p.scaled(ir, give(Hit::Tray(icon.id)), || p.bitmap(&b, ir, 1.0));
-                }
+                draw_tray_icon(p, icon, r, give(Hit::Tray(icon.id)));
                 p.end_shift();
-                crate::tray::set_rect(
-                    icon.id,
-                    RECT {
-                        left: origin.0 + (r.x * scale) as i32,
-                        top: origin.1 + (r.y * scale) as i32,
-                        right: origin.0 + ((r.x + r.w) * scale) as i32,
-                        bottom: origin.1 + ((r.y + r.h) * scale) as i32,
-                    },
-                );
-                tray_rects.push((r, icon.id));
+                crate::tray::set_rect(icon.id, r.to_screen(origin, scale));
+                layout.tray.push((r, icon.id));
             }
             if has_tray && !tray_hidden.is_empty() {
                 let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
                 x -= cell;
                 at(p, spot(Hit::Overflow), r);
-                let up = self.edge == Edge::Bottom;
-                let g = if up { '\u{E70E}' } else { '\u{E70D}' };
-                p.scaled(r, give(Hit::Overflow), || p.glyph(g, r, 11.0, theme.text));
+                draw_overflow(p, r, give(Hit::Overflow), edge_bottom, &theme);
                 p.end_shift();
-                overflow_rect = Some(r);
+                layout.overflow = Some(r);
             }
             if let Some(np) = &player {
                 let r = RectF::new(x - PLAYER_W - 6.0, pad, PLAYER_W, h - 2.0 * pad);
                 x = r.x;
                 at(p, spot(Hit::MediaInfo), r);
-                player_rects = Some(draw_player(p, r, np, &theme));
+                layout.player = Some(draw_player(p, r, np, &theme));
                 p.end_shift();
             }
             if let Some(t) = &perf {
@@ -2966,7 +2851,7 @@ impl Bar {
                 at(p, spot(Hit::Perf), r);
                 draw_perf(p, r, t, &theme);
                 p.end_shift();
-                perf_rect = Some(r);
+                layout.perf = Some(r);
             }
             let right_edge = x;
 
@@ -3022,14 +2907,10 @@ impl Bar {
                     p.text(&t.title, tr, 12.0, 400, false, color);
                 }
                 // Running indicator on the screen-edge side: wider and accent-colored when active.
-                let py = if self.edge == Edge::Bottom {
-                    r.y + r.h - 3.0
-                } else {
-                    r.y
-                };
+                let py = if edge_bottom { r.y + r.h - 3.0 } else { r.y };
                 draw_running(p, r, py, grp.len(), is_active, 16.0, 6.0, &theme);
                 p.end_shift();
-                task_rects.push((r, t.hwnd.0 as isize));
+                layout.tasks.push((r, t.hwnd.0 as isize));
             }
             if cfg.hide_clock {
             } else if two_lines {
@@ -3043,7 +2924,7 @@ impl Bar {
                     theme.text,
                 );
                 p.text(
-                    &date,
+                    &self.date,
                     RectF::new(clock.x, clock.y + half - 1.0, clock.w, half),
                     date_size,
                     400,
@@ -3053,30 +2934,13 @@ impl Bar {
             } else {
                 p.text(&clock_text, clock, time_size, 400, true, theme.text);
             }
-            draw_drag(p, self.drag, &pin_rects, h, &theme);
+            draw_drag(p, self.drag, &layout.pins, h, &theme);
         });
         self.gliding = glide.end_frame(now);
         self.glide = glide;
-        self.layout = Layout {
-            beckon,
-            clock,
-            tasks: task_rects,
-            tray: tray_rects,
-            overflow: overflow_rect,
-            bell,
-            volume: volume_rect,
-            task_more: None,
-            pins: pin_rects,
-            desktops: desk_rect,
-            player: player_rects,
-            perf: perf_rect,
-            privacy: privacy_rect,
-            batteries: battery_rects,
-            settings: settings_rect,
-            task_hidden: Vec::new(),
-            members: members.clone(),
-            pin_windows: pin_windows.clone(),
-        };
+        layout.members.clone_from(members);
+        layout.pin_windows.clone_from(pin_windows);
+        self.layout = layout;
         ok
     }
 
@@ -3100,14 +2964,7 @@ impl Bar {
         let clock_w = if cfg.hide_clock {
             0.0
         } else {
-            crate::render::gfx()
-                .and_then(|g| {
-                    let f = g.text_format(clock_size, 400, true)?;
-                    Some(g.measure(&self.time, &f))
-                })
-                .unwrap_or(40.0)
-                .ceil()
-                + 16.0
+            text_width(&self.time, clock_size).unwrap_or(40.0).ceil() + 16.0
         };
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, settings, clock.
@@ -3136,22 +2993,12 @@ impl Bar {
         let perf = perf_shown(cfg);
         let perf_w = perf
             .as_ref()
-            .and_then(|t| {
-                let g = crate::render::gfx()?;
-                let f = g.text_format(PERF_SIZE, 400, true)?;
-                Some(g.measure(t, &f).ceil() + 16.0 + 6.0)
-            })
-            .unwrap_or(0.0);
+            .and_then(|t| text_width(t, PERF_SIZE))
+            .map_or(0.0, |w| w.ceil() + 16.0 + 6.0);
         let battery_w: Vec<f32> = m
             .batteries
             .iter()
-            .map(|b| {
-                let text = crate::render::gfx().and_then(|g| {
-                    let f = g.text_format(PERF_SIZE, 400, true)?;
-                    Some(g.measure(&battery_text(b), &f))
-                });
-                battery_width(text.unwrap_or(30.0))
-            })
+            .map(|b| battery_width(text_width(&battery_text(b), PERF_SIZE).unwrap_or(30.0)))
             .collect();
         let fixed = pad
             + cell
@@ -3250,14 +3097,7 @@ impl Bar {
 
             let beckon = RectF::new(x, pad, cell, cell);
             at(p, spot(Hit::Beckon), beckon);
-            let (cx, cy) = (beckon.x + beckon.w / 2.0, beckon.y + beckon.h / 2.0);
-            p.scaled(beckon, give(Hit::Beckon), || {
-                p.stroke_circle(cx, cy, beckon.h * 0.27, theme.accent, 1.8);
-                p.fill_circle(cx, cy, beckon.h * 0.10, theme.accent);
-            });
-            if crate::update::available().is_some() {
-                p.fill_circle(beckon.x + beckon.w - 6.0, beckon.y + 6.0, 3.5, theme.accent);
-            }
+            draw_beckon(p, beckon, give(Hit::Beckon), &theme);
             p.end_shift();
             layout.beckon = beckon;
             x += cell + 4.0;
@@ -3265,16 +3105,20 @@ impl Bar {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, pin_spot(pin), r);
-                if open_pin == Some(i) {
-                    p.fill_round_rect(r, 6.0, theme.pressed);
-                }
                 let running = pin_windows.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                if group_active(running, active) {
-                    p.fill_round_rect(r, 6.0, theme.hover);
-                }
-                crate::badges::draw_attention(p, r, running);
-                p.scaled(r, give(Hit::Pin(i)), || draw_pin(p, pin, r, &theme));
-                draw_pin_running(p, r, running, active, edge_bottom, 12.0, &theme);
+                let (press, open) = (give(Hit::Pin(i)), open_pin == Some(i));
+                draw_pin_button(
+                    p,
+                    pin,
+                    r,
+                    press,
+                    open,
+                    running,
+                    active,
+                    edge_bottom,
+                    12.0,
+                    &theme,
+                );
                 p.end_shift();
                 layout.pins.push((r, i));
             }
@@ -3302,18 +3146,9 @@ impl Bar {
                 }
                 crate::badges::draw_attention(p, r, grp);
                 let icon = crate::render::bar_icon();
-                let ir = RectF::new(
-                    r.x + (r.w - icon) / 2.0,
-                    r.y + (r.h - icon) / 2.0,
-                    icon,
-                    icon,
-                );
+                let ir = r.centered(icon);
                 p.scaled(ir, give(hit), || draw_task_icon(p, t, ir, grp, &theme));
-                let py = if edge_bottom {
-                    r.y + r.h - 2.5
-                } else {
-                    r.y - 0.5
-                };
+                let py = indicator_y(r, edge_bottom);
                 draw_running(p, r, py, grp.len(), is_active, 12.0, 4.0, &theme);
                 p.end_shift();
                 layout.tasks.push((r, t.hwnd.0 as isize));
@@ -3367,29 +3202,16 @@ impl Bar {
                 let r = RectF::new(x, pad, tw, cell);
                 x += tw;
                 at(p, spot(Hit::Tray(icon.id)), r);
-                let ti = tray_icon();
-                let ir = RectF::new(r.x + (r.w - ti) / 2.0, r.y + (r.h - ti) / 2.0, ti, ti);
-                if let Some(b) = crate::icons::for_hicon(icon.cache_key(), icon.hicon(), p.px(ti)) {
-                    p.scaled(ir, give(Hit::Tray(icon.id)), || p.bitmap(&b, ir, 1.0));
-                }
+                draw_tray_icon(p, icon, r, give(Hit::Tray(icon.id)));
                 p.end_shift();
-                crate::tray::set_rect(
-                    icon.id,
-                    RECT {
-                        left: origin.0 + (r.x * s) as i32,
-                        top: origin.1 + (r.y * s) as i32,
-                        right: origin.0 + ((r.x + r.w) * s) as i32,
-                        bottom: origin.1 + ((r.y + r.h) * s) as i32,
-                    },
-                );
+                crate::tray::set_rect(icon.id, r.to_screen(origin, s));
                 layout.tray.push((r, icon.id));
             }
             if has_overflow {
                 let r = RectF::new(x, pad, cell, cell);
                 x += cell;
                 at(p, spot(Hit::Overflow), r);
-                let g = if edge_bottom { '\u{E70E}' } else { '\u{E70D}' };
-                p.scaled(r, give(Hit::Overflow), || p.glyph(g, r, 11.0, theme.text));
+                draw_overflow(p, r, give(Hit::Overflow), edge_bottom, &theme);
                 p.end_shift();
                 layout.overflow = Some(r);
             }
@@ -3412,17 +3234,7 @@ impl Bar {
             let bell = RectF::new(x, pad, cell, cell);
             x += cell;
             at(p, spot(Hit::Bell), bell);
-            p.scaled(bell, give(Hit::Bell), || {
-                p.glyph('\u{E7E7}', bell, 14.0 * ui_k(), theme.text)
-            });
-            if crate::notes::count() > 0 {
-                p.fill_circle(
-                    bell.x + bell.w / 2.0 + 6.0,
-                    bell.y + bell.h / 2.0 - 6.0,
-                    3.5,
-                    theme.accent,
-                );
-            }
+            draw_bell(p, bell, give(Hit::Bell), &theme);
             p.end_shift();
             layout.bell = bell;
             if let Some(win) = &m.settings {
@@ -4130,31 +3942,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     d.at = at;
                     d.line_x = line;
                     b.drag = Some(d);
-                    let anchor = b.anchor_for(match d.item {
-                        DragItem::Pin(i) => Hit::Pin(i),
-                        DragItem::Task(h) => Hit::Task(h),
-                        DragItem::Tray(id) => Hit::Tray(id),
-                    });
+                    let anchor = b.anchor_for(d.item.hit());
                     Some((at, anchor, b.edge == Edge::Bottom))
                 })
                 .flatten();
                 if let Some((at, anchor, above)) = dragging {
                     crate::preview::hide();
-                    match (at, shared(|s| s.theme)) {
-                        (DropAt::Unpin, Some(theme)) => {
-                            crate::trayui::show_tip("Release to unpin", anchor, above, theme)
-                        }
-                        (DropAt::Group(_), Some(theme)) => {
-                            crate::trayui::show_tip("Add to this group", anchor, above, theme)
-                        }
-                        (DropAt::Merge(_), Some(theme)) => {
-                            crate::trayui::show_tip("Make a group", anchor, above, theme)
-                        }
-                        (DropAt::Monitor(_), Some(theme)) => {
-                            crate::trayui::show_tip("Move to this monitor", anchor, above, theme)
-                        }
-                        (DropAt::HideTray, Some(theme)) => {
-                            crate::trayui::show_tip("Move to hidden icons", anchor, above, theme)
+                    let tip = match at {
+                        DropAt::Unpin => Some("Release to unpin"),
+                        DropAt::Group(_) => Some("Add to this group"),
+                        DropAt::Merge(_) => Some("Make a group"),
+                        DropAt::Monitor(_) => Some("Move to this monitor"),
+                        DropAt::HideTray => Some("Move to hidden icons"),
+                        _ => None,
+                    };
+                    match (tip, shared(|s| s.theme)) {
+                        (Some(tip), Some(theme)) => {
+                            crate::trayui::show_tip(tip, anchor, above, theme)
                         }
                         _ => crate::trayui::hide_tip(),
                     }
@@ -4195,27 +3999,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 if let Some((changed, tip)) = changed {
                     let previews = shared(|s| s.cfg.previews).unwrap_or(false);
-                    let on_task = matches!(tip, Some((Hit::Task(_) | Hit::Settings, ..)))
-                        || matches!(tip, Some((Hit::Pin(i), ..))
-                            if with_bar(hwnd, |b| !b.windows_of(Hit::Pin(i)).is_empty()).unwrap_or(false));
+                    // The windows of the button the pointer came to.
+                    let wins = match tip {
+                        Some((hit, ..)) => with_bar(hwnd, |b| b.windows_of(hit)),
+                        None => None,
+                    }
+                    .unwrap_or_default();
+                    let on_task =
+                        matches!(tip, Some((Hit::Task(_) | Hit::Settings, ..))) || !wins.is_empty();
                     match tip {
-                        Some((hit @ (Hit::Task(_) | Hit::Settings), anchor, above, _))
-                            if previews =>
-                        {
+                        Some((_, anchor, above, _)) if previews && on_task => {
                             crate::trayui::hide_tip();
-                            let wins = with_bar(hwnd, |b| b.windows_of(hit)).unwrap_or_default();
-                            if let Some(theme) = shared(|s| s.theme) {
-                                crate::preview::hover(wins, anchor, above, theme);
-                            }
-                        }
-                        Some((Hit::Pin(i), anchor, above, _))
-                            if previews
-                                && with_bar(hwnd, |b| !b.windows_of(Hit::Pin(i)).is_empty())
-                                    .unwrap_or(false) =>
-                        {
-                            crate::trayui::hide_tip();
-                            let wins =
-                                with_bar(hwnd, |b| b.windows_of(Hit::Pin(i))).unwrap_or_default();
                             if let Some(theme) = shared(|s| s.theme) {
                                 crate::preview::hover(wins, anchor, above, theme);
                             }
@@ -4406,14 +4200,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         } else {
                             format!("Volume {v}%")
                         };
-                        if let (Some(theme), Some(anchor)) = (
-                            shared(|s| s.theme),
-                            with_bar(hwnd, |b| {
-                                (b.anchor_for(Hit::Volume), b.edge == Edge::Bottom)
-                            }),
-                        ) {
-                            crate::trayui::show_tip(&tip, anchor.0, anchor.1, theme);
-                        }
+                        show_tip_on(hwnd, Hit::Volume, &tip);
                     }
                 }
                 _ => {}
@@ -5134,34 +4921,17 @@ fn finish_drag(d: Drag) {
     }
     if let DropAt::Monitor(m) = d.at {
         // Every window the dragged button stands for.
-        let wins: Vec<isize> = BARS.with(|b| {
-            b.try_borrow()
-                .ok()
-                .and_then(|bars| {
-                    bars.iter().find_map(|bar| match d.item {
-                        DragItem::Task(h) => {
-                            bar.layout.tasks.iter().any(|(_, t)| *t == h).then(|| {
-                                bar.layout
-                                    .members
-                                    .iter()
-                                    .find(|(x, _)| *x == h)
-                                    .map_or_else(|| vec![h], |(_, m)| m.clone())
-                            })
-                        }
-                        DragItem::Pin(i) => bar
-                            .layout
-                            .pin_windows
-                            .get(i)
-                            .filter(|w| !w.is_empty())
-                            .cloned(),
-                        DragItem::Tray(_) => None,
-                    })
-                })
-                .unwrap_or_default()
+        let hit = d.item.hit();
+        let wins = BARS.with(|b| {
+            let bars = b.try_borrow().ok()?;
+            let with_it = bars.iter().filter(|bar| bar.hit_rect(hit).is_some());
+            with_it
+                .map(|bar| bar.windows_of(hit))
+                .find(|w| !w.is_empty())
         });
         let to = windows::Win32::Graphics::Gdi::HMONITOR(m as *mut _);
-        for h in wins {
-            crate::winlist::move_to_monitor(util::isize_to_hwnd(h), to);
+        for h in wins.unwrap_or_default() {
+            crate::winlist::move_to_monitor(h, to);
         }
         return;
     }
@@ -5482,16 +5252,7 @@ pub fn start_anchor(pt: POINT) -> Option<POINT> {
             return Some(None);
         };
         bar.force_reveal();
-        let r = bar.full_rect;
-        let s = bar.scale();
-        let beckon = bar.layout.beckon;
-        let x = bar.rect.left + ((beckon.x + beckon.w / 2.0) * s) as i32;
-        let y = if bar.edge == Edge::Bottom {
-            r.top
-        } else {
-            r.bottom
-        };
-        Some(Some((POINT { x, y }, bar.hwnd)))
+        Some(Some((bar.anchor_for(Hit::Beckon), bar.hwnd)))
     });
     match found {
         Some(Some((p, hwnd))) => {
@@ -5512,10 +5273,7 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
     use crate::winkey::Shortcut;
     let hwnd = BARS.with(|b| {
         let mut bars = b.try_borrow_mut().ok()?;
-        let on_monitor = |x: &Bar| {
-            let m = x.monitor.rect;
-            pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
-        };
+        let on_monitor = |x: &Bar| x.on_monitor(pt);
         let i = match sc {
             // The tray may only be on the main monitor's bar.
             Shortcut::Tray => bars
@@ -5538,38 +5296,21 @@ pub fn shortcut(sc: crate::winkey::Shortcut, n: usize, pt: POINT) {
         return;
     };
     match sc {
-        Shortcut::Notifications => {
-            if let Some(plan) = with_bar(hwnd, |b| b.click_plan(Hit::Bell)) {
-                run_click(plan);
-            }
-        }
-        Shortcut::Calendar => {
-            if let Some(plan) = with_bar(hwnd, |b| b.click_plan(Hit::Clock)) {
-                run_click(plan);
-            }
-        }
-        Shortcut::Tray => {
+        Shortcut::Notifications | Shortcut::Calendar | Shortcut::Tray | Shortcut::Number => {
             let plan = with_bar(hwnd, |b| {
-                b.layout
-                    .overflow
-                    .is_some()
-                    .then(|| b.click_plan(Hit::Overflow))
-            });
-            if let Some(Some(plan)) = plan {
-                run_click(plan);
-            }
-        }
-        Shortcut::Number => {
-            let plan = with_bar(hwnd, |b| {
-                let mut items: Vec<(f32, Hit)> = b
-                    .layout
-                    .pins
-                    .iter()
-                    .map(|(r, i)| (r.x, Hit::Pin(*i)))
-                    .chain(b.layout.tasks.iter().map(|(r, h)| (r.x, Hit::Task(*h))))
-                    .collect();
-                items.sort_by(|a, b| a.0.total_cmp(&b.0));
-                items.get(n).map(|(_, hit)| b.click_plan(*hit))
+                let hit = match sc {
+                    Shortcut::Notifications => Hit::Bell,
+                    Shortcut::Calendar => Hit::Clock,
+                    Shortcut::Tray => b.layout.overflow.map(|_| Hit::Overflow)?,
+                    _ => {
+                        let pins = b.layout.pins.iter().map(|(r, i)| (r.x, Hit::Pin(*i)));
+                        let tasks = b.layout.tasks.iter().map(|(r, h)| (r.x, Hit::Task(*h)));
+                        let mut items: Vec<(f32, Hit)> = pins.chain(tasks).collect();
+                        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        items.get(n)?.1
+                    }
+                };
+                Some(b.click_plan(hit))
             });
             if let Some(Some(plan)) = plan {
                 run_click(plan);

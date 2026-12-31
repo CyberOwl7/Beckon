@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
+use crate::app::{post_action, Action};
 use crate::render::{Painter, RectF};
 use crate::theme::Theme;
 
@@ -110,11 +111,10 @@ impl Item {
             Item::Settings => crate::app::open_settings(main),
             Item::WindowsSettings => crate::apps::open("ms-settings:"),
             Item::Quit => crate::system::quit(main),
-            Item::Notes => post_action(main, crate::app::Action::Notes, 0),
+            Item::Notes => post_action(main, Action::Notes, POINT::default()),
             Item::Mixer => {
                 // The mixer opens at the pointer.
-                let p = crate::util::pointer();
-                crate::app::post_action(main, crate::app::Action::Mixer, p);
+                post_action(main, Action::Mixer, crate::util::pointer());
             }
             Item::TaskManager => crate::apps::open("taskmgr.exe"),
             Item::Explorer => crate::apps::open("explorer.exe"),
@@ -127,10 +127,6 @@ impl Item {
             }
         }
     }
-}
-
-fn post_action(main: HWND, a: crate::app::Action, l: isize) {
-    crate::util::post(main, crate::app::WM_BECKON_ACTION, a.to_wparam(), l);
 }
 
 /// Shows the ☰ pop-up with `items` above `at`. Returns the picked item.

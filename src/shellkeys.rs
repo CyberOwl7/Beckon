@@ -8,7 +8,6 @@ use std::cell::RefCell;
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -218,11 +217,10 @@ fn snap_target() -> Option<HWND> {
 /// wrapping), keeping its place, size and maximized state, as Windows does.
 fn move_monitor(dir: i32) {
     let Some(h) = snap_target() else { return };
-    let mut monitors = crate::monitors::all();
+    let monitors = crate::monitors::all();
     if monitors.len() < 2 {
         return;
     }
-    monitors.sort_by_key(|m| (m.rect.left, m.rect.top));
     let current = unsafe {
         windows::Win32::Graphics::Gdi::MonitorFromWindow(
             h,
@@ -267,13 +265,6 @@ fn stretch_up() {
 
 // ---------- Show desktop ----------
 
-fn cloaked(h: HWND) -> bool {
-    let mut c = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut u32 as *mut _, 4).is_ok() && c != 0
-    }
-}
-
 /// Visible, unminimized app windows of other processes.
 fn app_windows() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
@@ -281,7 +272,7 @@ fn app_windows() -> Vec<HWND> {
         if IsWindowVisible(h).as_bool()
             && !IsIconic(h).as_bool()
             && crate::winlist::is_task_window(h)
-            && !cloaked(h)
+            && !crate::winlist::is_cloaked(h)
         {
             let pid = crate::util::pid_of(h);
             if pid != std::process::id() {
@@ -501,18 +492,7 @@ fn screenshot() -> windows::core::Result<()> {
         let old = SelectObject(mem, bmp.into());
         let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
         SelectObject(mem, old);
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut bi = crate::util::top_down_bgra(w, h);
         let mut pixels = vec![0u8; (w * h * 4) as usize];
         GetDIBits(
             mem,
