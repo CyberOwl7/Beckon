@@ -5,13 +5,12 @@
 //! from the "GPU Engine" performance counters (the busiest engine type, the
 //! way Task Manager shows it).
 
-use std::cell::RefCell;
-
 use windows::core::w;
-use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
+
+use crate::util::filetime;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
@@ -97,20 +96,12 @@ pub fn rate(bps: f64) -> String {
     }
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
-}
-
-fn ft(f: FILETIME) -> u64 {
-    ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
-}
-
 fn cpu(state: &mut State) -> f32 {
     let (mut idle, mut kernel, mut user) = Default::default();
     if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_err() {
         return state.sample.cpu;
     }
-    let now = (ft(idle), ft(kernel), ft(user));
+    let now = (filetime(idle), filetime(kernel), filetime(user));
     let out = match state.times {
         Some((i0, k0, u0)) => {
             let idle = now.0.saturating_sub(i0) as f64;
@@ -213,7 +204,6 @@ fn ram() -> (f32, f32, f32) {
     (m.dwMemoryLoad as f32, used, total)
 }
 
-/// Takes a new sample if the last one is older than 1.5 s; returns the latest.
 /// Latest sample, written by the sampling thread.
 static LATEST: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -263,30 +253,28 @@ pub fn sample() -> Sample {
         let spawned = std::thread::Builder::new()
             .name("beckon-perf".into())
             .spawn(|| {
-                STATE.with(|st| {
-                    let mut st = st.borrow_mut();
-                    loop {
-                        let smp = take_sample(&mut st);
-                        if let Ok(mut l) = LATEST.lock() {
-                            *l = Some(smp);
-                        }
-                        std::thread::sleep(EVERY);
-                        if asked_within(REST_AFTER - EVERY) {
-                            continue;
-                        }
-                        if !asked_within(END_AFTER) {
-                            break;
-                        }
-                        // Back after a rest: count from now, not from before it.
-                        take_sample(&mut st);
-                        std::thread::sleep(std::time::Duration::from_millis(500));
+                let mut st = State::default();
+                loop {
+                    let smp = take_sample(&mut st);
+                    if let Ok(mut l) = LATEST.lock() {
+                        *l = Some(smp);
                     }
-                    if let Some((q, _)) = st.query.take() {
-                        unsafe {
-                            let _ = PdhCloseQuery(q);
-                        }
+                    std::thread::sleep(EVERY);
+                    if asked_within(REST_AFTER - EVERY) {
+                        continue;
                     }
-                });
+                    if !asked_within(END_AFTER) {
+                        break;
+                    }
+                    // Back after a rest: count from now, not from before it.
+                    take_sample(&mut st);
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                if let Some((q, _)) = st.query.take() {
+                    unsafe {
+                        let _ = PdhCloseQuery(q);
+                    }
+                }
                 RUNNING.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {

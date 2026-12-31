@@ -4,16 +4,15 @@
 use std::os::windows::process::CommandExt;
 use std::time::Duration;
 
-use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    OpenProcess, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, MessageBoxW, SendMessageTimeoutW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
 };
 
 use crate::state::State;
@@ -41,8 +40,6 @@ pub fn spawn(hwnd: isize) {
             return;
         }
     };
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match std::process::Command::new(exe)
         .args([
             "--guard",
@@ -54,7 +51,7 @@ pub fn spawn(hwnd: isize) {
                 "taskbar"
             },
         ])
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0)
         .spawn()
     {
         Ok(child) => tracing::info!(pid = child.id(), "guard started"),
@@ -209,20 +206,10 @@ fn recover(may_restart: bool) {
         return;
     }
     if count >= MAX_CRASHES {
-        let log = crate::paths::log_dir();
-        let text = util::wide(&format!(
-            "Beckon crashed {count} times in 5 minutes, so the Windows taskbar is back and Beckon will stay off.\n\nTo report this, press Win+R, enter\n\"{}\" --report\nand send the file it makes.\n\nLogs: {}",
-            std::env::current_exe().unwrap_or_default().display(),
-            log.display()
-        ));
-        unsafe {
-            MessageBoxW(
-                None,
-                util::pcwstr(&text),
-                w!("Beckon"),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-            );
-        }
+        give_up(
+            count,
+            "the Windows taskbar is back and Beckon will stay off",
+        );
         return;
     }
     match std::env::current_exe().map(|exe| std::process::Command::new(exe).spawn()) {
@@ -261,19 +248,15 @@ fn recover_shell(may_restart: bool, stepped_back: bool) {
         crate::shell::start_explorer();
     }
     if count >= MAX_CRASHES {
-        let log = crate::paths::log_dir();
-        let text = util::wide(&format!(
-            "Beckon crashed {count} times in 5 minutes, so Explorer is your shell again.\n\nTo report this, press Win+R, enter\n\"{}\" --report\nand send the file it makes.\n\nLogs: {}",
-            std::env::current_exe().unwrap_or_default().display(),
-            log.display()
-        ));
-        unsafe {
-            MessageBoxW(
-                None,
-                util::pcwstr(&text),
-                w!("Beckon"),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-            );
-        }
+        give_up(count, "Explorer is your shell again");
     }
+}
+
+/// Says that Beckon crashed too often to start it again, and what is so `now`.
+fn give_up(count: usize, now: &str) {
+    crate::install::show_message(&format!(
+        "Beckon crashed {count} times in 5 minutes, so {now}.\n\nTo report this, press Win+R, enter\n\"{}\" --report\nand send the file it makes.\n\nLogs: {}",
+        std::env::current_exe().unwrap_or_default().display(),
+        crate::paths::log_dir().display()
+    ));
 }
