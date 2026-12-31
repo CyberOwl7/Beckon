@@ -407,139 +407,134 @@ pub fn start(notify: HWND) {
     let _ = WORKER.set(Mutex::new(tx.clone()));
     let notify = notify.0 as isize;
     crate::aimp::start();
-    let _ = std::thread::Builder::new()
-        .name("beckon-media".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let _ = crate::util::spawn_com("beckon-media", move || {
+        let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.join())
+        {
+            Ok(m) => Some(m),
+            Err(e) => {
+                // AIMP and the media keys still work.
+                tracing::warn!("media sessions unavailable: {e}");
+                None
             }
-            let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .and_then(|op| op.join())
-            {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    // AIMP and the media keys still work.
-                    tracing::warn!("media sessions unavailable: {e}");
-                    None
-                }
+        };
+        let (t1, t2) = (tx.clone(), tx.clone());
+        if let Some(manager) = &manager {
+            let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = t1.send(Msg::Sessions);
+                Ok(())
+            }));
+            let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = t2.send(Msg::Sessions);
+                Ok(())
+            }));
+        }
+        let mut watched: Vec<Watched> = Vec::new();
+        let (mut next_id, mut next_art) = (0u64, 0u64);
+        let _ = tx.send(Msg::Sessions);
+        let mut aimp: Option<NowPlaying> = None;
+        let mut aimp_cover = None;
+        // Sessions to read once more, and how often that was tried: the
+        // song could not be read, or is new and its cover may still change.
+        let mut late: Vec<(u64, u32)> = Vec::new();
+        loop {
+            let first = if late.is_empty() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(ASK_AGAIN)
             };
-            let (t1, t2) = (tx.clone(), tx.clone());
-            if let Some(manager) = &manager {
-                let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = t1.send(Msg::Sessions);
-                    Ok(())
-                }));
-                let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = t2.send(Msg::Sessions);
-                    Ok(())
-                }));
+            if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+                return;
             }
-            let mut watched: Vec<Watched> = Vec::new();
-            let (mut next_id, mut next_art) = (0u64, 0u64);
-            let _ = tx.send(Msg::Sessions);
-            let mut aimp: Option<NowPlaying> = None;
-            let mut aimp_cover = None;
-            // Sessions to read once more, and how often that was tried: the
-            // song could not be read, or is new and its cover may still change.
-            let mut late: Vec<(u64, u32)> = Vec::new();
-            loop {
-                let first = if late.is_empty() {
-                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                } else {
-                    rx.recv_timeout(ASK_AGAIN)
-                };
-                if matches!(first, Err(RecvTimeoutError::Disconnected)) {
-                    return;
-                }
-                // Events come in bursts: read each session once per burst.
-                let (mut sessions, mut songs, mut playback) = (false, Vec::new(), Vec::new());
-                let mut aimp_news = None;
-                if first.is_err() {
-                    songs.extend(late.iter().map(|(id, _)| *id));
-                }
-                for msg in first.into_iter().chain(rx.try_iter()) {
-                    match msg {
-                        Msg::Sessions => sessions = true,
-                        Msg::Song(id) => {
-                            late.retain(|(l, _)| *l != id);
-                            songs.push(id);
-                        }
-                        Msg::Playback(id) => playback.push(id),
-                        Msg::Cmd(c, Target::Current { keys }) => {
-                            let now = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
-                            run_cmd(now.as_ref(), c, keys);
-                        }
-                        Msg::Aimp(track) => aimp_news = Some(track),
-                        Msg::Cmd(c, Target::Session(AIMP)) => crate::aimp::command(c),
-                        Msg::Cmd(c, Target::Session(id)) => {
-                            if let Some(w) = watched.iter().find(|w| w.info.id == id) {
-                                run_cmd(Some(&w.session), c, false);
-                            }
-                        }
-                    }
-                }
-                if !sessions && songs.is_empty() && playback.is_empty() && aimp_news.is_none() {
-                    continue;
-                }
-                match aimp_news {
-                    Some(Some(track)) => {
-                        aimp = Some(aimp_row(track, aimp, &mut aimp_cover, &mut next_art));
-                    }
-                    Some(None) => (aimp, aimp_cover) = (None, None),
-                    None => {}
-                }
-                if let (true, Some(manager)) = (sessions, &manager) {
-                    let fresh = sync(manager, &mut watched, &mut next_id, &tx);
-                    songs.extend(&fresh);
-                    playback.extend(&fresh);
-                }
-                for w in &mut watched {
-                    if songs.contains(&w.info.id) {
-                        let id = w.info.id;
-                        let tries = late.iter().find(|(l, _)| *l == id).map_or(0, |l| l.1) + 1;
+            // Events come in bursts: read each session once per burst.
+            let (mut sessions, mut songs, mut playback) = (false, Vec::new(), Vec::new());
+            let mut aimp_news = None;
+            if first.is_err() {
+                songs.extend(late.iter().map(|(id, _)| *id));
+            }
+            for msg in first.into_iter().chain(rx.try_iter()) {
+                match msg {
+                    Msg::Sessions => sessions = true,
+                    Msg::Song(id) => {
                         late.retain(|(l, _)| *l != id);
-                        match w.read_song(&mut next_art) {
-                            Read::Failed if tries < ASKS => late.push((id, tries)),
-                            // Once more, in case the app changes the cover
-                            // without saying so.
-                            Read::New => late.push((id, ASKS)),
-                            _ => {}
+                        songs.push(id);
+                    }
+                    Msg::Playback(id) => playback.push(id),
+                    Msg::Cmd(c, Target::Current { keys }) => {
+                        let now = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
+                        run_cmd(now.as_ref(), c, keys);
+                    }
+                    Msg::Aimp(track) => aimp_news = Some(track),
+                    Msg::Cmd(c, Target::Session(AIMP)) => crate::aimp::command(c),
+                    Msg::Cmd(c, Target::Session(id)) => {
+                        if let Some(w) = watched.iter().find(|w| w.info.id == id) {
+                            run_cmd(Some(&w.session), c, false);
                         }
                     }
-                    if playback.contains(&w.info.id) {
-                        w.read_playback();
+                }
+            }
+            if !sessions && songs.is_empty() && playback.is_empty() && aimp_news.is_none() {
+                continue;
+            }
+            match aimp_news {
+                Some(Some(track)) => {
+                    aimp = Some(aimp_row(track, aimp, &mut aimp_cover, &mut next_art));
+                }
+                Some(None) => (aimp, aimp_cover) = (None, None),
+                None => {}
+            }
+            if let (true, Some(manager)) = (sessions, &manager) {
+                let fresh = sync(manager, &mut watched, &mut next_id, &tx);
+                songs.extend(&fresh);
+                playback.extend(&fresh);
+            }
+            for w in &mut watched {
+                if songs.contains(&w.info.id) {
+                    let id = w.info.id;
+                    let tries = late.iter().find(|(l, _)| *l == id).map_or(0, |l| l.1) + 1;
+                    late.retain(|(l, _)| *l != id);
+                    match w.read_song(&mut next_art) {
+                        Read::Failed if tries < ASKS => late.push((id, tries)),
+                        // Once more, in case the app changes the cover
+                        // without saying so.
+                        Read::New => late.push((id, ASKS)),
+                        _ => {}
                     }
                 }
-                late.retain(|(id, _)| watched.iter().any(|w| w.info.id == *id));
-                if let Ok(mut arts) = ART.lock() {
-                    arts.retain(|a| {
-                        watched
-                            .iter()
-                            .map(|w| &w.info)
-                            .chain(&aimp)
-                            .any(|n| n.art_version == a.version)
-                    });
+                if playback.contains(&w.info.id) {
+                    w.read_playback();
                 }
-                // With a plug-in, AIMP does tell Windows; then that row is enough.
-                let known = watched
-                    .iter()
-                    .any(|w| is_app(&w.info.app, "aimp.exe") && !w.info.title.is_empty());
-                let snap = shown(
+            }
+            late.retain(|(id, _)| watched.iter().any(|w| w.info.id == *id));
+            if let Ok(mut arts) = ART.lock() {
+                arts.retain(|a| {
                     watched
                         .iter()
-                        .map(|w| w.info.clone())
-                        .chain(aimp.clone().filter(|_| !known)),
-                );
-                let changed = STATE.lock().is_ok_and(|mut st| {
-                    let changed = *st != snap;
-                    *st = snap;
-                    changed
+                        .map(|w| &w.info)
+                        .chain(&aimp)
+                        .any(|n| n.art_version == a.version)
                 });
-                if changed {
-                    crate::util::post(crate::util::isize_to_hwnd(notify), WM_BECKON_MEDIA, 0, 0);
-                }
             }
-        });
+            // With a plug-in, AIMP does tell Windows; then that row is enough.
+            let known = watched
+                .iter()
+                .any(|w| is_app(&w.info.app, "aimp.exe") && !w.info.title.is_empty());
+            let snap = shown(
+                watched
+                    .iter()
+                    .map(|w| w.info.clone())
+                    .chain(aimp.clone().filter(|_| !known)),
+            );
+            let changed = STATE.lock().is_ok_and(|mut st| {
+                let changed = *st != snap;
+                *st = snap;
+                changed
+            });
+            if changed {
+                crate::util::post(crate::util::isize_to_hwnd(notify), WM_BECKON_MEDIA, 0, 0);
+            }
+        }
+    });
 }
 
 /// Sends `c` to `session`. Without one (or if it refuses), presses the media
@@ -560,11 +555,7 @@ fn run_cmd(session: Option<&Session>, c: Cmd, keys: bool) {
     tracing::info!(app, ok, "media button {c:?}");
     if !ok && keys {
         tracing::info!("media key pressed instead: any app may answer it");
-        crate::system::media(match c {
-            Cmd::PlayPause => crate::system::Media::PlayPause,
-            Cmd::Next => crate::system::Media::Next,
-            Cmd::Previous => crate::system::Media::Previous,
-        });
+        crate::system::media(c);
     }
 }
 

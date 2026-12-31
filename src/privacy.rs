@@ -83,62 +83,53 @@ pub fn set_enabled(on: bool) {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("privacy".into())
-        .spawn(|| {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
-            let watch = KeyWatch::new();
-            let mut first = true;
-            while ENABLED.load(Ordering::SeqCst) {
-                // Windows signals changes to the privacy keys, and the audio
-                // watcher a recording that starts or stops (`wake`): read again
-                // then, and once a minute just in case. Without either, read
-                // every 2 s.
-                if !first {
-                    match &watch {
-                        Some(w) => {
-                            let told =
-                                crate::audiowatch::live() && WAKE.load(Ordering::Relaxed) != 0;
-                            w.wait(if told { 60_000 } else { 2000 });
-                        }
-                        None => std::thread::sleep(Duration::from_secs(2)),
+    let _ = crate::util::spawn_com("privacy", || {
+        let watch = KeyWatch::new();
+        let mut first = true;
+        while ENABLED.load(Ordering::SeqCst) {
+            // Windows signals changes to the privacy keys, and the audio
+            // watcher a recording that starts or stops (`wake`): read again
+            // then, and once a minute just in case. Without either, read
+            // every 2 s.
+            if !first {
+                match &watch {
+                    Some(w) => {
+                        let told = crate::audiowatch::live() && WAKE.load(Ordering::Relaxed) != 0;
+                        w.wait(if told { 60_000 } else { 2000 });
                     }
+                    None => std::thread::sleep(Duration::from_secs(2)),
                 }
-                first = false;
-                let probe = crate::stats::probe("mic/camera scan");
-                // Windows' record can stop updating (seen on a real PC), so
-                // active recording sessions count too.
-                let mut mic = in_use("microphone");
-                for app in crate::audio::recording_apps() {
-                    if !mic.iter().any(|m| m.eq_ignore_ascii_case(&app)) {
-                        mic.push(app);
-                    }
-                }
-                mic.sort();
-                let now = InUse {
-                    mic,
-                    camera: in_use("webcam"),
-                };
-                if let Ok(mut s) = STATE.lock() {
-                    // Not after it was switched off, which emptied it.
-                    if ENABLED.load(Ordering::SeqCst) && s.as_ref() != Some(&now) {
-                        *s = Some(now);
-                        changed();
-                    }
-                }
-                drop(probe);
             }
-            RUNNING.store(false, Ordering::SeqCst);
-            // Turned back on while we were finishing: keep going.
-            if ENABLED.load(Ordering::SeqCst) {
-                set_enabled(true);
+            first = false;
+            let probe = crate::stats::probe("mic/camera scan");
+            // Windows' record can stop updating (seen on a real PC), so
+            // active recording sessions count too.
+            let mut mic = in_use("microphone");
+            for app in crate::audio::recording_apps() {
+                if !mic.iter().any(|m| m.eq_ignore_ascii_case(&app)) {
+                    mic.push(app);
+                }
             }
-        });
+            mic.sort();
+            let now = InUse {
+                mic,
+                camera: in_use("webcam"),
+            };
+            if let Ok(mut s) = STATE.lock() {
+                // Not after it was switched off, which emptied it.
+                if ENABLED.load(Ordering::SeqCst) && s.as_ref() != Some(&now) {
+                    *s = Some(now);
+                    changed();
+                }
+            }
+            drop(probe);
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+        // Turned back on while we were finishing: keep going.
+        if ENABLED.load(Ordering::SeqCst) {
+            set_enabled(true);
+        }
+    });
 }
 
 /// What's in use now (empty while off).

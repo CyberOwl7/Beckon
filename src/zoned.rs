@@ -84,11 +84,20 @@ pub fn near(a: &RECT, b: &RECT, by: i32) -> bool {
         && (a.bottom - b.bottom).abs() <= by
 }
 
+/// Maximized or minimized.
+pub fn away(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+}
+
+fn with_entry(h: isize, f: impl FnOnce(&mut Zoned)) {
+    ZONED.with(|z| z.borrow_mut().iter_mut().find(|e| e.hwnd == h).map(f));
+}
+
 /// The window's own size: maximized or minimized, the one it goes back to.
 fn size_of(hwnd: HWND) -> Option<Size> {
     let mut r = RECT::default();
     unsafe {
-        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if away(hwnd) {
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -109,7 +118,7 @@ fn size_of(hwnd: HWND) -> Option<Size> {
 
 /// Runs `f` on the window's entry, if it still is where it was put.
 fn with_placed<R>(hwnd: HWND, f: impl FnOnce(&mut Zoned) -> R) -> Option<R> {
-    if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+    if away(hwnd) {
         return None;
     }
     let frame = layout::visible_frame(hwnd);
@@ -140,12 +149,7 @@ pub fn ends(hwnd: HWND) -> Option<(usize, usize)> {
 /// `place` over the zones from one to another; `ends` tells the next stretch.
 pub fn stretch(hwnd: HWND, target: RECT, ends: (usize, usize)) {
     place(hwnd, target);
-    let h = util::hwnd_to_isize(hwnd);
-    ZONED.with(|z| {
-        if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
-            e.ends = Some(ends);
-        }
-    });
+    with_entry(util::hwnd_to_isize(hwnd), |e| e.ends = Some(ends));
 }
 
 /// Puts the window in a zone (or several, `target` around them).
@@ -162,7 +166,7 @@ pub fn place_from(hwnd: HWND, target: RECT, before: Option<Size>) {
 }
 
 fn monitor_of(r: &RECT) -> Option<Monitor> {
-    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let (x, y) = zones::middle(r);
     crate::monitors::all()
         .into_iter()
         .find(|m| zones::rect_contains(&m.rect, x, y))
@@ -231,11 +235,7 @@ unsafe extern "system" fn settle(_: HWND, _: u32, id: usize, _: u32) {
         layout::place_rect(hwnd, target);
         // Now, and again once a slow app is done.
         let now = layout::visible_frame(hwnd);
-        ZONED.with(|z| {
-            if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
-                e.actual = now;
-            }
-        });
+        with_entry(h, |e| e.actual = now);
         resized(&[hwnd]);
     }
 }
@@ -282,7 +282,7 @@ fn measure() {
             let h = util::isize_to_hwnd(e.hwnd);
             // One that is being dragged out isn't in its place any more.
             let dragged = crate::mouse::moving_window() == Some(h);
-            if !dragged && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+            if !dragged && !away(h) {
                 e.actual = layout::visible_frame(h);
             }
         }
@@ -334,8 +334,7 @@ fn follow_zones(waiting: bool) {
     let mut known: Vec<(usize, Vec<RECT>)> = Vec::new();
     for (h, target, actual, before, home) in list {
         let hwnd = util::isize_to_hwnd(h);
-        let away = unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
-        if away {
+        if away(hwnd) {
             set_waiting(h, true);
             continue;
         }
@@ -360,11 +359,9 @@ fn follow_zones(waiting: bool) {
 }
 
 fn set_waiting(h: isize, on: bool) {
-    ZONED.with(|z| {
-        if let Some(e) = z.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
-            if on != e.waiting.is_some() {
-                e.waiting = on.then(|| Watch::new(util::isize_to_hwnd(h)));
-            }
+    with_entry(h, |e| {
+        if on != e.waiting.is_some() {
+            e.waiting = on.then(|| Watch::new(util::isize_to_hwnd(h)));
         }
     });
 }
@@ -426,7 +423,7 @@ pub fn windows_changed() {
     let back = ZONED.with(|z| {
         z.borrow().iter().any(|e| {
             let h = util::isize_to_hwnd(e.hwnd);
-            e.waiting.is_some() && !unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() }
+            e.waiting.is_some() && !away(h)
         })
     });
     if back {

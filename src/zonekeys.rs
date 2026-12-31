@@ -64,8 +64,7 @@ fn towards(rects: &[RECT], from: &RECT, dir: Dir) -> Option<usize> {
 fn inside(rects: &[RECT], covered: &RECT) -> Vec<usize> {
     (0..rects.len())
         .filter(|&i| {
-            let r = &rects[i];
-            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let (x, y) = zones::middle(&rects[i]);
             zones::rect_contains(covered, x, y)
         })
         .collect()
@@ -94,10 +93,7 @@ fn sideways(rects: &[RECT], covered: &RECT, dir: Dir) -> Option<usize> {
 fn monitor_of(frame: &RECT) -> Option<(Vec<Monitor>, usize)> {
     let mut all = crate::monitors::all();
     all.sort_by_key(|m| (m.rect.left, m.rect.top));
-    let (x, y) = (
-        (frame.left + frame.right) / 2,
-        (frame.top + frame.bottom) / 2,
-    );
+    let (x, y) = zones::middle(frame);
     let i = all
         .iter()
         .position(|m| zones::rect_contains(&m.rect, x, y))?;
@@ -195,20 +191,7 @@ pub fn extend(h: HWND, dir: Dir) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rects(name: &str, gap: i32) -> Vec<RECT> {
-        let a = RECT {
-            left: 0,
-            top: 0,
-            right: 1200,
-            bottom: 1000,
-        };
-        zones::preset(name)
-            .unwrap()
-            .into_iter()
-            .map(|f| zones::zone_rect(a, f, gap))
-            .collect()
-    }
+    use crate::zones::test_rects as rects;
 
     #[test]
     fn arrows_go_to_the_zone_that_way() {

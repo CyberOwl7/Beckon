@@ -400,37 +400,30 @@ pub fn take() -> Option<Vec<Note>> {
     NOTES.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Dismisses one notification (on a worker thread), then refreshes.
+/// Dismisses some notifications, then refreshes.
 pub fn remove(notify: HWND, ids: Vec<u32>) {
-    let target = notify.0 as isize;
-    let _ = std::thread::Builder::new()
-        .name("notifications".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            if let Ok(l) = UserNotificationListener::Current() {
-                for id in ids {
-                    let _ = l.RemoveNotification(id);
-                }
-            }
-            fetch(HWND(target as *mut _));
-        });
+    on_listener(notify, move |l| {
+        for id in ids {
+            let _ = l.RemoveNotification(id);
+        }
+    });
 }
 
 pub fn clear(notify: HWND) {
+    on_listener(notify, |l| {
+        let _ = l.ClearNotifications();
+    });
+}
+
+/// Runs `f` on a worker thread, then refreshes.
+fn on_listener(notify: HWND, f: impl FnOnce(&UserNotificationListener) + Send + 'static) {
     let target = notify.0 as isize;
-    let _ = std::thread::Builder::new()
-        .name("notifications".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            if let Ok(l) = UserNotificationListener::Current() {
-                let _ = l.ClearNotifications();
-            }
-            fetch(HWND(target as *mut _));
-        });
+    let _ = crate::util::spawn_com("notifications", move || {
+        if let Ok(l) = UserNotificationListener::Current() {
+            f(&l);
+        }
+        fetch(HWND(target as *mut _));
+    });
 }
 
 /// "5 min", "2 h", "Yesterday" style age.

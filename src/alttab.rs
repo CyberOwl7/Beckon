@@ -166,11 +166,16 @@ pub fn handle(op: Op, arg: isize) {
         Op::ToggleDesktops => {
             let all = with(|s| !s.all_desktops).unwrap_or(false);
             let keep = selected();
-            build(all, keep, None);
-            if with(|s| s.shown).unwrap_or(false) {
-                show();
-            }
+            rebuild(all, keep, None);
         }
+    }
+}
+
+/// `build`, and shows it if it was shown.
+fn rebuild(all: bool, keep: Option<HWND>, closing: Option<HWND>) {
+    build(all, keep, closing);
+    if with(|s| s.shown).unwrap_or(false) {
+        show();
     }
 }
 
@@ -461,19 +466,18 @@ fn paint() {
         let (wd, hd) = (w as f32 / s, h as f32 / s);
         let theme = sw.popup.theme;
         let dpi = sw.popup.dpi;
-        let cells: Vec<(RectF, String, HWND, bool)> = sw
-            .items
-            .iter()
-            .map(|i| (i.rect, i.title.clone(), i.hwnd, i.thumb == 0))
-            .collect();
-        let tags: Vec<Option<&'static str>> = sw.items.iter().map(|i| i.tag).collect();
         let sel = sw.sel;
         let hover = sw.hover;
         let hover_close = sw.hover_close;
-        let heads = sw.heads.clone();
         let chips = sw.chips;
         let all = sw.all_desktops;
-        if let Some(surf) = sw.popup.surface() {
+        let Switcher {
+            popup,
+            items,
+            heads,
+            ..
+        } = sw;
+        if let Some(surf) = popup.surface() {
             surf.draw(dpi as f32, |p| {
                 let r = RectF::new(0.0, 0.0, wd, hd);
                 p.fill_round_rect(r, 10.0, trayui::panel(&theme));
@@ -497,23 +501,24 @@ fn paint() {
                         theme.text_dim,
                     );
                 }
-                for (text, rect) in &heads {
+                for (text, rect) in heads.iter() {
                     p.text(text, *rect, 12.0, 600, false, theme.text_dim);
                 }
-                for (i, (cell, title, hwnd, no_thumb)) in cells.iter().enumerate() {
+                for (i, item) in items.iter().enumerate() {
+                    let (cell, no_thumb) = (item.rect, item.thumb == 0);
                     if i == sel {
-                        p.fill_round_rect(*cell, 8.0, theme.hover);
-                        p.stroke_round_rect(*cell, 8.0, theme.accent, 2.0);
+                        p.fill_round_rect(cell, 8.0, theme.hover);
+                        p.stroke_round_rect(cell, 8.0, theme.accent, 2.0);
                     } else if hover == Some(i) {
-                        p.fill_round_rect(*cell, 8.0, theme.hover.fade(0.6));
+                        p.fill_round_rect(cell, 8.0, theme.hover.fade(0.6));
                     }
-                    let icon = crate::icons::for_window(*hwnd, p.px(16.0));
+                    let icon = crate::icons::for_window(item.hwnd, p.px(16.0));
                     let mut tx = cell.x + 10.0;
                     if let Some(b) = &icon {
                         p.bitmap(b, RectF::new(tx, cell.y + 6.0, 16.0, 16.0), 1.0);
                         tx += 22.0;
                     }
-                    let cr = close_rect(*cell);
+                    let cr = close_rect(cell);
                     let show_close = i == sel || hover == Some(i);
                     let right = if show_close {
                         cr.x - 4.0
@@ -521,7 +526,7 @@ fn paint() {
                         cell.x + cell.w - 8.0
                     };
                     p.text(
-                        title,
+                        &item.title,
                         RectF::new(tx, cell.y, right - tx, TITLE_H),
                         12.0,
                         400,
@@ -534,11 +539,11 @@ fn paint() {
                         }
                         p.glyph('\u{E8BB}', cr, 10.0, theme.text);
                     }
-                    let b = thumb_box(*cell);
+                    let b = thumb_box(cell);
                     // The saved picture sits under a live thumbnail too, so a
                     // window that draws nothing into DWM still shows something.
-                    let pictured = crate::snapshot::draw(p, *hwnd, b);
-                    if (*no_thumb || tags[i].is_some()) && !pictured {
+                    let pictured = crate::snapshot::draw(p, item.hwnd, b);
+                    if (no_thumb || item.tag.is_some()) && !pictured {
                         // No live preview and no saved picture: a big icon instead.
                         p.fill_round_rect(b, 6.0, theme.text_dim.fade(0.12));
                         let sz = 40.0;
@@ -548,8 +553,8 @@ fn paint() {
                             None => p.glyph('\u{E737}', ir, 28.0, theme.text_dim),
                         }
                     }
-                    if let Some(tag) = tags[i] {
-                        if pictured || *no_thumb {
+                    if let Some(tag) = item.tag {
+                        if pictured || no_thumb {
                             crate::snapshot::draw_tag(p, tag, b);
                         }
                     }
@@ -653,10 +658,7 @@ fn close_selected() {
         cancel();
     } else {
         // Without it: it may take a moment to go away.
-        build(all, next, Some(h));
-        if with(|s| s.shown).unwrap_or(false) {
-            show();
-        }
+        rebuild(all, next, Some(h));
     }
     // Only now that its picture is gone: Windows shows a window that is going
     // away as a white one.

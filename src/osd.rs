@@ -108,6 +108,12 @@ fn current() -> Option<(u32, bool)> {
     crate::system::volume_and_mute()
 }
 
+/// The level now is no news.
+fn note_level() {
+    let now = current();
+    with(|o| o.last = now);
+}
+
 /// A volume key was pressed.
 pub fn key(k: Key) {
     match k {
@@ -115,8 +121,7 @@ pub fn key(k: Key) {
         Key::Down => crate::audio::nudge_master(-STEP),
         Key::Mute => crate::audio::toggle_master_mute(),
     }
-    let now = current();
-    with(|o| o.last = now);
+    note_level();
     show();
 }
 
@@ -179,19 +184,17 @@ fn show() {
     let bar_room = (96.0 * s).round() as i32;
     let x = (work.left + work.right - w) / 2;
     let y = work.bottom - bar_room - h;
-    let fresh = with(|o| {
+    let stale = with(|o| {
         o.popup.dpi = dpi;
         o.popup.size = (w, h);
         o.popup.theme = Theme::current(OPTIONS.with(|c| c.get().theme), false);
-        let stale = o
-            .device
-            .as_ref()
-            .is_none_or(|(_, t)| t.elapsed() > Duration::from_secs(5));
         o.visible = true;
-        stale
+        o.device
+            .as_ref()
+            .is_none_or(|(_, t)| t.elapsed() > Duration::from_secs(5))
     })
     .unwrap_or(false);
-    if fresh {
+    if stale {
         let name = crate::audio::endpoints(false)
             .into_iter()
             .find(|e| e.default)
@@ -262,8 +265,7 @@ fn set_from_x(x: f32) {
     let v = (((x - t.x) / t.w).clamp(0.0, 1.0) * 100.0).round() as u32;
     crate::system::set_volume(v);
     crate::audio::forget_cached();
-    let now = current();
-    with(|o| o.last = now);
+    note_level();
 }
 
 fn paint() {
@@ -275,11 +277,7 @@ fn paint() {
         let theme = o.popup.theme;
         let dpi = o.popup.dpi;
         let hover = o.hover;
-        let name = o
-            .device
-            .as_ref()
-            .map(|(n, _)| n.clone())
-            .unwrap_or_default();
+        let name = o.device.as_ref().map_or("", |(n, _)| n);
         if let Some(surf) = o.popup.surface() {
             surf.draw(dpi as f32, |p| {
                 let r = RectF::new(0.0, 0.0, W, H);
@@ -292,7 +290,7 @@ fn paint() {
                 let color = if muted { theme.text_dim } else { theme.text };
                 p.glyph(crate::audio::glyph(vol, muted), mr, 16.0, color);
                 p.text(
-                    &name,
+                    name,
                     RectF::new(sr.x + 6.0, 6.0, W - sr.x - 16.0, 16.0),
                     11.0,
                     400,
@@ -332,13 +330,8 @@ fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     with(|o| o.popup.dip(lparam))
 }
 
-/// Checks for volume changes made outside Beckon.
-/// The volume or mute may have changed (audio change notification).
-pub fn on_audio_changed() {
-    poll();
-}
-
-fn poll() {
+/// Shows a volume change made outside Beckon.
+pub fn poll() {
     if !OPTIONS.with(|o| o.get().enabled) {
         return;
     }
@@ -441,8 +434,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some((x, y)) = dip(lparam) {
                 if part_at(x, y) == Some(Part::Mute) {
                     crate::audio::toggle_master_mute();
-                    let now = current();
-                    with(|o| o.last = now);
+                    note_level();
                     paint();
                 }
             }
@@ -450,8 +442,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             crate::audio::nudge_master(crate::util::wheel_steps(wparam, STEP as f32));
-            let now = current();
-            with(|o| o.last = now);
+            note_level();
             paint();
             LRESULT(0)
         }
