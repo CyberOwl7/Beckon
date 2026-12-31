@@ -6,6 +6,10 @@
 //! settings are written into config.toml (Beckon picks the change up like any
 //! other edit); sound is set directly.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,6 +70,24 @@ fn active_file() -> std::path::PathBuf {
     dir().join("active.txt")
 }
 
+/// Whether `problem` with this file is another than the last time it was read.
+/// The list is read again and again, and one line in the log says it all.
+fn new_problem(file: &std::path::Path, problem: Option<&str>) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    match problem {
+        Some(p) if known.get(file).is_some_and(|k| k == p) => false,
+        Some(p) => {
+            known.insert(file.into(), p.into());
+            true
+        }
+        None => {
+            known.remove(file);
+            false
+        }
+    }
+}
+
 /// All profiles, A to Z.
 pub fn list() -> Vec<Profile> {
     let mut out: Vec<Profile> = std::fs::read_dir(dir())
@@ -75,11 +97,12 @@ pub fn list() -> Vec<Profile> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
         .filter_map(|e| {
             let text = std::fs::read_to_string(e.path()).ok()?;
-            let mut p: Profile = toml::from_str(&text)
-                .map_err(
-                    |err| tracing::error!(file = %e.path().display(), "profile not read: {err}"),
-                )
-                .ok()?;
+            let read = toml::from_str(&text);
+            let problem = read.as_ref().err().map(ToString::to_string);
+            if new_problem(&e.path(), problem.as_deref()) {
+                tracing::error!(file = %e.path().display(), "profile not read: {}", problem.unwrap_or_default());
+            }
+            let mut p: Profile = read.ok()?;
             if p.name.is_empty() {
                 p.name = e.path().file_stem()?.to_string_lossy().into_owned();
             }
@@ -324,4 +347,21 @@ fn write_config(sections: &toml::Table) {
         }
         true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_is_named_once() {
+        let (a, b) = (PathBuf::from("a.toml"), PathBuf::from("b.toml"));
+        assert!(new_problem(&a, Some("line 1")));
+        assert!(!new_problem(&a, Some("line 1")));
+        assert!(new_problem(&b, Some("line 1")));
+        // Still broken after an edit, then repaired, then broken again.
+        assert!(new_problem(&a, Some("line 2")));
+        assert!(!new_problem(&a, None));
+        assert!(new_problem(&a, Some("line 2")));
+    }
 }

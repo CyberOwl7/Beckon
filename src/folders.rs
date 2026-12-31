@@ -498,16 +498,18 @@ fn paint(hwnd: HWND) {
                     p.fill_round_rect(rr, 6.0, theme.hover);
                 }
                 let ir = RectF::new(rr.x + 10.0, rr.y + (rr.h - 20.0) / 2.0, 20.0, 20.0);
-                let bmp =
-                    if e.items.is_some() || e.target.is_empty() || crate::pins::is_url(&e.target) {
-                        None
-                    } else {
-                        crate::icons::for_target(&e.target, true, p.px(ir.w))
-                    };
+                let bmp = match e.items {
+                    Some(_) => None,
+                    None => crate::icons::for_shortcut(&e.target, p.px(ir.w)),
+                };
                 match bmp {
                     Some(b) => p.bitmap(&b, ir, 1.0),
                     None => p.glyph(
-                        if e.is_dir { '\u{E8B7}' } else { '\u{E8A5}' },
+                        if e.is_dir {
+                            '\u{E8B7}'
+                        } else {
+                            crate::icons::shortcut_glyph(&e.target)
+                        },
                         ir,
                         15.0,
                         theme.text,

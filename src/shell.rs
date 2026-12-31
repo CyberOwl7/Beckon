@@ -668,21 +668,12 @@ pub fn try_now() {
         }
         return;
     }
-    let text = util::wide(
-        "Beckon will close Explorer and be your shell until you sign out.\n\n\
+    let text = "Beckon will close Explorer and be your shell until you sign out.\n\n\
          Settings, Store apps, tray icons and notifications keep working. The desktop is plain black; Settings > About > Shell can show your wallpaper and icons.\n\n\
          To get Explorer back: Ctrl+Win+Alt+E, Beckon's Settings (About), or sign out.\n\n\
-         Close Explorer now?",
-    );
-    let answer = unsafe {
-        MessageBoxW(
-            None,
-            util::pcwstr(&text),
-            w!("Beckon as shell"),
-            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_DEFBUTTON2,
-        )
-    };
-    if answer != IDYES {
+         Close Explorer now?";
+    let kind = crate::ask::Kind::CarefulQuestion;
+    if !crate::ask::show("Beckon as shell", text, kind) {
         return;
     }
     // 1. Stop the taskbar Beckon (it puts Explorer's taskbar back on the way out).
