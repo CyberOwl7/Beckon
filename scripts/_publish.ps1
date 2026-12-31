@@ -6,13 +6,18 @@
   puts its public half in packaging\update-key.txt, which is built into Beckon.
   KEEP A COPY OF IT somewhere safe, and never share it: without it, everyone
   has to install the next version by hand.
+
+  Started with RepoDeck's Publish button it asks nothing: RepoDeck has asked for
+  a second click by then, and the next version number is taken.
 #>
 param(
     [string]$Version,
     [switch]$DryRun,
+    [switch]$Rehearse,
     [switch]$Yes
 )
 . (Join-Path $PSScriptRoot '_common.ps1')
+if ($Rehearse -or $env:REPODECK_NO_PAUSE) { $Yes = $true }
 
 $slug = 'CyberOwl7/Beckon'
 $keyFile = Join-Path $HOME '.beckon/update-signing-key.json'
@@ -159,6 +164,8 @@ if (-not (Test-Path $keyFile)) {
         Warn 'Without it, everyone has to install the next version by hand.'
     }
 }
+# Until a release has the public half, the key may be new: say so again at the end.
+$newKey = -not $public
 $key = $null
 if (Test-Path $keyFile) {
     $key = Read-Key
@@ -229,6 +236,14 @@ if ((Test-Path $pdb) -and $env:LOCALAPPDATA) {
     Ok "symbols kept: $symbols"
 }
 
+if ($Rehearse) {
+    # Nothing was tagged or pushed: only the local version commit goes.
+    if (-not $finish) { git reset --quiet --hard $before }
+    Step 'Rehearsal'
+    Ok "$tag passes its tests, builds and is signed. Nothing was published: Publish release does that."
+    exit 0
+}
+
 # ---------- 5. Publish ----------
 
 Step "Publishing $tag"
@@ -253,3 +268,4 @@ if ($LASTEXITCODE -ne 0) { Fail "could not upload the files. $again" }
 gh release edit $tag --repo $slug --draft=false --latest
 if ($LASTEXITCODE -ne 0) { Fail "could not publish the release. $again" }
 Write-Host "`nPublished: https://github.com/$slug/releases/tag/$tag" -ForegroundColor Green
+if ($newKey) { Warn "Keep a copy of $keyFile somewhere safe. Without it, everyone has to install the next version by hand." }
