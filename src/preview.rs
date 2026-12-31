@@ -625,6 +625,8 @@ pub fn hide() {
         let was_shown = p.shown.take().is_some();
         p.hover = None;
         p.audio_hover = None;
+        p.btn_hover = None;
+        p.btn_tip = None;
         p.drag = None;
         let thumbs = p.cells.drain(..).map(|c| c.thumb).collect();
         if was_shown {

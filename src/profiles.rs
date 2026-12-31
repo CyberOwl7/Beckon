@@ -264,18 +264,20 @@ pub fn rename(old: &str, new: &str) {
                     .file_name()
                     .is_some_and(|f| f.to_string_lossy().to_lowercase() == new_file))
     });
-    if new.is_empty() || taken {
+    let old_file = p.file.clone();
+    let same_file = old_file
+        .file_name()
+        .is_some_and(|f| f.to_string_lossy().to_lowercase() == new_file);
+    // A file that isn't in the list (it can't be read) is not overwritten.
+    let in_the_way = !same_file && dir().join(&new_file).exists();
+    if new.is_empty() || taken || in_the_way {
         return;
     }
-    let old_file = p.file.clone();
     p.name = new.to_string();
     p.file = Default::default();
     if !write(&p) {
         return;
     }
-    let same_file = old_file
-        .file_name()
-        .is_some_and(|f| f.to_string_lossy().to_lowercase() == new_file);
     if !same_file {
         let _ = std::fs::remove_file(&old_file);
     }
