@@ -15,10 +15,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_STYLE,
-};
+
+use crate::ask::Kind;
 
 const CREATE_NO_WINDOW: u32 = windows::Win32::System::Threading::CREATE_NO_WINDOW.0;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -79,9 +77,8 @@ pub fn is_dev_build() -> bool {
         .is_some_and(|root| root.join("Cargo.toml").exists())
 }
 
-fn message(text: &str, style: MESSAGEBOX_STYLE) -> bool {
-    let t = HSTRING::from(text);
-    unsafe { MessageBoxW(None, &t, w!("Beckon"), style | MB_SETFOREGROUND) == IDYES }
+fn message(text: &str, kind: Kind) -> bool {
+    crate::ask::show("Beckon", text, kind)
 }
 
 // ---------- Registry (the account's own part) ----------
@@ -591,7 +588,7 @@ fn put_in_place(quiet: bool) -> Result<(), String> {
         if !package {
             text.push_str("\n\nTo see notifications in Beckon, turn on Developer Mode (Settings > System > For developers) and install again.");
         }
-        message(&text, MB_OK | MB_ICONINFORMATION);
+        message(&text, Kind::Info);
     }
     Ok(())
 }
@@ -602,7 +599,7 @@ fn put_in_place(quiet: bool) -> Result<(), String> {
 pub fn uninstall() {
     if !message(
         "Uninstall Beckon? The Windows taskbar comes back.",
-        MB_YESNO | MB_ICONQUESTION,
+        Kind::Question,
     ) {
         return;
     }
@@ -627,14 +624,14 @@ pub fn uninstall() {
 
     let keep = message(
         "Keep your Beckon settings, pins and zones? Choose No to delete them.",
-        MB_YESNO | MB_ICONQUESTION,
+        Kind::Question,
     );
     if !keep {
         let _ = std::fs::remove_dir_all(crate::paths::config_dir());
         let _ = std::fs::remove_dir_all(crate::paths::data_dir().join("package"));
     }
 
-    message("Beckon has been removed.", MB_OK | MB_ICONINFORMATION);
+    message("Beckon has been removed.", Kind::Info);
     // This exe may be the installed one: the folder can only go once it has
     // exited, so this comes after the message, right before the end.
     let dir = install_dir();
@@ -672,7 +669,7 @@ pub fn offer_on_first_run() -> bool {
     } else {
         "Install Beckon for your account?\n\nIt is copied to your user folder, starts when you sign in, and can be removed from Apps & features. Choose No to just run it from here."
     };
-    if !message(text, MB_YESNO | MB_ICONQUESTION) {
+    if !message(text, Kind::Question) {
         if !updating {
             state.install_declined = true;
             state.save();
@@ -685,22 +682,22 @@ pub fn offer_on_first_run() -> bool {
             tracing::error!("install failed: {e}");
             message(
                 &format!("Beckon could not be installed: {e}"),
-                MB_OK | MB_ICONWARNING,
+                Kind::Warning,
             );
             false
         }
     }
 }
 
-/// A plain message box with a warning icon.
+/// A message with a warning icon.
 pub fn show_message(text: &str) {
-    message(text, MB_OK | MB_ICONWARNING);
+    message(text, Kind::Warning);
 }
 
 pub fn show_error(text: &str) {
     message(
         &format!("Beckon could not be installed: {text}"),
-        MB_OK | MB_ICONWARNING,
+        Kind::Warning,
     );
 }
 
@@ -783,7 +780,7 @@ fn offer_startup_list() {
     let apps = crate::startup::starting(&off);
     let running = crate::app::find_running();
     let (true, Some(beckon)) = (!apps.is_empty(), running) else {
-        message(done, MB_OK | MB_ICONINFORMATION);
+        message(done, Kind::Info);
         return;
     };
     if message(
@@ -791,7 +788,7 @@ fn offer_startup_list() {
             "{done}\n\nIt will then start these apps:\n{}\n\nDo you want to turn any of them off now? You can also do it later in Settings > Startup apps.",
             name_some(&apps, 20)
         ),
-        MB_YESNO | MB_ICONQUESTION,
+        Kind::Question,
     ) {
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::*;
@@ -821,15 +818,20 @@ pub fn toggle_shell_at_sign_in(on: bool) {
     } else {
         "Go back to Explorer when you sign in? This sign-in stays as it is.".to_string()
     };
-    if !message(&text, MB_YESNO | MB_ICONQUESTION) {
+    if !message(&text, Kind::Question) {
         return;
     }
-    match set_shell_at_sign_in(on) {
+    let result = set_shell_at_sign_in(on);
+    if let Some(beckon) = crate::app::find_running() {
+        // Open Settings show it.
+        crate::util::post(beckon, crate::app::WM_BECKON_SHELL_SET, 0, 0);
+    }
+    match result {
         Ok(()) if on => offer_startup_list(),
         Ok(()) => {
             message(
                 "Done. Explorer is your shell from your next sign-in.",
-                MB_OK | MB_ICONINFORMATION,
+                Kind::Info,
             );
         }
         Err(e) => show_message(&e),

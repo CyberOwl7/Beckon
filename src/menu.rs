@@ -1848,9 +1848,14 @@ impl Menu {
                     if pin.group {
                         p.glyph('\u{E8B7}', ir, 20.0, theme.text);
                     } else {
-                        match crate::icons::for_target(&pin.target, true, p.px(ir.w)) {
+                        match crate::icons::for_shortcut(&pin.target, p.px(ir.w)) {
                             Some(b) => p.bitmap(&b, ir, 1.0),
-                            None => p.glyph('\u{E8A7}', ir, 18.0, theme.text),
+                            None => p.glyph(
+                                crate::icons::shortcut_glyph(&pin.target),
+                                ir,
+                                18.0,
+                                theme.text,
+                            ),
                         }
                     }
                     if !running.is_empty() {

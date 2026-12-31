@@ -36,6 +36,8 @@ pub const QUIT_FOR_UPDATE: usize = 2;
 pub const WM_BECKON_REPORT: u32 = WM_APP + 81;
 /// Another process asks to show Settings > Startup apps.
 pub const WM_BECKON_STARTUP_APPS: u32 = WM_APP + 82;
+/// "Sign in to Beckon" was turned on or off (by the process that asked).
+pub const WM_BECKON_SHELL_SET: u32 = WM_APP + 83;
 const WM_BECKON_TASKBAR_SHOWN: u32 = WM_APP + 5;
 
 const TIMER_CONFIG_DEBOUNCE: usize = 1;
@@ -1045,6 +1047,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_BECKON_STARTUP_APPS => {
             crate::settings::open_startup();
+            LRESULT(0)
+        }
+        WM_BECKON_SHELL_SET => {
+            crate::settings::on_config_changed();
             LRESULT(0)
         }
         WM_BECKON_REPORT => {
