@@ -1,1 +1,2 @@
-No key yet. "scripts/Publish release.cmd" makes one the first time it runs and puts its public half here.
+The public half of the key that signs Beckon's releases (x and y, ECDSA P-256).
+3d9de04b1b348ab9f007dbf4b6b06fac470be40dfae764b12ec81f21411b3d85a05387d33fbd66a869495560bdd4ea588b8358f798227105e376290b4cf783a2
