@@ -1,6 +1,6 @@
 [package]
 name = "beckon"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A sleek, ultrawide-friendly Windows 11 taskbar replacement with a cursor-summoned menu"
 publish = false
