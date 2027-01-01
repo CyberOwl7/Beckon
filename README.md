@@ -333,7 +333,7 @@ hotkey on the Hotkeys page (`[hotkeys] notes`, none by default).
 
 ## The cursor menu
 
-The menu opens at the pointer: below it, above it, or beside it when it is too tall for either. It closes when you click elsewhere or press `Esc`; double right-click elsewhere and it opens there instead. The window you used before the current one is selected, so `Enter` switches back to it, like a tap of Alt+Tab. Start typing to search open windows, installed apps (desktop and Store apps) and commands together, with the best matches on top; the search box stays where it is while the results change.
+The menu opens at the pointer: below it, above it, or beside it when it is too tall for either. It closes when you click elsewhere or press `Esc`; double right-click elsewhere and it opens there instead. The window you used before the current one is selected, so `Enter` switches back to it, like a tap of Alt+Tab. Start typing to search open windows, installed apps (desktop and Store apps) and commands together, with the best matches on top; the search box stays where it is while the results change. Typing in quick settings or the layout menu searches the same things; empty the box to get their controls back.
 
 | Key | Action |
 | --- | --- |

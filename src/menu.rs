@@ -457,6 +457,16 @@ struct Menu {
     opened_at: u64,
 }
 
+/// What a menu opened on `section` lists with `q` typed. Quick settings and the
+/// layout menu have nothing of their own to find: typing there searches
+/// everything, as in the full menu.
+fn listed(section: MenuSection, q: &str) -> MenuSection {
+    match section {
+        MenuSection::QuickSettings | MenuSection::Layout if !q.is_empty() => MenuSection::Full,
+        _ => section,
+    }
+}
+
 thread_local! {
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
 }
@@ -831,9 +841,10 @@ impl Menu {
 
     fn rebuild_rows(&mut self) {
         let q = self.query.trim().to_string();
+        let section = listed(self.section, &q);
         let mut rows: Vec<Row> = Vec::new();
-        let show_windows = matches!(self.section, MenuSection::Full | MenuSection::Windows);
-        let show_apps = matches!(self.section, MenuSection::Full | MenuSection::Apps);
+        let show_windows = matches!(section, MenuSection::Full | MenuSection::Windows);
+        let show_apps = matches!(section, MenuSection::Full | MenuSection::Apps);
 
         let push_group = |rows: &mut Vec<Row>, header: &'static str, mut group: Vec<Row>| {
             if let Some(first) = group.first_mut() {
@@ -843,7 +854,7 @@ impl Menu {
         };
 
         if show_windows {
-            let limit = if self.section == MenuSection::Windows {
+            let limit = if section == MenuSection::Windows {
                 14
             } else {
                 7
@@ -905,8 +916,7 @@ impl Menu {
             push_group(&mut rows, "Commands", group);
         }
 
-        if show_apps && self.sections.iter().any(|s| s == "search")
-            || self.section == MenuSection::Apps
+        if show_apps && self.sections.iter().any(|s| s == "search") || section == MenuSection::Apps
         {
             self.late.ask(&q, self.hwnd, &self.search);
             let row_of = |(score, f): (u32, crate::find::Found)| {
@@ -935,7 +945,7 @@ impl Menu {
             push_group(&mut rows, "Files", files);
         }
 
-        if self.section == MenuSection::Full && q.is_empty() {
+        if section == MenuSection::Full && q.is_empty() {
             // Volume and media controls up front in the full menu.
             let mut quick = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
             quick.extend(sound_rows(self.media.list()));
@@ -955,7 +965,7 @@ impl Menu {
             rows.splice(at..at, quick);
         }
 
-        match self.section {
+        match section {
             MenuSection::QuickSettings => {
                 let mut group = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
                 group.extend(sound_rows(self.media.list()));
@@ -1151,10 +1161,10 @@ impl Menu {
             _ => {}
         }
 
-        if self.section == MenuSection::Full {
+        if section == MenuSection::Full {
             rows = order_groups(rows, &self.sections);
         }
-        if !q.is_empty() && matches!(self.section, MenuSection::Full | MenuSection::Apps) {
+        if !q.is_empty() && matches!(section, MenuSection::Full | MenuSection::Apps) {
             rows = best_first(rows);
         }
 
@@ -1578,8 +1588,6 @@ impl Menu {
             if query.is_empty() {
                 let hint = match section {
                     MenuSection::Windows => "Search open windows",
-                    MenuSection::QuickSettings => "Quick settings",
-                    MenuSection::Layout => "Arrange a window",
                     MenuSection::Apps => "Search apps and commands",
                     MenuSection::Clipboard => "Search clipboard history",
                     _ => "Search windows, apps and commands",
@@ -3618,6 +3626,19 @@ mod tests {
         // One group needs no best ones.
         let rows = vec![row("w1", Some("Windows"), 9), row("w2", None, 5)];
         assert_eq!(shown(best_first(rows))[0], line("w1", Some("Windows")));
+    }
+
+    #[test]
+    fn typing_searches_in_every_menu() {
+        use MenuSection::*;
+        for section in [QuickSettings, Layout] {
+            assert_eq!(listed(section, ""), section);
+            assert_eq!(listed(section, "disc"), Full);
+        }
+        // These search their own things.
+        for section in [Full, Windows, Apps, Clipboard] {
+            assert_eq!(listed(section, "disc"), section);
+        }
     }
 
     #[test]
