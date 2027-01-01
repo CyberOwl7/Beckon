@@ -18,7 +18,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -41,8 +41,10 @@ static LAST_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
 static MOVING: AtomicIsize = AtomicIsize::new(0);
 /// The window is being resized, not moved.
 static RESIZING: AtomicBool = AtomicBool::new(false);
-/// The last drag ended with the button still down (Esc).
+/// The last drag was called off with Esc.
 static DRAG_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The last drag ended with a key, not with the button.
+static ENDED_BY_KEY: AtomicBool = AtomicBool::new(false);
 /// The next move that starts a drag gives the pressed window another size
 /// (`Press::shrink`). Kept apart from it: the hook looks at every move.
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -384,6 +386,12 @@ pub fn drag_cancelled() -> bool {
     DRAG_CANCELLED.load(Relaxed)
 }
 
+/// Whether the last window drag ended with a key (Alt+Space, M, then Enter).
+/// Windows has put the pointer back where it was before the move by then.
+pub fn ended_by_key() -> bool {
+    ENDED_BY_KEY.load(Relaxed)
+}
+
 fn post(action: Action, pt: POINT) {
     crate::app::post_action(target(), action, pt);
 }
@@ -586,13 +594,18 @@ unsafe extern "system" fn movesize_proc(
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             MOVING.store(0, Relaxed);
-            // Letting go ends a drag; still holding, it was Esc.
-            DRAG_CANCELLED.store(left_really_down(), Relaxed);
             // Where the button was let go: the pointer may have moved on.
             let let_go = LEFT_AT.with(|c| c.get().1);
-            let at = let_go_in_move(let_go, MOVE_BEGAN.with(Cell::get))
-                .unwrap_or_else(crate::util::pointer);
-            post(Action::DragEnded, at);
+            let let_go = let_go_in_move(let_go, MOVE_BEGAN.with(Cell::get));
+            // Letting go ends a drag; still holding, it was Esc.
+            let holding = left_really_down();
+            let by_key = !holding && let_go.is_none();
+            ENDED_BY_KEY.store(by_key, Relaxed);
+            DRAG_CANCELLED.store(holding || (by_key && key_held(VK_ESCAPE)), Relaxed);
+            post(
+                Action::DragEnded,
+                let_go.unwrap_or_else(crate::util::pointer),
+            );
         }
         _ => {}
     }
@@ -647,6 +660,11 @@ pub fn test_left(hwnd: HWND, msg: u32, pt: POINT) {
     if msg == WM_LBUTTONDOWN {
         note_press(hwnd, pt);
     }
+}
+
+#[cfg(test)]
+pub fn test_ended_by_key(on: bool) {
+    ENDED_BY_KEY.store(on, Relaxed);
 }
 
 #[cfg(test)]
