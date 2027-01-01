@@ -103,7 +103,8 @@ if (git status --porcelain --untracked-files=no) { Fail 'the repository has unco
 $branch = Quiet git @('symbolic-ref', '--short', '-q', 'HEAD')
 if ($branch -and $branch -ne 'main') { Fail "this is the branch $branch. Releases are made from main: git checkout main" }
 
-git fetch --quiet origin main --tags
+# GitHub's tags win: a tag that was moved there would stop the fetch otherwise.
+git fetch --quiet --force origin main --tags
 if ($LASTEXITCODE -ne 0) { Fail 'could not get the latest main from GitHub.' }
 Quiet git @('merge-base', '--is-ancestor', 'HEAD', 'origin/main') | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail 'this copy has commits that are not on GitHub. Push them first, or check out main as it is on GitHub.' }
