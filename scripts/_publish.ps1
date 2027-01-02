@@ -7,6 +7,14 @@
   KEEP A COPY OF IT somewhere safe, and never share it: without it, everyone
   has to install the next version by hand.
 
+  Beckon also accepts a spare key. Publishing makes it once, next to the first:
+  MOVE IT OFF THIS PC (a USB stick, a password manager). If the first key is ever
+  lost or stolen, put the spare in its place, as update-signing-key.json, and
+  publish: that release drops the old key and gets a new spare.
+
+  A library with a known security problem stops it. -IgnoreProblems goes on
+  anyway, for one that doesn't concern Beckon.
+
   Started with RepoDeck's Publish button it asks nothing: RepoDeck has asked for
   a second click by then, and the next version number is taken.
 #>
@@ -14,13 +22,16 @@ param(
     [string]$Version,
     [switch]$DryRun,
     [switch]$Rehearse,
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$IgnoreProblems
 )
 . (Join-Path $PSScriptRoot '_common.ps1')
+. (Join-Path $PSScriptRoot '_audit.ps1')
 if ($Rehearse -or $env:REPODECK_NO_PAUSE) { $Yes = $true }
 
 $slug = 'CyberOwl7/Beckon'
 $keyFile = Join-Path $HOME '.beckon/update-signing-key.json'
+$spareFile = Join-Path $HOME '.beckon/update-signing-key-spare.json'
 $publicFile = Join-Path $repo 'packaging/update-key.txt'
 $dist = Join-Path $repo 'target/dist'
 
@@ -41,17 +52,17 @@ function Confirm-Step([string]$question) {
 
 # ---------- The signing key ----------
 
-function New-Key {
+function New-Key([string]$file, [string]$about) {
     $ec = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256'))
     $p = $ec.ExportParameters($true)
-    New-Item -ItemType Directory -Force (Split-Path $keyFile) | Out-Null
-    Write-Text $keyFile (@{
-            about = "Signs Beckon's releases. Keep a copy somewhere safe and never share it."
+    New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+    Write-Text $file (@{
+            about = $about
             d = Hex $p.D; x = Hex $p.Q.X; y = Hex $p.Q.Y
         } | ConvertTo-Json)
 }
-function Read-Key {
-    $k = Get-Content $keyFile -Raw | ConvertFrom-Json
+function Read-Key([string]$file) {
+    $k = Get-Content $file -Raw | ConvertFrom-Json
     $p = New-Object Security.Cryptography.ECParameters
     $p.Curve = [Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')
     $q = New-Object Security.Cryptography.ECPoint
@@ -61,9 +72,25 @@ function Read-Key {
     $p.D = Unhex $k.d
     @{ Public = $k.x + $k.y; Ec = [Security.Cryptography.ECDsa]::Create($p) }
 }
-# The key built into Beckon: the line of 128 hex digits, if there is one yet.
-function Get-PublicKey {
-    Get-Content $publicFile | Where-Object { $_.Trim() -match '^[0-9a-f]{128}$' } | Select-Object -First 1
+# The keys built into Beckon, each a line of 128 hex digits: the one in use,
+# then the spare. None before the first release.
+function Get-PublicKeys {
+    Get-Content $publicFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-f]{128}$' }
+}
+# What packaging\update-key.txt should hold for a release signed with $public.
+# Makes the spare key if there is none that belongs to it.
+function Get-KeyList([string]$public, [string[]]$known) {
+    $spare = if ($known -and $known[0] -eq $public) { $known | Select-Object -Skip 1 -First 1 }
+    if (-not $spare) {
+        # One made before, for a release that then wasn't published, still counts.
+        $left = if (Test-Path $spareFile) { (Read-Key $spareFile).Public }
+        if (-not $left -or $left -eq $public -or $known -contains $left) {
+            New-Key $spareFile "The spare key for Beckon's releases. Keep it off the PC that publishes, and never share it."
+            $left = (Read-Key $spareFile).Public
+        }
+        $spare = $left
+    }
+    $public, $spare
 }
 # Signs "Beckon <version> <SHA-256>". Keep in step with signed_text in src/update.rs.
 function Get-Signature($key, [string]$file, [string]$version) {
@@ -133,6 +160,23 @@ if ($here) {
     $Version = $here.Substring(1)
 }
 
+if (-not $finish) {
+    $lock = Join-Path $repo 'Cargo.lock'
+    try {
+        $problems = @(Find-LibraryProblems $lock)
+        foreach ($p in $problems) { Warn "$($p.Where): $($p.Text) (https://osv.dev/$($p.Id))" }
+        if (-not @($problems | Where-Object Serious)) { Ok 'no library has a known security hole' }
+        elseif ($IgnoreProblems) { Warn 'Going on anyway, as you asked.' }
+    }
+    catch {
+        $problems = @()
+        Warn "could not check the libraries for known security problems: $($_.Exception.Message)"
+    }
+    if (-not $IgnoreProblems -and @($problems | Where-Object Serious)) {
+        Fail 'a library in Beckon has a known security problem (see above). Update it first, or add -IgnoreProblems if it does not concern Beckon.'
+    }
+}
+
 # ---------- 2. The version ----------
 
 if (-not $finish) {
@@ -152,26 +196,30 @@ $tag = "v$Version"
 
 # ---------- 3. The key ----------
 
-$public = Get-PublicKey
+$known = @(Get-PublicKeys)
 if (-not (Test-Path $keyFile)) {
-    if ($public) {
-        Fail "the signing key is missing: $keyFile. Put your copy of it there. (Without it, Beckon won't accept the release.)"
+    if ($known) {
+        Fail "the signing key is missing: $keyFile. Put your copy of it there, or the spare key. (Without it, Beckon won't accept the release.)"
     }
     if ($DryRun) { Ok "would make the signing key: $keyFile" }
     else {
-        New-Key
+        New-Key $keyFile "Signs Beckon's releases. Keep a copy somewhere safe and never share it."
         Warn "Made the key that signs Beckon's releases: $keyFile"
         Warn 'Copy it to a safe place now (a password manager, for example), and never share it.'
         Warn 'Without it, everyone has to install the next version by hand.'
     }
 }
 # Until a release has the public half, the key may be new: say so again at the end.
-$newKey = -not $public
+$newKey = -not $known
 $key = $null
 if (Test-Path $keyFile) {
-    $key = Read-Key
-    if ($public -and $public.Trim() -ne $key.Public) { Fail "$keyFile is not the key that Beckon checks releases with (packaging\update-key.txt)." }
-    Ok 'signing key'
+    $key = Read-Key $keyFile
+    if ($known -and $known -notcontains $key.Public) { Fail "$keyFile is not the key that Beckon checks releases with (packaging\update-key.txt)." }
+    if ($known -and $known[0] -ne $key.Public) {
+        Warn 'this is the spare key. The release drops the key before it and gets a new spare.'
+    }
+    else { Ok 'signing key' }
+    if ($known.Count -lt 2 -and ($DryRun -or $Rehearse)) { Ok "publishing would make a spare key: $spareFile" }
 }
 
 if ($DryRun) {
@@ -199,9 +247,9 @@ if ($LASTEXITCODE -ne 0) { Undo 'the tests failed.' }
 
 if (-not $finish) {
     Set-Version $Version
-    if (-not $public) {
-        Write-Text $publicFile "The public half of the key that signs Beckon's releases (x and y, ECDSA P-256).`n$($key.Public)`n"
-    }
+    # A rehearsal makes no spare: it would be another one than the published.
+    $keys = if ($Rehearse) { @($key.Public) + $known | Select-Object -Unique } else { Get-KeyList $key.Public $known }
+    Write-Text $publicFile ("The public halves of the keys that sign Beckon's releases (x and y, ECDSA P-256): the one in use, then the spare.`n" + (@($keys) -join "`n") + "`n")
     git commit --quiet -m "Release $tag" -- Cargo.toml Cargo.lock packaging/update-key.txt
     if ($LASTEXITCODE -ne 0) { Undo 'could not commit the version.' }
 }
@@ -271,4 +319,8 @@ if ($LASTEXITCODE -ne 0) { Fail "could not upload the files. $again" }
 gh release edit $tag --repo $slug --draft=false --latest
 if ($LASTEXITCODE -ne 0) { Fail "could not publish the release. $again" }
 Write-Host "`nPublished: https://github.com/$slug/releases/tag/$tag" -ForegroundColor Green
+if (Test-Path $spareFile) {
+    Warn "Move the spare key off this PC (a USB stick, a password manager): $spareFile"
+    Warn 'If the signing key is ever lost or stolen, the spare is what still reaches everyone.'
+}
 if ($newKey) { Warn "Keep a copy of $keyFile somewhere safe. Without it, everyone has to install the next version by hand." }
