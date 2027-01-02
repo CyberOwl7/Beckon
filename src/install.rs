@@ -138,7 +138,9 @@ pub fn apply_autostart(on: bool) {
 
 /// PowerShell running `script`, with no window.
 fn powershell_command(script: &str) -> std::process::Command {
-    let mut c = std::process::Command::new("powershell.exe");
+    let mut c = std::process::Command::new(crate::util::system_program(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    ));
     c.args([
         "-NoProfile",
         "-NonInteractive",
@@ -384,7 +386,7 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
     set_string(
         UNINSTALL_KEY,
         "QuietUninstallString",
-        &format!("\"{exe_s}\" --uninstall"),
+        &format!("\"{exe_s}\" --uninstall --quiet"),
     );
     set_dword(UNINSTALL_KEY, "NoModify", 1);
     set_dword(UNINSTALL_KEY, "NoRepair", 1);
@@ -701,12 +703,15 @@ fn put_in_place(quiet: bool) -> Result<Starts, String> {
 
 /// `beckon --uninstall`: quits Beckon (which brings the Windows taskbar back),
 /// removes autostart, the Apps & features entry, the shortcut and the package,
-/// and deletes the installed files. Asks whether to keep settings.
-pub fn uninstall() {
-    if !message(
-        "Uninstall Beckon? The Windows taskbar comes back.",
-        Kind::Question,
-    ) {
+/// and deletes the installed files. Asks whether to keep settings; `quiet`, as
+/// other programs that uninstall it ask for, keeps them without a question.
+pub fn uninstall(quiet: bool) {
+    if !quiet
+        && !message(
+            "Uninstall Beckon? The Windows taskbar comes back.",
+            Kind::Question,
+        )
+    {
         return;
     }
     stop_running();
@@ -723,29 +728,33 @@ pub fn uninstall() {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
     }
     let _ = std::fs::remove_file(start_menu_shortcut());
+    let _ = std::fs::remove_file(restore_script());
     powershell(
         "Get-AppxPackage -Name 'Beckon' | Remove-AppxPackage",
         Duration::from_secs(60),
     );
 
-    let keep = message(
-        "Keep your Beckon settings, pins and zones? Choose No to delete them.",
-        Kind::Question,
-    );
+    let keep = quiet
+        || message(
+            "Keep your Beckon settings, pins and zones? Choose No to delete them.",
+            Kind::Question,
+        );
     if !keep {
         let _ = std::fs::remove_dir_all(crate::paths::config_dir());
         delete_data(&crate::paths::data_dir());
     }
 
-    message("Beckon has been removed.", Kind::Info);
+    if !quiet {
+        message("Beckon has been removed.", Kind::Info);
+    }
     // This exe may be the installed one: the folder can only go once it has
     // exited, so this comes after the message, right before the end.
     let dir = install_dir();
     if dir.exists() {
-        let _ = std::process::Command::new("cmd.exe")
+        let _ = std::process::Command::new(crate::util::system_program("cmd.exe"))
             .raw_arg(delete_command(&dir))
-            // Not in the folder it deletes.
-            .current_dir(std::env::temp_dir())
+            // Where its own tools are, and not in the folder it deletes.
+            .current_dir(crate::util::system_dir())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
@@ -775,12 +784,22 @@ fn delete_data(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// cmd.exe's arguments to delete `dir` in two seconds, and once more later if
-/// something still used it. Passed as they are: cmd doesn't understand the \"
-/// that Rust puts around quoted arguments.
+/// cmd.exe's arguments to delete `dir` in two seconds, and again for as long as
+/// something still uses it, up to a minute: after Beckon was the shell, its
+/// helper runs until Explorer is up. Stops once it is gone, or it would delete
+/// a Beckon installed again right after. Passed as they are: cmd doesn't
+/// understand the \" that Rust puts around quoted arguments.
 fn delete_command(dir: &Path) -> String {
-    let rm = format!("rmdir /s /q \"{}\"", dir.display());
-    format!("/d /s /c \"ping 127.0.0.1 -n 3 > nul & {rm} & ping 127.0.0.1 -n 6 > nul & {rm}\"")
+    let dir = dir.display();
+    // Each try is inside the `if` of the one before it.
+    let tries = [2, 5, 10, 20, 30].map(|seconds| {
+        format!(
+            "ping 127.0.0.1 -n {} > nul & rmdir /s /q \"{dir}\"",
+            seconds + 1
+        )
+    });
+    let tries = tries.join(&format!(" & if exist \"{dir}\" "));
+    format!("/d /s /c \"{tries}\"")
 }
 
 /// First run from somewhere else: offer to install. Returns true if Beckon was
@@ -794,7 +813,11 @@ pub fn offer_on_first_run() -> bool {
     if state.install_declined && !updating {
         return false;
     }
-    let text = if updating {
+    let installed = installed_version().unwrap_or_default();
+    let older = format!("This is Beckon {}, which is older than the installed {installed}. Go back to it? Your settings, pins and zones are kept.", env!("CARGO_PKG_VERSION"));
+    let text = if updating && crate::update::is_newer(&installed, env!("CARGO_PKG_VERSION")) {
+        &older
+    } else if updating {
         "Update the installed Beckon with this version? Your settings, pins and zones are kept."
     } else {
         "Install Beckon for your account?\n\nIt is copied to your user folder, starts when you sign in, and can be removed from Apps & features. Choose No to just run it from here."
@@ -987,6 +1010,33 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deletes_the_folder_once_it_is_free() {
+        let dir = std::env::temp_dir().join(format!("beckon it's & {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a").join("b.txt"), "x").unwrap();
+        // Something still uses it at the first try.
+        use std::os::windows::fs::OpenOptionsExt;
+        let used = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("a").join("b.txt"))
+            .unwrap();
+        let begun = std::time::Instant::now();
+        let mut run = std::process::Command::new(crate::util::system_program("cmd.exe"))
+            .raw_arg(delete_command(&dir))
+            .current_dir(crate::util::system_dir())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(dir.join("a").join("b.txt").exists());
+        drop(used);
+        run.wait().unwrap();
+        // And it stops there.
+        assert!(begun.elapsed().as_secs() < 30);
+        assert!(!dir.exists());
     }
 
     #[test]

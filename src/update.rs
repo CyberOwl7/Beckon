@@ -57,6 +57,11 @@ const SHOW_ONLY: usize = 2;
 const AWAY_MS: u32 = 5 * 60 * 1000;
 /// How often to look whether that is so, once an update waits.
 const LOOK_AGAIN_MS: u32 = 60_000;
+/// The most bytes to take: of an answer to a question, of a program and of a
+/// signature. Far more than any of them has.
+pub(crate) const MOST_JSON: usize = 4 << 20;
+const MOST_EXE: usize = 100 << 20;
+const MOST_SIG: usize = 64 << 10;
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 static AVAILABLE: Mutex<Option<Release>> = Mutex::new(None);
@@ -126,7 +131,11 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 fn latest() -> Result<Release, String> {
-    let body = https_get(&format!("/repos/{REPO}/releases/latest"), "api.github.com")?;
+    let body = https_get(
+        &format!("/repos/{REPO}/releases/latest"),
+        "api.github.com",
+        MOST_JSON,
+    )?;
     let v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("bad reply from GitHub: {e}"))?;
     let version = v["tag_name"].as_str().unwrap_or_default().to_string();
@@ -166,8 +175,9 @@ impl Drop for Handle {
     }
 }
 
-/// HTTPS GET of `path` on `host`, following redirects. Returns the body.
-pub(crate) fn https_get(path: &str, host: &str) -> Result<Vec<u8>, String> {
+/// HTTPS GET of `path` on `host`, following redirects. Returns the body, or an
+/// error if it is longer than `most` bytes.
+pub(crate) fn https_get(path: &str, host: &str, most: usize) -> Result<Vec<u8>, String> {
     unsafe {
         let session = Handle(WinHttpOpen(
             &HSTRING::from(concat!("Beckon/", env!("CARGO_PKG_VERSION"))),
@@ -219,6 +229,9 @@ pub(crate) fn https_get(path: &str, host: &str) -> Result<Vec<u8>, String> {
                 break;
             }
             let start = body.len();
+            if start + avail as usize > most {
+                return Err(format!("{host} sent more than expected"));
+            }
             body.resize(start + avail as usize, 0);
             let mut read = 0u32;
             WinHttpReadData(
@@ -326,12 +339,12 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((host.to_string(), format!("/{path}")))
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
+fn download(url: &str, most: usize) -> Result<Vec<u8>, String> {
     let (host, path) = split_url(url).ok_or("bad download link")?;
     if !DOWNLOAD_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
         return Err(format!("the download link points outside GitHub ({host})"));
     }
-    https_get(&path, &host)
+    https_get(&path, &host, most)
 }
 
 fn staged_exe() -> PathBuf {
@@ -387,8 +400,8 @@ fn fetch(r: &Release) -> Result<(), String> {
     let (Some(exe), Some(sig)) = (&r.exe_url, &r.sig_url) else {
         return Err("the release has no signed program to download".into());
     };
-    let bytes = download(exe)?;
-    let sig = String::from_utf8_lossy(&download(sig)?).into_owned();
+    let bytes = download(exe, MOST_EXE)?;
+    let sig = String::from_utf8_lossy(&download(sig, MOST_SIG)?).into_owned();
     verify(&bytes, r.number(), &sig, KEY_FILE)?;
     if let Some(dir) = staged_exe().parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

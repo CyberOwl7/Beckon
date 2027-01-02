@@ -252,7 +252,7 @@ pub fn sign_out() {
 fn run_shutdown(args: &[&str]) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Err(e) = std::process::Command::new("shutdown.exe")
+    if let Err(e) = std::process::Command::new(crate::util::system_program("shutdown.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()

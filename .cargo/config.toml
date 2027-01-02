@@ -1,0 +1,5 @@
+# Builds the C runtime into beckon.exe. Otherwise it needs VCRUNTIME140.dll,
+# which comes with Visual C++ and isn't on every PC. scripts/_publish.ps1 sets
+# its own flags, which replace these: keep the two in step.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
