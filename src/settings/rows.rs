@@ -16,10 +16,10 @@ pub(super) fn on_button(r: &Row, typed: &str) -> bool {
 /// Extra words a setting can be found by (its config key and common names).
 pub(super) fn keywords(r: &Row) -> String {
     let mut k = match &r.act {
-        Act::Set(p) | Act::SetOrRemove(p) | Act::BoolOrRemove(p) | Act::Number(p, ..) => {
-            p.join(" ").replace('_', " ")
+        Act::Set(p) | Act::Number(p, ..) => p.join(" ").replace('_', " "),
+        Act::PickMonitor | Act::MonitorMode(_) | Act::MonitorReset(_) => {
+            "per monitor display screen layout".into()
         }
-        Act::PickMonitor | Act::MonitorMode(_) => "per monitor display screen layout".into(),
         Act::Hotkey(k) => format!("{k} shortcut keyboard"),
         Act::Picture(_) => "background picture desktop image per monitor".into(),
         _ => String::new(),
@@ -52,7 +52,7 @@ pub(super) fn keywords(r: &Row) -> String {
             "sign-in",
             "startup autostart boot login log-in tray minimize",
         ),
-        ("accent", "theme color colour wallpaper highlight"),
+        ("accent", "custom theme color colour wallpaper highlight"),
         ("wallpaper", "background picture desktop image"),
         ("desktop icons", "files shortcuts folders recycle bin"),
         ("animation", "motion smooth slide fade effects speed reduce"),
@@ -76,6 +76,66 @@ pub(super) fn row(title: &str, desc: &str, ctl: Ctl, act: Act) -> Row {
         desc: desc.into(),
         ctl,
         act,
+        fold: None,
+        inside: None,
+    }
+}
+
+/// Rows that fold away under the last one, which gets an arrow for it.
+pub(super) fn fold(r: &mut Vec<Row>, name: &'static str, rows: impl FnOnce(&mut Vec<Row>)) {
+    if let Some(head) = r.last_mut() {
+        head.fold = Some(name);
+    }
+    let from = r.len();
+    rows(r);
+    for row in &mut r[from..] {
+        row.inside = Some(name);
+    }
+}
+
+impl Row {
+    /// How far it is set in.
+    pub(super) fn indent(&self) -> f32 {
+        match (self.inside, &self.act) {
+            (None, _) => 0.0,
+            // What is in a group of pins.
+            (_, Act::GroupItem(..) | Act::GroupAdd(_)) => INDENT * 2.0,
+            _ => INDENT,
+        }
+    }
+
+    /// Where the keyboard stops on this row, if it does.
+    pub(super) fn stop(&self) -> Option<i32> {
+        match &self.ctl {
+            Ctl::Header => matches!(self.act, Act::GoTo(_)).then_some(0),
+            Ctl::Edit => None,
+            Ctl::Note => self.fold.map(|_| FOLD),
+            Ctl::Choice(_, cur) | Ctl::Cards(_, cur) => {
+                let at = self.options().iter().position(|o| o == cur);
+                Some(at.unwrap_or(0) as i32)
+            }
+            Ctl::Number { .. } => Some(TYPE),
+            _ => Some(0),
+        }
+    }
+
+    /// How many buttons the left and right arrows go through.
+    pub(super) fn buttons(&self) -> i32 {
+        match &self.ctl {
+            Ctl::Buttons(b) => b.len() as i32,
+            Ctl::Hotkey(_) => 2,
+            Ctl::Zones(_) => ZONE_BUTTONS.len() as i32,
+            _ => 1,
+        }
+    }
+
+    /// The values of a choice, in order.
+    pub(super) fn options(&self) -> Vec<String> {
+        match &self.ctl {
+            Ctl::Choice(o, _) => o.iter().map(|o| o.0.clone()).collect(),
+            Ctl::Cards(o, _) => o.iter().map(|o| o.0.clone()).collect(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -151,7 +211,6 @@ pub(super) fn list_rows(r: &mut Vec<Row>, p: &[&str], known: &[(&str, &str)], cu
 }
 
 /// The bottom row and the ☰ pop-up: every item can go in either, both or neither.
-/// Shown on both the Cursor menu and Start menu pages, since both menus use it.
 pub(super) fn footer_rows(r: &mut Vec<Row>, footer: &crate::config::Footer) {
     let (row_items, popup) = crate::footer::lists(footer);
     let (row_items, popup) = (&row_items, &popup);

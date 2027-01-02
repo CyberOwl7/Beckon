@@ -7,7 +7,7 @@
 //! Manager's Startup apps page or Settings are skipped, and so are startup
 //! tasks of Store apps nobody opened yet (see `Start::Held`).
 //!
-//! Beckon has switches of its own on top (Settings > Startup apps, `off` under
+//! Beckon has switches of its own on top (Settings > Sign-in and shell, `off` under
 //! `[startup]` in config.toml). They go by program, so an app that adds itself
 //! again under another name stays off. Beckon also remembers which entries
 //! Windows had turned off (`startup_off.toml`): such a switch can disappear.
@@ -854,7 +854,7 @@ const HOSTS: &[&str] = &[
     "wscript.exe",
 ];
 
-/// A startup app for the Startup apps page in Settings.
+/// A startup app in Settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     /// Its program file name, or the entry's name.

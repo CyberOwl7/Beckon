@@ -2006,7 +2006,8 @@ mod tests {
             include_str!("menu.rs"),
             include_str!("mixer.rs"),
             include_str!("notes.rs"),
-            include_str!("settings.rs"),
+            include_str!("install.rs"),
+            include_str!("settings/act.rs"),
             include_str!("shellkeys.rs"),
             include_str!("start.rs"),
         ] {

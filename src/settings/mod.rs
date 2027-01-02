@@ -20,6 +20,7 @@ use crate::{monitors, util, zones};
 mod act;
 mod dialogs;
 mod draw;
+mod focus;
 mod keys;
 mod pages;
 mod rows;
@@ -28,6 +29,7 @@ mod store;
 use act::*;
 use dialogs::*;
 use draw::*;
+use focus::*;
 use keys::*;
 use pages::*;
 use rows::*;
@@ -43,40 +45,40 @@ const NAV_W: f32 = 240.0;
 const PAD: f32 = 28.0;
 const ROW_H: f32 = 64.0;
 const ROW_SHORT_H: f32 = 48.0;
+/// How far rows that belong to the one above them are set in.
+const INDENT: f32 = 24.0;
 const HEADER_H: f32 = 40.0;
 const CTL_H: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Look,
     Bar,
     Start,
-    Pins,
     Menu,
-    Look,
-    Hotkeys,
-    Zones,
-    Tray,
+    Sound,
     Notifications,
-    Startup,
-    Rules,
+    Zones,
+    Keyboard,
+    Games,
+    SignIn,
     Profiles,
     About,
 }
 
-const PAGES: [(Page, &str, char); 13] = [
+const PAGES: [(Page, &str, char); 12] = [
+    (Page::Look, "Look", '\u{E771}'),
     (Page::Bar, "Bar", '\u{E75B}'),
-    (Page::Start, "Start menu", '\u{E8FC}'),
-    (Page::Pins, "Pins", '\u{E718}'),
+    (Page::Start, "Start and search", '\u{E8FC}'),
     (Page::Menu, "Cursor menu", '\u{E8A9}'),
-    (Page::Look, "Menus and sizes", '\u{E771}'),
-    (Page::Hotkeys, "Hotkeys", '\u{E765}'),
+    (Page::Sound, "Sound", '\u{E767}'),
+    (Page::Notifications, "Notifications and clock", '\u{E7E7}'),
     (Page::Zones, "Zones", '\u{E80A}'),
-    (Page::Tray, "Tray", '\u{E9E9}'),
-    (Page::Notifications, "Notifications", '\u{E7E7}'),
-    (Page::Startup, "Startup apps", '\u{E7E8}'),
-    (Page::Rules, "App rules", '\u{E767}'),
+    (Page::Keyboard, "Keyboard", '\u{E765}'),
+    (Page::Games, "Games", '\u{E7FC}'),
+    (Page::SignIn, "Sign-in and shell", '\u{E7E8}'),
     (Page::Profiles, "Profiles", '\u{E77B}'),
-    (Page::About, "General and about", '\u{E946}'),
+    (Page::About, "About and help", '\u{E946}'),
 ];
 
 /// What a row shows on its right side.
@@ -85,8 +87,11 @@ enum Ctl {
     Header,
     Note,
     Toggle(bool),
-    /// Options as (value, label) and the current value.
+    /// Options as (value, label) and the current value. A list that opens
+    /// where they don't fit beside each other.
     Choice(Vec<(String, String)>, String),
+    /// The same with pictures, over the whole row: (value, label, text).
+    Cards(Vec<(String, String, String)>, String),
     Number {
         value: i64,
         unit: &'static str,
@@ -105,8 +110,6 @@ enum Act {
     None,
     /// A config value at this path.
     Set(Vec<String>),
-    /// Like Set, but the first option removes the key ("same as default").
-    SetOrRemove(Vec<String>),
     Number(Vec<String>, std::ops::RangeInclusive<i64>, i64),
     Hotkey(String),
     StartPin(usize),
@@ -132,7 +135,7 @@ enum Act {
     QuietRemove(String),
     /// Add a program to that list: from running apps, or by browsing.
     QuietAdd,
-    /// Add a program to the Startup apps page, the same way.
+    /// Add a program to the startup apps, the same way.
     StartupAdd,
     /// Whether this program starts at sign-in.
     StartupApp(String),
@@ -145,14 +148,14 @@ enum Act {
     WeatherCity,
     /// The custom accent colour: Change / Reset.
     CustomColor,
-    /// Which monitor the per-monitor rows on the Bar page edit.
+    /// Which monitor the style rows on the Bar page edit.
     PickMonitor,
+    /// Take a monitor's own style away.
+    MonitorReset(usize),
     /// A monitor's own wallpaper (by Windows' name of it): Choose / Reset.
     Picture(String),
-    /// A monitor's bar style: first option follows the main setting.
+    /// A monitor's own bar style.
     MonitorMode(usize),
-    /// A per-monitor switch: Default (remove) / Show (true) / Hide (false).
-    BoolOrRemove(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +178,40 @@ struct Row {
     desc: String,
     ctl: Ctl,
     act: Act,
+    /// Has rows of its own that fold away, by this name.
+    fold: Option<&'static str>,
+    /// Is one of those rows.
+    inside: Option<&'static str>,
+}
+
+/// Where a row is on the page, and how its parts share the room.
+#[derive(Debug, Clone)]
+struct Place {
+    /// From the top of the page's content.
+    y: f32,
+    h: f32,
+    title: crate::render::Lines,
+    desc: crate::render::Lines,
+    ctl_w: f32,
+    /// A choice that is a list to open.
+    list: bool,
+}
+
+/// A number being changed with the slider or the keyboard: what it is now.
+/// Saved a moment later, so that not every step is written to the disk.
+struct Sliding {
+    path: Vec<String>,
+    value: i64,
+    saved: bool,
+    /// The row, while the mouse holds its slider.
+    held: Option<usize>,
+}
+
+/// A short message at the bottom of the window.
+struct Said {
+    text: String,
+    /// What the Undo button does.
+    undo: Option<Box<dyn FnOnce()>>,
 }
 
 use crate::config::words as path;
@@ -191,6 +228,8 @@ enum EditTarget {
     Profile(String),
     WeatherCity,
     CustomColor,
+    /// A number, and its limits.
+    Number(Vec<String>, i64, i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,9 +239,24 @@ enum Hit {
     ShowBar,
     /// The search box at the top of the sidebar.
     Search,
-    /// Row index and the part of its control (segment, button, -1/+1...).
+    /// The message at the bottom, and the button on it.
+    Said,
+    Undo,
+    /// Row index and the part of its control (segment, button...).
     Ctl(usize, i32),
 }
+
+/// Parts of a control that aren't one of several: the button that opens a
+/// list, a slider, the number beside it, and what folds rows away.
+const PICK: i32 = -1;
+const SLIDE: i32 = -2;
+const TYPE: i32 = -3;
+const FOLD: i32 = -4;
+
+/// A number that was changed is saved.
+const TIMER_SLIDE: usize = 1;
+/// The message at the bottom goes.
+const TIMER_SAID: usize = 2;
 
 struct Settings {
     hwnd: HWND,
@@ -228,7 +282,7 @@ struct Settings {
     hotkey_shown: (Option<String>, Option<(String, String)>),
     /// A pin being renamed and the text typed so far.
     editing: Option<(EditTarget, crate::textbox::TextField)>,
-    /// The monitor whose layout the Bar page shows (its number).
+    /// The monitor whose style the Bar page shows (its number), 0 for all.
     bar_monitor: usize,
     /// The left button went down in the rename field; moving selects.
     selecting: bool,
@@ -239,6 +293,13 @@ struct Settings {
     /// The last key went into the shortcut being recorded, so what it types
     /// is not for the search.
     recorded_key: bool,
+    /// What the keyboard is on.
+    focus: Option<Hit>,
+    /// The folds that are open.
+    open_folds: std::collections::HashSet<&'static str>,
+    places: Vec<Place>,
+    sliding: Option<Sliding>,
+    said: Option<Said>,
     /// Rows to highlight after jumping from a search result (by title).
     flash: Vec<String>,
 }
@@ -384,17 +445,32 @@ fn open_page(main: HWND, page: Page) {
     paint();
 }
 
-pub fn open_pins(main: HWND) {
-    open_page(main, Page::Pins);
+/// Opens a page where the row that folds `fold` away is, with its rows shown.
+fn open_fold(main: HWND, page: Page, fold: &'static str) {
+    open(main);
+    with_settings(|s| {
+        s.set_page(page);
+        s.open_folds.insert(fold);
+        s.rebuild();
+        if let Some(i) = s.rows.iter().position(|r| r.fold == Some(fold)) {
+            s.show_row(i);
+        }
+    });
+    paint();
 }
 
-/// Opens Settings on the App rules page (from the mixer).
+/// The pins on the bar.
+pub fn open_pins(main: HWND) {
+    open_fold(main, Page::Bar, pages::BAR_PINS);
+}
+
+/// The sound rules for apps (from the mixer).
 pub fn open_rules() {
-    open_page(crate::app::main_hwnd(), Page::Rules);
+    open_fold(crate::app::main_hwnd(), Page::Sound, pages::SOUND_RULES);
 }
 
 pub fn open_startup() {
-    open_page(crate::app::main_hwnd(), Page::Startup);
+    open_fold(crate::app::main_hwnd(), Page::SignIn, pages::STARTUP);
 }
 
 pub fn open_profiles() {
@@ -415,7 +491,7 @@ pub fn on_config_changed() {
 }
 
 /// pins.toml changed (a pin was added, removed or moved on the bar or in
-/// Start): the Pins page lists pins by position, so it is drawn again.
+/// Start): the rows list pins by position, so it is drawn again.
 pub fn on_pins_changed() {
     if with_settings(|s| s.rebuild()).is_some() {
         paint();
@@ -464,14 +540,29 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
         set_icon(hwnd, theme.accent);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        Ok(Settings {
+        let size = (rc.right - rc.left, rc.bottom - rc.top);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        Ok(Settings::new(hwnd, main, cfg, dpi, size))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterPlace {
+    Row,
+    Popup,
+    Hidden,
+}
+
+impl Settings {
+    fn new(hwnd: HWND, main: HWND, cfg: Config, dpi: u32, size_px: (i32, i32)) -> Settings {
+        Settings {
             hwnd,
             main,
             surface: None,
-            dpi: GetDpiForWindow(hwnd).max(96),
-            theme,
+            dpi,
+            theme: Theme::current(cfg.bar.theme, false),
             cfg,
-            page: Page::Bar,
+            page: Page::Look,
             rows: Vec::new(),
             scroll: 0.0,
             coast: Default::default(),
@@ -484,31 +575,43 @@ fn create(main: HWND) -> windows::core::Result<Settings> {
             hotkey_warn: None,
             hotkey_shown: (None, None),
             editing: None,
-            bar_monitor: 1,
+            bar_monitor: 0,
             search: crate::textbox::TextField::new(""),
             search_focus: false,
             recorded_key: false,
+            focus: None,
+            open_folds: Default::default(),
+            places: Vec::new(),
+            sliding: None,
+            said: None,
             flash: Vec::new(),
             selecting: false,
-            size_px: (rc.right - rc.left, rc.bottom - rc.top),
-        })
+            size_px,
+        }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FooterPlace {
-    Row,
-    Popup,
-    Hidden,
-}
-
-impl Settings {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
 
     fn rebuild(&mut self) {
+        let on = match self.focus {
+            Some(Hit::Ctl(i, part)) => self.rows.get(i).map(|r| (i, part, r.act.clone())),
+            _ => None,
+        };
         self.rows = self.build_rows();
+        // The keyboard stays on its row, also when that moved.
+        if let Some((i, part, act)) = on {
+            let same = |r: &Row| act != Act::None && r.act == act;
+            let now = match self.rows.get(i).is_some_and(same) {
+                true => Some(i),
+                false => self.rows.iter().position(same).or(Some(i)),
+            };
+            self.focus = now
+                .filter(|i| self.rows.get(*i).is_some_and(|r| r.stop().is_some()))
+                .map(|i| Hit::Ctl(i, part));
+        }
+        self.lay_out();
         self.hotkey_shown = (self.recording.clone(), self.hotkey_warn.clone());
     }
 
@@ -548,6 +651,7 @@ impl Settings {
         self.search.clear();
         self.search_focus = false;
         self.flash.clear();
+        self.focus = None;
         self.recording = None;
         self.hotkey_warn = None;
         self.editing = None;
@@ -604,6 +708,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             );
             with_settings(|s| {
                 s.size_px = (w, h);
+                s.lay_out();
                 s.clamp_scroll();
             });
             paint();
@@ -611,7 +716,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DPICHANGED => {
             let r = &*(lparam.0 as *const RECT);
-            with_settings(|s| s.dpi = ((wparam.0 & 0xFFFF) as u32).max(96));
+            with_settings(|s| {
+                s.dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
+                s.lay_out();
+            });
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -637,6 +745,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            paint();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SLIDE => {
+            let _ = KillTimer(Some(hwnd), TIMER_SLIDE);
+            save_slide();
+            paint();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SAID => {
+            let _ = KillTimer(Some(hwnd), TIMER_SAID);
+            with_settings(|s| s.said = None);
             paint();
             LRESULT(0)
         }
@@ -674,10 +794,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     s.hover = None;
                     true
                 });
-                if held {
+                let slides = !held && holds(|s| s.slide_from(x, y));
+                if slides && holds(|s| s.editing.is_some()) {
+                    commit_edit();
+                }
+                if held || slides {
                     SetCapture(hwnd);
                     paint();
                     return LRESULT(0);
+                }
+                // The mouse takes over from the keyboard.
+                if holds(|s| s.focus.take().is_some()) {
+                    paint();
                 }
                 let in_search = holds(|s| {
                     if s.hit(x, y) != Some(Hit::Search) {
@@ -729,10 +857,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
+            let slid = end_slide();
             if with_settings(|s| {
                 s.selecting = false;
                 s.bar.release()
             }) == Some(true)
+                || slid
             {
                 paint();
             }
@@ -743,6 +873,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let selected = holds(|s| {
                     if let Some(to) = s.bar.drag(y) {
                         s.scroll = to;
+                        return true;
+                    }
+                    if s.slide_to(x) {
                         return true;
                     }
                     if !s.selecting {
@@ -789,6 +922,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         s.bar.hover(None);
                     }
                 });
+                paint();
+                return LRESULT(0);
+            }
+            if holds(|s| s.sliding.as_ref().is_some_and(|d| d.held.is_some())) {
+                // Saves it, see WM_CAPTURECHANGED.
+                let _ = ReleaseCapture();
                 paint();
                 return LRESULT(0);
             }
@@ -850,6 +989,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     s.search_changed();
                 })
                 .unwrap_or(()),
+                // On to what was found.
+                None if vk == VK_DOWN => {
+                    with_settings(|s| s.step_row(false));
+                }
+                None if vk == VK_TAB => {
+                    with_settings(|s| s.step_focus(down(VK_SHIFT)));
+                }
                 None => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
             paint();
@@ -906,6 +1052,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 paint();
                 return LRESULT(0);
             }
+            if msg == WM_KEYDOWN && focus_key(vk) {
+                return LRESULT(0);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         // Typing anywhere else starts a search.
@@ -930,6 +1079,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SYSCHAR | WM_SYSKEYUP if holds(|s| s.recording.is_some()) => LRESULT(0),
         WM_DESTROY => {
             crate::trail::note("Settings closes");
+            save_slide();
             SETTINGS.with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {
                     *s = None;
@@ -951,6 +1101,69 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every page, to look at.
+    #[test]
+    #[ignore]
+    fn pictures() {
+        let size = (960.0, 700.0);
+        for dark in [true, false] {
+            let mut s = Settings::new(
+                HWND::default(),
+                HWND::default(),
+                Config::default(),
+                96,
+                (size.0 as i32, size.1 as i32),
+            );
+            s.theme = Theme::current(
+                if dark {
+                    crate::config::ThemeMode::Dark
+                } else {
+                    crate::config::ThemeMode::Light
+                },
+                false,
+            );
+            for (page, label, _) in PAGES {
+                s.set_page(page);
+                s.focus = (page == Page::Bar).then_some(Hit::Ctl(2, 0));
+                let name = format!("settings-{label}-{}", if dark { "dark" } else { "light" });
+                crate::render::picture::save(&name, size, 0, |p| s.draw(p, size));
+                if !dark {
+                    break;
+                }
+            }
+        }
+        // The narrowest window, with large text, everything open and a message.
+        let size = (720.0, 1400.0);
+        crate::render::set_ui(1.5, 1.0, 20.0);
+        let mut s = Settings::new(
+            HWND::default(),
+            HWND::default(),
+            Config::default(),
+            96,
+            (size.0 as i32, size.1 as i32),
+        );
+        s.theme = Theme::current(crate::config::ThemeMode::Dark, false);
+        s.open_folds = ["previews", BAR_PINS, "footer", "menu sections", STARTUP]
+            .into_iter()
+            .collect();
+        s.said = Some(Said {
+            text: "Removed Steam".into(),
+            undo: Some(Box::new(|| {})),
+        });
+        for page in [Page::Bar, Page::Menu, Page::Look, Page::Keyboard] {
+            s.set_page(page);
+            s.focus = Some(Hit::Undo);
+            let name = format!("settings-large-{page:?}");
+            crate::render::picture::save(&name, size, 0, |p| s.draw(p, size));
+        }
+        for c in "volume".chars() {
+            crate::textbox::char_in(&mut s.search, c as u32);
+        }
+        s.search_changed();
+        s.search_focus = true;
+        crate::render::picture::save("settings-large-search", size, 0, |p| s.draw(p, size));
+    }
 
     #[test]
     fn a_row_is_found_by_the_words_on_its_buttons() {

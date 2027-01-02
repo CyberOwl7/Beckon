@@ -16,12 +16,34 @@ pub(super) fn commit_edit() {
             if crate::theme::parse_color(name).is_some() {
                 let v = format!("#{}", name.strip_prefix('#').unwrap_or(name));
                 write_value(&path(&["theme", "custom_color"]), Some(v.into()));
+            } else if !name.is_empty() {
+                let text = format!("\u{201C}{name}\u{201D} isn't a colour. Type one like #4CC2FF");
+                say(text, None);
             }
         }
+        EditTarget::Number(path, lo, hi) => match typed_number(name) {
+            Some(n) => {
+                let fits = n.clamp(lo, hi);
+                write_value(&path, Some(fits.into()));
+                if fits != n {
+                    say(format!("It can be from {lo} to {hi}"), None);
+                }
+            }
+            None if name.is_empty() => {}
+            None => say(format!("Type a number from {lo} to {hi}"), None),
+        },
         _ if name.is_empty() => {}
         EditTarget::Profile(old) => crate::profiles::rename(&old, name),
         EditTarget::Pin { bar, at, was } => rename_pin(bar, at, &was, name),
     }
+    with_settings(|s| s.reload());
+}
+
+/// The number at the start of what was typed: "44 px" is 44.
+fn typed_number(text: &str) -> Option<i64> {
+    let digits = |c: char| c.is_ascii_digit() || c == '-';
+    let end = text.find(|c| !digits(c)).unwrap_or(text.len());
+    text[..end].parse().ok()
 }
 
 /// Where the pin that `was` at `at` is now: the pins may have been moved or
@@ -119,17 +141,20 @@ pub(super) fn click(mut hit: Hit) {
                 .collect();
             s.set_page(PAGES[pi].0);
             s.flash = titles;
-            // Scroll so the first match is in view.
-            let mut y = 64.0;
-            for r in &s.rows {
-                if s.flash.contains(&r.title) && !matches!(r.ctl, Ctl::Header) {
-                    s.scroll = (y - 120.0f32).max(0.0);
-                    break;
+            // What matches may be folded away.
+            for r in s.page_rows(s.page) {
+                if let Some(f) = r.inside.filter(|_| s.flash.contains(&r.title)) {
+                    s.open_folds.insert(f);
                 }
-                y += Settings::row_step(r);
             }
-            s.content_h = s.content_h.max(y + 400.0);
-            s.clamp_scroll();
+            s.rebuild();
+            let first = s
+                .rows
+                .iter()
+                .position(|r| s.flash.contains(&r.title) && !matches!(r.ctl, Ctl::Header));
+            if let Some(i) = first {
+                s.show_row(i);
+            }
             true
         });
         if jumped {
@@ -155,6 +180,28 @@ pub(super) fn click(mut hit: Hit) {
                 crate::bar::reveal_all();
             }
         }
+        Hit::Said => {}
+        Hit::Undo => {
+            if let Some(undo) = with_settings(|s| s.said.take())
+                .flatten()
+                .and_then(|s| s.undo)
+            {
+                undo();
+                with_settings(|s| s.reload());
+            }
+        }
+        Hit::Ctl(i, FOLD) => {
+            with_settings(|s| {
+                let Some(fold) = s.rows.get(i).and_then(|r| r.fold) else {
+                    return;
+                };
+                if !s.open_folds.remove(fold) {
+                    s.open_folds.insert(fold);
+                }
+                s.rebuild();
+                s.clamp_scroll();
+            });
+        }
         Hit::Ctl(i, part) => {
             let Some((row, cfg, hwnd, main)) = with_settings(|s| {
                 s.rows
@@ -176,7 +223,10 @@ pub(super) fn click(mut hit: Hit) {
                 _ => part,
             };
             run(&row, part, &cfg, hwnd, main);
-            with_settings(|s| s.reload());
+            with_settings(|s| {
+                s.reload();
+                s.clamp_scroll();
+            });
         }
     }
     paint();
@@ -185,24 +235,15 @@ pub(super) fn click(mut hit: Hit) {
 pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
     match (&row.act, &row.ctl) {
         (Act::Set(p), Ctl::Toggle(on)) => write_value(p, Some((!on).into())),
-        (Act::Set(p), Ctl::Choice(o, _)) => {
-            if let Some((v, _)) = o.get(part as usize) {
+        (Act::Set(p), Ctl::Choice(..) | Ctl::Cards(..)) => {
+            if let Some(v) = row.options().get(part as usize) {
                 write_value(p, Some(v.as_str().into()));
             }
         }
-        (Act::SetOrRemove(p), Ctl::Choice(o, _)) => match part {
-            0 => write_value(p, None),
-            k => {
-                if let Some((v, _)) = o.get(k as usize) {
-                    write_value(p, Some(v.as_str().into()));
-                }
-            }
-        },
-        (Act::Number(p, range, step), Ctl::Number { value, .. }) => {
-            let v = (value + step * part as i64).clamp(*range.start(), *range.end());
-            if v != *value {
-                write_value(p, Some(v.into()));
-            }
+        (Act::Number(p, range, _), Ctl::Number { value, unit }) => {
+            save_slide();
+            let target = EditTarget::Number(p.clone(), *range.start(), *range.end());
+            start_edit(hwnd, target, format!("{value} {unit}").trim_end());
         }
         (Act::Hotkey(key), _) => {
             if part == 1 {
@@ -238,7 +279,19 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                     return;
                 }
                 3 => {
-                    list.remove(*i);
+                    let (at, gone) = (*i, list.remove(*i));
+                    save_pins(&pins);
+                    let text = format!("Removed {}", gone.name);
+                    say(
+                        text,
+                        Some(Box::new(move || {
+                            let mut pins = crate::pins::Pins::load();
+                            let list = if bar { &mut pins.bar } else { &mut pins.start };
+                            list.insert(at.min(list.len()), gone);
+                            save_pins(&pins);
+                        })),
+                    );
+                    return;
                 }
                 _ => return,
             }
@@ -264,15 +317,25 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             let mut pins = crate::pins::Pins::load();
             if let Some(grp) = pins.bar.get_mut(*g) {
                 // Only the item this row was drawn for (see above).
-                let same = grp
-                    .items
-                    .get(*k)
-                    .is_some_and(|it| it.name == row.title.trim_start());
+                let same = grp.items.get(*k).is_some_and(|it| it.name == row.title);
                 if !same {
                     on_pins_changed();
                 } else {
-                    grp.items.remove(*k);
+                    let (g, at, gone) = (*g, *k, grp.items.remove(*k));
+                    let was = grp.clone();
                     save_pins(&pins);
+                    let text = format!("Removed {} from {}", gone.name, was.name);
+                    say(
+                        text,
+                        Some(Box::new(move || {
+                            let mut pins = crate::pins::Pins::load();
+                            if let Some(g) = find_pin(&pins.bar, g, &was) {
+                                let items = &mut pins.bar[g].items;
+                                items.insert(at.min(items.len()), gone);
+                                save_pins(&pins);
+                            }
+                        })),
+                    );
                 }
             }
         }
@@ -355,21 +418,26 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 with_settings(|s| s.bar_monitor = n);
             }
         }
-        (Act::MonitorMode(n), Ctl::Choice(o, _)) => {
-            let key = n.to_string();
-            // The old `monitors` table would keep overriding "Same as above".
-            write_value(&path(&["bar", "monitors", &key]), None);
-            let p = path(&["bar", "layouts", &key, "mode"]);
-            match o.get(part as usize) {
-                Some((v, _)) if part > 0 => write_value(&p, Some(v.as_str().into())),
-                _ => write_value(&p, None),
+        (Act::MonitorMode(n), _) => {
+            if let Some(v) = row.options().get(part as usize) {
+                let key = n.to_string();
+                write_values(vec![
+                    // The old `monitors` table says it too.
+                    (path(&["bar", "monitors", &key]), None),
+                    (
+                        path(&["bar", "layouts", &key, "mode"]),
+                        Some(v.as_str().into()),
+                    ),
+                ]);
             }
         }
-        (Act::BoolOrRemove(p), _) => match part {
-            1 => write_value(p, Some(true.into())),
-            2 => write_value(p, Some(false.into())),
-            _ => write_value(p, None),
-        },
+        (Act::MonitorReset(n), _) => {
+            let key = n.to_string();
+            write_values(vec![
+                (path(&["bar", "monitors", &key]), None),
+                (path(&["bar", "layouts", &key]), None),
+            ]);
+        }
         (Act::CustomColor, _) => {
             if part == 1 {
                 write_value(&path(&["theme", "custom_color"]), Some("#4CC2FF".into()));
@@ -379,17 +447,26 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         (Act::ProfileSave, _) => {
-            crate::profiles::save_current(None);
+            let text = match crate::profiles::save_current(None) {
+                Some(name) => format!("Saved as {name}"),
+                None => "The profile could not be saved".into(),
+            };
+            say(text, None);
         }
         (Act::Profile(name), _) => match part {
             0 => crate::profiles::apply(name),
             1 => {
-                crate::profiles::save_current(Some(name));
+                if crate::profiles::save_current(Some(name)).is_some() {
+                    say(format!("{name} is now the current setup"), None);
+                }
             }
             2 => {
                 start_edit(hwnd, EditTarget::Profile(name.clone()), name);
             }
-            3 => crate::profiles::delete(name),
+            3 => {
+                let undo = crate::profiles::delete(name);
+                say(format!("Deleted {name}"), Some(Box::new(undo)));
+            }
             _ => {}
         },
         (Act::RuleRemove(usize::MAX), _) => {
@@ -399,7 +476,21 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
             crate::apps::open(&p.display().to_string());
         }
-        (Act::RuleRemove(i), _) => crate::apprules::remove(*i),
+        (Act::RuleRemove(i), _) => {
+            let mut rules = crate::apprules::rules();
+            if *i < rules.len() {
+                let (at, gone) = (*i, rules.remove(*i));
+                crate::apprules::save(rules);
+                say(
+                    format!("Removed the rule for {}", row.title),
+                    Some(Box::new(move || {
+                        let mut rules = crate::apprules::rules();
+                        rules.insert(at.min(rules.len()), gone);
+                        crate::apprules::save(rules);
+                    })),
+                );
+            }
+        }
         (Act::Picture(monitor), _) => {
             let at = path(&["desktop", "pictures", monitor]);
             if part == 1 {
@@ -408,7 +499,14 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 write_value(&at, Some(p.into()));
             }
         }
-        (Act::QuietRemove(exe), _) => set_quiet_app(exe, false),
+        (Act::QuietRemove(exe), _) => {
+            set_quiet_app(exe, false);
+            let app = exe.clone();
+            say(
+                format!("Removed {exe}"),
+                Some(Box::new(move || set_quiet_app(&app, true))),
+            );
+        }
         (Act::QuietAdd, _) => {
             let listed = || cfg.general.quiet_apps.clone();
             if let Some(k) = pick_program(part, cfg, hwnd, listed, "it can't be quieted") {
@@ -451,6 +549,9 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::NotifyAccess, Ctl::Buttons(labels)) => {
             match labels.get(part as usize).map(String::as_str) {
                 Some("Allow access") | Some("Ask again") => crate::notify::request_access(main),
+                _ if crate::notify::access() == crate::notify::Access::NoIdentity => {
+                    crate::install::missing_for_notifications().do_it()
+                }
                 _ => crate::apps::open("ms-settings:privacy-notifications"),
             }
         }
@@ -464,6 +565,7 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
         (Act::About(AboutAct::Report), _) => {
             crate::stats::log_memory();
             crate::textbox::set_clipboard(&crate::stats::report());
+            say("Copied. Paste it where you need it", None);
         }
         (Act::About(AboutAct::Update), Ctl::Buttons(labels)) => {
             match (
@@ -477,7 +579,8 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             }
         }
         (Act::ForgetOpened, _) => {
-            crate::learn::forget();
+            let undo = crate::learn::forget();
+            say("Forgot what you opened", Some(Box::new(undo)));
         }
         (Act::About(AboutAct::Backup), _) => {
             let result = if part == 0 {
@@ -493,7 +596,10 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
                 })
             };
             match result {
-                Some(Ok(text)) => tracing::info!("{text}"),
+                Some(Ok(text)) => {
+                    tracing::info!("{text}");
+                    say(text, None);
+                }
                 Some(Err(e)) => crate::install::show_message(&e),
                 None => {}
             }

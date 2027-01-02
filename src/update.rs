@@ -660,7 +660,7 @@ pub fn talk() -> bool {
     }
     let shown = crate::card::show(
         "Install updates automatically?",
-        "Beckon would download new versions from GitHub and install them while you're away from the PC. You can change this in Settings > General and about.",
+        "Beckon would download new versions from GitHub and install them while you're away from the PC. You can change this in Settings > About and help.",
         &["Yes", "No, just tell me"],
         |which| {
             let auto = which == Some(0);

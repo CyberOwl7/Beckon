@@ -472,22 +472,8 @@ impl Panel {
                 }
                 Access::NoIdentity => {
                     let missing = crate::install::missing_for_notifications();
-                    let (why, what) = match missing {
-                        Missing::Install => (
-                            "Beckon can show your notifications here once it is installed for your account.",
-                            "Install Beckon",
-                        ),
-                        Missing::DeveloperMode => (
-                            "To show notifications here, Beckon needs Developer Mode, a switch in Windows' settings.",
-                            "Open that setting",
-                        ),
-                        Missing::Restart => (
-                            "Developer Mode is on. Beckon has to start again once to get access to notifications.",
-                            "Restart Beckon",
-                        ),
-                    };
                     let width = body.w - 16.0;
-                    let lines = crate::render::wrap(why, 13.0, 400, width, 2);
+                    let lines = crate::render::wrap(missing.why(), 13.0, 400, width, 2);
                     for (i, line) in lines.iter().enumerate() {
                         let y = body.y + 4.0 + i as f32 * hint_h();
                         let r = RectF::new(body.x + 8.0, y, width, hint_h());
@@ -496,7 +482,7 @@ impl Panel {
                     let bw = 130.0 * crate::render::text_scale().max(1.0);
                     button(
                         p,
-                        what,
+                        missing.what(),
                         RectF::new(body.x, body.y + 2.0 * hint_h() + 12.0, bw, 32.0),
                         Target::SetUp(missing),
                     );
@@ -591,9 +577,15 @@ impl Panel {
                     bar.draw(p, &theme);
                 }
             }
-            let on = key.as_ref().and_then(|k| targets.iter().find(|(_, t)| t == k));
+            let on = key
+                .as_ref()
+                .and_then(|k| targets.iter().find(|(_, t)| t == k));
             if let Some((r, t)) = on {
-                let round = if matches!(t, Target::CalDay(_)) { 14.0 } else { 6.0 };
+                let round = if matches!(t, Target::CalDay(_)) {
+                    14.0
+                } else {
+                    6.0
+                };
                 p.stroke_round_rect(r.inset(0.5, 0.5), round, theme.accent, 1.5);
             }
         });
@@ -1078,15 +1070,7 @@ fn act(t: Target) {
         Target::Allow => notify::request_access(main),
         Target::SetUp(missing) => {
             close();
-            match missing {
-                Missing::Install => crate::install::spawn_installer(),
-                Missing::DeveloperMode => {
-                    crate::apps::open("ms-settings:developers");
-                }
-                Missing::Restart => {
-                    crate::install::restart_registered();
-                }
-            }
+            missing.do_it();
             return;
         }
         Target::OpenSettings => {

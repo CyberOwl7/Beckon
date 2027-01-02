@@ -256,6 +256,35 @@ pub enum Missing {
     Restart,
 }
 
+impl Missing {
+    pub fn why(self) -> &'static str {
+        match self {
+            Missing::Install => "Beckon can show your notifications once it is installed for your account.",
+            Missing::DeveloperMode => "To show your notifications, Beckon needs Developer Mode, a switch in Windows' settings.",
+            Missing::Restart => "Developer Mode is on. Beckon has to start again once to get access to notifications.",
+        }
+    }
+
+    /// The name of the button for it.
+    pub fn what(self) -> &'static str {
+        match self {
+            Missing::Install => "Install Beckon",
+            Missing::DeveloperMode => "Open that setting",
+            Missing::Restart => "Restart Beckon",
+        }
+    }
+
+    pub fn do_it(self) {
+        match self {
+            Missing::Install => spawn_installer(),
+            Missing::DeveloperMode => crate::apps::open("ms-settings:developers"),
+            Missing::Restart => {
+                restart_registered();
+            }
+        }
+    }
+}
+
 pub fn missing_for_notifications() -> Missing {
     if !running_installed() {
         Missing::Install
@@ -836,7 +865,7 @@ pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
         return Ok(());
     }
     if !is_installed() {
-        return Err("Install Beckon first (Settings > About).".into());
+        return Err("Install Beckon first (Settings > About and help).".into());
     }
     if let Some(other) = user_shell().filter(|s| !s.to_lowercase().contains("beckon")) {
         return Err(format!(
@@ -865,7 +894,7 @@ fn offer_startup_list() {
     };
     if message(
         &format!(
-            "{done}\n\nIt will then start these apps:\n{}\n\nDo you want to turn any of them off now? You can also do it later in Settings > Startup apps.",
+            "{done}\n\nIt will then start these apps:\n{}\n\nDo you want to turn any of them off now? You can also do it later in Settings > Sign-in and shell.",
             name_some(&apps, 20)
         ),
         Kind::Question,
@@ -891,8 +920,8 @@ pub fn toggle_shell_at_sign_in(on: bool) {
     let text = if on {
         format!(
             "Start Beckon instead of Explorer every time you sign in?\n\n\
-             Settings, Store apps, tray icons, notifications and your startup apps keep working. The desktop is plain black; Settings > About > Shell can show your wallpaper and icons.\n\n\
-             Ways back: Ctrl+Win+Alt+E (this sign-in), Settings > About > Shell, or {} from Task Manager (Ctrl+Shift+Esc, Run new task). If Beckon fails to start twice in a row, Explorer comes back by itself.",
+             Settings, Store apps, tray icons, notifications and your startup apps keep working. The desktop is plain black; Settings > Sign-in and shell can show your wallpaper and icons.\n\n\
+             Ways back: Ctrl+Win+Alt+E (this sign-in), Settings > Sign-in and shell, or {} from Task Manager (Ctrl+Shift+Esc, Run new task). If Beckon fails to start twice in a row, Explorer comes back by itself.",
             restore_script().display()
         )
     } else {

@@ -1,6 +1,6 @@
 //! App sound rules: when an app opens its sound, mute it, set its volume or
 //! send it to a chosen device. Kept in `%APPDATA%\Beckon\app_rules.toml`,
-//! made from the mixer ("Always do this") and listed on the App rules page.
+//! made from the mixer ("Always do this") and listed on the Sound page.
 //!
 //! Beckon looks at the apps with sound every two seconds and applies a rule
 //! once to each new process of the app (apps already running when Beckon
@@ -139,14 +139,6 @@ pub fn edit(key: &str, name: &str, f: impl FnOnce(&mut Rule)) {
         list.remove(i);
     }
     save(list);
-}
-
-pub fn remove(i: usize) {
-    let mut list = rules();
-    if i < list.len() {
-        list.remove(i);
-        save(list);
-    }
 }
 
 /// The rule for the app with `key`, if any.
