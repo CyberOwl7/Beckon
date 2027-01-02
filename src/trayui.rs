@@ -240,11 +240,7 @@ pub(crate) fn place(hwnd: HWND, anchor: POINT, above: bool, w: i32, h: i32, gap:
 }
 
 pub(crate) fn panel(theme: &Theme) -> Rgba {
-    if theme.dark {
-        Rgba::hex(0x2B2B2B, 1.0)
-    } else {
-        Rgba::hex(0xF9F9F9, 1.0)
-    }
+    theme.surface((0x2B2B2B, 1.0), (0xF9F9F9, 1.0))
 }
 
 // ---------- Tooltip ----------

@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::install::Missing;
 use crate::notify::{self, Access, Note};
-use crate::render::{RectF, Rgba, Surface};
+use crate::render::{RectF, Surface};
 use crate::scrollbar::ScrollBar;
 use crate::theme::Theme;
 use crate::util;
@@ -375,11 +375,7 @@ impl Panel {
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
-        let panel = if theme.dark {
-            Rgba::hex(0x202020, 0.85)
-        } else {
-            Rgba::hex(0xF7F7F7, 0.88)
-        };
+        let panel = theme.surface((0x202020, 0.85), (0xF7F7F7, 0.88));
         let panel = crate::panel::fill(panel, theme.dark);
         let card_bg = theme.text.with_alpha(if theme.dark { 0.06 } else { 0.05 });
         let mut targets: Vec<(RectF, Target)> = Vec::new();

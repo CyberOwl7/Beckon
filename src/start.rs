@@ -989,11 +989,7 @@ impl Start {
             .min(self.results.len().saturating_sub(fit));
         let first_result = self.first_result;
         let theme = self.theme;
-        let panel = if theme.dark {
-            Rgba::hex(0x202020, 0.86)
-        } else {
-            Rgba::hex(0xF3F3F3, 0.88)
-        };
+        let panel = theme.surface((0x202020, 0.86), (0xF3F3F3, 0.88));
         let panel = crate::panel::fill(panel, theme.dark);
         let field = if theme.dark {
             Rgba::hex(0xFFFFFF, 0.06)
@@ -1385,7 +1381,7 @@ impl Start {
                 let pw = cols as f32 * tw + 24.0;
                 let ph = FOLDER_TOP + folder_fit as f32 * tile_h() + 16.0;
                 let pr = RectF::new((w - pw) / 2.0, (h - ph) / 2.0 - 20.0, pw, ph);
-                let bg = if theme.dark { Rgba::hex(0x2B2B2B, 1.0) } else { Rgba::hex(0xF3F3F3, 1.0) };
+                let bg = theme.raised(0x2B2B2B, 0xF3F3F3);
                 p.fill_round_rect(pr, 10.0, bg);
                 p.stroke_round_rect(pr, 10.0, theme.bar_border, 1.0);
                 p.text(&f.name, RectF::new(pr.x + 16.0, pr.y + 8.0, pr.w - 32.0, 32.0), 14.0, 600, false, theme.text);

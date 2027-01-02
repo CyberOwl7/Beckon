@@ -221,8 +221,8 @@ impl Settings {
             let (rgb, a) = if theme.dark { dark } else { light };
             Rgba::hex(rgb, a)
         };
-        let bg = shade((0x202020, 1.0), (0xF3F3F3, 1.0));
-        let card = shade((0x2B2B2B, 1.0), (0xFFFFFF, 1.0));
+        let bg = theme.surface((0x202020, 1.0), (0xF3F3F3, 1.0));
+        let card = theme.raised(0x2B2B2B, 0xFFFFFF);
         let field = shade((0xFFFFFF, 0.08), (0x000000, 0.05));
         let mut hits: Vec<(RectF, Hit)> = Vec::new();
         let hover = self.hover;
@@ -701,7 +701,7 @@ impl Settings {
                 let tw = (measure(text) + 8.0).min(cw - 36.0 - bw);
                 let sw = tw + bw + if undo { 30.0 } else { 32.0 };
                 let sr = RectF::new(cx + (cw - sw) / 2.0, h - 58.0, sw, 42.0);
-                let back = shade((0x3A3A3A, 1.0), (0xFFFFFF, 1.0));
+                let back = theme.raised(0x3A3A3A, 0xFFFFFF);
                 p.fill_round_rect(sr, 8.0, back);
                 p.stroke_round_rect(sr, 8.0, theme.text_dim.fade(0.5), 1.0);
                 p.text(

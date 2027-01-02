@@ -10,6 +10,8 @@ use crate::render::Rgba;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
+    /// Dark with true black surfaces.
+    pub black: bool,
     pub bar_bg: Rgba,
     pub bar_border: Rgba,
     pub text: Rgba,
@@ -46,6 +48,8 @@ pub fn transparency_enabled() -> bool {
 /// Beckon's own theme settings (`[theme]`), set when the config loads.
 #[derive(Clone, Debug, Default)]
 struct Options {
+    /// The black theme: nothing shines through it.
+    black: bool,
     accent: String,
     custom: String,
     translucency: String,
@@ -58,9 +62,10 @@ thread_local! {
     static WALL: std::cell::RefCell<Option<(String, u64, Option<Rgba>)>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn set_options(c: &crate::config::ThemeCfg) {
+pub fn set_options(c: &crate::config::ThemeCfg, mode: ThemeMode) {
     OPTIONS.with(|o| {
         *o.borrow_mut() = Options {
+            black: mode == ThemeMode::Black,
             accent: c.accent.to_lowercase(),
             custom: c.custom_color.clone(),
             translucency: c.translucency.to_lowercase(),
@@ -68,9 +73,17 @@ pub fn set_options(c: &crate::config::ThemeCfg) {
     });
 }
 
+/// Whether the black theme is on.
+pub fn is_black() -> bool {
+    OPTIONS.with(|o| o.borrow().black)
+}
+
 /// Whether bars get the blur behind them: Beckon's translucency setting, or
 /// with "system" the bar's blur switch and Windows' transparency effects.
 pub fn wants_blur(bar_blur: bool) -> bool {
+    if is_black() {
+        return false;
+    }
     match OPTIONS.with(|o| o.borrow().translucency.clone()).as_str() {
         "off" => false,
         "light" | "strong" => true,
@@ -80,7 +93,7 @@ pub fn wants_blur(bar_blur: bool) -> bool {
 
 /// Whether panels let the screen shine through (on Windows' acrylic).
 pub fn see_through() -> bool {
-    transparency_enabled() && OPTIONS.with(|o| o.borrow().translucency != "off")
+    !is_black() && transparency_enabled() && OPTIONS.with(|o| o.borrow().translucency != "off")
 }
 
 /// How opaque the bar's fill is.
@@ -332,20 +345,49 @@ fn windows_accent() -> Rgba {
 }
 
 impl Theme {
+    /// What a panel or window is filled with: this colour and how solid it is
+    /// in the dark and in the light theme. Black in the black one.
+    pub fn surface(&self, dark: (u32, f32), light: (u32, f32)) -> Rgba {
+        let (rgb, a) = match (self.black, self.dark) {
+            (true, _) => (0x000000, 1.0),
+            (_, true) => dark,
+            _ => light,
+        };
+        Rgba::hex(rgb, a)
+    }
+
+    /// The same for what stands out from it, such as a card.
+    pub fn raised(&self, dark: u32, light: u32) -> Rgba {
+        let rgb = match (self.black, self.dark) {
+            // Half as far from black as it is from the dark theme's panels.
+            (true, _) => (dark & 0xFF).saturating_sub(0x1A) * 0x010101,
+            (_, true) => dark,
+            _ => light,
+        };
+        Rgba::hex(rgb, 1.0)
+    }
+
     pub fn current(mode: ThemeMode, blur: bool) -> Theme {
         let dark = match mode {
-            ThemeMode::Dark => true,
+            ThemeMode::Dark | ThemeMode::Black => true,
             ThemeMode::Light => false,
             ThemeMode::System => !system_uses_light(),
         };
         // With blur behind, the fill can be more see-through. With Windows
         // transparency effects off, the bar is opaque like the rest of Windows.
         let bg_alpha = bg_alpha(blur);
+        let black = mode == ThemeMode::Black;
         if dark {
             Theme {
                 dark,
-                bar_bg: Rgba::hex(0x1C1C1C, bg_alpha),
-                bar_border: Rgba::hex(0xFFFFFF, 0.08),
+                black,
+                bar_bg: if black {
+                    Rgba::hex(0x000000, 1.0)
+                } else {
+                    Rgba::hex(0x1C1C1C, bg_alpha)
+                },
+                // On black the outline is all that sets a panel apart.
+                bar_border: Rgba::hex(0xFFFFFF, if black { 0.18 } else { 0.08 }),
                 text: Rgba::hex(0xFFFFFF, 0.95),
                 text_dim: Rgba::hex(0xFFFFFF, 0.65),
                 hover: Rgba::hex(0xFFFFFF, 0.08),
@@ -356,6 +398,7 @@ impl Theme {
         } else {
             Theme {
                 dark,
+                black,
                 bar_bg: Rgba::hex(0xF3F3F3, bg_alpha),
                 bar_border: Rgba::hex(0x000000, 0.08),
                 text: Rgba::hex(0x000000, 0.90),
@@ -409,6 +452,17 @@ mod tests {
         let (r, g, b) = pick_accent(&px).unwrap();
         assert!(b > r && b > g);
         assert!(pick_accent(&[128, 128, 128, 255].repeat(100)).is_none());
+    }
+
+    #[test]
+    fn the_black_theme_is_black() {
+        let t = Theme::current(ThemeMode::Black, true);
+        let black = Rgba::hex(0x000000, 1.0);
+        assert!(t.dark && t.bar_bg == black);
+        assert_eq!(t.surface((0x202020, 0.8), (0xF7F7F7, 0.8)), black);
+        // What stands out still does, a little.
+        let (card, hover) = (t.raised(0x2C2C2C, 0), t.raised(0x363636, 0));
+        assert!(card.0 > 0.0 && hover.0 > card.0 && hover.0 < 0.15);
     }
 
     #[test]

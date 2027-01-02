@@ -1107,26 +1107,27 @@ mod tests {
     #[ignore]
     fn pictures() {
         let size = (960.0, 700.0);
-        for dark in [true, false] {
+        use crate::config::ThemeMode;
+        for mode in [ThemeMode::Dark, ThemeMode::Black, ThemeMode::Light] {
+            let dark = mode == ThemeMode::Dark;
             let mut s = Settings::new(
                 HWND::default(),
                 HWND::default(),
-                Config::default(),
+                Config {
+                    bar: crate::config::Bar {
+                        theme: mode,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 96,
                 (size.0 as i32, size.1 as i32),
             );
-            s.theme = Theme::current(
-                if dark {
-                    crate::config::ThemeMode::Dark
-                } else {
-                    crate::config::ThemeMode::Light
-                },
-                false,
-            );
+            s.theme = Theme::current(mode, false);
             for (page, label, _) in PAGES {
                 s.set_page(page);
                 s.focus = (page == Page::Bar).then_some(Hit::Ctl(2, 0));
-                let name = format!("settings-{label}-{}", if dark { "dark" } else { "light" });
+                let name = format!("settings-{label}-{mode:?}");
                 crate::render::picture::save(&name, size, 0, |p| s.draw(p, size));
                 if !dark {
                     break;

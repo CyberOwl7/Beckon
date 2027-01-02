@@ -427,11 +427,7 @@ fn place() {
 }
 
 fn panel(theme: &Theme) -> Rgba {
-    let c = if theme.dark {
-        Rgba::hex(0x202020, 0.85)
-    } else {
-        Rgba::hex(0xF7F7F7, 0.88)
-    };
+    let c = theme.surface((0x202020, 0.85), (0xF7F7F7, 0.88));
     crate::panel::fill(c, theme.dark)
 }
 
@@ -504,11 +500,8 @@ pub fn paint() {
                 let hovered = m.hover.map(|(r, _)| r) == Some(row);
                 // Device rows: a slightly raised band, dark in the dark theme,
                 // with an accent stripe (full accent on the default device).
-                let (band, band_hover) = if theme.dark {
-                    (Rgba::hex(0x2C2C2C, 1.0), Rgba::hex(0x363636, 1.0))
-                } else {
-                    (Rgba::hex(0xEBEBEB, 1.0), Rgba::hex(0xE2E2E2, 1.0))
-                };
+                let band = theme.raised(0x2C2C2C, 0xEBEBEB);
+                let band_hover = theme.raised(0x363636, 0xE2E2E2);
                 if let Row::Device(d) = row {
                     let bg = if selected || hovered {
                         band_hover

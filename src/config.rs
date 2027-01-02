@@ -624,6 +624,8 @@ pub enum ThemeMode {
     System,
     Dark,
     Light,
+    /// Dark, with true black behind everything (for OLED screens).
+    Black,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
