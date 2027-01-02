@@ -159,7 +159,9 @@ pub fn update_work_area() {
                 _ => {}
             }
         }
-        if work != m.work {
+        // A bar that asks for the whole screen doesn't get it: no window could
+        // be maximized any more.
+        if work != m.work && !empty(&work) {
             tracing::info!(?work, monitor = m.number, "work area set");
             unsafe {
                 let _ = SystemParametersInfoW(
@@ -317,7 +319,7 @@ pub fn on_copydata(cds: &COPYDATASTRUCT) -> isize {
         hWnd: crate::util::isize_to_hwnd(m.abd.hwnd as i32 as isize),
         uCallbackMessage: m.abd.callback,
         uEdge: m.abd.edge,
-        rc: m.abd.rc,
+        rc: within_reason(m.abd.rc),
         lParam: LPARAM(m.abd.lparam as isize),
     };
     let r = handle(m.message, &mut abd);
@@ -337,6 +339,18 @@ pub fn on_copydata(cds: &COPYDATASTRUCT) -> isize {
         }
     }
     r as isize
+}
+
+/// Far outside any screen there is nothing to reserve, and sums of such numbers
+/// would run over.
+fn within_reason(r: RECT) -> RECT {
+    let c = |v: i32| v.clamp(-1_000_000, 1_000_000);
+    RECT {
+        left: c(r.left),
+        top: c(r.top),
+        right: c(r.right),
+        bottom: c(r.bottom),
+    }
 }
 
 /// Whether the mapped view at `p` has room for a `T` (the caller chose its size).
@@ -369,6 +383,57 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends `m`, cut off after `len` bytes, as another app would.
+    fn send(m: &AppBarMsg3264, len: usize) -> isize {
+        let data = COPYDATASTRUCT {
+            dwData: 0,
+            cbData: len as u32,
+            lpData: m as *const _ as *mut _,
+        };
+        on_copydata(&data)
+    }
+
+    #[test]
+    fn odd_messages_are_answered_without_harm() {
+        let full = std::mem::size_of::<AppBarMsg3264>();
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        let far = RECT {
+            left: i32::MIN,
+            top: i32::MIN,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        };
+        let mut m = AppBarMsg3264 {
+            abd: AppBarData3264 {
+                cb_size: 0,
+                hwnd: crate::util::hwnd_to_isize(hwnd) as u32,
+                callback: 0,
+                edge: ABE_TOP,
+                rc: far,
+                lparam: -1,
+            },
+            message: ABM_NEW,
+            shared: 0,
+            pid: 0,
+            _align: 0,
+        };
+        assert_eq!(send(&m, full - 1), 0);
+        assert_eq!(send(&m, full), 1);
+        assert_eq!(send(&m, full), 0, "the same bar twice");
+        // Every message with every edge there is, and some there aren't.
+        for message in (1..20).chain([u32::MAX]) {
+            for edge in [0, 1, 2, 3, 4, u32::MAX] {
+                // No such memory to answer in.
+                for shared in [0, 0xffff_fff0] {
+                    (m.message, m.abd.edge) = (message, edge);
+                    (m.shared, m.pid) = (shared, u32::MAX);
+                    send(&m, full);
+                }
+            }
+        }
+        BARS.with(|b| b.borrow_mut().clear());
+    }
 
     #[test]
     fn a_new_bar_clears_every_other_one() {

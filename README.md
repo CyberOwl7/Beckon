@@ -15,6 +15,8 @@ Everything can be changed in a settings window, and the Windows taskbar comes ba
 
 Download `beckon.exe` from the [latest release](https://github.com/CyberOwl7/Beckon/releases/latest), run it, and say yes when it offers to install itself. It needs Windows 11 and no admin rights. More under [Install](#install).
 
+Windows may stop the first start with "Windows protected your PC", because Beckon has no paid certificate and few people have downloaded it. If you got it from the link above, choose **More info**, then **Run anyway**. Your browser may ask whether to keep the file, for the same reason.
+
 The first time, a short welcome lets you pick how the bar looks, takes your pins over from the Windows taskbar, and shows the menu at the pointer. You can open it again under Settings > About and help. Without it:
 
 1. Move the pointer to the bottom of the screen: the bar comes up.
@@ -53,14 +55,14 @@ on the clipboard.
 
 ## Install
 
-Build Beckon, then install it for your account:
+Run the downloaded `beckon.exe` and say yes. If you built Beckon yourself, install that for your account with:
 
 ```powershell
 cargo build --release
 .\target\release\beckon.exe --install
 ```
 
-Running a downloaded `beckon.exe` offers the same install. It needs no administrator rights and:
+Installing needs no administrator rights and:
 
 - copies Beckon to `%LOCALAPPDATA%\Programs\Beckon` and starts it from there,
 - starts Beckon when you sign in (switch this off in Settings > Sign-in and shell),
@@ -69,7 +71,7 @@ Running a downloaded `beckon.exe` offers the same install. It needs no administr
 
 Beckon is a Windows app, so neither it nor anything it starts opens a console window. To update, install the new version the same way: Beckon closes, the files are replaced, and it starts again with your settings, pins and zones.
 
-`beckon --uninstall` (or Uninstall in Apps & features) quits Beckon, brings the Windows taskbar back, removes autostart, the Start menu shortcut and the notification package, and asks whether to keep your settings.
+`beckon --uninstall` (or Uninstall in Apps & features) quits Beckon, brings the Windows taskbar back, removes autostart, the Start menu shortcut and the notification package, and asks whether to keep your settings. `beckon --uninstall --quiet` asks nothing and keeps them.
 
 ### Update from source in one step
 
@@ -94,6 +96,7 @@ Command line:
 | `beckon --update` | Same as `--install` without the confirmation box (used by Update) |
 | `beckon --version` | Print the version |
 | `beckon --uninstall` | Remove Beckon and bring the Windows taskbar back |
+| `beckon --uninstall --quiet` | The same without questions; your settings stay |
 | `beckon --shell-now` | Close Explorer and run Beckon as your shell until you sign out |
 | `beckon --explorer` | Bring Explorer back as your shell |
 | `beckon --shell-on` | Start Beckon instead of Explorer every time you sign in |
@@ -392,7 +395,7 @@ The bell and the clock open Beckon's own notification panel: notifications group
 
 Windows only lets apps it has registered read notifications. The installed Beckon registers itself when Windows' Developer Mode is on. If something is missing, the panel says what, with a button for it: install Beckon, open the Developer Mode setting, or restart Beckon. After that, click the bell and choose Allow. Known limitation: Windows 11 doesn't open its own notification center or calendar while its taskbar is hidden, so with Beckon replacing the taskbar, Beckon's panel is the way to see notifications.
 
-Without Developer Mode, or for a copy you built yourself, `packaging\register.ps1` registers `beckon.exe` with a certificate of its own (it asks for admin once; with `-DevMode` it uses Developer Mode and no certificate). `packaging\unregister.ps1` removes the package. Run `register.ps1` again if you move `beckon.exe`.
+Without Developer Mode, or for a copy you built yourself, `packaging\register.ps1` registers `beckon.exe` with a certificate of its own (it asks for admin rights, and deletes the certificate's key once the package is signed; with `-DevMode` it uses Developer Mode and no certificate). `packaging\unregister.ps1` removes the package, and the certificate if you want. Run `register.ps1` again if you move `beckon.exe`.
 
 ```toml
 [tray]
@@ -407,9 +410,8 @@ How it works: Beckon registers its own tray window, which apps find first, and p
 
 Clicking the clock (or the bell) opens the notifications with a month calendar
 below them: arrows or the wheel switch months, the dot marks days with events, and clicking
-a day lists its events from Windows' calendar (Windows asks once for access;
-needs the package registration to include the new `appointments` capability,
-so re-run `packaging\register.ps1` once after updating). Type a city under
+a day lists its events from Windows' calendar (Windows asks once for access).
+Type a city under
 Settings > Notifications and clock > **Weather city** to see the current weather and the
 next five days from [Open-Meteo](https://open-meteo.com) (no account needed;
 "Portland, US" picks the right Portland). `[clock]` in `config.toml`:
@@ -721,7 +723,7 @@ A centered bar (the default) is one compact pill in the middle of the bottom edg
 
 A docked bar reserves its strip of the screen like the Windows taskbar does, so maximized windows stop above it. A floating bar hovers above windows with a gap around it and reserves nothing. All of them hide while a full-screen app covers their monitor.
 
-With `auto_hide`, centered and floating bars slide off the screen one second after the pointer leaves them. Touch the bottom edge of the monitor (or press a menu hotkey) to bring them back. They stay up while a menu, flyout or panel opened from them is open. The slide runs in Windows' own compositor, so it stays smooth while Beckon is busy, and icons glide to their new places when a window opens or closes. A pressed icon gives way a little, and the pin of an app that is starting pulses until its window is there (for five seconds at most). "Animations" on the Appearance page turns all of that off. With `smart_hide` the bar only hides while a window overlaps it, so it stays visible over an empty desktop.
+With `auto_hide`, centered and floating bars slide off the screen shortly after the pointer leaves them (`hide_delay_ms`). Touch the bottom edge of the monitor (or press a menu hotkey) to bring them back. They stay up while a menu, flyout or panel opened from them is open. The slide runs in Windows' own compositor, so it stays smooth while Beckon is busy, and icons glide to their new places when a window opens or closes. A pressed icon gives way a little, and the pin of an app that is starting pulses until its window is there (for five seconds at most). "Animations" on the Appearance page turns all of that off. With `smart_hide` the bar only hides while a window overlaps it, so it stays visible over an empty desktop.
 
 With `hide_while_typing` (on by default, "Hide while typing" on the Bar page), typing in another app slides the centered or floating bar on that app's monitor away at once, even with the pointer resting on it, so it doesn't cover the field you type in. It comes back when you move the pointer to the screen edge, or, for a bar that doesn't auto-hide, as soon as you move the pointer. Shortcuts with Ctrl, Alt or Win don't count, and neither does typing in Beckon itself. The bar stays while a Beckon menu, panel or Settings holds it open. Windows can't reliably tell whether a text field has the cursor, so any typing key counts, single-key shortcuts included. Beckon only notes that a key was pressed, never which one. Keys typed into apps running as administrator can't be seen, so the bar stays there.
 
@@ -735,16 +737,27 @@ With `hide_while_typing` (on by default, "Hide while typing" on the Bar page), t
 - **Tell me** (`"tell"`, also as long as nothing was chosen): the Beckon button shows a small dot, and its right-click menu and the About page offer **Update**.
 - **Off** (`"off"`): Beckon doesn't look. The older `check_updates = false` still means this.
 
-Beckon only installs a release that is signed with the publisher's key (its public half is `packaging/update-key.txt`) and whose program starts and reports the right version. The version before stays next to the new one until that has run for 30 seconds. If the new one crashes, hangs or doesn't come up, the old one is put back and started again, Beckon says so, and it doesn't install that version by itself again. A copy of your settings from before each update is in `%LOCALAPPDATA%\Beckon\backups`.
+Beckon only installs a release that is signed with the publisher's key or its spare (their public halves are in `packaging/update-key.txt`) and whose program starts and reports the right version. The version before stays next to the new one until that has run for 30 seconds. If the new one crashes, hangs or doesn't come up, the old one is put back and started again, Beckon says so, and it doesn't install that version by itself again. A copy of your settings from before each update is in `%LOCALAPPDATA%\Beckon\backups`.
 
 ## Publish a release
 
 The scripts in `scripts/` can be double-clicked, or run from RepoDeck, which lists them as tasks:
 
 - **Build Beckon** gets the latest pull and makes a release build. **Test Beckon** runs the unit tests.
-- **Publish release** suggests the next version, then tests, builds and signs Beckon on this PC, commits the version to `main`, pushes the tag `vX.Y.Z` and publishes `beckon.exe` and its signature as a GitHub release with `gh`. It needs a clean checkout of `main`. If it stops halfway, run it again to finish. `-DryRun` only checks; `-Version 1.2.0` and `-Yes` skip the questions.
+- **Publish release** suggests the next version, then tests, builds and signs Beckon on this PC, commits the version to `main`, pushes the tag `vX.Y.Z` and publishes `beckon.exe` and its signature as a GitHub release with `gh`. It needs a clean checkout of `main`. If it stops halfway, run it again to finish. `-DryRun` only checks; `-Version 1.2.0` and `-Yes` skip the questions. It stops if [osv.dev](https://osv.dev) knows a security hole in one of the libraries; `-IgnoreProblems` goes on anyway.
 
 The first run makes the signing key, `%USERPROFILE%\.beckon\update-signing-key.json`. Keep a copy of it somewhere safe and never share it: without it, everyone has to install the next version by hand.
+
+There is a spare for that, `update-signing-key-spare.json` in the same folder, made by the first release that has none. Move it off the PC, to a USB stick or a password manager. If the signing key is ever lost or stolen, save the spare as `update-signing-key.json` and publish: installed Beckons accept that release, which drops the old key and gets a new spare.
+
+## What Beckon sends
+
+Beckon has no account, no statistics and no ads. It goes online for two things:
+
+- **Updates:** once a day it asks `api.github.com` for the newest release, and downloads that from GitHub if you let it. GitHub sees your IP address and the version you have. Turn it off under Settings > About and help > Updates.
+- **Weather:** only after you type a city. The city goes to `geocoding-api.open-meteo.com`, and its coordinates to `api.open-meteo.com` when you open the notifications. Open-Meteo sees your IP address too. Empty the city to stop it.
+
+A web search, or any other link you open from Beckon, opens in your browser, which does the rest. [Report a problem](#report-a-problem) only makes a file. To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Crash safety
 
@@ -752,7 +765,8 @@ Explorer keeps running the whole time. Beckon only hides its taskbar windows and
 
 - **Normal exit, sign-out, shutdown:** the taskbar is shown again and auto-hide is put back.
 - **Crash:** a panic hook and an unhandled-exception handler restore the taskbar before the process dies.
-- **Watchdog:** Beckon starts a small guard process (`beckon --guard`) that waits on Beckon and pings it every 2 seconds. If Beckon exits without a clean shutdown, or does not answer for 5 seconds, the guard restores the taskbar, asks apps to re-add their tray icons, and restarts Beckon. After 3 crashes in 5 minutes it stays on the Windows taskbar and tells you where the logs are.
+- **Watchdog:** Beckon starts a small guard process (`beckon --guard`) that waits on Beckon and pings it every 2 seconds. If Beckon exits without a clean shutdown, or does not answer for 5 seconds (a minute while it starts), the guard restores the taskbar, asks apps to re-add their tray icons, and restarts Beckon. After 3 crashes in 5 minutes it stays on the Windows taskbar and tells you where the logs are. If the guard itself is gone, Beckon starts a new one.
+- **Damaged settings:** Beckon keeps a copy of the last settings, pins and zones that worked in `%LOCALAPPDATA%\Beckon\last-good`. If a file can't be read, for example after a power cut, it uses that copy, tells you, and offers to restore it. Your damaged file stays next to it as `*.damaged`.
 - **Explorer restarts:** Beckon hides the new taskbar again.
 - **Startup:** if the state file says the taskbar was left hidden (for example after a power cut), Beckon restores it before taking over.
 
@@ -777,3 +791,7 @@ From a running Beckon it also says for each bar whether it is up, why it last ca
 It never holds window titles, notes, snippets, clipboard, searches, notification text, calendar entries, your weather city, media titles, or the names of your Wi-Fi, Bluetooth devices and profiles. Your user name and the PC's name are replaced, paths are cut down to a program's file name, and pins, folders and lists only count. Log fields that aren't known to be harmless are left out. Program names do show; `--hide-apps` numbers them instead. Crash memory dumps are never included.
 
 For whoever reads it: `update.cmd` keeps the symbol files of the 5 newest builds in `%LOCALAPPDATA%\Beckon\symbols`, named by commit, to turn a crash address like `beckon.exe+0x1a2b3c` into a line of code.
+
+## License
+
+Beckon is free software under the [GNU General Public License, version 3](LICENSE): use it, change it and pass it on; if you pass on a changed Beckon, its source goes along under the same license. It comes without any warranty.

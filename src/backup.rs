@@ -191,4 +191,34 @@ mod tests {
         assert_eq!(unzip(&z).unwrap(), entries);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
+
+    #[test]
+    fn a_damaged_zip_is_refused_or_read_right() {
+        let entries = vec![
+            ("config.toml".to_string(), b"[bar]\nheight = 40\n".to_vec()),
+            ("pins.toml".to_string(), b"x = 1\n".to_vec()),
+        ];
+        let z = zip(&entries);
+        for n in 0..z.len() {
+            assert!(unzip(&z[..n]).is_err(), "cut off at {n}");
+        }
+        for i in 0..z.len() {
+            for bit in 0..8 {
+                let mut z = z.clone();
+                z[i] ^= 1 << bit;
+                // Names and unused fields have no checksum, contents do.
+                for (_, data) in unzip(&z).unwrap_or_default() {
+                    assert!(entries.iter().any(|(_, d)| *d == data), "byte {i}");
+                }
+            }
+        }
+        // Every number in it as large as it can be.
+        for i in 0..z.len() - 4 {
+            let mut z = z.clone();
+            z[i..i + 4].fill(0xff);
+            let _ = unzip(&z);
+        }
+        assert!(unzip(b"").is_err());
+        assert!(unzip(&[0xff; 5000]).is_err());
+    }
 }
