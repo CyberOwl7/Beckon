@@ -720,20 +720,15 @@ pub fn app_muted(key: &str) -> bool {
         })
     });
     if stale {
-        let mut keys = Vec::new();
-        // Mostly no app is muted. Only then is it worth opening every device
-        // and looking up every app to see which one it is.
-        let list = match crate::audiowatch::any_muted() {
-            Some(false) => Vec::new(),
-            _ => devices(true),
-        };
-        for d in list {
-            for a in d.apps {
+        let keys = crate::audiowatch::muted_apps().unwrap_or_else(|| {
+            let mut keys = Vec::new();
+            for a in devices(true).into_iter().flat_map(|d| d.apps) {
                 if !a.system && a.muted() && !keys.contains(&a.key) {
-                    keys.push(a.key.clone());
+                    keys.push(a.key);
                 }
             }
-        }
+            keys
+        });
         MUTED.set(Some((std::time::Instant::now(), gen, keys)));
     }
     MUTED.with(|c| {
