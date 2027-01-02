@@ -107,7 +107,7 @@ fn delete_value(key: PCWSTR, name: &str) {
 }
 
 /// Developer Mode lets Beckon register its notification package without a certificate.
-fn developer_mode() -> bool {
+pub fn developer_mode() -> bool {
     crate::util::reg_dword(
         HKEY_LOCAL_MACHINE,
         w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
@@ -246,6 +246,38 @@ fn manifest_hash() -> String {
     format!("{h:016x}")
 }
 
+/// What notifications still need before Beckon can show them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Missing {
+    /// Only an installed Beckon can be registered with Windows.
+    Install,
+    DeveloperMode,
+    /// Everything is there; Beckon registers itself and starts again.
+    Restart,
+}
+
+pub fn missing_for_notifications() -> Missing {
+    if !running_installed() {
+        Missing::Install
+    } else if !developer_mode() {
+        Missing::DeveloperMode
+    } else {
+        Missing::Restart
+    }
+}
+
+/// Registers the running, installed Beckon with Windows and starts it again:
+/// only then can it ask to read notifications. Beckon has to quit for it.
+pub fn restart_registered() -> bool {
+    let args: &[&str] = if crate::shell::active() {
+        &SHELL_ARGS
+    } else {
+        &[]
+    };
+    register_and_start(&install_dir(), &installed_exe(), args)
+        && crate::app::request_quit_for_update()
+}
+
 /// Writes the package manifest and logos and returns the PowerShell that
 /// registers them for the exe in `dir`.
 fn package_script(dir: &Path) -> Option<String> {
@@ -374,6 +406,9 @@ pub fn swap_exe(new: &Path, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts Beckon as the shell of a session that is already running.
+const SHELL_ARGS: [&str; 2] = ["--shell", "--session"];
+
 /// Who starts the new version.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Starts {
@@ -407,7 +442,6 @@ fn update_shell(me: &Path, dir: &Path, exe: &Path) -> Result<Starts, String> {
         // that starts; leave this one running rather than end the shell.
         return Ok(Starts::Later);
     }
-    const SHELL_ARGS: [&str; 2] = ["--shell", "--session"];
     if developer_mode() && !package_current(dir) && register_and_start(dir, exe, &SHELL_ARGS) {
         tracing::info!("package helper starts the new shell Beckon");
         return Ok(Starts::Helper);
@@ -608,7 +642,7 @@ fn put_in_place(quiet: bool) -> Result<Starts, String> {
             }
         );
         if !package {
-            text.push_str("\n\nTo see notifications in Beckon, turn on Developer Mode (Settings > System > For developers) and install again.");
+            text.push_str("\n\nTo see notifications in Beckon too, click the bell on its bar.");
         }
         message(&text, Kind::Info);
     }

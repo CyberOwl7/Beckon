@@ -10,6 +10,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::install::Missing;
 use crate::notify::{self, Access, Note};
 use crate::render::{RectF, Rgba, Surface};
 use crate::scrollbar::ScrollBar;
@@ -33,6 +34,8 @@ enum Target {
     ClearApp(String),
     Dismiss(u32),
     Allow,
+    /// The step that is missing before notifications can be shown.
+    SetUp(Missing),
     OpenSettings,
     Card(u32),
     CalPrev,
@@ -69,6 +72,8 @@ struct Panel {
     content_h: f32,
     hover: Option<Target>,
     hover_card: Option<u32>,
+    /// What the keyboard is on.
+    key: Option<Target>,
     targets: Vec<(RectF, Target)>,
     tracking: bool,
     /// Where the month is, for the wheel.
@@ -134,8 +139,9 @@ pub fn on_notes() -> bool {
     before != count()
 }
 
-/// Opens the panel from the bell, or closes it. Without package identity this
-/// opens the Windows notification center instead.
+/// Opens the panel from the bell, or closes it. Without package identity it
+/// says what to do for it: Windows' own notification center doesn't open while
+/// the Windows taskbar is hidden.
 pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
     if is_open() {
         close();
@@ -143,10 +149,6 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
     }
     let _probe = crate::stats::probe("open notifications");
     let access = notify::access();
-    if access == Access::NoIdentity {
-        crate::system::open_notification_center();
-        return;
-    }
     let hwnd = match create() {
         Ok(h) => h,
         Err(e) => {
@@ -178,6 +180,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, main: HWND) {
             content_h: 0.0,
             hover: None,
             hover_card: None,
+            key: None,
             targets: Vec::new(),
             tracking: false,
             cal_rect: None,
@@ -250,6 +253,11 @@ fn line_h() -> f32 {
     16.0 * crate::render::text_scale().max(1.0)
 }
 
+/// A line of the text that stands where the notifications would.
+fn hint_h() -> f32 {
+    18.0 * crate::render::text_scale().max(1.0)
+}
+
 /// The text of a card, broken into lines.
 fn lines_of(n: &Note) -> crate::render::Lines {
     let width = WIDTH - 2.0 * PAD - 24.0;
@@ -287,6 +295,7 @@ impl Panel {
                     GROUP_H + cards
                 })
                 .sum(),
+            Access::NoIdentity => 2.0 * hint_h() + 52.0,
             _ => 90.0,
         }
     }
@@ -376,6 +385,7 @@ impl Panel {
         let mut targets: Vec<(RectF, Target)> = Vec::new();
         let hover = self.hover.clone();
         let hover_card = self.hover_card;
+        let key = self.key.clone();
         let (access, loading, scroll) = (self.access, self.loading, self.scroll);
         let grouped = groups(&self.notes);
         let cal_h = self.cal_height();
@@ -461,7 +471,35 @@ impl Panel {
                     );
                 }
                 Access::NoIdentity => {
-                    note(p, "Notifications need the one-time setup (see README).")
+                    let missing = crate::install::missing_for_notifications();
+                    let (why, what) = match missing {
+                        Missing::Install => (
+                            "Beckon can show your notifications here once it is installed for your account.",
+                            "Install Beckon",
+                        ),
+                        Missing::DeveloperMode => (
+                            "To show notifications here, Beckon needs Developer Mode, a switch in Windows' settings.",
+                            "Open that setting",
+                        ),
+                        Missing::Restart => (
+                            "Developer Mode is on. Beckon has to start again once to get access to notifications.",
+                            "Restart Beckon",
+                        ),
+                    };
+                    let width = body.w - 16.0;
+                    let lines = crate::render::wrap(why, 13.0, 400, width, 2);
+                    for (i, line) in lines.iter().enumerate() {
+                        let y = body.y + 4.0 + i as f32 * hint_h();
+                        let r = RectF::new(body.x + 8.0, y, width, hint_h());
+                        p.text(line, r, 13.0, 400, false, theme.text_dim);
+                    }
+                    let bw = 130.0 * crate::render::text_scale().max(1.0);
+                    button(
+                        p,
+                        what,
+                        RectF::new(body.x, body.y + 2.0 * hint_h() + 12.0, bw, 32.0),
+                        Target::SetUp(missing),
+                    );
                 }
                 Access::Allowed if grouped.is_empty() => note(
                     p,
@@ -553,10 +591,147 @@ impl Panel {
                     bar.draw(p, &theme);
                 }
             }
+            let on = key.as_ref().and_then(|k| targets.iter().find(|(_, t)| t == k));
+            if let Some((r, t)) = on {
+                let round = if matches!(t, Target::CalDay(_)) { 14.0 } else { 6.0 };
+                p.stroke_round_rect(r.inset(0.5, 0.5), round, theme.accent, 1.5);
+            }
         });
         self.targets = targets;
         self.cal_rect = cal_rect;
         ok
+    }
+
+    /// The cards from top to bottom: their notification, top and height in
+    /// the list.
+    fn cards(&self) -> Vec<(u32, f32, f32)> {
+        let mut y = 0.0;
+        let mut out = Vec::new();
+        if self.access != Access::Allowed {
+            return out;
+        }
+        for (_, notes) in groups(&self.notes) {
+            y += GROUP_H;
+            for n in notes {
+                let h = card_height(n);
+                out.push((n.id, y, h));
+                y += h + CARD_GAP;
+            }
+        }
+        out
+    }
+
+    /// Puts the keyboard on `t`; a card is scrolled into view.
+    fn focus(&mut self, t: Target) {
+        if let Target::Card(id) = t {
+            let cards = self.cards();
+            if let Some(i) = cards.iter().position(|(n, ..)| *n == id) {
+                let (_, top, h) = cards[i];
+                let hd = self.size.1 as f32 / self.scale();
+                let view = hd - PAD - HEADER_H - self.cal_height() - PAD;
+                // The first one brings the name of its app along.
+                let top = if i == 0 { 0.0 } else { top };
+                let least = (top + h - view).min(top);
+                self.coast.stop();
+                self.scroll = self.scroll.clamp(least, top);
+            }
+        }
+        self.key = Some(t);
+    }
+
+    /// What Tab goes through, in order.
+    fn stops(&self) -> Vec<Target> {
+        let button = |t: &Target| {
+            matches!(
+                t,
+                Target::ClearAll | Target::Allow | Target::SetUp(_) | Target::OpenSettings
+            )
+        };
+        let mut out: Vec<Target> = self.targets.iter().map(|(_, t)| t.clone()).collect();
+        let calendar: Vec<Target> = out
+            .iter()
+            .filter(|t| match t {
+                Target::CalDay(d) => *d == self.cal_sel,
+                Target::CalToday | Target::CalPrev | Target::CalNext | Target::CalAccess => true,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        out.retain(button);
+        let cards = self.cards();
+        let on = match self.key {
+            Some(Target::Card(id)) if cards.iter().any(|(n, ..)| *n == id) => Some(id),
+            _ => cards.first().map(|(n, ..)| *n),
+        };
+        out.extend(on.map(Target::Card));
+        out.extend(calendar);
+        out
+    }
+
+    /// A key that moves through the panel. False if this one doesn't.
+    fn go(&mut self, key: VIRTUAL_KEY, back: bool) -> bool {
+        if key == VK_TAB {
+            let stops = self.stops();
+            let at = self
+                .key
+                .as_ref()
+                .and_then(|k| stops.iter().position(|t| t == k));
+            let n = stops.len();
+            let to = match (at, back) {
+                _ if n == 0 => return true,
+                (None, false) => 0,
+                (None, true) => n - 1,
+                (Some(i), false) => (i + 1) % n,
+                (Some(i), true) => (i + n - 1) % n,
+            };
+            self.focus(stops[to].clone());
+            return true;
+        }
+        // On a day, the arrows go through the days.
+        if let Some(Target::CalDay(_)) = self.key {
+            let by = match key {
+                VK_LEFT => -1,
+                VK_RIGHT => 1,
+                VK_UP => -7,
+                VK_DOWN => 7,
+                _ => 0,
+            };
+            if by != 0 {
+                self.cal_sel += by;
+                let (y, m, _) = crate::calendar::civil_from_days(self.cal_sel);
+                self.cal_month = (y, m);
+                self.key = Some(Target::CalDay(self.cal_sel));
+                return true;
+            }
+        }
+        match key {
+            VK_PRIOR | VK_NEXT => {
+                self.turn_month(if key == VK_NEXT { 1 } else { -1 });
+                if let Some(Target::CalDay(_)) = self.key {
+                    self.key = Some(Target::CalDay(self.cal_sel));
+                }
+            }
+            VK_UP | VK_DOWN | VK_HOME | VK_END => {
+                let cards = self.cards();
+                let Some(last) = cards.len().checked_sub(1) else {
+                    return true;
+                };
+                let at = match self.key {
+                    Some(Target::Card(id)) => cards.iter().position(|(n, ..)| *n == id),
+                    _ => None,
+                };
+                let to = match (key, at) {
+                    (VK_HOME, _) | (VK_DOWN, None) => 0,
+                    (VK_END, _) | (VK_UP, None) => last,
+                    (VK_DOWN, Some(i)) => (i + 1).min(last),
+                    (_, Some(i)) => i.saturating_sub(1),
+                    _ => 0,
+                };
+                self.focus(Target::Card(cards[to].0));
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn hit(&self, x: f32, y: f32) -> (Option<Target>, Option<u32>) {
@@ -901,6 +1076,19 @@ fn act(t: Target) {
             notify::remove(main, vec![id]);
         }
         Target::Allow => notify::request_access(main),
+        Target::SetUp(missing) => {
+            close();
+            match missing {
+                Missing::Install => crate::install::spawn_installer(),
+                Missing::DeveloperMode => {
+                    crate::apps::open("ms-settings:developers");
+                }
+                Missing::Restart => {
+                    crate::install::restart_registered();
+                }
+            }
+            return;
+        }
         Target::OpenSettings => {
             close();
             crate::apps::open("ms-settings:privacy-notifications");
@@ -955,6 +1143,42 @@ fn act(t: Target) {
     layout_and_paint();
 }
 
+/// A key pressed in the panel. False if it means nothing there.
+fn on_key(key: VIRTUAL_KEY) -> bool {
+    let Some(at) = with(|p| p.key.clone()) else {
+        return false;
+    };
+    match (key, at) {
+        (VK_RETURN | VK_SPACE, Some(t)) => {
+            act(t);
+            return true;
+        }
+        (VK_DELETE, Some(Target::Card(id))) => {
+            // On to the next one, so that the key can be pressed again.
+            let next = with(|p| {
+                let cards = p.cards();
+                let i = cards.iter().position(|(n, ..)| *n == id)?;
+                let beside = cards.get(i + 1).or_else(|| cards.get(i.checked_sub(1)?));
+                beside.map(|(n, ..)| Target::Card(*n))
+            })
+            .flatten();
+            act(Target::Dismiss(id));
+            with(|p| match next {
+                Some(t) => p.focus(t),
+                None => p.key = None,
+            });
+        }
+        (key, _) => {
+            let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if with(|p| p.go(key, back)) != Some(true) {
+                return false;
+            }
+        }
+    }
+    layout_and_paint();
+    true
+}
+
 fn dip(lparam: LPARAM) -> Option<(f32, f32)> {
     with(|p| crate::util::lparam_dip(lparam, p.scale()))
 }
@@ -979,6 +1203,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             close();
             LRESULT(0)
         }
+        WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip(lparam) {
                 let dragged = with(|p| {
@@ -1028,6 +1253,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            // The mouse takes over from the keyboard.
+            if with(|p| p.key.take().is_some()) == Some(true) {
+                with(|p| p.render());
+            }
             if let Some((x, y)) = dip(lparam) {
                 let held = with(|p| {
                     if !p.bar.press(x, y) {
