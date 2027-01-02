@@ -5,6 +5,7 @@
 //! packaging\register.ps1. Without it, the bell opens the Windows panel.
 
 use std::sync::Mutex;
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -105,13 +106,13 @@ pub fn request_access(notify: HWND) {
 /// Reads the current notifications on the worker thread; `notify` gets
 /// WM_BECKON_NOTES with the list.
 pub fn fetch(notify: HWND) {
-    send(notify, true);
+    send(notify, Why::Wanted);
 }
 
 /// Like `fetch`, but `notify` hears back only if the list changed since the
 /// last read (the shell-mode pop-up check).
 pub fn check(notify: HWND) {
-    send(notify, false);
+    send(notify, Why::Timer);
 }
 
 /// True once Windows reports changes itself (NotificationChanged): then the
@@ -132,8 +133,8 @@ static FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 /// retried every 3 s all day.
 ///
 /// `quiet`: nothing found now would pop up (do not disturb, a full-screen
-/// app). Then every 30 s is enough for the bell's count. A read is not cheap:
-/// about 70 ms of CPU in Windows' own threads, 2% of a core at every 3 s.
+/// app). Then every 30 s is enough for the bell's count. Most of these checks
+/// only look at whether anything changed (see `notestore`).
 pub fn check_gap_ms(quiet: bool) -> u32 {
     gap_ms(FAILS.load(std::sync::atomic::Ordering::Relaxed), quiet)
 }
@@ -149,17 +150,27 @@ fn gap_ms(fails: u32, quiet: bool) -> u32 {
 
 struct Req {
     target: isize,
-    /// Post even when nothing changed.
-    force: bool,
+    why: Why,
+}
+
+/// Why the list is asked for; the later ones matter more.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Why {
+    /// On a timer: read only if something may have changed.
+    Timer,
+    /// Windows says that something changed.
+    Changed,
+    /// Post the list even when nothing changed.
+    Wanted,
 }
 
 static WORKER: Mutex<Option<std::sync::mpsc::Sender<Req>>> = Mutex::new(None);
 
-fn send(notify: HWND, force: bool) {
+fn send(notify: HWND, why: Why) {
     let target = notify.0 as isize;
     let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tx) = w.as_ref() {
-        if tx.send(Req { target, force }).is_ok() {
+        if tx.send(Req { target, why }).is_ok() {
             return;
         }
     }
@@ -168,7 +179,7 @@ fn send(notify: HWND, force: bool) {
         .name("notifications".into())
         .spawn(move || worker(rx));
     if spawned.is_ok() {
-        let _ = tx.send(Req { target, force });
+        let _ = tx.send(Req { target, why });
         *w = Some(tx);
     }
 }
@@ -190,6 +201,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
     // The read can fail every 3 s for hours (shell mode without the
     // notification service): log a failure once, until it changes or works.
     let mut failing: Option<(String, usize)> = None;
+    let mut store = crate::notestore::Watch::default();
     while let Ok(first) = rx.recv() {
         if std::mem::take(&mut ask) && !reader.subscribe(first.target) {
             // The listener may be broken now.
@@ -197,14 +209,25 @@ fn worker(rx: std::sync::mpsc::Receiver<Req>) {
         }
         // Requests that piled up while reading count as one.
         let mut target = first.target;
-        let mut force = first.force;
+        let mut why = first.why;
         while let Ok(r) = rx.try_recv() {
             target = r.target;
-            force |= r.force;
+            if r.why > why {
+                why = r.why;
+            }
+        }
+        let force = why == Why::Wanted;
+        let counters = crate::notestore::counters();
+        let due = store.due(Instant::now(), counters);
+        if why == Why::Timer && !due && failing.is_none() {
+            continue;
         }
         let probe = crate::stats::probe("notifications read");
         let read = reader.read();
         drop(probe);
+        if read.is_ok() {
+            store.read(Instant::now(), counters, reader.new);
+        }
         match read {
             Ok((notes, changed)) => {
                 FAILS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -245,6 +268,8 @@ struct Reader {
     apps: std::collections::HashMap<String, String>,
     /// The ids of the last list, in order.
     last_ids: Vec<u32>,
+    /// The last list has one that the list before hadn't.
+    new: bool,
 }
 
 impl Reader {
@@ -270,7 +295,7 @@ impl Reader {
                 tracing::info!("notification change events arrive; timed check off");
             }
             // Changes come in bursts; the worker folds queued requests.
-            send(HWND(target as *mut _), false);
+            send(HWND(target as *mut _), Why::Changed);
             Ok(())
         });
         match l.NotificationChanged(&handler) {
@@ -287,6 +312,7 @@ impl Reader {
 
     /// The current list, and whether it differs from the last one.
     fn read(&mut self) -> windows::core::Result<(Vec<Note>, bool)> {
+        self.new = false;
         let listener = self.listener()?;
         if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
             let changed = !self.last_ids.is_empty();
@@ -306,6 +332,7 @@ impl Reader {
             items.push((id, n));
         }
         let changed = ids != self.last_ids;
+        self.new = ids.iter().any(|id| !self.last_ids.contains(id));
         if !changed {
             let notes = ids
                 .iter()
