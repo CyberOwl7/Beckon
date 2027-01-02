@@ -34,7 +34,7 @@ pub const WM_BECKON_QUIT: u32 = WM_APP + 4;
 pub const QUIT_FOR_UPDATE: usize = 2;
 /// Another process asks for a problem report (see `report::from_outside`).
 pub const WM_BECKON_REPORT: u32 = WM_APP + 81;
-/// Another process asks to show Settings > Startup apps.
+/// Another process asks to show the startup apps in Settings.
 pub const WM_BECKON_STARTUP_APPS: u32 = WM_APP + 82;
 /// "Sign in to Beckon" was turned on or off (by the process that asked).
 pub const WM_BECKON_SHELL_SET: u32 = WM_APP + 83;

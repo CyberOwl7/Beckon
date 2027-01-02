@@ -262,14 +262,31 @@ pub fn apply(name: &str) {
     crate::app::reapply_soon();
 }
 
-pub fn delete(name: &str) {
+/// Deletes a profile. Returns what brings it back.
+pub fn delete(name: &str) -> impl FnOnce() {
+    let mut gone = Vec::new();
+    let mut remove = |file: std::path::PathBuf| {
+        if let Ok(was) = std::fs::read(&file) {
+            let _ = std::fs::remove_file(&file);
+            gone.push((file, was));
+        }
+    };
     if let Some(p) = find(name) {
-        let _ = std::fs::remove_file(&p.file);
+        remove(p.file);
     }
     if active().as_deref() == Some(name) {
-        let _ = std::fs::remove_file(active_file());
+        remove(active_file());
     }
     crate::app::reapply_soon();
+    move || {
+        for (file, was) in gone {
+            // Not over one that was made since.
+            if !file.exists() {
+                let _ = crate::util::write_atomic(&file, was);
+            }
+        }
+        crate::app::reapply_soon();
+    }
 }
 
 pub fn rename(old: &str, new: &str) {

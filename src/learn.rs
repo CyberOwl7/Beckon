@@ -201,10 +201,19 @@ pub fn count() -> usize {
     with(|o| o.items.len())
 }
 
-/// Forgets everything.
-pub fn forget() {
-    with(|o| o.items.clear());
+/// Forgets everything. Returns what brings it back.
+pub fn forget() -> impl FnOnce() {
+    let old = with(std::mem::take);
     save();
+    move || {
+        with(|o| {
+            // What was opened meanwhile stays too.
+            for (item, uses) in old.items {
+                o.items.entry(item).or_insert(uses);
+            }
+        });
+        save();
+    }
 }
 
 /// Writes the file on another thread. The one that comes last writes the

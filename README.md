@@ -2,33 +2,30 @@
 
 A sleek, efficient, ultrawide-friendly replacement for the Windows 11 taskbar, with a menu you summon to your mouse cursor.
 
-Beckon is written in Rust on Microsoft's [`windows`](https://crates.io/crates/windows) crate. It ships as one portable `.exe` and needs no admin rights.
+- **A bar on every monitor** with your windows, pins, tray icons, clock and notifications: a compact one in the middle, a floating one, or one over the full width. It can slide away when you don't need it.
+- **A menu at your pointer.** Double right-click anywhere, or right-click the empty desktop, for your windows, apps, quick settings and a search, without a trip to the edge of a wide screen.
+- **A start menu and search** for apps, files, browser tabs and Windows' settings.
+- **Window zones:** drag a window, click right, and drop it in its place.
+- **Sound per app,** a volume mixer with every device, and rules for apps that are always too loud.
+- **Alt+Tab, clipboard history, notes, profiles** and a calm mode for games.
 
-## Status
+Everything can be changed in a settings window, and the Windows taskbar comes back whenever you pause or quit Beckon.
 
-Beckon is being built in milestones (Phase 1: 1–7, Phase 2: 8–12, Phase 3: 13–17). Each lands as its own pull request.
+## Get it
 
-| Milestone | What it adds | Status |
-| --- | --- | --- |
-| 1. Foundation | Message loop, config with hot reload, hotkeys, mouse triggers, taskbar hide/restore, crash safety | Done |
-| 2. Renderer and bar | Direct2D/DirectComposition UI, a bar on every monitor (docked or floating), clock | Done |
-| 3. Window tracking | Task buttons, per-monitor task lists, centered task area | Done |
-| 4. Cursor menu | Menu at the cursor: search, open windows, launcher | Done |
-| 5. Quick settings | Volume, brightness, media, theme, power, snapping | Done |
-| 6. Zones | FancyZones-style layouts, drag + right-click trigger | Done |
-| 7. Tray and notifications | Tray icon hosting, notification center | Done |
-| 8. Centered bar | Icon-only pill in the middle of the edge, tray inside it, auto-hide | Done |
-| 9. Start menu | Pinned shortcuts, all apps, search, account and power | Done |
-| 10. Settings app | Every setting in a window, applied live | Done |
-| 11. Folder pins | Folders and groups on the bar that open a list of shortcuts | Done |
-| 12. Install and autostart | Per-user install, start on sign-in, uninstaller, no console windows | Done |
-| 13. Menus and sizes | Menu editor, size settings, small icons at the bottom of every popup with a 3-press confirm | Done |
-| 14. Search everywhere | Files, browser tabs and Settings pages in both menus; type on the desktop to search | Done |
-| 15. Previews and desktops | Live window previews on hover, virtual desktop switcher, move windows between desktops | Done |
-| 16. Media | What's playing with cover art and controls in quick settings, the start menu and an optional bar player | Done |
-| 17. Backup and updates | Settings export/import, daily update check with one-click update | This PR |
+Download `beckon.exe` from the [latest release](https://github.com/CyberOwl7/Beckon/releases/latest), run it, and say yes when it offers to install itself. It needs Windows 11 and no admin rights. More under [Install](#install).
 
-After milestone 3, Beckon replaces the Windows taskbar with its own bar on every monitor: the Beckon button on the left, your open windows in the middle, and the clock on the right. Double right-click anywhere, right-click the empty desktop, or press a menu hotkey to open the menu right where your pointer is.
+First steps:
+
+1. Move the pointer to the bottom of the screen: the bar comes up.
+2. Double right-click anywhere for the menu at the pointer.
+3. Right-click the Beckon button on the bar for its settings, to pause or to quit.
+
+Something went wrong? `Ctrl`+`Alt`+`Shift`+`B` brings the Windows taskbar back and pauses Beckon, and [Report a problem](#report-a-problem) makes a text file for someone who can help.
+
+Beckon is written in Rust on Microsoft's [`windows`](https://crates.io/crates/windows) crate and is one `.exe`.
+
+## The bar
 
 Task buttons: click to switch to a window, click the active one to minimize it, middle-click for a new window, and right-click for a menu with the app's name and icon at the top (click it for a new window), the app's jump list (its tasks, like "New private window", and a Recent submenu with up to 10 recent files; read-only), minimize, maximize, move to the next monitor, move to another desktop, a Window submenu (Always on top, Show on all desktops, and see-through at 90, 75 or 50%; see-through is left out for Store apps and windows that draw their own transparency), pin to the bar or Start, close, and close all of the app's windows.
 
@@ -50,7 +47,7 @@ Right-click menus throughout Beckon (window buttons, pins, the Beckon button, th
 
 Beckon logs how long each startup step takes and, a minute after start and
 then every 30 minutes, how much memory it uses (working set, private bytes,
-GDI/USER objects and window snapshots). Settings > About > Performance shows
+GDI/USER objects and window snapshots). Settings > About and help > Startup and memory shows
 the startup time and current memory, and **Copy report** puts the full report
 on the clipboard.
 
@@ -66,7 +63,7 @@ cargo build --release
 Running a downloaded `beckon.exe` offers the same install. It needs no administrator rights and:
 
 - copies Beckon to `%LOCALAPPDATA%\Programs\Beckon` and starts it from there,
-- starts Beckon when you sign in (switch this off in Settings > General and about),
+- starts Beckon when you sign in (switch this off in Settings > Sign-in and shell),
 - adds Beckon to Apps & features, where Uninstall removes it, and to the Windows Start menu,
 - with Developer Mode on, registers notification access for the installed copy, so the bell shows your notifications.
 
@@ -104,17 +101,17 @@ Command line:
 
 ## Beckon as your shell
 
-Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > About > Shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. The desktop is plain black unless you turn on its wallpaper or icons (below); tray icons, app bars, Settings and Store apps keep working.
+Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Settings > Sign-in and shell > **Try now** closes Explorer and runs Beckon as the shell until you sign out. The desktop is plain black unless you turn on its wallpaper or icons (below); tray icons, app bars, Settings and Store apps keep working.
 
-- **Every sign-in:** Settings > About > Shell > **Sign in to Beckon** (or `beckon --shell-on`) makes Windows start the installed Beckon instead of Explorer for your account only. Turn it off the same way or with `beckon --shell-off`. If Beckon fails to get ready on two sign-ins in a row, Explorer starts instead. `restore-explorer-shell.cmd` in your user folder undoes it from Task Manager (Ctrl+Shift+Esc, Run new task).
-- **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > About > Shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back. Explorer then stays your shell until you sign out, also with **Sign in to Beckon** on; **Try now** makes Beckon the shell again sooner.
-- **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings. Like Windows, it doesn't start a Store app you have never opened, even if the app came with its startup switched on; Settings > Startup apps says so. Settings > Startup apps has a switch for each one: off there always wins, even if the app adds itself again or Windows loses its own switch (`off` under `[startup]` in `config.toml`). It also sets Windows' switch, except for apps installed for all users. Turning on **Sign in to Beckon** lists what will start. Apps started by something else, such as a scheduled task, are not Beckon's to stop; the log and the problem report name them and what started them.
-- **Startup app windows:** Settings > Startup apps shows which apps opened a window in the 5 minutes after your last sign-in, and lets you pick what happens to each app's first window: **Normal**, **Minimized** or **Close to tray** (for apps that keep running when you close their window). Unless you choose otherwise, Discord and Borderless Gaming are minimized (closing Discord's window can quit it) and Wave Link is closed to the tray. It works for apps started by scheduled tasks too, leaves apps you open yourself alone, and is saved in `config.toml` under `[startup.apps]`, e.g. `"steam.exe" = "minimized"`.
+- **Every sign-in:** Settings > Sign-in and shell > **Sign in to Beckon** (or `beckon --shell-on`) makes Windows start the installed Beckon instead of Explorer for your account only. Turn it off the same way or with `beckon --shell-off`. If Beckon fails to get ready on two sign-ins in a row, Explorer starts instead. `restore-explorer-shell.cmd` in your user folder undoes it from Task Manager (Ctrl+Shift+Esc, Run new task).
+- **Bring Explorer back:** Ctrl+Win+Alt+E, Settings > Sign-in and shell, `beckon --explorer`, quitting Beckon, or signing out. Pause also brings Explorer back. Explorer then stays your shell until you sign out, also with **Sign in to Beckon** on; **Try now** makes Beckon the shell again sooner.
+- **Startup apps:** when Windows starts Beckon as the shell at sign-in, Beckon starts your startup apps the way Explorer does: the Run and RunOnce keys, both Startup folders and Store apps' startup tasks, skipping the ones turned off in Task Manager or Settings. Like Windows, it doesn't start a Store app you have never opened, even if the app came with its startup switched on; Settings > Sign-in and shell > Startup apps and their windows says so. Settings > Sign-in and shell > Startup apps and their windows has a switch for each one: off there always wins, even if the app adds itself again or Windows loses its own switch (`off` under `[startup]` in `config.toml`). It also sets Windows' switch, except for apps installed for all users. Turning on **Sign in to Beckon** lists what will start. Apps started by something else, such as a scheduled task, are not Beckon's to stop; the log and the problem report name them and what started them.
+- **Startup app windows:** Settings > Sign-in and shell > Startup apps and their windows shows which apps opened a window in the 5 minutes after your last sign-in, and lets you pick what happens to each app's first window: **Normal**, **Minimized** or **Close to tray** (for apps that keep running when you close their window). Unless you choose otherwise, Discord and Borderless Gaming are minimized (closing Discord's window can quit it) and Wave Link is closed to the tray. It works for apps started by scheduled tasks too, leaves apps you open yourself alone, and is saved in `config.toml` under `[startup.apps]`, e.g. `"steam.exe" = "minimized"`.
 - **Keys Explorer used to answer** work as before: Win+R (Run), Win+E (your file manager, at your user folder), Win+I (Settings), Win+D (show desktop, again to bring windows back), Win+M / Win+Shift+M (Beckon's in both modes, since Explorer's undo needs its taskbar), Win+P, Win+K, Win+X (Beckon's menu), Win+Shift+S (snip), Win+PrtScn (screenshot to Pictures\\Screenshots), and the volume and media keys.
 - **Win+arrows:** Win+Left/Right move the window to the next zone that way (your zone layout, or screen halves), onto the next monitor past the edge. Win+Up/Down do the same between zones above each other; with no zone there, Win+Up maximizes, and Win+Down restores or minimizes. `Win`+`Ctrl`+`Alt`+arrows stretch the window over the next zone too, and the opposite arrow takes it back. Win+Shift+Left/Right move the window to the previous or next monitor, and Win+Shift+Up stretches it to the full height of its screen.
 - **Notifications:** if Windows doesn't draw its own pop-up for a new notification, Beckon shows it in a small card above the bar (not during Do not disturb or full-screen apps). It stays while the pointer is on it; click it for the app it is from, or its X to close it. The next one waits until the pointer is off the card.
 - **USB drives:** search for *Safely remove hardware*.
-- **Desktop wallpaper:** off by default. Settings > About > Shell > **Desktop wallpaper** (`wallpaper = true` under `[desktop]` in `config.toml`) shows your Windows wallpaper on every monitor, with the fit and background colour from Windows' Settings. With two or more monitors, **Choose…** below the switch gives a monitor its own picture (Windows' Settings can only do that while Explorer runs). A second Beckon process draws it, which exists only while this is on: off, there is no extra process and no picture in memory. A slideshow or Windows Spotlight shows its current picture but doesn't move on by itself.
+- **Desktop wallpaper:** off by default. Settings > Sign-in and shell > **Desktop wallpaper** (`wallpaper = true` under `[desktop]` in `config.toml`) shows your Windows wallpaper on every monitor, with the fit and background colour from Windows' Settings. With two or more monitors, **Choose…** below the switch gives a monitor its own picture (Windows' Settings can only do that while Explorer runs). A second Beckon process draws it, which exists only while this is on: off, there is no extra process and no picture in memory. A slideshow or Windows Spotlight shows its current picture but doesn't move on by itself.
 - **Desktop icons:** off by default, the switch below it (`icons = true`). They are Windows' own desktop icons in that same second process, so double-click, rename, drag and drop and the file menus are the usual ones. Right-click empty space for Beckon's menu, Shift+right-click for Windows' desktop menu (View, Sort by, New). Which system icons show (This PC, Recycle Bin...) follows Windows' desktop icon settings. Beckon remembers their places itself (`desktop-icons.toml`) and leaves Explorer's alone.
 - **If Beckon crashes** it restarts as the shell, up to twice in 5 minutes; a third crash brings Explorer back on its own, with Beckon as your taskbar again.
 - **Last resort:** Ctrl+Shift+Esc, Run new task, `explorer`.
@@ -141,7 +138,7 @@ The Windows key also closes things: with any Beckon panel open (start menu, curs
 
 ### Windows shortcuts
 
-Beckon answers these Windows key shortcuts instead of Windows, so they open Beckon's versions. Each has its own switch under Settings > Hotkeys > Windows shortcuts, or in `config.toml`:
+Beckon answers these Windows key shortcuts instead of Windows, so they open Beckon's versions. Each has its own switch under Settings > Keyboard > Windows shortcuts, or in `config.toml`:
 
 | Shortcut | Opens | `[windows_shortcuts]` key |
 |---|---|---|
@@ -155,7 +152,7 @@ Beckon answers these Windows key shortcuts instead of Windows, so they open Beck
 | Win+Alt+D | The calendar and notifications panel | `calendar` |
 | Win+V | Beckon's clipboard history (off by default) | `clipboard` |
 
-**Where Win opens Start.** `start_position` (Settings > Hotkeys, "Windows key opens Start") picks where the start menu and the bar come up: `"pointer_monitor"` (the default) on the monitor the pointer is on, even if nothing there has focus, `"focused"` on the monitor of the window you're working in, or `"pointer"` right at the pointer.
+**Where Win opens Start.** `start_position` (Settings > Start and search, "Where Start opens") picks where the start menu and the bar come up: `"pointer_monitor"` (the default) on the monitor the pointer is on, even if nothing there has focus, `"focused"` on the monitor of the window you're working in, or `"pointer"` right at the pointer.
 
 All but Win+V are on by default; set one to `false` to give it back to Windows. Shortcuts with Shift or Ctrl (Win+Shift+S, Win+Ctrl+D) and Win+L, Win+D, Win+E, Win+X and Win+Tab always stay with Windows.
 
@@ -169,7 +166,7 @@ switches straight to the previous window. While Alt is held: `Tab` /
 desktops, `Esc` cancels, and releasing Alt (or `Enter`) switches. Click a
 preview to switch, middle-click it or its X to close it, and turn the wheel to
 step like `Tab`. It has the bar's light or dark look. Full-screen games keep
-Windows' Alt+Tab while game mode is on. Turn it off on the Hotkeys page
+Windows' Alt+Tab while game mode is on. Turn it off on the Keyboard page
 (`[windows_shortcuts] alt_tab = false`); `alt_tab_all_desktops = true` lists
 every desktop's windows from the start.
 
@@ -317,9 +314,9 @@ You can pin shortcuts, folders and groups to the bar. They sit right after the B
 
 - **A folder** shows as one icon. Click it to open a list of its shortcuts and files right above the bar; subfolders open as a second list beside it. Click the list's title to open the folder in File Explorer. The list is read fresh each time it opens, so it always matches the folder.
 - **A group** is a list you fill yourself. Drop files or shortcuts on its icon to add them, or drag one pin (or a window button) onto the middle of another pin to make a new group of the two.
-- **Pin one** by right-clicking the Beckon button (Pin a folder to the bar, New group on the bar), from the start menu (right-click, Pin to the bar), or on the Pins page in Beckon Settings, where you can also rename, reorder and remove them.
+- **Pin one** by right-clicking the Beckon button (Pin a folder to the bar, New group on the bar), from the start menu (right-click, Pin to the bar), or under Pins on the Bar page of Beckon Settings, where you can also rename, reorder and remove them.
 - Right-click a pin on the bar for Open folder, Edit, Move left/right and Unpin.
-- Set "Open folder lists on hover" on the Pins page if you'd rather not click.
+- Set "Open folder lists on hover" on the Bar page if you'd rather not click.
 
 Bar pins are saved with the start menu pins in `pins.toml`.
 
@@ -329,7 +326,7 @@ Type "notes" in the cursor menu (or pick **Quick notes** among its commands)
 for a small note at the pointer. Write as much as you like, on as many lines
 as you like; it is saved to `%APPDATA%\Beckon\notes.txt` as you type. Esc or
 clicking elsewhere closes it, and the text is there next time. Give it a
-hotkey on the Hotkeys page (`[hotkeys] notes`, none by default).
+hotkey on the Keyboard page (`[hotkeys] notes`, none by default).
 
 ## The cursor menu
 
@@ -382,7 +379,7 @@ press `Enter`, to paste it into the window you were in. Pinned **snippets**
 come first and are kept in `snippets.toml`; the history itself lives in memory
 only and is gone when Beckon quits. Copies that apps mark as private (password
 managers) are skipped. Right-click an entry to paste, copy, pin it as a
-snippet, delete it or clear the history. Turn history off on the Hotkeys page;
+snippet, delete it or clear the history. Turn history off on the Keyboard page;
 `Win`+`V` can open it instead of Windows' clipboard (off by default).
 
 ## Tray and notifications
@@ -391,15 +388,9 @@ Tray icons live in the bar on your main monitor (set `tray_on_all_monitors = tru
 
 The bell and the clock open Beckon's own notification panel: notifications grouped by app, newest first, with dismiss, clear app and clear all. Longer ones show up to three lines. A dot on the bell means there are notifications.
 
-Windows only lets apps with package identity read notifications, so the panel needs a one-time setup that registers a tiny "sparse" package for `beckon.exe` (the exe stays where it is):
+Windows only lets apps it has registered read notifications. The installed Beckon registers itself when Windows' Developer Mode is on. If something is missing, the panel says what, with a button for it: install Beckon, open the Developer Mode setting, or restart Beckon. After that, click the bell and choose Allow. Known limitation: Windows 11 doesn't open its own notification center or calendar while its taskbar is hidden, so with Beckon replacing the taskbar, Beckon's panel is the way to see notifications.
 
-```powershell
-cargo build --release
-powershell -ExecutionPolicy Bypass -File packaging\register.ps1          # self-signed certificate; asks for admin once
-powershell -ExecutionPolicy Bypass -File packaging\register.ps1 -DevMode  # or, with Developer Mode on, no certificate
-```
-
-Then restart Beckon, click the bell and choose Allow. Without the setup they try the Windows notification center (Win+N). Known limitation: Windows 11 doesn't open its own notification center or calendar while its taskbar is hidden, so with Beckon replacing the taskbar, Beckon's panel is the way to see notifications. `packaging\unregister.ps1` removes the package. Run `register.ps1` again if you move `beckon.exe`.
+Without Developer Mode, or for a copy you built yourself, `packaging\register.ps1` registers `beckon.exe` with a certificate of its own (it asks for admin once; with `-DevMode` it uses Developer Mode and no certificate). `packaging\unregister.ps1` removes the package. Run `register.ps1` again if you move `beckon.exe`.
 
 ```toml
 [tray]
@@ -417,7 +408,7 @@ below them: arrows or the wheel switch months, the dot marks days with events, a
 a day lists its events from Windows' calendar (Windows asks once for access;
 needs the package registration to include the new `appointments` capability,
 so re-run `packaging\register.ps1` once after updating). Type a city under
-Settings > Notifications > **Weather city** to see the current weather and the
+Settings > Notifications and clock > **Weather city** to see the current weather and the
 next five days from [Open-Meteo](https://open-meteo.com) (no account needed;
 "Portland, US" picks the right Portland). `[clock]` in `config.toml`:
 `calendar`, `events`, `weather_city`, `fahrenheit`.
@@ -431,7 +422,7 @@ A detailed mixer in Beckon's style: every output device and every app playing so
 - **In the mixer:** drag or scroll a slider, click the speaker to mute. Click a device's name to make it the default output. Right-click an app for **Play on**, which sends just that app to another device (or back to the default). Right-click anything for Sound settings.
 - **Keys:** Up/Down pick a row, Left/Right change its volume (`Ctrl` for steps of 10), `M` or `Space` mutes, `Enter` makes a device the default, `Esc` closes.
 - It updates live as apps start and stop sound and devices come and go.
-- Settings > Bar: turn the volume icon off, or show only the default device in the mixer (`[mixer] all_devices = false`).
+- Settings > Bar: turn the volume icon off, or Settings > Sound: show only the default device in the mixer (`[mixer] all_devices = false`).
 
 Making a device the default and Play on use the same undocumented Windows features other mixers rely on. If Windows ever refuses them, the mixer hides those actions.
 
@@ -447,7 +438,7 @@ Quick per-app volume:
 - Alt+wheel over a window button on the bar changes that app's volume, and
   Alt+middle-click mutes it. A muted app's buttons show a small crossed
   speaker.
-- Settings > Bar > "App volumes in quick settings" turns the Apps section off.
+- Settings > Sound > "App volumes in quick settings" turns the Apps section off.
 
 **On the bar.** Scroll over the volume icon to change the volume. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
 
@@ -457,7 +448,7 @@ Right-click an app in the mixer and pick **Always do this** to make it start
 muted, at its current volume, or on the device it plays on now, every time it
 opens its sound. Rules apply once per new process of the app (apps already
 running when Beckon starts are left alone). See and remove rules on the
-**App rules** page in Settings; they live in `app_rules.toml`:
+**Sound** page in Settings; they live in `app_rules.toml`:
 
 ```toml
 [[rules]]
@@ -480,7 +471,7 @@ mute), a slider you can drag or scroll, and the level. It also shows when the
 volume changes somewhere else (another app, a device's own buttons), but not for
 changes made in Beckon itself, and never over a full-screen game (the volume
 still changes). It fades about 1.5 s after the last change, or once the pointer
-leaves it. Turn it off with **Beckon volume pop-up** on the Hotkeys page
+leaves it. Turn it off with **Beckon volume pop-up** on the Sound page
 (`[windows_shortcuts] volume_osd`); the keys then go back to Windows.
 
 ## Profiles
@@ -518,8 +509,8 @@ or one installed in a game store's library (Steam, Epic, GOG, Xbox, Riot,
 Ubisoft, EA, Amazon). "The menu's double-click works in games" turns this off.
 
 The Windows key and Beckon's keyboard shortcuts still work over a game, and
-the bar hides again when you close what they opened. Settings > General >
-Games has "Stay hidden in full-screen apps and games" (on) and "The menu's
+the bar hides again when you close what they opened. The Games page in
+Settings has "Stay hidden in full-screen apps and games" (on) and "The menu's
 double-click works in games" (off).
 
 Other programs on the PC can ask Beckon whether a window is a game:
@@ -531,7 +522,7 @@ for anything else and 0 from a Beckon that is too old to know.
 
 ### Quiet background apps while gaming
 
-Apps you list (Settings > General > "Quiet background apps while gaming",
+Apps you list (Settings > Games > "Quiet background apps while gaming",
 or right-click an app's button on the bar > "Quiet while gaming") run in
 Windows' efficiency mode while a game or other full-screen app has the focus:
 EcoQoS (the CPU runs them slowly and efficiently), Below normal priority
@@ -580,7 +571,7 @@ resize_together = true
 | `Alt` + `Shift` + `W` / `Q` / `A` / `L` | Menu: windows / quick settings / apps / layout |
 | `Ctrl` + `Alt` + `Shift` + `B` | Escape hatch: bring the Windows taskbar back and pause Beckon (press again to resume) |
 
-For the double right-click, the first click still reaches the app under the cursor, so context menus open as fast as ever. Only the second click is Beckon's: it closes the app's context menu and opens Beckon's menu instead. Settings > Menu can switch the trigger to a double wheel click (the first middle click then still reaches the app, so middle-click on links and tabs keeps working) or turn it off. On Explorer's desktop, a right-click on an icon still gets Explorer's menu, and Shift+right-click on empty space opens Explorer's own desktop menu (View, Sort by, New, Personalize).
+For the double right-click, the first click still reaches the app under the cursor, so context menus open as fast as ever. Only the second click is Beckon's: it closes the app's context menu and opens Beckon's menu instead. Settings > Cursor menu can switch the trigger to a double wheel click (the first middle click then still reaches the app, so middle-click on links and tabs keeps working) or turn it off. On Explorer's desktop, a right-click on an icon still gets Explorer's menu, and Shift+right-click on empty space opens Explorer's own desktop menu (View, Sort by, New, Personalize).
 
 Configs from before this setting only have `wheel_double_click`: `true` (the old default) now means the double right-click, `false` keeps the mouse trigger off.
 
@@ -602,13 +593,13 @@ sidebar) to find a setting on any page by its name, description or a common word
 change them right there; **Open page** jumps to the page with the matches
 outlined. `Esc` clears the search.
 
-Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the bar, start menu, pins, cursor menu, menus and sizes, hotkeys, zones, tray, notifications, and general options. Changes apply right away. While it is open, its gear (Beckon's ring and dot with teeth, in your accent color) sits at the right end of the bar next to the clock, apart from your open apps.
+Open **Beckon Settings** from the start menu (the gear at the bottom), by right-clicking the Beckon button, or by typing "Beckon settings" in the cursor menu. It has a page each for the look, the bar, Start and search, the cursor menu, sound, notifications and the clock, zones, the keyboard, games, signing in, profiles, and help. Changes apply right away. Rows with an arrow open to show more, and what you remove can be brought back with **Undo** for a few seconds. Everything works with the keyboard too: type to search, Tab and the arrows move, Space or Enter presses, left and right change a choice or a number. While it is open, its gear (Beckon's ring and dot with teeth, in your accent color) sits at the right end of the bar next to the clock, apart from your open apps.
 
 **Menus and sizes** lets you show, hide and reorder the cursor menu's sections, the quick settings tiles, the start menu's sections and the small icons at the bottom, and set spacing (compact, normal, large), text size, bar icon size, bar button width and the size of both menus.
 
 ### Theme
 
-**Menus and sizes > Theme** sets the accent colour used for highlights, switches and the active-window line: **Windows** (your Windows accent), **Wallpaper** (picked from the most colourful part of your desktop picture, and updated when the wallpaper changes) or **Custom** (any hex colour, e.g. `#4CC2FF`). **Translucency** makes the bar and panels see-through: **System** follows Windows' transparency effects, **Off** is solid, **Light** and **Strong** set how much shows through. Windows only draws the blur when its transparency effects are on (Settings > Personalization > Colors); with them off, the glass falls back to a solid tint.
+The **Look** page sets the accent colour used for highlights, switches and the active-window line: **Windows** (your Windows accent), **Wallpaper** (picked from the most colourful part of your desktop picture, and updated when the wallpaper changes) or **Custom** (any hex colour, e.g. `#4CC2FF`). **Translucency** makes the bar and panels see-through: **System** follows Windows' transparency effects, **Off** is solid, **Light** and **Strong** set how much shows through. Windows only draws the blur when its transparency effects are on (Settings > Personalization > Colors); with them off, the glass falls back to a solid tint.
 
 ```toml
 [theme]
@@ -732,9 +723,9 @@ With `hide_while_typing` (on by default, "Hide while typing" on the Bar page), t
 
 ## Back up and update
 
-**Export and import:** Settings > General and about > Back up or move your settings. Export saves `beckon-settings.zip` with your config, pins and zones. Import on another PC (or after a reinstall) replaces them and keeps the old files next to them as `*.before-import`.
+**Export and import:** Settings > About and help > Back up or move your settings. Export saves `beckon-settings.zip` with your config, pins and zones. Import on another PC (or after a reinstall) replaces them and keeps the old files next to them as `*.before-import`.
 
-**Updates:** once a day Beckon asks GitHub whether a newer release of [CyberOwl7/Beckon](https://github.com/CyberOwl7/Beckon/releases) is out. A little after its first start the installed Beckon asks, once, whether to install updates automatically; closing the question counts as no. Settings > General and about > Updates has the same choice:
+**Updates:** once a day Beckon asks GitHub whether a newer release of [CyberOwl7/Beckon](https://github.com/CyberOwl7/Beckon/releases) is out. A little after its first start the installed Beckon asks, once, whether to install updates automatically; closing the question counts as no. Settings > About and help > Updates has the same choice:
 
 - **Install automatically** (`updates = "auto"` under `[general]`): Beckon downloads the new version in the background and installs it when nobody has touched the PC for five minutes, nothing is in full screen and no Beckon window is open, or at the next sign-in. The bar is gone for a moment while Beckon restarts, and the clipboard history starts empty again.
 - **Tell me** (`"tell"`, also as long as nothing was chosen): the Beckon button shows a small dot, and its right-click menu and the About page offer **Update**.
@@ -769,7 +760,7 @@ Overlays such as RivaTuner's frame counter draw in programs that use Direct3D, w
 
 ## Report a problem
 
-**Report a problem** (Settings > General and about, or right-click the Beckon button) makes one text file that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, delete what you don't want to share, then save or copy it and send it yourself.
+**Report a problem** (Settings > About and help, or right-click the Beckon button) makes one text file that helps someone else find out what went wrong on your PC. Beckon never sends it: read it, delete what you don't want to share, then save or copy it and send it yourself.
 
 **Make it now** looks at the screen as it is. **In 10 seconds** closes the window and Settings first, so you can bring the problem back; open settings keep the bars up, which hides many faults. Untick **Name the programs that run** to have them numbered instead.
 

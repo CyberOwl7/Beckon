@@ -1,5 +1,5 @@
 //! Startup timing and memory use, for the log and the "Copy report" button
-//! on Settings > About. Startup phases are logged as they finish; memory is
+//! on Settings > About and help. Startup phases are logged as they finish; memory is
 //! logged a minute after start and then every 30 minutes.
 
 use std::collections::HashMap;

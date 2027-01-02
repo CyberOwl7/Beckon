@@ -345,7 +345,7 @@ pub fn sign_in_check() -> bool {
             start_explorer();
         }
         crate::install::show_message(
-            "Beckon could not start as your shell the last two times you signed in, so Explorer is your shell for this sign-in.\n\nBeckon will try again next time. To stop that, turn off Sign in to Beckon in Beckon's Settings > About > Shell.",
+            "Beckon could not start as your shell the last two times you signed in, so Explorer is your shell for this sign-in.\n\nBeckon will try again next time. To stop that, turn off Sign in to Beckon in Beckon's Settings > Sign-in and shell.",
         );
         return false;
     }
@@ -669,7 +669,7 @@ pub fn try_now() {
         return;
     }
     let text = "Beckon will close Explorer and be your shell until you sign out.\n\n\
-         Settings, Store apps, tray icons and notifications keep working. The desktop is plain black; Settings > About > Shell can show your wallpaper and icons.\n\n\
+         Settings, Store apps, tray icons and notifications keep working. The desktop is plain black; Settings > Sign-in and shell can show your wallpaper and icons.\n\n\
          To get Explorer back: Ctrl+Win+Alt+E, Beckon's Settings (About), or sign out.\n\n\
          Close Explorer now?";
     let kind = crate::ask::Kind::CarefulQuestion;

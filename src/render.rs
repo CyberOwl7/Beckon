@@ -157,8 +157,13 @@ impl Gfx {
             let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let dcomp = DCompositionCreateDevice(&dxgi_device);
+            // Wine has no compositor, and `picture` needs none.
+            #[cfg(test)]
+            let dcomp =
+                dcomp.or_else(|_| Ok::<_, windows::core::Error>(picture::stand_in(&dwrite)));
+            let dcomp: IDCompositionDevice = dcomp?;
             Ok(Gfx {
                 d3d,
                 dxgi_factory,
@@ -321,6 +326,13 @@ impl Gfx {
         cache.insert(key, lines.clone());
         lines
     }
+}
+
+/// Width in DIPs of `text` on one line.
+pub fn measure(text: &str, size: f32, weight: u32) -> f32 {
+    gfx()
+        .and_then(|g| Some(g.measure(text, &g.text_format(size, weight, false)?)))
+        .unwrap_or(0.0)
 }
 
 /// Breaks `text` into at most `most` lines of `width` DIPs, for `Painter::text`
@@ -1265,5 +1277,64 @@ mod tests {
         assert!(r.h >= 13.0 * 1.4 * 1.33);
         assert!((r.y + r.h / 2.0 - 17.0).abs() < 0.001);
         assert_eq!((r.x, r.w), (4.0, 90.0));
+    }
+}
+
+/// Draws into a picture instead of a window, to look at what Beckon draws
+/// where it can't run: `cargo test pictures -- --ignored`.
+#[cfg(test)]
+pub mod picture {
+    use super::*;
+
+    /// Something in the place of the compositor that is never used.
+    pub(super) fn stand_in(other: &IDWriteFactory) -> IDCompositionDevice {
+        // SAFETY: only ever released, which every COM object does the same way.
+        unsafe { std::mem::transmute::<IDWriteFactory, IDCompositionDevice>(other.clone()) }
+    }
+
+    /// Saves what `draw` draws on `w` by `h` DIPs at twice the size, as
+    /// `name`.bmp in the folder BECKON_PICTURES names.
+    pub fn save(name: &str, (w, h): (f32, f32), back: u32, draw: impl FnOnce(&Painter)) {
+        let dir = std::env::var("BECKON_PICTURES").expect("BECKON_PICTURES is a folder");
+        let gfx = gfx().expect("graphics");
+        let size = D2D_SIZE_U {
+            width: (w * 2.0) as u32,
+            height: (h * 2.0) as u32,
+        };
+        let read =
+            D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_CPU_READ.0 | D2D1_BITMAP_OPTIONS_CANNOT_DRAW.0);
+        let mut pixels = Vec::new();
+        unsafe {
+            let make = |o| gfx.dc.CreateBitmap(size, None, 0, &bitmap_props(192.0, o));
+            let (to, copy) = (make(OPTIONS_TARGET).unwrap(), make(read).unwrap());
+            gfx.dc.SetTarget(&to);
+            gfx.dc.SetDpi(192.0, 192.0);
+            gfx.dc.BeginDraw();
+            gfx.dc.Clear(Some(&Rgba::hex(back, 1.0).d2d()));
+            draw(&Painter {
+                gfx: &gfx,
+                opacity: std::cell::Cell::new(1.0),
+            });
+            gfx.dc.EndDraw(None, None).unwrap();
+            gfx.dc.SetTarget(None);
+            copy.CopyFromBitmap(None, &to, None).unwrap();
+            let map = copy.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            for y in 0..size.height {
+                let row = map.bits.add((y * map.pitch) as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, size.width as usize * 4));
+            }
+            copy.Unmap().unwrap();
+        }
+        // A bitmap file: two headers, then the rows from top to bottom.
+        let mut file = b"BM".to_vec();
+        for n in [54 + pixels.len() as u32, 0, 54, 40, size.width] {
+            file.extend(n.to_le_bytes());
+        }
+        file.extend((-(size.height as i32)).to_le_bytes());
+        for n in [1 | 32 << 16, 0, pixels.len() as u32, 0, 0, 0, 0] {
+            file.extend(u32::to_le_bytes(n));
+        }
+        file.extend(pixels);
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bmp")), file).unwrap();
     }
 }
