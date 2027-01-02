@@ -29,11 +29,60 @@ const TIMER_GONE: usize = 2;
 /// in DIPs.
 const SNAP: f32 = 12.0;
 
-/// The help card: what the mouse does, then the keys.
+/// Help on the editor's card: what the mouse does, then the keys.
 const HELP: [&str; 2] = [
-    "Click to split · Shift+click to split across · Drag a line to resize · Right-click a line to merge · Alt: don't snap",
-    "1–7 presets · Ctrl+Z undoes · Backspace clears · Enter saves · Esc cancels",
+    "Click a zone to split it, with Shift across · Drag a line to move it, with Alt anywhere · Right-click a line to remove it",
+    "Keys: 1 to 7 pick a layout · Ctrl+Z undoes · Backspace clears · Enter saves · Esc cancels",
 ];
+
+/// The buttons on the editor's card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    /// A ready-made layout, by its place in `zones::PRESETS`.
+    Preset(usize),
+    Undo,
+    Clear,
+    Cancel,
+    Save,
+    /// The card itself.
+    Card,
+}
+
+const BUTTONS: [(Tool, &str); 4] = [
+    (Tool::Undo, "Undo"),
+    (Tool::Clear, "Clear"),
+    (Tool::Cancel, "Cancel"),
+    (Tool::Save, "Save"),
+];
+
+const CARD_W: f32 = 800.0;
+const CARD_H: f32 = 190.0;
+/// A ready-made layout's picture at its largest.
+const PRESET_W: f32 = 98.0;
+
+/// Where the buttons are on a monitor `full` wide, the card they are on first.
+fn tools(full: f32) -> Vec<(RectF, Tool)> {
+    let cw = CARD_W.min(full - 40.0);
+    let card = RectF::new((full - cw) / 2.0, 24.0, cw, CARD_H);
+    let mut out = vec![(card, Tool::Card)];
+    let bw = 76.0f32.min((cw - 36.0) / 6.0);
+    let mut x = card.x + cw - 18.0;
+    for (tool, _) in BUTTONS.iter().rev() {
+        x -= bw;
+        out.push((RectF::new(x, card.y + 14.0, bw, 30.0), *tool));
+        x -= 6.0;
+    }
+    let n = zones::PRESETS.len() as f32;
+    let gap = 10.0;
+    let w = PRESET_W.min((cw - 36.0 - gap * (n - 1.0)) / n);
+    // Across the card, whatever its width.
+    let step = (cw - 36.0 - w) / (n - 1.0);
+    for i in 0..zones::PRESETS.len() {
+        let x = card.x + 18.0 + step * i as f32;
+        out.push((RectF::new(x, card.y + 56.0, w, 76.0), Tool::Preset(i)));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -64,6 +113,8 @@ struct Overlay {
     shift: bool,
     drag_div: Option<Divider>,
     message: String,
+    /// The button the mouse went down on.
+    pressed: Option<Tool>,
     /// Preset loaded with a number key and not edited since: saved by name.
     preset: Option<&'static str>,
     /// Alt is held: lines go where they are put, without snapping.
@@ -247,35 +298,7 @@ fn open(mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Option<HWND> {
             return None;
         }
     };
-    let zones = zones::layout_for(&m);
-    let mut o = Overlay {
-        hwnd,
-        surface: None,
-        mode,
-        monitor: m,
-        theme,
-        gap: gap.min(64) as i32,
-        zones,
-        rects: Vec::new(),
-        hover: None,
-        anchor: None,
-        selection: Vec::new(),
-        target_rect: None,
-        glow: Glow::new(),
-        near_line: None,
-        cursor: POINT::default(),
-        shift: false,
-        drag_div: None,
-        message: String::new(),
-        preset: None,
-        free: false,
-        undo: Vec::new(),
-        base: Vec::new(),
-        warm: Vec::new(),
-        back: HWND::default(),
-    };
-    o.base = o.zones.clone();
-    o.update_rects();
+    let o = Overlay::new(hwnd, mode, m, theme, gap);
     OVERLAY.with(|s| *s.borrow_mut() = Some(o));
     Some(hwnd)
 }
@@ -397,6 +420,40 @@ fn create_window(mode: Mode, m: &Monitor) -> windows::core::Result<HWND> {
 }
 
 impl Overlay {
+    fn new(hwnd: HWND, mode: Mode, m: Monitor, theme: Theme, gap: u32) -> Overlay {
+        let zones = zones::layout_for(&m);
+        let mut o = Overlay {
+            hwnd,
+            surface: None,
+            mode,
+            monitor: m,
+            theme,
+            gap: gap.min(64) as i32,
+            zones,
+            rects: Vec::new(),
+            hover: None,
+            anchor: None,
+            selection: Vec::new(),
+            target_rect: None,
+            glow: Glow::new(),
+            near_line: None,
+            cursor: POINT::default(),
+            shift: false,
+            drag_div: None,
+            message: String::new(),
+            pressed: None,
+            preset: None,
+            free: false,
+            undo: Vec::new(),
+            base: Vec::new(),
+            warm: Vec::new(),
+            back: HWND::default(),
+        };
+        o.base = o.zones.clone();
+        o.update_rects();
+        o
+    }
+
     fn scale(&self) -> f32 {
         self.monitor.scale()
     }
@@ -447,7 +504,7 @@ impl Overlay {
             (self.zones, self.preset) = d.now;
             self.undo = d.undo;
             self.update_rects();
-            self.flash("Your unsaved changes are back · Enter saves them, Esc drops them");
+            self.flash("Your unsaved changes are back. Save keeps them, Cancel drops them");
         }
     }
 
@@ -503,12 +560,38 @@ impl Overlay {
             .position(|z| fx >= z.0 && fx < z.0 + z.2 && fy >= z.1 && fy < z.1 + z.3)
     }
 
+    /// Editor: the button (or the card) at `p`, unless a line is being dragged.
+    fn tool_at(&self, p: POINT) -> Option<Tool> {
+        if self.drag_div.is_some() {
+            return None;
+        }
+        let m = &self.monitor.rect;
+        let s = self.scale();
+        let (x, y) = ((p.x - m.left) as f32 / s, (p.y - m.top) as f32 / s);
+        let all = tools((m.right - m.left) as f32 / s);
+        let mut at = all.iter().rev().filter(|(r, _)| r.contains(x, y));
+        at.next().map(|(_, t)| *t)
+    }
+
+    /// Editor: the line between zones at `p`, where the card isn't over it.
+    fn line_under(&self, p: POINT) -> Option<Divider> {
+        match self.tool_at(p) {
+            Some(_) => None,
+            None => self.divider_at(p),
+        }
+    }
+
     /// Editor: the zone under the pointer, unless a line is being dragged.
     fn pointed(&self) -> Option<usize> {
-        match self.drag_div {
-            Some(_) => None,
-            None => self.zone_at_frac(self.cursor),
+        match (self.drag_div, self.tool_at(self.cursor)) {
+            (None, None) => self.zone_at_frac(self.cursor),
+            _ => None,
         }
+    }
+
+    /// Whether the zones aren't what they were when the editor opened.
+    fn changed(&self) -> bool {
+        self.zones != self.base
     }
 
     /// Editor: lets the zone under the pointer light up, and the last one
@@ -579,127 +662,175 @@ impl Overlay {
                     }
                 })
             }
-            Mode::Editor => {
-                let full = RectF::new(
-                    0.0,
-                    0.0,
-                    w_px as f32 / self.scale(),
-                    h_px as f32 / self.scale(),
-                );
-                let panel = if theme.dark {
-                    Rgba::hex(0x141414, 0.94)
-                } else {
-                    Rgba::hex(0xF3F3F3, 0.94)
-                };
-                let hover_zone = self.pointed();
-                let warm: Vec<f32> = self.warm.iter().map(Run::now).collect();
-                let div = self.drag_div.or_else(|| self.divider_at(self.cursor));
-                let split_preview = match (div, hover_zone) {
-                    (None, Some(i)) => {
-                        let r = rects[i];
-                        let at = self.line_at(self.cursor, !self.shift, Some(i));
-                        let wk = self.monitor.work;
-                        let x = wk.left + (at * (wk.right - wk.left) as f32).round() as i32;
-                        let y = wk.top + (at * (wk.bottom - wk.top) as f32).round() as i32;
-                        let c = self.local(&RECT {
-                            left: x,
-                            top: y,
-                            right: x,
-                            bottom: y,
-                        });
-                        Some(if self.shift {
-                            RectF::new(r.x, c.y - 1.0, r.w, 2.0)
-                        } else {
-                            RectF::new(c.x - 1.0, r.y, 2.0, r.h)
-                        })
-                    }
-                    _ => None,
-                };
-                let div_rect = div.map(|d| {
-                    let wk = self.monitor.work;
-                    let (ww, wh) = ((wk.right - wk.left) as f32, (wk.bottom - wk.top) as f32);
-                    let to_screen =
-                        |fx: f32, fy: f32| (wk.left as f32 + fx * ww, wk.top as f32 + fy * wh);
-                    let (a, b) = if d.vertical {
-                        (to_screen(d.pos, d.from), to_screen(d.pos, d.to))
-                    } else {
-                        (to_screen(d.from, d.pos), to_screen(d.to, d.pos))
-                    };
-                    let r = self.local(&RECT {
-                        left: a.0 as i32,
-                        top: a.1 as i32,
-                        right: b.0 as i32,
-                        bottom: b.1 as i32,
-                    });
-                    if d.vertical {
-                        RectF::new(r.x - 2.0, r.y, 4.0, r.h)
-                    } else {
-                        RectF::new(r.x, r.y - 2.0, r.w, 4.0)
-                    }
+            Mode::Editor => surface.draw(dpi, |p| self.draw_editor(p)),
+        }
+    }
+
+    /// The editor, over the whole monitor.
+    fn draw_editor(&self, p: &crate::render::Painter) {
+        let theme = self.theme;
+        let accent = theme.accent;
+        let rects: Vec<RectF> = self.rects.iter().map(|r| self.local(r)).collect();
+        let m = self.monitor.rect;
+        let s = self.scale();
+        let full = RectF::new(
+            0.0,
+            0.0,
+            (m.right - m.left) as f32 / s,
+            (m.bottom - m.top) as f32 / s,
+        );
+        let panel = if theme.dark {
+            Rgba::hex(0x141414, 0.94)
+        } else {
+            Rgba::hex(0xF3F3F3, 0.94)
+        };
+        let hover_zone = self.pointed();
+        let warm: Vec<f32> = self.warm.iter().map(Run::now).collect();
+        let div = self.drag_div.or_else(|| self.line_under(self.cursor));
+        let split_preview = match (div, hover_zone) {
+            (None, Some(i)) => {
+                let r = rects[i];
+                let at = self.line_at(self.cursor, !self.shift, Some(i));
+                let wk = self.monitor.work;
+                let x = wk.left + (at * (wk.right - wk.left) as f32).round() as i32;
+                let y = wk.top + (at * (wk.bottom - wk.top) as f32).round() as i32;
+                let c = self.local(&RECT {
+                    left: x,
+                    top: y,
+                    right: x,
+                    bottom: y,
                 });
-                let sizes: Vec<String> = self
-                    .rects
-                    .iter()
-                    .map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top))
-                    .collect();
-                let title = format!(
-                    "Zones for display {} · {}",
-                    self.monitor.number,
-                    zones::layout_name(&self.monitor)
-                );
-                let message = self.message.clone();
-                surface.draw(dpi, |p| {
-                    p.fill_round_rect(full, 0.0, Rgba::hex(0x000000, 0.45));
-                    for (i, r) in rects.iter().enumerate() {
-                        let k = warm[i];
-                        p.fill_round_rect(*r, 8.0, panel.with_alpha(between(panel.3, 0.98, k)));
-                        p.stroke_round_rect(*r, 8.0, theme.bar_border.fade(1.0 - k), 1.0);
-                        p.stroke_round_rect(*r, 8.0, accent.with_alpha(0.70 * k), 2.0);
-                        let mid = RectF::new(r.x, r.y + r.h / 2.0 - 40.0, r.w, 56.0);
-                        p.text(&(i + 1).to_string(), mid, 44.0, 600, true, theme.text);
-                        let sub = RectF::new(r.x, r.y + r.h / 2.0 + 16.0, r.w, 24.0);
-                        p.text(&sizes[i], sub, 13.0, 400, true, theme.text_dim);
-                    }
-                    if let Some(s) = split_preview {
-                        p.fill_round_rect(s, 1.0, accent);
-                    }
-                    if let Some(d) = div_rect {
-                        p.fill_round_rect(d, 2.0, accent);
-                    }
-                    // Help card at the top.
-                    let cw = 860.0f32.min(full.w - 40.0);
-                    // With room for a message, so that it stays the same size.
-                    let card = RectF::new((full.w - cw) / 2.0, 24.0, cw, 110.0);
-                    p.fill_round_rect(card, 10.0, panel.with_alpha(0.98));
-                    p.stroke_round_rect(card, 10.0, theme.bar_border, 1.0);
-                    p.text(
-                        &title,
-                        RectF::new(card.x + 18.0, card.y + 8.0, card.w - 36.0, 26.0),
-                        14.0,
-                        600,
-                        false,
-                        theme.text,
-                    );
-                    for (i, line) in HELP.iter().enumerate() {
-                        let at = RectF::new(
-                            card.x + 18.0,
-                            card.y + 36.0 + 20.0 * i as f32,
-                            card.w - 36.0,
-                            20.0,
-                        );
-                        p.text(line, at, 12.0, 400, false, theme.text_dim);
-                    }
-                    if !message.is_empty() {
-                        p.text(
-                            &message,
-                            RectF::new(card.x + 18.0, card.y + 78.0, card.w - 36.0, 26.0),
-                            12.5,
-                            600,
-                            false,
-                            accent,
-                        );
-                    }
+                Some(if self.shift {
+                    RectF::new(r.x, c.y - 1.0, r.w, 2.0)
+                } else {
+                    RectF::new(c.x - 1.0, r.y, 2.0, r.h)
                 })
+            }
+            _ => None,
+        };
+        let div_rect = div.map(|d| {
+            let wk = self.monitor.work;
+            let (ww, wh) = ((wk.right - wk.left) as f32, (wk.bottom - wk.top) as f32);
+            let to_screen = |fx: f32, fy: f32| (wk.left as f32 + fx * ww, wk.top as f32 + fy * wh);
+            let (a, b) = if d.vertical {
+                (to_screen(d.pos, d.from), to_screen(d.pos, d.to))
+            } else {
+                (to_screen(d.from, d.pos), to_screen(d.to, d.pos))
+            };
+            let r = self.local(&RECT {
+                left: a.0 as i32,
+                top: a.1 as i32,
+                right: b.0 as i32,
+                bottom: b.1 as i32,
+            });
+            if d.vertical {
+                RectF::new(r.x - 2.0, r.y, 4.0, r.h)
+            } else {
+                RectF::new(r.x, r.y - 2.0, r.w, 4.0)
+            }
+        });
+        let sizes: Vec<String> = self
+            .rects
+            .iter()
+            .map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top))
+            .collect();
+
+        p.fill_round_rect(full, 0.0, Rgba::hex(0x000000, 0.45));
+        for (i, r) in rects.iter().enumerate() {
+            let k = warm[i];
+            p.fill_round_rect(*r, 8.0, panel.with_alpha(between(panel.3, 0.98, k)));
+            p.stroke_round_rect(*r, 8.0, theme.bar_border.fade(1.0 - k), 1.0);
+            p.stroke_round_rect(*r, 8.0, accent.with_alpha(0.70 * k), 2.0);
+            let mid = RectF::new(r.x, r.y + r.h / 2.0 - 40.0, r.w, 56.0);
+            p.text(&(i + 1).to_string(), mid, 44.0, 600, true, theme.text);
+            let sub = RectF::new(r.x, r.y + r.h / 2.0 + 16.0, r.w, 24.0);
+            p.text(&sizes[i], sub, 13.0, 400, true, theme.text_dim);
+        }
+        if let Some(s) = split_preview {
+            p.fill_round_rect(s, 1.0, accent);
+        }
+        if let Some(d) = div_rect {
+            p.fill_round_rect(d, 2.0, accent);
+        }
+        self.draw_card(p, full.w);
+    }
+
+    /// The card at the top of the editor: layouts to begin with, and buttons.
+    fn draw_card(&self, p: &crate::render::Painter, full: f32) {
+        let theme = self.theme;
+        let over = self.tool_at(self.cursor);
+        let quiet = theme.text.with_alpha(if theme.dark { 0.08 } else { 0.06 });
+        for (r, tool) in tools(full) {
+            let hover = over == Some(tool);
+            match tool {
+                Tool::Card => {
+                    p.fill_round_rect(r, 10.0, theme.raised(0x242424, 0xFFFFFF));
+                    p.stroke_round_rect(r, 10.0, theme.bar_border, 1.0);
+                    let title = format!("Zones on monitor {}", self.monitor.number);
+                    let x = r.x + 18.0;
+                    let at = RectF::new(x, r.y + 14.0, r.w / 2.0 - 40.0, 30.0);
+                    p.text(&title, at, 15.0, 600, false, theme.text);
+                    let line = |i: f32| RectF::new(x, r.y + 138.0 + 20.0 * i, r.w - 36.0, 20.0);
+                    if self.message.is_empty() {
+                        p.text(HELP[0], line(0.0), 12.0, 400, false, theme.text_dim);
+                    } else {
+                        p.text(&self.message, line(0.0), 12.5, 600, false, theme.accent);
+                    }
+                    p.text(HELP[1], line(1.0), 12.0, 400, false, theme.text_dim);
+                }
+                Tool::Preset(i) => {
+                    let (name, label) = zones::PRESETS[i];
+                    let picture = RectF::new(r.x, r.y, r.w, r.h - 20.0);
+                    let on = zones::preset(name).is_some_and(|z| z == self.zones);
+                    if hover || on {
+                        p.fill_round_rect(picture, 5.0, quiet);
+                    }
+                    for z in zones::preset(name).unwrap_or_default() {
+                        let inner = picture.inset(4.0, 4.0);
+                        let z = RectF::new(
+                            inner.x + z.0 * inner.w,
+                            inner.y + z.1 * inner.h,
+                            z.2 * inner.w,
+                            z.3 * inner.h,
+                        );
+                        let c = match on || hover {
+                            true => theme.accent.with_alpha(0.75),
+                            false => theme.text.with_alpha(0.22),
+                        };
+                        p.fill_round_rect(z.inset(1.5, 1.5), 2.0, c);
+                    }
+                    if on {
+                        p.stroke_round_rect(picture, 5.0, theme.accent, 1.5);
+                    }
+                    let at = RectF::new(r.x - 8.0, r.y + r.h - 20.0, r.w + 16.0, 20.0);
+                    p.text(label, at, 11.5, 400, true, theme.text);
+                }
+                _ => {
+                    let label = BUTTONS.iter().find(|(t, _)| *t == tool).map_or("", |b| b.1);
+                    let off = match tool {
+                        Tool::Undo => self.undo.is_empty(),
+                        Tool::Clear => self.zones.len() < 2,
+                        _ => false,
+                    };
+                    let (back, text) = match tool {
+                        Tool::Save => (theme.accent, theme.on_accent),
+                        _ if off => (quiet.fade(0.5), theme.text_dim.fade(0.5)),
+                        _ if hover => (quiet.fade(2.0), theme.text),
+                        _ => (quiet, theme.text),
+                    };
+                    p.fill_round_rect(r, 5.0, back);
+                    if tool == Tool::Save && hover {
+                        p.stroke_round_rect(r.inset(-2.0, -2.0), 6.0, theme.accent, 1.0);
+                    }
+                    p.text(
+                        label,
+                        r,
+                        13.0,
+                        if tool == Tool::Save { 600 } else { 400 },
+                        true,
+                        text,
+                    );
+                }
             }
         }
     }
@@ -796,18 +927,22 @@ pub fn follow(p: POINT) {
     }
 }
 
-fn editor_key(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
-    match vk {
-        VK_ESCAPE => {
+/// Does what a button on the card (or its key) is for.
+fn use_tool(hwnd: HWND, tool: Tool) {
+    match tool {
+        Tool::Card => {}
+        Tool::Cancel => {
             with(|o| o.undo.clear());
             close();
+            return;
         }
-        VK_RETURN => {
+        Tool::Save => {
             let saved = with(|o| {
                 o.undo.clear();
                 match o.preset {
                     Some(name) => zones::assign(&o.monitor, name),
-                    None => zones::save_custom(&o.monitor, &o.zones),
+                    None if o.changed() => zones::save_custom(&o.monitor, &o.zones),
+                    None => {}
                 }
                 o.monitor.number
             });
@@ -815,41 +950,50 @@ fn editor_key(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
             if let Some(n) = saved {
                 tracing::info!(monitor = n, "zone layout saved");
             }
+            return;
         }
-        VK_BACK => {
+        Tool::Undo => {
+            with(|o| o.undo());
+        }
+        Tool::Clear => {
             with(|o| {
                 o.remember();
                 o.zones = vec![Frac(0.0, 0.0, 1.0, 1.0)];
                 o.preset = None;
                 o.update_rects();
-                o.flash("Cleared: click to split");
+                o.flash("Cleared. Click to split");
             });
-            paint(hwnd);
         }
+        Tool::Preset(i) => {
+            with(|o| {
+                let Some(name) = zones::PRESETS.get(i).map(|p| p.0) else {
+                    return;
+                };
+                if let Some(z) = zones::preset(name) {
+                    o.remember();
+                    o.zones = z;
+                    o.preset = Some(name);
+                    o.update_rects();
+                }
+            });
+        }
+    }
+    paint(hwnd);
+}
+
+fn editor_key(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
+    match vk {
+        VK_ESCAPE => use_tool(hwnd, Tool::Cancel),
+        VK_RETURN => use_tool(hwnd, Tool::Save),
+        VK_BACK => use_tool(hwnd, Tool::Clear),
+        VK_Z if crate::winkey::key_held(VK_CONTROL) => use_tool(hwnd, Tool::Undo),
+        k if (0x31..=0x37).contains(&k.0) => use_tool(hwnd, Tool::Preset((k.0 - 0x31) as usize)),
         VK_SHIFT => {
             with(|o| o.shift = true);
             paint(hwnd);
         }
         VK_MENU => {
             with(|o| o.free = true);
-            paint(hwnd);
-        }
-        VK_Z if crate::winkey::key_held(VK_CONTROL) => {
-            with(|o| o.undo());
-            paint(hwnd);
-        }
-        k if (0x31..=0x37).contains(&k.0) => {
-            let idx = (k.0 - 0x31) as usize;
-            with(|o| {
-                let (name, label) = zones::PRESETS[idx];
-                if let Some(z) = zones::preset(name) {
-                    o.remember();
-                    o.zones = z;
-                    o.preset = Some(name);
-                    o.update_rects();
-                    o.flash(&format!("Preset: {label}"));
-                }
-            });
             paint(hwnd);
         }
         _ => return false,
@@ -922,9 +1066,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         (WM_SETCURSOR, Some(Mode::Editor)) => {
-            let id = with(|o| match o.drag_div.or_else(|| o.divider_at(o.cursor)) {
+            let id = with(|o| match o.drag_div.or_else(|| o.line_under(o.cursor)) {
                 Some(d) if d.vertical => IDC_SIZEWE,
                 Some(_) => IDC_SIZENS,
+                None if o.tool_at(o.cursor).is_some() => IDC_ARROW,
                 None => IDC_CROSS,
             })
             .unwrap_or(IDC_ARROW);
@@ -955,6 +1100,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let shift = crate::winkey::key_held(VK_SHIFT);
             let capture = with(|o| {
                 o.cursor = p;
+                o.pressed = o.tool_at(p);
+                if o.pressed.is_some() {
+                    return false;
+                }
                 if let Some(d) = o.divider_at(p) {
                     o.remember();
                     o.drag_div = Some(d);
@@ -986,16 +1135,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             });
             let _ = ReleaseCapture();
-            paint(hwnd);
+            let p = screen_point(hwnd, lparam);
+            let on = with(|o| o.pressed.take().filter(|t| o.tool_at(p) == Some(*t)));
+            match on.flatten() {
+                Some(tool) => use_tool(hwnd, tool),
+                None => paint(hwnd),
+            }
             LRESULT(0)
         }
         (WM_RBUTTONUP, Some(Mode::Editor)) => {
             let p = screen_point(hwnd, lparam);
-            with(|o| match o.divider_at(p) {
+            with(|o| match o.line_under(p) {
                 Some(d) => o.edit(
                     |z| zones::merge_at(z, d),
                     "These zones don't line up, so they can't be merged here",
                 ),
+                None if o.tool_at(p).is_some() => {}
                 None => o.flash("Right-click a line between two zones to merge them"),
             });
             paint(hwnd);
@@ -1018,6 +1173,77 @@ pub fn zones_for_window(hwnd: HWND, gap: u32) -> Option<(Vec<Frac>, Vec<RECT>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn editor(w: i32, h: i32) -> Overlay {
+        let rect = RECT {
+            right: w,
+            bottom: h,
+            ..Default::default()
+        };
+        let m = Monitor {
+            handle: Default::default(),
+            number: 1,
+            rect,
+            work: rect,
+            dpi: 96,
+        };
+        let theme = Theme::current(crate::config::ThemeMode::Dark, false);
+        Overlay::new(HWND::default(), Mode::Editor, m, theme, 8)
+    }
+
+    /// The editor, to look at.
+    #[test]
+    #[ignore]
+    fn pictures() {
+        for (name, w, h) in [("wide", 1720, 720), ("tall", 720, 1280)] {
+            let mut o = editor(w, h);
+            o.zones = zones::preset("priority-grid").unwrap();
+            o.undo.push((o.base.clone(), None));
+            o.update_rects();
+            o.cursor = POINT { x: w / 3, y: h / 2 };
+            o.warm_up();
+            let size = (w as f32, h as f32);
+            crate::render::picture::save(&format!("zones-{name}"), size, 0x335577, |p| {
+                o.draw_editor(p)
+            });
+        }
+    }
+
+    #[test]
+    fn the_cards_buttons_are_on_it_and_apart() {
+        for full in [700.0, 1280.0, 3440.0] {
+            let all = tools(full);
+            let card = all[0].0;
+            for (i, (r, t)) in all.iter().enumerate().skip(1) {
+                assert!(r.w > 40.0, "{t:?} on {full}");
+                assert!(r.x >= card.x && r.x + r.w <= card.x + card.w + 0.1);
+                assert!(r.y + r.h <= card.y + card.h);
+                for (other, _) in &all[i + 1..] {
+                    let apart = r.x + r.w <= other.x
+                        || other.x + other.w <= r.x
+                        || r.y + r.h <= other.y
+                        || other.y + other.h <= r.y;
+                    assert!(apart, "{t:?} on {full}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_covers_the_zones_under_it() {
+        let mut o = editor(1720, 720);
+        o.zones = zones::preset("columns-2").unwrap();
+        // The line between the two columns goes on under the card.
+        let (on_card, below) = (POINT { x: 860, y: 40 }, POINT { x: 860, y: 600 });
+        assert_eq!(o.tool_at(on_card), Some(Tool::Card));
+        assert!(o.line_under(on_card).is_none());
+        assert!(o.line_under(below).is_some());
+        o.cursor = on_card;
+        assert_eq!(o.pointed(), None);
+        // While a line is dragged nothing is in the way.
+        o.drag_div = o.divider_at(below);
+        assert_eq!(o.tool_at(on_card), None);
+    }
 
     const LEFT: RectF = RectF {
         x: 0.0,
