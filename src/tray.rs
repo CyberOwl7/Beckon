@@ -300,8 +300,11 @@ pub fn start(notify: HWND, pinned: &[String], unpinned: &[String], show_all: boo
     unsafe {
         // Explorer competes for the tray all the time; as the shell only a
         // stray Explorer started later could, so look less often.
-        let ms = if crate::shell::active() { 10_000 } else { 2000 };
-        let _ = SetTimer(Some(hwnd), TIMER_RAISE, ms, None);
+        if crate::shell::active() {
+            crate::util::set_lazy_timer(hwnd, TIMER_RAISE, 10_000);
+        } else {
+            let _ = SetTimer(Some(hwnd), TIMER_RAISE, 2000, None);
+        }
     }
     tracing::info!("tray host started");
     crate::app::note_self_broadcast();

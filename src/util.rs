@@ -138,6 +138,15 @@ pub fn from_wide_bytes(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// A timer for checks that can wait: it may come up to half of `ms` late, so
+/// that Windows wakes the processor once for several of them.
+pub fn set_lazy_timer(hwnd: HWND, id: usize, ms: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::SetCoalescableTimer;
+    unsafe {
+        SetCoalescableTimer(Some(hwnd), id, ms, None, (ms / 2).min(15_000));
+    }
+}
+
 /// Copies a string Windows allocated, and frees it. None if it is null or not
 /// valid UTF-16.
 pub fn take_pwstr(p: PWSTR) -> Option<String> {

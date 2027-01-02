@@ -6,8 +6,8 @@
 //! asks for it; the connection profiles used here need no permission.
 //!
 //! A thread reads it when the network or the radio changes, and every
-//! 15 seconds while connected: Windows doesn't tell when only the strength
-//! changes.
+//! 15 seconds while connected and the screen is on: Windows doesn't tell when
+//! only the strength changes.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -39,6 +39,7 @@ pub enum Signal {
 static NOW: Mutex<Option<Signal>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static SCREEN_ON: AtomicBool = AtomicBool::new(true);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 /// Set when something changed; the condvar ends the thread's sleep.
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
@@ -133,6 +134,13 @@ fn wake() {
     }
 }
 
+/// The screen went on or off.
+pub fn screen_on(on: bool) {
+    if !SCREEN_ON.swap(on, Ordering::SeqCst) && on {
+        wake();
+    }
+}
+
 /// Keeps the signal up to date for the bar, or stops that. `main` gets
 /// WM_BECKON_WIFI when it changes.
 pub fn set_enabled(on: bool, main: isize) {
@@ -193,7 +201,7 @@ fn follow() {
         let next = if changed {
             Some(FOLLOW_UP)
         } else {
-            connected.then_some(CONNECTED_READ)
+            (connected && SCREEN_ON.load(Ordering::SeqCst)).then_some(CONNECTED_READ)
         };
         changed = sleep(next);
         if changed {

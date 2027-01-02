@@ -11,9 +11,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::RegisterPowerSettingNotification;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::SystemServices::{
-    GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING,
+    GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_CONSOLE_DISPLAY_STATE,
 };
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -1380,7 +1380,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == TIMER_STATS => {
             crate::stats::log_memory();
-            let _ = SetTimer(Some(hwnd), TIMER_STATS, 30 * 60_000, None);
+            util::set_lazy_timer(hwnd, TIMER_STATS, 30 * 60_000);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_APP_RULES => {
@@ -1393,7 +1393,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             } else {
                 2000
             };
-            let _ = SetTimer(Some(hwnd), TIMER_APP_RULES, ms, None);
+            util::set_lazy_timer(hwnd, TIMER_APP_RULES, ms);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {
@@ -1548,13 +1548,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             keys_forgotten();
             LRESULT(1)
         }
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            let change = (lparam.0 as *const POWERBROADCAST_SETTING).as_ref();
+            if change.is_some_and(|c| c.PowerSetting == GUID_CONSOLE_DISPLAY_STATE) {
+                // 0 is off; 2, dimmed, is still on.
+                crate::wifi::screen_on(change.is_some_and(|c| c.Data[0] != 0));
+            } else if crate::battery::refresh_pc() {
+                batteries_changed();
+            }
+            LRESULT(1)
+        }
         // The PC's own battery: its level, or the charger.
-        WM_POWERBROADCAST
-            if matches!(
-                wparam.0 as u32,
-                PBT_APMPOWERSTATUSCHANGE | PBT_POWERSETTINGCHANGE
-            ) =>
-        {
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMPOWERSTATUSCHANGE => {
             if crate::battery::refresh_pc() {
                 batteries_changed();
             }
@@ -1793,17 +1798,21 @@ pub fn run() -> Result<(), String> {
         unsafe {
             // Full-screen changes are seen through focus and window-move
             // events (winlist); this check is only a safety net.
-            let _ = SetTimer(Some(hwnd), TIMER_SHELL, 10_000, None);
+            util::set_lazy_timer(hwnd, TIMER_SHELL, 10_000);
             let _ = SetTimer(Some(hwnd), TIMER_TOASTS, crate::toasts::POLL_MS, None);
         }
     }
 
     unsafe {
-        // Up to 5 s late, so Windows can run it along with other wake-ups.
-        SetCoalescableTimer(Some(hwnd), TIMER_HOOK_WATCH, HOOK_WATCH_MS, None, 5_000);
+        util::set_lazy_timer(hwnd, TIMER_HOOK_WATCH, HOOK_WATCH_MS);
         // The level of the PC's own battery and the charger, if it has one.
         crate::battery::refresh_pc();
-        for what in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE] {
+        // And whether the screen is off, when nobody sees the Wi-Fi signal.
+        for what in [
+            &GUID_BATTERY_PERCENTAGE_REMAINING,
+            &GUID_ACDC_POWER_SOURCE,
+            &GUID_CONSOLE_DISPLAY_STATE,
+        ] {
             let _ =
                 RegisterPowerSettingNotification(HANDLE(hwnd.0), what, DEVICE_NOTIFY_WINDOW_HANDLE);
         }
@@ -1820,9 +1829,7 @@ pub fn run() -> Result<(), String> {
     if crate::notify::has_identity() {
         tracing::info!("running with package identity");
         crate::notes::poll(hwnd);
-        unsafe {
-            let _ = SetTimer(Some(hwnd), TIMER_NOTES_POLL, 60_000, None);
-        }
+        util::set_lazy_timer(hwnd, TIMER_NOTES_POLL, 60_000);
     }
 
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };

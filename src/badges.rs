@@ -557,13 +557,10 @@ fn check() {
     // only housekeeping: rarer, unless a progress stripe is running (a
     // closed window must stop it soon).
     if let Some((h, spinning)) = with(|s| s.hwnd.map(|h| (h, s.spinning))) {
-        let ms = if crate::shell::active() && !spinning {
-            30_000
+        if crate::shell::active() && !spinning {
+            crate::util::set_lazy_timer(h, TIMER_CHECK, 30_000);
         } else {
-            5000
-        };
-        unsafe {
-            SetTimer(Some(h), TIMER_CHECK, ms, None);
+            unsafe { SetTimer(Some(h), TIMER_CHECK, 5000, None) };
         }
     }
     let changed = !gone.is_empty();
