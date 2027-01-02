@@ -116,6 +116,16 @@ impl Opened {
         (often + recent).round() as u32
     }
 
+    fn latest(&self) -> Vec<(String, u64)> {
+        let mut all: Vec<_> = self
+            .items
+            .iter()
+            .map(|(k, u)| (k.clone(), u.last))
+            .collect();
+        all.sort_by_key(|(_, last)| std::cmp::Reverse(*last));
+        all
+    }
+
     /// Puts what is known under several names of one thing together under the
     /// name `to` gives for them (None: keep it). True if anything changed.
     fn rename(&mut self, to: impl Fn(&str) -> Option<String>) -> bool {
@@ -196,6 +206,21 @@ pub fn boost_since(item: &str, last: u64) -> u32 {
     with(|o| o.boost(&item.to_lowercase(), last, crate::util::now_secs()))
 }
 
+/// What was used last, newest first: in lower case, with when (Unix time).
+pub fn latest() -> Vec<(String, u64)> {
+    if !ON.load(Relaxed) {
+        return Vec::new();
+    }
+    with(|o| o.latest())
+}
+
+/// Forgets one thing, by its name in `latest`.
+pub fn forget_one(item: &str) {
+    if with(|o| o.items.remove(item)).is_some() {
+        save();
+    }
+}
+
 /// How many things it remembers.
 pub fn count() -> usize {
     with(|o| o.items.len())
@@ -238,6 +263,17 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn the_latest_come_first() {
+        let mut o = Opened::default();
+        o.add("old", DAY);
+        o.add("new", 3 * DAY);
+        o.add("often", 2 * DAY);
+        o.add("often", 2 * DAY);
+        let names: Vec<String> = o.latest().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["new", "often", "old"]);
+    }
 
     #[test]
     fn what_is_opened_more_often_or_later_comes_first() {

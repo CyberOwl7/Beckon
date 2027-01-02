@@ -120,6 +120,8 @@ Beckon can replace Explorer entirely, which saves Explorer's memory and CPU. Set
 
 Click the Beckon button on the bar to open the start menu above it.
 
+- **Side by side:** your pins are on the left and All apps on the right, where the screen has room for it. Off in Settings > Start and search (`side_by_side = false`), All apps is below the pins.
+- **Recent**, under the pins, has the apps, files and Settings pages you used last. Right-click one to pin it or to take it off the list. It comes from what [Search](#search) learns, so it is empty with "Learn from what you open" off; `recent = false` hides just the list.
 - **Pinned** shortcuts sit at the top: apps, files, folders, shortcuts and websites. Click one to open it. Drag a pin to reorder, or right-click it for Rename, Move left/right, Unpin and Open file location.
 - **Pin things** by right-clicking an app in All apps or in search results (Pin to Start), by right-clicking a window on the bar (Pin to Start), or by dropping files on the bar or on the open menu.
 - **All apps** lists everything installed, A to Z. Click a letter to jump to another one. The wheel scrolls, and so does dragging the bar at the right.
@@ -649,6 +651,8 @@ calendar = true             # Win+Alt+D
 
 [start]
 sections = ["pinned", "all_apps"]
+side_by_side = true         # All apps beside the pins, at least 900 wide
+recent = true               # what you used last, under the pins
 show_user = true
 show_media = true
 width = 600
@@ -656,7 +660,7 @@ height = 700
 
 [menu]
 sections = ["windows", "desktops", "quick", "apps", "search", "commands"]   # "search": files, tabs, Settings pages
-quick_tiles = ["dark_mode", "night_light", "wifi", "bluetooth"]   # also "mute"
+quick_tiles = ["wifi", "bluetooth", "dnd", "night_light", "dark_mode", "hdr", "profiles"]   # also "mute"
 
 [hotkeys]                   # "" turns a hotkey off
 menu = "Alt+`"
