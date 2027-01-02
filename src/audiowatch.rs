@@ -21,17 +21,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, PROPERTYKEY};
+use windows::Win32::Foundation::{HWND, PROPERTYKEY, S_OK};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     eAll, eCapture, eConsole, eRender, AudioSessionDisconnectReason, AudioSessionState,
-    AudioSessionStateActive, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2,
-    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    AudioSessionStateActive, AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
     IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -236,16 +236,41 @@ fn session_changed(capture: bool) {
 
 /// One audio session, watched for changes.
 struct Session {
+    /// Windows' name for it, empty if it doesn't say.
+    id: String,
     ctl: IAudioSessionControl,
     events: IAudioSessionEvents,
     /// It records.
     capture: bool,
+    /// Windows' own sounds.
+    system: bool,
     pid: u32,
     /// The id of the device it is on.
     device: Rc<str>,
     meter: Option<IAudioMeterInformation>,
     /// Shared with `events`.
     started: Arc<AtomicBool>,
+}
+
+impl Session {
+    fn expired(&self) -> bool {
+        unsafe { self.ctl.GetState() }.ok() == Some(AudioSessionStateExpired)
+    }
+
+    fn muted(&self) -> bool {
+        unsafe {
+            self.ctl
+                .cast::<ISimpleAudioVolume>()
+                .and_then(|v| v.GetMute())
+                .is_ok_and(|m| m.as_bool())
+        }
+    }
+
+    /// Whether `ctl`, named `id`, is this session. Windows may hand out
+    /// another object for it each time it is asked.
+    fn is(&self, ctl: &IAudioSessionControl, id: &str) -> bool {
+        self.ctl.as_raw() == ctl.as_raw() || !id.is_empty() && self.id == id && !self.expired()
+    }
 }
 
 /// A device's sessions: their callback, whether it records, and its id.
@@ -286,11 +311,12 @@ pub fn default_endpoint() -> Option<IAudioEndpointVolume> {
     })
 }
 
-/// Whether any playback session is muted, asked of the sessions watched here
-/// already (no device is opened, no program looked up). None while nothing
-/// is watched.
-pub fn any_muted() -> Option<bool> {
-    use windows::Win32::Media::Audio::{AudioSessionStateExpired, ISimpleAudioVolume};
+/// The muted apps' keys (see `audio::App::key`), asked of the sessions watched
+/// here already: no device is opened, which costs milliseconds and, done at
+/// every change of a day, made Windows' audio library take ever more memory.
+/// An app's first session on a device speaks for all of them there. None while
+/// nothing is watched.
+pub fn muted_apps() -> Option<Vec<String>> {
     if !live() {
         return None;
     }
@@ -298,15 +324,38 @@ pub fn any_muted() -> Option<bool> {
     refresh();
     WATCH.with(|w| {
         let w = w.try_borrow().ok()?;
-        Some(w.as_ref()?.sessions.iter().any(|s| unsafe {
-            !s.capture
-                && s.ctl
-                    .cast::<ISimpleAudioVolume>()
-                    .and_then(|v| v.GetMute())
-                    .is_ok_and(|m| m.as_bool())
-                && s.ctl.GetState().ok() != Some(AudioSessionStateExpired)
-        }))
+        let apps: Vec<(&str, u32, bool)> = w
+            .as_ref()?
+            .sessions
+            .iter()
+            .filter(|s| !s.capture && !s.system && !s.expired())
+            .map(|s| (&*s.device, s.pid, s.muted()))
+            .collect();
+        // Mostly no app is muted. Only then are the programs looked up.
+        if !apps.iter().any(|(.., muted)| *muted) {
+            return Some(Vec::new());
+        }
+        let key = |pid| crate::util::exe_of_pid(pid).map(|e| e.to_lowercase());
+        Some(muted_keys(apps.into_iter().filter_map(
+            |(device, pid, muted)| Some((device, key(pid)?, muted)),
+        )))
     })
+}
+
+/// The keys of the apps whose first session on some device is muted.
+fn muted_keys<'a>(sessions: impl Iterator<Item = (&'a str, String, bool)>) -> Vec<String> {
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for (device, key, muted) in sessions {
+        if seen.iter().any(|(d, k)| *d == device && *k == key) {
+            continue;
+        }
+        if muted && !out.contains(&key) {
+            out.push(key.clone());
+        }
+        seen.push((device, key));
+    }
+    out
 }
 
 /// Starts listening. `notify` (the main window) receives WM_BECKON_AUDIO.
@@ -554,8 +603,13 @@ fn register_sessions(w: &mut Watch, first: bool) {
                 let Ok(ctl) = list.GetSession(i) else {
                     continue;
                 };
-                let raw = ctl.as_raw();
-                if let Some(pos) = old.iter().position(|s| s.ctl.as_raw() == raw) {
+                let more = ctl.cast::<IAudioSessionControl2>().ok();
+                let id = more
+                    .as_ref()
+                    .and_then(|c| c.GetSessionInstanceIdentifier().ok())
+                    .and_then(crate::util::take_pwstr)
+                    .unwrap_or_default();
+                if let Some(pos) = old.iter().position(|s| s.is(&ctl, &id)) {
                     keep.push(old.swap_remove(pos));
                     continue;
                 }
@@ -566,15 +620,17 @@ fn register_sessions(w: &mut Watch, first: bool) {
                 }
                 .into();
                 if ctl.RegisterAudioSessionNotification(&events).is_ok() {
-                    let pid = ctl
-                        .cast::<IAudioSessionControl2>()
-                        .and_then(|c| c.GetProcessId())
+                    let pid = more
+                        .as_ref()
+                        .and_then(|c| c.GetProcessId().ok())
                         .unwrap_or(0);
                     let new = !first && !known.iter().any(|(d, p)| d == device && *p == pid);
                     if new && ctl.GetState().ok() == Some(AudioSessionStateActive) {
                         started.store(true, Ordering::Relaxed);
                     }
                     keep.push(Session {
+                        id,
+                        system: more.is_some_and(|c| c.IsSystemSoundsSession() == S_OK),
                         pid,
                         meter: ctl.cast().ok(),
                         ctl,
@@ -599,6 +655,19 @@ fn register_sessions(w: &mut Watch, first: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_session_on_a_device_tells_if_an_app_is_muted() {
+        let keys = |list: &[(&'static str, &str, bool)]| {
+            muted_keys(list.iter().map(|(d, k, m)| (*d, k.to_string(), *m)))
+        };
+        assert!(keys(&[]).is_empty());
+        assert!(keys(&[("a", "x", false), ("a", "x", true)]).is_empty());
+        assert_eq!(keys(&[("a", "x", true), ("a", "x", false)]), ["x"]);
+        // Muted on one of two devices, and once in the list.
+        assert_eq!(keys(&[("a", "x", false), ("b", "x", true)]), ["x"]);
+        assert_eq!(keys(&[("a", "x", true), ("b", "x", true)]), ["x"]);
+    }
 
     #[test]
     fn heard_for_thirty_seconds_per_device() {
