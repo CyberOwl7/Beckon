@@ -1654,7 +1654,7 @@ impl Menu {
                                 p.stroke_round_rect(part, 6.0, ring, 1.5);
                             }
                             if let Some(g) = glyph {
-                                let fg = if lit { on_accent(&theme) } else { theme.text };
+                                let fg = if lit { theme.on_accent } else { theme.text };
                                 p.glyph(g, part, 12.0, fg);
                             }
                         }
@@ -2323,15 +2323,6 @@ fn draw_slider(
     );
 }
 
-/// Text and icons on an accent-colored button.
-fn on_accent(theme: &Theme) -> Rgba {
-    if theme.dark {
-        Rgba::hex(0x000000, 0.9)
-    } else {
-        Rgba::hex(0xFFFFFF, 1.0)
-    }
-}
-
 /// Draws a tile's background; returns the color for what goes on it.
 fn tile_back(
     p: &Painter,
@@ -2353,7 +2344,7 @@ fn tile_back(
         p.stroke_round_rect(r, 6.0, theme.accent, 1.5);
     }
     if active {
-        on_accent(theme)
+        theme.on_accent
     } else {
         theme.text
     }

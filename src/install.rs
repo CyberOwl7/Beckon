@@ -333,6 +333,7 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
         tracing::warn!("start menu shortcut not created: {e}");
     }
 
+    crate::state::State::note_new_user();
     // Start on sign-in, unless turned off in settings.
     let autostart = crate::config::Config::load().map_or(true, |c| c.general.start_with_windows);
     if autostart {

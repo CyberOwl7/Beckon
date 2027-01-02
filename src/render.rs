@@ -954,6 +954,22 @@ pub fn set_ui(text_scale: f32, density: f32, bar_icon: f32) {
     });
 }
 
+/// Windows' own text size setting (1.0 = 100%).
+pub fn windows_text_scale() -> f32 {
+    crate::util::reg_dword(
+        windows::Win32::System::Registry::HKEY_CURRENT_USER,
+        windows::core::w!("Software\\Microsoft\\Accessibility"),
+        windows::core::w!("TextScaleFactor"),
+    )
+    .map_or(1.0, |p| p.clamp(100, 225) as f32 / 100.0)
+}
+
+/// How large text is drawn with Beckon's setting at `percent`: on top of
+/// Windows' text size, up to what Beckon's panels have room for.
+pub fn text_scale_for(percent: u32) -> f32 {
+    (percent as f32 / 100.0 * windows_text_scale()).clamp(0.8, 1.5)
+}
+
 pub fn text_scale() -> f32 {
     UI.with(|u| u.get().0)
 }

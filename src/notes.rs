@@ -763,11 +763,7 @@ fn draw_calendar(
                 p.fill_round_rect(c, 14.0, theme.hover);
             }
             let color = if day == today {
-                if theme.dark {
-                    Rgba::hex(0x000000, 1.0)
-                } else {
-                    Rgba::hex(0xFFFFFF, 1.0)
-                }
+                theme.on_accent
             } else if dm == mm {
                 theme.text
             } else {

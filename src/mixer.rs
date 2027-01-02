@@ -61,6 +61,8 @@ struct Mixer {
     all_devices: bool,
     devices: Vec<Device>,
     hover: Option<(Row, Part)>,
+    /// The pointer is on the button for Windows' sound settings.
+    on_settings: bool,
     selected: Option<Row>,
     dragging: Option<Row>,
     tracking: bool,
@@ -131,6 +133,7 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
             all_devices,
             devices: audio::devices(all_devices),
             hover: None,
+            on_settings: false,
             selected: None,
             dragging: None,
             tracking: false,
@@ -460,7 +463,18 @@ pub fn paint() {
             // Title, with a link to Windows' sound settings.
             let tr = RectF::new(PAD + 8.0, 0.0, wd - 2.0 * PAD, TITLE_H);
             p.text("Volume mixer", tr, 14.0, 600, false, theme.text);
-            p.glyph('\u{E713}', SETTINGS, 13.0, theme.text_dim);
+            if m.on_settings {
+                p.fill_round_rect(SETTINGS, 6.0, theme.hover);
+                let nw = 96.0 * crate::render::text_scale();
+                let name = RectF::new(SETTINGS.x - nw, 0.0, nw, TITLE_H);
+                p.text("Sound settings", name, 12.0, 400, true, theme.text_dim);
+            }
+            let gear = if m.on_settings {
+                theme.text
+            } else {
+                theme.text_dim
+            };
+            p.glyph('\u{E713}', SETTINGS, 13.0, gear);
             p.fill_round_rect(
                 RectF::new(PAD, TITLE_H - 1.0, wd - 2.0 * PAD, 1.0),
                 0.0,
@@ -1049,7 +1063,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         return true;
                     }
                     let h = m.hit(x, y);
+                    let on = SETTINGS.contains(x, y);
                     std::mem::replace(&mut m.hover, h) != h
+                        || std::mem::replace(&mut m.on_settings, on) != on
                 });
                 if changed == Some(true) {
                     paint();
@@ -1061,6 +1077,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with(|m| {
                 m.tracking = false;
                 m.hover = None;
+                m.on_settings = false;
             });
             paint();
             LRESULT(0)

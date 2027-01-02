@@ -462,6 +462,8 @@ struct Drag {
 const DRAG_START: f32 = 6.0;
 
 thread_local! {
+    /// See `wait_for_pointer`.
+    static NEW_HERE: Cell<bool> = const { Cell::new(false) };
     /// Window buttons in the order the user dragged them into (handles).
     static TASK_ORDER: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
@@ -1344,6 +1346,12 @@ pub fn on_audio_changed() {
 fn volume_changed() -> bool {
     let seen = VOLUME_SEEN.with(|c| c.get());
     seen.is_some() && crate::audio::master() != seen
+}
+
+/// For someone new: bars that hide stay up until the pointer has been on one.
+/// Otherwise the bar would be gone before it was ever noticed.
+pub fn wait_for_pointer(new_here: bool) {
+    NEW_HERE.with(|c| c.set(new_here));
 }
 
 /// Lets auto-hiding bars slide away right now instead of after the hide delay
@@ -2464,6 +2472,11 @@ impl Bar {
         if self.show_target > 0.0 {
             // Not under something being dragged off it, either.
             if keeps_up(self.full_rect, m, bottom, pt) || self.drag.is_some() {
+                self.last_inside = now;
+                if NEW_HERE.with(|c| c.replace(false)) {
+                    crate::state::State::change(|s| s.new_here = false);
+                }
+            } else if NEW_HERE.with(|c| c.get()) {
                 self.last_inside = now;
             } else if let Some((next, more)) = holding(self.monitor.handle) {
                 self.held_until = now + ms(next + more);
