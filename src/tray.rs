@@ -827,26 +827,32 @@ fn icon_rect(id: &IconIdentifier) -> Option<RECT> {
     .flatten()
 }
 
+/// What an app sent about its icon. Any process can send anything: what is
+/// missing at the end stays zero, and without the signature it is no message.
+fn read_notify(bytes: &[u8]) -> Option<ShellTrayData> {
+    let mut data: ShellTrayData = unsafe { std::mem::zeroed() };
+    let n = bytes.len().min(std::mem::size_of::<ShellTrayData>());
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), &mut data as *mut _ as *mut u8, n);
+    }
+    (data.signature == SIGNATURE).then_some(data)
+}
+
 fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _probe = crate::stats::probe("tray messages");
+    if lparam.0 == 0 {
+        return LRESULT(0);
+    }
     let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
     match cds.dwData {
-        // Any process can send these; one without data must not be read.
         COPYDATA_NOTIFY if cds.cbData >= 32 && !cds.lpData.is_null() => {
             // Explorer gets the same call first-hand, so its tray stays complete.
             let _ = forward(wparam, lparam);
-            let mut data: ShellTrayData = unsafe { std::mem::zeroed() };
-            let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    cds.lpData as *const u8,
-                    &mut data as *mut _ as *mut u8,
-                    n,
-                );
-            }
-            if data.signature != SIGNATURE {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            let Some(data) = read_notify(bytes) else {
                 return LRESULT(0);
-            }
+            };
             let ((ok, changed), notify) = with(|t| (apply(t, data.message, &data.nid), t.notify))
                 .unwrap_or(((false, 0), HWND::default()));
             // A balloon tip ("Backup finished", "Device ready"). Explorer
@@ -879,7 +885,7 @@ fn on_copydata(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if cds.cbData as usize >= std::mem::size_of::<IconIdentifier>()
                 && !cds.lpData.is_null() =>
         {
-            let id = unsafe { &*(cds.lpData as *const IconIdentifier) };
+            let id = &unsafe { std::ptr::read_unaligned(cds.lpData as *const IconIdentifier) };
             if id.magic != SIGNATURE {
                 return LRESULT(0);
             }
@@ -1046,4 +1052,91 @@ pub fn prune() -> bool {
         before != t.icons.len()
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(message: u32, uid: u32, flags: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        // No window: these must work for an app that is gone, too.
+        for v in [SIGNATURE as u32, message, 956, 0, uid, flags, 0x401, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    fn tray() -> Tray {
+        Tray {
+            hwnd: HWND::default(),
+            notify: HWND::default(),
+            icons: Vec::new(),
+            next_id: 1,
+            pinned: Vec::new(),
+            unpinned: Vec::new(),
+            show_all: true,
+            rects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn short_and_foreign_messages_are_no_icons() {
+        assert!(read_notify(&[]).is_none());
+        assert!(read_notify(&[0xff; 2000]).is_none());
+        let whole = message(NIM_ADD, 7, NIF_TIP);
+        assert!(read_notify(&whole[..3]).is_none());
+        // Cut off anywhere after the signature, the rest counts as zero.
+        for n in 4..whole.len() {
+            assert!(read_notify(&whole[..n]).is_some());
+        }
+        let data = read_notify(&whole).unwrap();
+        assert_eq!((data.message, data.nid.uid), (NIM_ADD, 7));
+        assert_eq!(wide_str(&data.nid.tip), "");
+    }
+
+    #[test]
+    fn a_tip_without_an_end_is_read_to_its_end() {
+        let mut b = message(NIM_ADD, 7, NIF_TIP);
+        b.resize(std::mem::size_of::<ShellTrayData>() + 100, b'A');
+        let mut t = tray();
+        let data = read_notify(&b).unwrap();
+        assert!(apply(&mut t, data.message, &data.nid).0);
+        assert_eq!(t.icons[0].tip, "\u{4141}".repeat(128));
+    }
+
+    #[test]
+    fn odd_messages_leave_the_tray_in_order() {
+        let mut t = tray();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut b = message((random() % 6) as u32, (random() % 300) as u32, 0);
+            // Any flags, and garbage in every field after them.
+            b.truncate(20);
+            b.extend((0..random() % 1000).map(|_| (random() >> 32) as u8));
+            let data = read_notify(&b).unwrap();
+            apply(&mut t, data.message, &data.nid);
+            assert!(t.icons.len() <= MAX_ICONS);
+        }
+        // No id twice, and what can be added can be removed.
+        let mut ids: Vec<u64> = t.icons.iter().map(|i| i.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), t.icons.len());
+        for i in &t.icons {
+            drop_icon(i);
+        }
+        t.icons.clear();
+        let add = read_notify(&message(NIM_ADD, 5, 0)).unwrap();
+        assert!(apply(&mut t, NIM_ADD, &add.nid).0);
+        assert!(!apply(&mut t, NIM_ADD, &add.nid).0, "added twice");
+        assert!(apply(&mut t, NIM_DELETE, &add.nid).0);
+        assert!(!apply(&mut t, NIM_DELETE, &add.nid).0, "removed twice");
+        assert!(t.icons.is_empty());
+    }
 }
