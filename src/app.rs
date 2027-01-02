@@ -1389,7 +1389,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_NOTES_POLL => {
-            crate::notes::poll(hwnd);
+            // As the shell, TIMER_TOASTS asks often enough.
+            if !crate::toasts::needed() {
+                crate::notes::poll(hwnd);
+            }
             LRESULT(0)
         }
         crate::privacy::WM_BECKON_PRIVACY => {

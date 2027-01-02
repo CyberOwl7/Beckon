@@ -79,7 +79,7 @@ thread_local! {
 
 /// True when Beckon watches for notifications to pop up: it is the shell and
 /// it can read notifications.
-fn needed() -> bool {
+pub fn needed() -> bool {
     crate::shell::active() && crate::notify::access() == Access::Allowed
 }
 

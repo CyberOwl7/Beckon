@@ -56,6 +56,7 @@ mod mixer;
 mod monitors;
 mod mouse;
 mod notes;
+mod notestore;
 mod notify;
 mod osd;
 mod overlay;
