@@ -194,6 +194,12 @@ fn battery_width(text: f32) -> f32 {
     (BATTERY_PAD + BATTERY_ICON * ui_k() + 3.0 + text + BATTERY_PAD).ceil()
 }
 
+/// The same for each battery on the bar; `measure` tells how wide a text is.
+fn battery_widths(m: &Model, measure: impl Fn(&str) -> f32) -> Vec<f32> {
+    let width = |b| battery_width(measure(&battery_text(b)));
+    m.batteries.iter().map(width).collect()
+}
+
 /// Draws a battery in `r`: its symbol, then its level.
 fn draw_battery(p: &crate::render::Painter, r: RectF, b: &Battery, theme: &Theme) {
     let icon = RectF::new(r.x + BATTERY_PAD, r.y, BATTERY_ICON * ui_k(), r.h);
@@ -258,6 +264,131 @@ fn draw_player(
         info,
         play: btn,
         more,
+    }
+}
+
+/// The small items next to the clock, for every kind of bar. From left to
+/// right: privacy, tray icons, overflow (docked and floating bars have these
+/// three the other way round), batteries, Wi-Fi, volume, bell, settings.
+struct RightItems<'a> {
+    m: &'a Model,
+    privacy: Option<crate::privacy::InUse>,
+    /// The width of each battery.
+    batteries: Vec<f32>,
+    centered: bool,
+    /// The width of a button, and the height of everything.
+    cell: f32,
+    height: f32,
+    edge_bottom: bool,
+    /// The bar's place, for where the tray icons are on the screen.
+    origin: (i32, i32),
+    scale: f32,
+}
+
+impl RightItems<'_> {
+    fn overflow(&self) -> bool {
+        crate::tray::is_running() && !self.m.tray_hidden.is_empty()
+    }
+
+    /// Room before the bell.
+    fn bell_gap(&self) -> f32 {
+        if self.centered {
+            0.0
+        } else {
+            4.0
+        }
+    }
+
+    fn width(&self) -> f32 {
+        let m = self.m;
+        let cells = self.privacy.is_some() as usize
+            + self.overflow() as usize
+            + m.wifi.is_some() as usize
+            + m.cfg.volume_icon as usize
+            + 1
+            + m.settings.is_some() as usize;
+        cells as f32 * self.cell
+            + m.tray_shown.len() as f32 * tray_slot()
+            + self.batteries.iter().sum::<f32>()
+            + self.bell_gap()
+    }
+
+    /// Draws them from `x` on, and notes where they are. `at` moves the
+    /// painter for an item that glides. Returns where they end.
+    fn draw(
+        &self,
+        p: &crate::render::Painter,
+        mut x: f32,
+        layout: &mut Layout,
+        give: impl Fn(Hit) -> f32,
+        mut at: impl FnMut(&crate::render::Painter, u64, RectF),
+    ) -> f32 {
+        let (m, theme, cell) = (self.m, &self.m.theme, self.cell);
+        let mut item = |key: u64, gap: f32, w: f32, draw: &dyn Fn(RectF)| {
+            let r = RectF::new(x + gap, PAD, w, self.height);
+            x = r.x + w;
+            at(p, key, r);
+            draw(r);
+            p.end_shift();
+            r
+        };
+        let mut first = [Hit::Privacy, Hit::Tray(0), Hit::Overflow];
+        if !self.centered {
+            first.reverse();
+        }
+        for part in first {
+            match (part, &self.privacy) {
+                (Hit::Privacy, Some(u)) => {
+                    let r = item(spot(part), 0.0, cell, &|r| draw_privacy(p, r, u, theme));
+                    layout.privacy = Some(r);
+                }
+                (Hit::Tray(_), _) => {
+                    for icon in &m.tray_shown {
+                        let hit = Hit::Tray(icon.id);
+                        let r = item(spot(hit), 0.0, tray_slot(), &|r| {
+                            draw_tray_icon(p, icon, r, give(hit))
+                        });
+                        crate::tray::set_rect(icon.id, r.to_screen(self.origin, self.scale));
+                        layout.tray.push((r, icon.id));
+                    }
+                }
+                (Hit::Overflow, _) if self.overflow() => {
+                    let r = item(spot(part), 0.0, cell, &|r| {
+                        draw_overflow(p, r, give(part), self.edge_bottom, theme)
+                    });
+                    layout.overflow = Some(r);
+                }
+                _ => {}
+            }
+        }
+        for (b, w) in m.batteries.iter().zip(&self.batteries) {
+            let r = item(battery_spot(b), 0.0, *w, &|r| draw_battery(p, r, b, theme));
+            layout.batteries.push(r);
+        }
+        if let Some(s) = &m.wifi {
+            let r = item(spot(Hit::Wifi), 0.0, cell, &|r| {
+                draw_wifi(p, r, s, give(Hit::Wifi), theme)
+            });
+            layout.wifi = Some(r);
+        }
+        if m.cfg.volume_icon {
+            let r = item(spot(Hit::Volume), 0.0, cell, &|r| {
+                p.scaled(r, give(Hit::Volume), || draw_volume(p, r, theme))
+            });
+            layout.volume = Some(r);
+        }
+        layout.bell = item(spot(Hit::Bell), self.bell_gap(), cell, &|r| {
+            draw_bell(p, r, give(Hit::Bell), theme)
+        });
+        if let Some(win) = &m.settings {
+            let line = if self.centered { 12.0 } else { 16.0 };
+            let r = item(spot(Hit::Settings), 0.0, cell, &|r| {
+                let press = give(Hit::Settings);
+                draw_settings(p, r, win, press, self.edge_bottom, line, theme)
+            });
+            layout.settings = Some((r, win.hwnd.0 as isize));
+        }
+        x
     }
 }
 
@@ -2731,8 +2862,6 @@ impl Bar {
         // Center: task buttons for this monitor's windows.
         let (tasks, members, pin_windows) = (&m.tasks, &m.members, &m.pin_windows);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = (&m.tray_shown, &m.tray_hidden);
-        let has_tray = crate::tray::is_running();
         let origin = (self.rect.left, self.rect.top);
         let scale = self.scale();
 
@@ -2807,76 +2936,19 @@ impl Bar {
             let clock = RectF::new(w - pad - cw, pad, cw, h - 2.0 * pad);
             layout.clock = clock;
 
-            // Right group, right to left: Beckon's settings while open, bell,
-            // tray icons, overflow chevron.
-            let cell = (h - 2.0 * pad).clamp(24.0, (tray_icon() + 14.0).max(30.0));
-            let mut x = clock.x - 2.0;
-            if let Some(win) = &m.settings {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
-                at(p, spot(Hit::Settings), r);
-                draw_settings(p, r, win, give(Hit::Settings), edge_bottom, 16.0, &theme);
-                p.end_shift();
-                layout.settings = Some((r, win.hwnd.0 as isize));
-            }
-            let bell = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-            layout.bell = bell;
-            at(p, spot(Hit::Bell), bell);
-            draw_bell(p, bell, give(Hit::Bell), &theme);
-            p.end_shift();
-            x = bell.x - 4.0;
-            if cfg.volume_icon {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
-                at(p, spot(Hit::Volume), r);
-                p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
-                p.end_shift();
-                layout.volume = Some(r);
-            }
-            if let Some(s) = &m.wifi {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
-                at(p, spot(Hit::Wifi), r);
-                draw_wifi(p, r, s, give(Hit::Wifi), &theme);
-                p.end_shift();
-                layout.wifi = Some(r);
-            }
-            for b in m.batteries.iter().rev() {
-                let bw = battery_width(p.measure(&battery_text(b), PERF_SIZE, 400));
-                let r = RectF::new(x - bw, pad, bw, h - 2.0 * pad);
-                x -= bw;
-                at(p, battery_spot(b), r);
-                draw_battery(p, r, b, &theme);
-                p.end_shift();
-                layout.batteries.push(r);
-            }
-            layout.batteries.reverse();
-            if let Some(u) = &privacy {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
-                at(p, spot(Hit::Privacy), r);
-                draw_privacy(p, r, u, &theme);
-                p.end_shift();
-                layout.privacy = Some(r);
-            }
-            let tw = tray_slot();
-            for icon in tray_shown.iter().rev() {
-                let r = RectF::new(x - tw, pad, tw, h - 2.0 * pad);
-                x -= tw;
-                at(p, spot(Hit::Tray(icon.id)), r);
-                draw_tray_icon(p, icon, r, give(Hit::Tray(icon.id)));
-                p.end_shift();
-                crate::tray::set_rect(icon.id, r.to_screen(origin, scale));
-                layout.tray.push((r, icon.id));
-            }
-            if has_tray && !tray_hidden.is_empty() {
-                let r = RectF::new(x - cell, pad, cell, h - 2.0 * pad);
-                x -= cell;
-                at(p, spot(Hit::Overflow), r);
-                draw_overflow(p, r, give(Hit::Overflow), edge_bottom, &theme);
-                p.end_shift();
-                layout.overflow = Some(r);
-            }
+            let items = RightItems {
+                m: &m,
+                privacy,
+                batteries: battery_widths(&m, |t| p.measure(t, PERF_SIZE, 400)),
+                centered: false,
+                cell: (h - 2.0 * pad).clamp(24.0, (tray_icon() + 14.0).max(30.0)),
+                height: h - 2.0 * pad,
+                edge_bottom,
+                origin,
+                scale,
+            };
+            let mut x = clock.x - 2.0 - items.width();
+            items.draw(p, x, &mut layout, give, &mut at);
             if let Some(np) = &player {
                 let r = RectF::new(x - PLAYER_W - 6.0, pad, PLAYER_W, h - 2.0 * pad);
                 x = r.x;
@@ -2999,8 +3071,6 @@ impl Bar {
 
         let (tasks, members, pin_windows) = (&m.tasks, &m.members, &m.pin_windows);
         let active = crate::winlist::active();
-        let (tray_shown, tray_hidden) = (&m.tray_shown, &m.tray_hidden);
-        let has_overflow = crate::tray::is_running() && !tray_hidden.is_empty();
         let clock_w = if cfg.hide_clock {
             0.0
         } else {
@@ -3008,13 +3078,18 @@ impl Bar {
         };
 
         // Width: Beckon button, tasks, divider, tray, chevron, bell, settings, clock.
-        let privacy = privacy_shown(cfg);
-        let right_cells = has_overflow as usize
-            + 1
-            + cfg.volume_icon as usize
-            + m.wifi.is_some() as usize
-            + privacy.is_some() as usize
-            + m.settings.is_some() as usize;
+        let edge_bottom = self.edge == Edge::Bottom;
+        let mut items = RightItems {
+            m: &m,
+            privacy: privacy_shown(cfg),
+            batteries: battery_widths(&m, |t| text_width(t, PERF_SIZE).unwrap_or(30.0)),
+            centered: true,
+            cell,
+            height: cell,
+            edge_bottom,
+            origin: (0, 0),
+            scale: s,
+        };
         let divider = 9.0;
         let bar_pins = &m.pins;
         let open_pin = crate::folders::open_pin();
@@ -3036,11 +3111,6 @@ impl Bar {
             .as_ref()
             .and_then(|t| text_width(t, PERF_SIZE))
             .map_or(0.0, |w| w.ceil() + 16.0 + 6.0);
-        let battery_w: Vec<f32> = m
-            .batteries
-            .iter()
-            .map(|b| battery_width(text_width(&battery_text(b), PERF_SIZE).unwrap_or(30.0)))
-            .collect();
         let fixed = pad
             + cell
             + 4.0
@@ -3048,10 +3118,8 @@ impl Bar {
             + desk_w
             + player_w
             + perf_w
-            + battery_w.iter().sum::<f32>()
             + divider
-            + right_cells as f32 * cell
-            + tray_shown.len() as f32 * tray_slot()
+            + items.width()
             + 2.0
             + clock_w
             + pad;
@@ -3112,13 +3180,12 @@ impl Bar {
             RectF::new(0.0, 0.0, w, h)
         };
         let x0 = rest.x;
-        let origin = (self.rect.left, self.rect.top);
+        items.origin = (self.rect.left, self.rect.top);
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
         let press = self.press;
         let give = |hit: Hit| press_scale(press, hit);
-        let edge_bottom = self.edge == Edge::Bottom;
         let time = self.time.clone();
         let mut layout = Layout::default();
         // Where things belong, from the middle of the bar (the window's width
@@ -3230,70 +3297,7 @@ impl Bar {
             p.end_shift();
             x += divider;
 
-            if let Some(u) = &privacy {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
-                at(p, spot(Hit::Privacy), r);
-                draw_privacy(p, r, u, &theme);
-                p.end_shift();
-                layout.privacy = Some(r);
-            }
-            let tw = tray_slot();
-            for icon in tray_shown {
-                let r = RectF::new(x, pad, tw, cell);
-                x += tw;
-                at(p, spot(Hit::Tray(icon.id)), r);
-                draw_tray_icon(p, icon, r, give(Hit::Tray(icon.id)));
-                p.end_shift();
-                crate::tray::set_rect(icon.id, r.to_screen(origin, s));
-                layout.tray.push((r, icon.id));
-            }
-            if has_overflow {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
-                at(p, spot(Hit::Overflow), r);
-                draw_overflow(p, r, give(Hit::Overflow), edge_bottom, &theme);
-                p.end_shift();
-                layout.overflow = Some(r);
-            }
-            for (b, bw) in m.batteries.iter().zip(&battery_w) {
-                let r = RectF::new(x, pad, *bw, cell);
-                x += bw;
-                at(p, battery_spot(b), r);
-                draw_battery(p, r, b, &theme);
-                p.end_shift();
-                layout.batteries.push(r);
-            }
-            if let Some(s) = &m.wifi {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
-                at(p, spot(Hit::Wifi), r);
-                draw_wifi(p, r, s, give(Hit::Wifi), &theme);
-                p.end_shift();
-                layout.wifi = Some(r);
-            }
-            if cfg.volume_icon {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
-                at(p, spot(Hit::Volume), r);
-                p.scaled(r, give(Hit::Volume), || draw_volume(p, r, &theme));
-                p.end_shift();
-                layout.volume = Some(r);
-            }
-            let bell = RectF::new(x, pad, cell, cell);
-            x += cell;
-            at(p, spot(Hit::Bell), bell);
-            draw_bell(p, bell, give(Hit::Bell), &theme);
-            p.end_shift();
-            layout.bell = bell;
-            if let Some(win) = &m.settings {
-                let r = RectF::new(x, pad, cell, cell);
-                x += cell;
-                at(p, spot(Hit::Settings), r);
-                draw_settings(p, r, win, give(Hit::Settings), edge_bottom, 12.0, &theme);
-                p.end_shift();
-                layout.settings = Some((r, win.hwnd.0 as isize));
-            }
+            x = items.draw(p, x, &mut layout, give, &mut at);
             x += 2.0;
             let clock = RectF::new(x, pad, clock_w, cell);
             at(p, spot(Hit::Clock), clock);
