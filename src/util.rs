@@ -685,16 +685,43 @@ pub fn now_secs() -> u64 {
 /// never leaves a half-written file. Where `path` is a link (settings kept in
 /// a dotfiles folder), the file it points to is written and the link stays.
 pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    replace_file(path, contents.as_ref(), false)
+}
+
+/// `write_atomic` for what must survive a power cut, such as settings: waits
+/// until the new file is on the disk before it takes the old one's place.
+/// Windows can otherwise do the rename first and leave a file of zeros.
+pub fn write_durable(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    replace_file(path, contents.as_ref(), true)
+}
+
+fn replace_file(path: &std::path::Path, contents: &[u8], flush: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
     let target = std::fs::symlink_metadata(path)
         .is_ok_and(|m| m.file_type().is_symlink())
         .then(|| std::fs::canonicalize(path).ok())
         .flatten();
     let path = target.as_deref().unwrap_or(path);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    // A name of its own: the guard, an updater or another thread may be
+    // writing the same file.
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents)?;
+        if flush {
+            f.sync_all()?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// The current text of a settings file Beckon is about to rewrite: empty if
@@ -752,7 +779,7 @@ pub fn save_toml<T: serde::Serialize + serde::de::DeserializeOwned>(
     if !may_rewrite::<T>(path) {
         return false;
     }
-    write_atomic(path, format!("{header}{text}"))
+    write_durable(path, format!("{header}{text}"))
         .inspect_err(|e| tracing::error!("could not save {}: {e}", path.display()))
         .is_ok()
 }

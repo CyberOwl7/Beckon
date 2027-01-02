@@ -38,6 +38,7 @@ mod footer;
 mod gamemode;
 mod gear;
 mod glide;
+mod good;
 mod guard;
 mod hooked;
 mod hooks;

@@ -917,18 +917,29 @@ pub fn edit_file(edit: impl FnOnce(&mut toml_edit::DocumentMut) -> bool) {
     if !edit(&mut doc) {
         return;
     }
-    if let Err(e) = crate::util::write_atomic(&file, doc.to_string()) {
+    if let Err(e) = crate::util::write_durable(&file, doc.to_string()) {
         tracing::error!("could not save config.toml: {e}");
     }
 }
 
 impl Config {
+    /// The settings to go by, also when config.toml doesn't work: then the last
+    /// ones that did (see `good`), or the defaults.
+    pub fn load_usable() -> Config {
+        Config::load().unwrap_or_else(|e| {
+            tracing::error!("config error: {e}");
+            crate::good::last(&crate::paths::config_file()).unwrap_or_default()
+        })
+    }
+
     /// Loads the config, writing the defaults on first run. A broken file is
-    /// logged and the previous (or default) settings stay in effect.
+    /// an error: a running Beckon then keeps the settings it has.
     pub fn load() -> Result<Config, String> {
         let path = crate::paths::config_file();
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => toml::from_str(&text)
+                .inspect(|_| crate::good::keep(&path, &text))
+                .map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Config::default();
                 if let Some(dir) = path.parent() {

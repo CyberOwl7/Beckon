@@ -1266,10 +1266,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == TIMER_UPDATE_TALK => {
             let undecided = || with_app(|a| a.config.general.updates_undecided()) == Some(true);
-            // The question may follow the news, once that is read.
-            let more = crate::update::has_to_talk(undecided()) && {
-                crate::update::talk();
-                crate::update::has_to_talk(undecided())
+            // One after the other, each once the one before is read.
+            let more = || crate::good::has_to_talk() || crate::update::has_to_talk(undecided());
+            let more = more() && {
+                if crate::update::someone_to_tell() {
+                    if crate::good::has_to_talk() {
+                        crate::good::talk();
+                    } else {
+                        crate::update::talk();
+                    }
+                }
+                more()
             };
             if more {
                 let _ = SetTimer(Some(hwnd), TIMER_UPDATE_TALK, 15_000, None);
@@ -1755,8 +1762,10 @@ pub fn run() -> Result<(), String> {
         // The last Beckon did not exit by itself (crash, kill, power loss).
         crate::preview::end_stale_peek();
     }
-    state.started(first);
-    state.save();
+    State::change(|s| {
+        s.started(first);
+        state = s.clone();
+    });
 
     crate::crash::install();
     // COM is needed for icon decoding (WIC).
@@ -1767,12 +1776,10 @@ pub fn run() -> Result<(), String> {
         );
     }
 
+    crate::good::keep_from_now_on();
     crate::zones::load();
     crate::theme::apply_menu_mode();
-    let config = Config::load().unwrap_or_else(|e| {
-        tracing::error!("config error, using defaults: {e}");
-        Config::default()
-    });
+    let config = Config::load_usable();
 
     crate::stats::mark("config loaded");
     crate::install::apply_autostart(config.general.start_with_windows);

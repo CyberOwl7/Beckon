@@ -282,12 +282,13 @@ fn recover(may_restart: bool) {
     if !may_restart {
         return;
     }
-    let count = st.record_crash(util::now_secs(), CRASH_WINDOW_SECS);
-    st.save();
+    let count = count_crash();
     tracing::warn!(count, "Beckon crashed; stock taskbar restored");
 
     let allow_restart = stepped_back
-        || crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash);
+        || crate::config::Config::load_usable()
+            .general
+            .restart_after_crash;
     if !allow_restart {
         return;
     }
@@ -304,20 +305,22 @@ fn recover(may_restart: bool) {
     }
 }
 
+/// Notes a crash; how many there were lately.
+fn count_crash() -> usize {
+    let mut count = 0;
+    State::change(|s| count = s.record_crash(util::now_secs(), CRASH_WINDOW_SECS));
+    count
+}
+
 /// Beckon was the shell and crashed: restart it as the shell, or after too many
 /// crashes give the shell back to Explorer so the PC stays usable.
 fn recover_shell(may_restart: bool, stepped_back: bool) {
-    let mut st = State::load();
     let allow_restart = may_restart
         && (stepped_back
-            || crate::config::Config::load().map_or(true, |c| c.general.restart_after_crash));
-    let count = if may_restart {
-        let n = st.record_crash(util::now_secs(), CRASH_WINDOW_SECS);
-        st.save();
-        n
-    } else {
-        0
-    };
+            || crate::config::Config::load_usable()
+                .general
+                .restart_after_crash);
+    let count = if may_restart { count_crash() } else { 0 };
     if allow_restart && count < MAX_CRASHES {
         tracing::warn!(count, "Beckon (shell) crashed; restarting it as the shell");
         let mut args = vec!["--shell", "--session"];

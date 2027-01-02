@@ -503,7 +503,7 @@ pub fn on_pins_changed() {
 }
 
 fn create(main: HWND) -> windows::core::Result<Settings> {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load_usable();
     let theme = Theme::current(cfg.bar.theme, false);
     unsafe {
         let instance = GetModuleHandleW(None)?;

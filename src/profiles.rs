@@ -151,7 +151,7 @@ fn write(p: &Profile) -> bool {
     } else {
         p.file.clone()
     };
-    match crate::util::write_atomic(&path, body) {
+    match crate::util::write_durable(&path, body) {
         Ok(()) => true,
         Err(e) => {
             tracing::error!("profile not saved: {e}");
@@ -282,7 +282,7 @@ pub fn delete(name: &str) -> impl FnOnce() {
         for (file, was) in gone {
             // Not over one that was made since.
             if !file.exists() {
-                let _ = crate::util::write_atomic(&file, was);
+                let _ = crate::util::write_durable(&file, was);
             }
         }
         crate::app::reapply_soon();

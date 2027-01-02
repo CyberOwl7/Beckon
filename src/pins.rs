@@ -159,7 +159,7 @@ pub struct Pins {
 const HEADER: &str =
     "# Beckon pins. Edit here or in the start menu; changes apply next time it opens.\n\n";
 
-fn path() -> std::path::PathBuf {
+pub fn path() -> std::path::PathBuf {
     crate::paths::config_dir().join("pins.toml")
 }
 
@@ -168,13 +168,16 @@ impl Pins {
     /// exists but can't be read or parsed is left alone (`save` refuses too)
     /// and counts as no pins.
     pub fn load() -> Pins {
-        Pins::try_load().unwrap_or_default()
+        Pins::try_load()
+            .or_else(|| crate::good::last(&path()))
+            .unwrap_or_default()
     }
 
     /// `load`, or None (logged) for a file that can't be read or parsed.
     pub fn try_load() -> Option<Pins> {
         match std::fs::read_to_string(path()) {
             Ok(text) => toml::from_str(&text)
+                .inspect(|_| crate::good::keep(&path(), &text))
                 .inspect_err(|e| tracing::error!("pins.toml not read: {e}"))
                 .ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
