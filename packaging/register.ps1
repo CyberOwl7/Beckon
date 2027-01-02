@@ -9,7 +9,9 @@
 
   Default: builds and signs the package with a self-signed certificate (needs
   the Windows SDK, which comes with the Rust MSVC build tools). Trusting the
-  certificate asks for administrator rights once.
+  certificate asks for administrator rights. Its key is deleted as soon as the
+  package is signed, so nobody can sign anything else with it; a later run makes
+  a new one, and stops trusting the old one.
 
   -DevMode: registers without a certificate. Needs Developer Mode on
   (Settings > System > For developers).
@@ -22,6 +24,7 @@ param(
     [switch]$DevMode
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '_certificate.ps1')
 
 $ExeDir = (Resolve-Path $ExeDir).Path
 if (-not (Test-Path (Join-Path $ExeDir 'beckon.exe'))) {
@@ -66,28 +69,36 @@ else {
     & $makeappx.FullName pack /d $content /p $msix /nv /o | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'makeappx failed' }
 
-    $subject = 'CN=Beckon Local'
-    $cert = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
-        Select-Object -First 1
-    if (-not $cert) {
-        $cert = New-SelfSignedCertificate -Type Custom -Subject $subject -KeyUsage DigitalSignature `
-            -FriendlyName 'Beckon local package' -CertStoreLocation Cert:\CurrentUser\My `
-            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') `
-            -NotAfter (Get-Date).AddYears(10)
+    function Remove-Keys {
+        Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq $subject |
+            ForEach-Object { Remove-Item $_.PSPath -DeleteKey }
     }
-    & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $msix | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
+    # An earlier version of this script left its key here.
+    Remove-Keys
+    $cert = New-SelfSignedCertificate -Type Custom -Subject $subject -KeyUsage DigitalSignature `
+        -FriendlyName 'Beckon local package' -CertStoreLocation Cert:\CurrentUser\My `
+        -KeyExportPolicy NonExportable `
+        -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') `
+        -NotAfter (Get-Date).AddYears(10)
+    $public = [Convert]::ToBase64String($cert.RawData)
+    try {
+        & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $msix | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
+    }
+    finally { Remove-Keys }
 
-    $trusted = Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Thumbprint -eq $cert.Thumbprint
-    if (-not $trusted) {
-        $cer = Join-Path $work 'Beckon.cer'
-        Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-        Write-Host 'Windows will ask for administrator rights to trust the Beckon certificate.'
-        Start-Process powershell -Verb RunAs -Wait -ArgumentList @(
-            '-NoProfile', '-Command',
-            "Import-Certificate -FilePath '$cer' -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null"
-        )
+    Write-Host 'Windows will ask for administrator rights to trust the Beckon certificate.'
+    # The certificate (without its key) goes along in the command, so that no
+    # file can be swapped before it is trusted.
+    Invoke-AsAdmin @"
+`$store = New-Object Security.Cryptography.X509Certificates.X509Store 'TrustedPeople', 'LocalMachine'
+`$store.Open('ReadWrite')
+foreach (`$old in @(`$store.Certificates | Where-Object Subject -eq '$subject')) { `$store.Remove(`$old) }
+`$store.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new([byte[]][Convert]::FromBase64String('$public')))
+`$store.Close()
+"@
+    if (-not (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)")) {
+        throw 'the certificate was not trusted, so Windows would refuse the package. Run this again and answer Yes, or turn on Developer Mode and use -DevMode.'
     }
     Add-AppxPackage -Path $msix -ExternalLocation $ExeDir
 }

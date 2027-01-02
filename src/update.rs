@@ -8,9 +8,9 @@
 //!
 //! A release is Beckon's exe and a signature of it, made on the publisher's PC
 //! by scripts/_publish.ps1. Beckon only installs what fits the public key in
-//! packaging/update-key.txt. The new exe then runs with `--update --checked`,
-//! which replaces the installed copy and restarts Beckon (see `install` and
-//! `trial`).
+//! packaging/update-key.txt or the spare one there. The new exe then runs with
+//! `--update --checked`, which replaces the installed copy and restarts Beckon
+//! (see `install` and `trial`).
 
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -272,9 +272,9 @@ fn sha256_hex(bytes: &[u8]) -> Option<String> {
         .then(|| out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The first line of `text` that is `bytes` bytes in hex.
-fn hex_line(text: &str, bytes: usize) -> Option<Vec<u8>> {
-    text.lines().map(str::trim).find_map(|l| {
+/// The lines of `text` that are `bytes` bytes in hex.
+fn hex_lines(text: &str, bytes: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
+    text.lines().map(str::trim).filter_map(move |l| {
         if l.len() != bytes * 2 || !l.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -318,15 +318,22 @@ fn signature_fits(key: &[u8], text: &str, signature: &[u8]) -> bool {
     }
 }
 
-/// Checks a downloaded update against its signature.
+/// Checks a downloaded update against its signature. Any key in the file will
+/// do: the spare one signs when the first is lost or was stolen.
 fn verify(bytes: &[u8], version: &str, signature: &str, key_file: &str) -> Result<(), String> {
     if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
         return Err("the download isn't a Windows program".into());
     }
-    let key = hex_line(key_file, 64).ok_or("this build has no key to check updates with")?;
-    let signature = hex_line(signature, 64).ok_or("the release's signature can't be read")?;
+    let mut keys = hex_lines(key_file, 64).peekable();
+    if keys.peek().is_none() {
+        return Err("this build has no key to check updates with".into());
+    }
+    let signature = hex_lines(signature, 64)
+        .next()
+        .ok_or("the release's signature can't be read")?;
     let hash = sha256_hex(bytes).ok_or("could not compute the download's checksum")?;
-    if !signature_fits(&key, &signed_text(version, &hash), &signature) {
+    let text = signed_text(version, &hash);
+    if !keys.any(|key| signature_fits(&key, &text, &signature)) {
         return Err("the download doesn't fit its signature, so it wasn't installed".into());
     }
     Ok(())
@@ -722,6 +729,10 @@ mod tests {
             &format!("{SIG}\r\n"),
             &format!("Key:\r\n{KEY}\r\n")
         ));
+        // The spare key, after another one.
+        let other = "11".repeat(64);
+        assert!(good(&exe(), "1.2.3", SIG, &format!("{other}\n{KEY}\n")));
+        assert!(!good(&exe(), "1.2.3", SIG, &other));
         // An old release under a new number, a changed file, other signatures.
         assert!(!good(&exe(), "1.2.4", SIG, KEY));
         let mut changed = exe();
@@ -735,7 +746,7 @@ mod tests {
 
     #[test]
     fn the_key_file_has_a_key_or_says_there_is_none() {
-        let key = super::hex_line(super::KEY_FILE, 64);
+        let key = super::hex_lines(super::KEY_FILE, 64).next();
         assert!(key.is_some() || super::KEY_FILE.starts_with("No key yet"));
     }
 }
