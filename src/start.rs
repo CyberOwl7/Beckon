@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icons::{for_shortcut, shortcut_glyph};
 use crate::pins::{self, Pin, Pins};
-use crate::render::{RectF, Rgba, Surface};
+use crate::render::{Painter, RectF, Rgba, Surface};
 use crate::theme::Theme;
 use crate::{apps, rank, search, util, winlist};
 
@@ -31,7 +31,15 @@ const WM_START_REACTIVATE: u32 = WM_APP + 31;
 const PAD: f32 = 20.0;
 const SEARCH_H: f32 = 38.0;
 const HEADER_H: f32 = 30.0;
+/// Columns of pins, and beside All apps.
 const COLS: usize = 6;
+const WIDE_COLS: usize = 5;
+/// Side by side, Start is this wide, or as much as fits down to the least.
+const WIDE: f32 = 900.0;
+const WIDE_LEAST: f32 = 760.0;
+/// How much of the width the pins get then, and the gap to All apps.
+const WIDE_PINS: f32 = 0.63;
+const WIDE_GAP: f32 = 24.0;
 const FOOTER_H: f32 = 60.0;
 
 fn tile_h() -> f32 {
@@ -45,6 +53,135 @@ fn letter_h() -> f32 {
 }
 fn result_h() -> f32 {
     42.0 * crate::render::density()
+}
+
+/// A row of what was used last: a name over what it is.
+fn recent_h() -> f32 {
+    let lines = 36.0 * crate::render::text_scale().max(1.0) + 8.0;
+    lines * crate::render::density()
+}
+/// Rows of them that always get a place, and the most.
+const RECENT_LEAST: usize = 2;
+const RECENT_MOST: usize = 4;
+const RECENT_COLS: usize = 2;
+
+/// Something used lately.
+#[derive(Debug, Clone)]
+struct Recent {
+    what: RecentKind,
+    title: String,
+    detail: String,
+    /// Its name in `learn`.
+    key: String,
+}
+
+#[derive(Debug, Clone)]
+enum RecentKind {
+    App(apps::App),
+    Found(crate::find::Found),
+}
+
+/// Files that were used, by their name in `learn`: the path as it is spelled
+/// on the disk, or None when it is gone. Looked up on another thread, as a
+/// drive can take its time.
+static FILES: std::sync::Mutex<std::collections::BTreeMap<String, Option<String>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+const WM_START_FILES: u32 = WM_APP + 32;
+
+/// Whether `key` is a file's path on a drive of this PC. Programs are not:
+/// those that are apps are known as such.
+fn is_document(key: &str) -> bool {
+    let drive = key.as_bytes().get(1..3) == Some(b":\\");
+    let program = [".exe", ".lnk", ".msc", ".cpl", ".bat", ".cmd"];
+    drive && !program.iter().any(|e| key.ends_with(e))
+}
+
+/// "today", "yesterday", "5 days ago".
+fn days_text(days: i64) -> String {
+    match days {
+        ..=0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
+/// What was used last and isn't pinned in Start, newest first.
+fn recent(pins: &Pins, apps: &[apps::App]) -> Vec<Recent> {
+    let files = FILES.lock().map(|f| f.clone()).unwrap_or_default();
+    let most = RECENT_MOST * RECENT_COLS;
+    let named = |(key, last): (String, u64)| {
+        let when = days_text(crate::calendar::days_ago(last));
+        let app = apps.iter().find(|a| a.target.eq_ignore_ascii_case(&key));
+        if let Some(a) = app {
+            if pins.start_pins_of(a).next().is_some() {
+                return None;
+            }
+            return Some(Recent {
+                what: RecentKind::App(a.clone()),
+                title: a.name.clone(),
+                detail: format!("App, {when}"),
+                key,
+            });
+        }
+        let found = match files.get(&key) {
+            Some(path) => {
+                let path = path.clone()?;
+                let name = std::path::Path::new(&path).file_name()?;
+                crate::find::Found::File {
+                    name: name.to_string_lossy().into_owned(),
+                    folder: false,
+                    path,
+                }
+            }
+            None => crate::find::setting_at(&key)?,
+        };
+        let target = match &found {
+            crate::find::Found::File { path, .. } => path,
+            _ => &key,
+        };
+        if pins.is_start_pinned(target) {
+            return None;
+        }
+        Some(Recent {
+            title: found.title().into(),
+            detail: format!("{}, {when}", found.subtitle()),
+            what: RecentKind::Found(found),
+            key,
+        })
+    };
+    let all = crate::learn::latest().into_iter();
+    all.filter_map(named).take(most).collect()
+}
+
+/// Looks up the files used last; `hwnd` is told when that changed anything.
+fn look_up_files(hwnd: HWND) {
+    let keys: Vec<String> = crate::learn::latest()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| is_document(k))
+        .take(20)
+        .collect();
+    let hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("beckon-recent".into())
+        .spawn(move || {
+            let on_disk = |key: &String| {
+                let path = std::fs::canonicalize(key).ok()?;
+                let path = path.to_string_lossy();
+                // A mapped drive comes back as its share.
+                Some(match path.strip_prefix(r"\\?\UNC\") {
+                    Some(share) => format!(r"\\{share}"),
+                    None => path.strip_prefix(r"\\?\").unwrap_or(&path).into(),
+                })
+            };
+            let found = keys.into_iter().map(|k| (k.clone(), on_disk(&k))).collect();
+            let changed = FILES
+                .lock()
+                .is_ok_and(|mut f| std::mem::replace(&mut *f, found) != *f);
+            if changed {
+                util::post(util::isize_to_hwnd(hwnd), WM_START_FILES, 0, 0);
+            }
+        });
 }
 
 /// A search result.
@@ -93,6 +230,8 @@ const COMMANDS: [(Cmd, &str); 3] = [
 enum Hit {
     Pin(usize),
     App(usize),
+    /// Something used last.
+    Recent(usize),
     /// A letter heading in All apps (opens the letter grid).
     Letter,
     Jump(char),
@@ -115,6 +254,19 @@ const MEDIA_H: f32 = 56.0;
 const MEDIA_MAX: usize = 3;
 /// Where the shortcuts start in an open pin folder.
 const FOLDER_TOP: f32 = 48.0;
+
+/// Where the pins and apps, or the results, start.
+const BODY_TOP: f32 = PAD + SEARCH_H + 12.0;
+
+/// What `Start::draw` put where.
+#[derive(Default)]
+struct Drawn {
+    rects: Rects,
+    /// Height of all of All apps.
+    content_h: f32,
+    bar: crate::scrollbar::ScrollBar,
+    folder: Option<RectF>,
+}
 
 #[derive(Default)]
 struct Rects {
@@ -162,6 +314,11 @@ struct Start {
     size_px: (i32, i32),
     pins: Pins,
     apps: Vec<apps::App>,
+    recent: Vec<Recent>,
+    /// The pins are beside All apps, rather than above.
+    wide: bool,
+    /// How many rows of pins fit then.
+    wide_rows: usize,
     query: crate::textbox::TextField,
     results: Vec<Line>,
     /// Files, tabs and Settings pages for the current results.
@@ -239,6 +396,7 @@ pub fn on_apps_ready() {
     let shown = with_start(|m| {
         if m.visible {
             m.apps = apps::all();
+            m.refresh_recent();
             // They are counted by their place in the list.
             m.focus = m.focus.filter(|f| !matches!(f, Hit::App(_)));
             m.down = None;
@@ -332,6 +490,10 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
         m.folder_press = None;
         m.caret_on = true;
         m.place(at);
+        m.refresh_recent();
+        if m.wide && m.opts.recent {
+            look_up_files(m.hwnd);
+        }
         m.hwnd
     });
     let Some(hwnd) = hwnd else { return };
@@ -387,56 +549,7 @@ fn create(main: HWND) -> windows::core::Result<Start> {
             None,
         )?;
         DragAcceptFiles(hwnd, true);
-        let (user_name, user_pic) = crate::user::current();
-        Ok(Start {
-            hwnd,
-            previous: HWND::default(),
-            main,
-            surface: None,
-            dpi: 96,
-            theme: Theme::current(crate::config::ThemeMode::System, true),
-            visible: false,
-            opened_at: 0,
-            tracking: false,
-            caret_on: true,
-            work: RECT::default(),
-            size_px: (0, 0),
-            pins: Pins::default(),
-            apps: Vec::new(),
-            query: Default::default(),
-            results: Vec::new(),
-            found: Vec::new(),
-            late: Default::default(),
-            media: Default::default(),
-            search: crate::config::Search::default(),
-            selected: 0,
-            focus: None,
-            down: None,
-            scroll: 0.0,
-            coast: Default::default(),
-            bar: Default::default(),
-            wheel_part: 0.0,
-            content_h: 0.0,
-            first_result: 0,
-            results_fit: 1,
-            pin_row: 0,
-            folder_row: 0,
-            jump: false,
-            confirm: crate::footer::Confirm::default(),
-            footer: Vec::new(),
-            popup: Vec::new(),
-            opts: crate::config::Start::default(),
-            rename: None,
-            selecting: false,
-            hover: None,
-            press: None,
-            folder: None,
-            folder_press: None,
-            folder_rect: None,
-            rects: Rects::default(),
-            user_name,
-            user_pic,
-        })
+        Ok(Start::new(hwnd, main))
     }
 }
 
@@ -495,6 +608,91 @@ fn letter_of(name: &str) -> char {
 }
 
 impl Start {
+    fn new(hwnd: HWND, main: HWND) -> Start {
+        let (user_name, user_pic) = crate::user::current();
+        Start {
+            hwnd,
+            previous: HWND::default(),
+            main,
+            surface: None,
+            dpi: 96,
+            theme: Theme::current(crate::config::ThemeMode::System, true),
+            visible: false,
+            opened_at: 0,
+            tracking: false,
+            caret_on: true,
+            work: RECT::default(),
+            size_px: (0, 0),
+            pins: Pins::default(),
+            apps: Vec::new(),
+            recent: Vec::new(),
+            wide: false,
+            wide_rows: 1,
+            query: Default::default(),
+            results: Vec::new(),
+            found: Vec::new(),
+            late: Default::default(),
+            media: Default::default(),
+            search: crate::config::Search::default(),
+            selected: 0,
+            focus: None,
+            down: None,
+            scroll: 0.0,
+            coast: Default::default(),
+            bar: Default::default(),
+            wheel_part: 0.0,
+            content_h: 0.0,
+            first_result: 0,
+            results_fit: 1,
+            pin_row: 0,
+            folder_row: 0,
+            jump: false,
+            confirm: crate::footer::Confirm::default(),
+            footer: Vec::new(),
+            popup: Vec::new(),
+            opts: crate::config::Start::default(),
+            rename: None,
+            selecting: false,
+            hover: None,
+            press: None,
+            folder: None,
+            folder_press: None,
+            folder_rect: None,
+            rects: Rects::default(),
+            user_name,
+            user_pic,
+        }
+    }
+
+    /// Reads again what was used last.
+    fn refresh_recent(&mut self) {
+        self.recent = if self.wide && self.opts.recent {
+            recent(&self.pins, &self.apps)
+        } else {
+            Vec::new()
+        };
+        if matches!(self.focus, Some(Hit::Recent(_))) {
+            self.focus = None;
+        }
+    }
+
+    /// Columns of pins.
+    fn cols(&self) -> usize {
+        if self.wide {
+            WIDE_COLS
+        } else {
+            COLS
+        }
+    }
+
+    /// Whether the pins go beside the apps in a menu `w` DIPs wide.
+    fn goes_wide(&self, w: f32) -> bool {
+        self.opts.side_by_side
+            && w >= WIDE_LEAST * crate::render::text_scale().min(1.2)
+            && self.shows("pinned")
+            && self.shows("all_apps")
+    }
+
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
@@ -510,8 +708,12 @@ impl Start {
         }
         let s = self.scale();
         let gap = (10.0 * s) as i32;
-        let wp = ((self.opts.width.clamp(420, 1000) as f32 * s).round() as i32)
-            .min(self.work.right - self.work.left - 2 * gap);
+        let room = self.work.right - self.work.left - 2 * gap;
+        let width = self.opts.width.clamp(420, 1200) as f32;
+        let fits = |w: f32| ((w * s).round() as i32).min(room);
+        let wp = fits(width.max(WIDE));
+        self.wide = self.goes_wide(wp as f32 / s);
+        let wp = if self.wide { wp } else { fits(width) };
         let avail = (self.work.bottom - self.work.top) - 2 * gap;
         let hp = ((self.opts.height.clamp(400, 1200) as f32 * s).round() as i32).min(avail);
         let mid = (self.work.top + self.work.bottom) / 2;
@@ -677,8 +879,37 @@ impl Start {
         let apps = if has_apps { self.apps.len() } else { 0 };
         let page = ((self.rects.list.h / row_h()) as isize - 1).max(1);
         let first = if pins > 0 { Hit::Pin(0) } else { Hit::App(0) };
+        let cols = self.cols();
+        // As many as were drawn.
+        let recent = self.recent_shown();
+        let app = (apps > 0).then(|| Hit::App(self.first_app_shown()));
+        let right_edge =
+            |i: usize, n: usize, cols: usize| (i + 1).is_multiple_of(cols) || i + 1 == n;
         self.focus = match self.focus {
-            Some(Hit::Pin(i)) if i < pins => match grid_step(i, pins, COLS, go) {
+            // Side by side, Left and Right go over to the other side.
+            Some(Hit::Pin(i)) if self.wide && go == Go::Right && right_edge(i, pins, cols) => {
+                app.or(Some(Hit::Pin(i)))
+            }
+            Some(Hit::Recent(i))
+                if go == Go::Right && right_edge(i, recent, RECENT_COLS) && app.is_some() =>
+            {
+                app
+            }
+            Some(Hit::App(_)) if self.wide && go == Go::Left => Some(first),
+            Some(Hit::Pin(i))
+                if recent > 0
+                    && matches!(go, Go::Down | Go::Next | Go::PageDown)
+                    && grid_step(i, pins, cols, go).is_none() =>
+            {
+                Some(Hit::Recent(0))
+            }
+            Some(Hit::Recent(i)) if i < recent => match grid_step(i, recent, RECENT_COLS, go) {
+                Some(to) => Some(Hit::Recent(to)),
+                None if matches!(go, Go::Up | Go::Back) => pins.checked_sub(1).map(Hit::Pin),
+                None => app.or(Some(Hit::Recent(i))),
+            },
+            Some(Hit::App(0)) if recent > 0 && go == Go::Back => Some(Hit::Recent(recent - 1)),
+            Some(Hit::Pin(i)) if i < pins => match grid_step(i, pins, cols, go) {
                 Some(to) => Some(Hit::Pin(to)),
                 None if matches!(go, Go::Up | Go::Back) => None, // up into the search box
                 None if apps > 0 => Some(Hit::App(0)),
@@ -702,6 +933,22 @@ impl Start {
         self.show_focus();
     }
 
+    /// How many things used last are on the screen.
+    fn recent_shown(&self) -> usize {
+        let shown = |(_, h): &&(RectF, Hit)| matches!(h, Hit::Recent(_));
+        self.rects.items.iter().filter(shown).count()
+    }
+
+    /// The first app in view.
+    fn first_app_shown(&self) -> usize {
+        let whole = |r: &RectF| r.h >= row_h() - 1.0;
+        let app = |(r, h): &(RectF, Hit)| match h {
+            Hit::App(i) if whole(r) => Some(*i),
+            _ => None,
+        };
+        self.rects.items.iter().find_map(app).unwrap_or(0)
+    }
+
     /// Scrolls what the arrow keys are on into view.
     fn show_focus(&mut self) {
         let into = |first: usize, fit: usize, row: usize| {
@@ -709,7 +956,7 @@ impl Start {
         };
         match self.focus {
             Some(Hit::Pin(i)) => {
-                self.pin_row = into(self.pin_row, self.grid_rows(), i / COLS);
+                self.pin_row = into(self.pin_row, self.grid_rows(), i / self.cols());
             }
             Some(Hit::FolderItem(j)) => {
                 let n = self.folder.and_then(|f| self.pins.start.get(f));
@@ -763,8 +1010,12 @@ impl Start {
         if !has("pinned") {
             return 0;
         }
-        let most = if has("all_apps") { 3 } else { 6 };
-        self.pins.start.len().div_ceil(COLS).clamp(1, most)
+        let most = match has("all_apps") {
+            _ if self.wide => self.wide_rows.max(1),
+            true => 3,
+            false => 6,
+        };
+        self.pins.start.len().div_ceil(self.cols()).clamp(1, most)
     }
 
     /// Scrolls the selected search result into view.
@@ -852,17 +1103,19 @@ impl Start {
     /// The pin slot under a point in the grid.
     fn slot_at(&self, x: f32, y: f32) -> usize {
         let g = self.rects.grid;
-        let tw = g.w / COLS as f32;
-        let col = ((x - g.x) / tw).floor().clamp(0.0, COLS as f32 - 1.0) as usize;
+        let cols = self.cols();
+        let tw = g.w / cols as f32;
+        let col = ((x - g.x) / tw).floor().clamp(0.0, cols as f32 - 1.0) as usize;
         let row = ((y - g.y) / tile_h()).floor().max(0.0) as usize + self.pin_row;
-        (row * COLS + col).min(self.pins.start.len().saturating_sub(1))
+        (row * cols + col).min(self.pins.start.len().saturating_sub(1))
     }
 
     /// True when the point is in the middle part of a grid slot (where a drop
     /// makes a folder rather than moving the pin).
     fn slot_middle(&self, x: f32, y: f32) -> bool {
         let g = self.rects.grid;
-        let tw = g.w / COLS as f32;
+        let cols = self.cols();
+        let tw = g.w / cols as f32;
         let th = tile_h();
         if tw <= 0.0 || x < g.x || y < g.y {
             return false;
@@ -944,6 +1197,64 @@ impl Start {
         }
     }
 
+    /// What was used last, as much as fits in `area`, under a heading.
+    fn draw_recent(
+        &self,
+        p: &Painter,
+        area: RectF,
+        state: &impl Fn(Hit, RectF),
+        rects: &mut Rects,
+    ) {
+        let theme = self.theme;
+        let rows = ((area.h - HEADER_H) / recent_h()).max(0.0) as usize;
+        let rows = rows.min(RECENT_MOST);
+        if self.recent.is_empty() || rows == 0 {
+            return;
+        }
+        let head = RectF::new(area.x + 8.0, area.y, 200.0, HEADER_H);
+        p.text("Recent", head, 13.0, 600, false, theme.text);
+        let cw = area.w / RECENT_COLS as f32;
+        let scale = crate::render::text_scale().max(1.0);
+        for (i, it) in self.recent.iter().enumerate().take(rows * RECENT_COLS) {
+            let r = RectF::new(
+                area.x + (i % RECENT_COLS) as f32 * cw + 2.0,
+                area.y + HEADER_H + (i / RECENT_COLS) as f32 * recent_h() + 1.0,
+                cw - 4.0,
+                recent_h() - 2.0,
+            );
+            state(Hit::Recent(i), r);
+            rects.items.push((r, Hit::Recent(i)));
+            let ir = RectF::new(r.x + 8.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+            let (bmp, glyph) = match &it.what {
+                RecentKind::App(a) => (
+                    crate::icons::for_target(&a.target, true, p.px(ir.w)),
+                    '\u{E8A5}',
+                ),
+                RecentKind::Found(f) => (
+                    match f {
+                        crate::find::Found::File { path, .. } => {
+                            crate::icons::for_target(path, true, p.px(ir.w))
+                        }
+                        _ => None,
+                    },
+                    f.glyph(),
+                ),
+            };
+            match bmp {
+                Some(b) => p.bitmap(&b, ir, 1.0),
+                None => p.glyph(glyph, ir, 17.0, theme.text),
+            }
+            let x = ir.x + ir.w + 12.0;
+            let tw = r.x + r.w - 8.0 - x;
+            let (big, small) = (19.0 * scale, 16.0 * scale);
+            let y = r.y + (r.h - big - small) / 2.0;
+            let name = RectF::new(x, y, tw, big);
+            p.text(&it.title, name, 13.0, 400, false, theme.text);
+            let what = RectF::new(x, y + big, tw, small);
+            p.text(&it.detail, what, 11.5, 400, false, theme.text_dim);
+        }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.rects
             .items
@@ -960,7 +1271,30 @@ impl Start {
                 return true;
             }
         }
-        let (w, h) = self.size_dips();
+        let playing = self.settle();
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
+        let mut drawn = Drawn::default();
+        let ok = surface.draw(self.dpi as f32, |p| drawn = self.draw(p, &playing));
+        self.take_drawn(drawn);
+        ok
+    }
+
+    /// Notes where everything was drawn.
+    fn take_drawn(&mut self, drawn: Drawn) {
+        self.folder_rect = drawn.folder;
+        if self.query.trim().is_empty() && !self.jump {
+            self.content_h = drawn.content_h;
+        }
+        self.rects = drawn.rects;
+        self.bar = drawn.bar;
+    }
+
+    /// Works out how much fits of everything, before drawing. Returns the
+    /// players to show.
+    fn settle(&mut self) -> Vec<crate::media::NowPlaying> {
+        let (_, h) = self.size_dips();
         let mut playing = if self.opts.show_media {
             self.media.list()
         } else {
@@ -968,23 +1302,47 @@ impl Start {
         };
         // The players sit above the footer; the pinned grid goes first where
         // there isn't room for both.
-        let body_top = PAD + SEARCH_H + 12.0;
-        let grid_bottom = body_top + HEADER_H + self.grid_rows() as f32 * tile_h();
+        let recent_h = match self.recent.len().div_ceil(RECENT_COLS).min(RECENT_LEAST) {
+            0 => 0.0,
+            rows => HEADER_H + rows as f32 * recent_h(),
+        };
+        let pin_rows = self.pins.start.len().div_ceil(self.cols()).max(1);
+        // Beside All apps there is room for more rows of pins.
+        self.wide_rows = pin_rows.min(2);
+        let grid_bottom = BODY_TOP + HEADER_H + self.grid_rows() as f32 * tile_h() + recent_h;
         let room = ((h - FOOTER_H - grid_bottom) / MEDIA_H).max(0.0) as usize;
         playing.truncate(MEDIA_MAX.min(room));
+        let body_h = h - FOOTER_H - playing.len() as f32 * MEDIA_H - BODY_TOP;
+        self.wide_rows = ((body_h - HEADER_H - recent_h) / tile_h()).max(1.0) as usize;
         let grid_rows = self.grid_rows();
-        let pin_rows = self.pins.start.len().div_ceil(COLS);
         self.pin_row = self.pin_row.min(pin_rows.saturating_sub(grid_rows));
-        let pin_row = self.pin_row;
-        let results_h = h - FOOTER_H - playing.len() as f32 * MEDIA_H - body_top;
-        let fit = (results_h / result_h()).max(1.0) as usize;
+        let fit = (body_h / result_h()).max(1.0) as usize;
         if std::mem::replace(&mut self.results_fit, fit) != fit {
             self.show_selected();
         }
         self.first_result = self
             .first_result
             .min(self.results.len().saturating_sub(fit));
-        let first_result = self.first_result;
+        let (_, rows, fit) = self.folder_grid(self.open_folder().map_or(0, |f| f.items.len()));
+        self.folder_row = match self.open_folder() {
+            Some(_) => self.folder_row.min(rows - fit),
+            None => 0,
+        };
+        playing
+    }
+
+    /// The pin folder that is open over the menu.
+    fn open_folder(&self) -> Option<&Pin> {
+        self.pins.start.get(self.folder?).filter(|p| p.group)
+    }
+
+    /// Draws the menu, after `settle`.
+    fn draw(&self, p: &Painter, playing: &[crate::media::NowPlaying]) -> Drawn {
+        let (w, h) = self.size_dips();
+        let body_top = BODY_TOP;
+        let (cols, grid_rows, pin_row) = (self.cols(), self.grid_rows(), self.pin_row);
+        let pin_rows = self.pins.start.len().div_ceil(cols);
+        let (fit, first_result) = (self.results_fit, self.first_result);
         let theme = self.theme;
         let panel = theme.surface((0x202020, 0.86), (0xF3F3F3, 0.88));
         let panel = crate::panel::fill(panel, theme.dark);
@@ -999,9 +1357,6 @@ impl Start {
             Rgba::hex(0x000000, 0.04)
         };
         let list_rows = self.list_rows();
-        let Some(surface) = self.surface.as_ref() else {
-            return true;
-        };
         let mut rects = Rects::default();
         let mut content_h = 0.0;
         let mut bar = self.bar;
@@ -1010,15 +1365,9 @@ impl Start {
         let focus = self.focus;
         let press = self.press.as_ref().map(|p| (p.pin, p.dragging, p.to));
         let onto = self.press.as_ref().and_then(|p| p.onto);
-        let folder = self
-            .folder
-            .and_then(|i| self.pins.start.get(i).filter(|p| p.group).cloned());
-        let (cols, folder_rows, folder_fit) =
-            self.folder_grid(folder.as_ref().map_or(0, |f| f.items.len()));
-        self.folder_row = match folder {
-            Some(_) => self.folder_row.min(folder_rows - folder_fit),
-            None => 0,
-        };
+        let folder = self.open_folder();
+        let (folder_cols, folder_rows, folder_fit) =
+            self.folder_grid(folder.map_or(0, |f| f.items.len()));
         let folder_row = self.folder_row;
         let folder_drag = self
             .folder_press
@@ -1026,7 +1375,7 @@ impl Start {
             .filter(|f| f.dragging)
             .map(|f| f.item);
         let mut folder_rect = None;
-        let ok = surface.draw(self.dpi as f32, |p| {
+        {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
             let state = |hit: Hit, r: RectF| {
@@ -1046,7 +1395,12 @@ impl Start {
                 1.0,
                 theme.accent,
             );
-            p.glyph('\u{E721}', RectF::new(sb.x + 6.0, sb.y, 28.0, sb.h), 13.0, theme.text_dim);
+            p.glyph(
+                '\u{E721}',
+                RectF::new(sb.x + 6.0, sb.y, 28.0, sb.h),
+                13.0,
+                theme.text_dim,
+            );
             let tr = RectF::new(sb.x + 38.0, sb.y, sb.w - 52.0, sb.h);
             let hint = if self.rename.is_some() {
                 "Type a new name, then press Enter"
@@ -1055,7 +1409,14 @@ impl Start {
             };
             let field = self.field();
             if self.rename.is_some() {
-                p.text("Rename:", RectF::new(tr.x, tr.y, 70.0, tr.h), 13.0, 600, false, theme.text_dim);
+                p.text(
+                    "Rename:",
+                    RectF::new(tr.x, tr.y, 70.0, tr.h),
+                    13.0,
+                    600,
+                    false,
+                    theme.text_dim,
+                );
             }
             let tr = if self.rename.is_some() {
                 RectF::new(tr.x + 70.0, tr.y, tr.w - 70.0, tr.h)
@@ -1095,7 +1456,12 @@ impl Start {
                     );
                 }
                 for (i, line) in self.results.iter().enumerate().skip(first_result) {
-                    let Line { res, title, detail, kind } = line;
+                    let Line {
+                        res,
+                        title,
+                        detail,
+                        kind,
+                    } = line;
                     if y + result_h() > body_bottom {
                         break;
                     }
@@ -1103,18 +1469,33 @@ impl Start {
                     y += result_h();
                     if i == self.selected {
                         p.fill_round_rect(r, 6.0, theme.hover);
-                        p.fill_round_rect(RectF::new(r.x, r.y + 12.0, 3.0, r.h - 24.0), 1.5, theme.accent);
+                        p.fill_round_rect(
+                            RectF::new(r.x, r.y + 12.0, 3.0, r.h - 24.0),
+                            1.5,
+                            theme.accent,
+                        );
                     } else {
                         state(Hit::Result(i), r);
                     }
                     let ir = RectF::new(r.x + 12.0, r.y + (r.h - 22.0) / 2.0, 22.0, 22.0);
                     let bmp = match res {
-                        Res::Pin(j) => self.pins.start.get(*j).and_then(|pin| for_shortcut(&pin.target, p.px(ir.w))),
-                        Res::App(j) => self.apps.get(*j).and_then(|a| crate::icons::for_target(&a.target, true, p.px(ir.w))),
-                        Res::Window(hw) => crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(ir.w)),
+                        Res::Pin(j) => self
+                            .pins
+                            .start
+                            .get(*j)
+                            .and_then(|pin| for_shortcut(&pin.target, p.px(ir.w))),
+                        Res::App(j) => self
+                            .apps
+                            .get(*j)
+                            .and_then(|a| crate::icons::for_target(&a.target, true, p.px(ir.w))),
+                        Res::Window(hw) => {
+                            crate::icons::for_window(util::isize_to_hwnd(*hw), p.px(ir.w))
+                        }
                         Res::Command(_) => None,
                         Res::Found(j) => match self.found.get(*j) {
-                            Some(crate::find::Found::File { path, .. }) => crate::icons::for_target(path, true, p.px(ir.w)),
+                            Some(crate::find::Found::File { path, .. }) => {
+                                crate::icons::for_target(path, true, p.px(ir.w))
+                            }
                             Some(crate::find::Found::Tab { hwnd, .. }) => {
                                 crate::icons::for_window(util::isize_to_hwnd(*hwnd), p.px(ir.w))
                             }
@@ -1128,8 +1509,14 @@ impl Start {
                                 Res::Command(Cmd::TaskManager) => '\u{E9D9}',
                                 Res::Command(Cmd::BeckonSettings) => crate::gear::GLYPH,
                                 Res::Command(_) => '\u{E713}',
-                                Res::Pin(j) => self.pins.start.get(*j).map_or('\u{E8A5}', |pin| shortcut_glyph(&pin.target)),
-                                Res::Found(j) => self.found.get(*j).map_or('\u{E8A5}', |f| f.glyph()),
+                                Res::Pin(j) => self
+                                    .pins
+                                    .start
+                                    .get(*j)
+                                    .map_or('\u{E8A5}', |pin| shortcut_glyph(&pin.target)),
+                                Res::Found(j) => {
+                                    self.found.get(*j).map_or('\u{E8A5}', |f| f.glyph())
+                                }
                                 _ => '\u{E8A5}',
                             };
                             p.glyph(g, ir, 16.0, theme.text);
@@ -1137,12 +1524,33 @@ impl Start {
                     }
                     let tx = ir.x + ir.w + 12.0;
                     let tw = r.x + r.w - 100.0 - tx;
-                    p.text(title, RectF::new(tx, r.y, tw, r.h), 13.0, 400, false, theme.text);
+                    p.text(
+                        title,
+                        RectF::new(tx, r.y, tw, r.h),
+                        13.0,
+                        400,
+                        false,
+                        theme.text,
+                    );
                     let dx = p.measure(title, 13.0, 400).ceil() + 12.0;
                     if !detail.is_empty() && tw - dx > 40.0 {
-                        p.text(detail, RectF::new(tx + dx, r.y, tw - dx, r.h), 11.5, 400, false, theme.text_dim);
+                        p.text(
+                            detail,
+                            RectF::new(tx + dx, r.y, tw - dx, r.h),
+                            11.5,
+                            400,
+                            false,
+                            theme.text_dim,
+                        );
                     }
-                    p.text(kind, RectF::new(r.x + r.w - 96.0, r.y, 84.0, r.h), 11.5, 400, false, theme.text_dim);
+                    p.text(
+                        kind,
+                        RectF::new(r.x + r.w - 96.0, r.y, 84.0, r.h),
+                        11.5,
+                        400,
+                        false,
+                        theme.text_dim,
+                    );
                     rects.items.push((r, Hit::Result(i)));
                 }
                 p.scroll_thumb(
@@ -1157,12 +1565,32 @@ impl Start {
                 let show_pinned = self.shows("pinned");
                 let show_apps = self.shows("all_apps");
                 if show_pinned {
-                    p.text("Pinned", RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                    p.text(
+                        "Pinned",
+                        RectF::new(PAD + 8.0, body_top, 200.0, HEADER_H),
+                        13.0,
+                        600,
+                        false,
+                        theme.text,
+                    );
                 }
-                let gy = if show_pinned { body_top + HEADER_H } else { body_top - 8.0 };
-                let gw = w - 2.0 * PAD;
-                let tw = gw / COLS as f32;
-                let n = if show_pinned { self.pins.start.len() } else { 0 };
+                let gy = if show_pinned {
+                    body_top + HEADER_H
+                } else {
+                    body_top - 8.0
+                };
+                let full = w - 2.0 * PAD;
+                let gw = if self.wide {
+                    (full * WIDE_PINS).floor()
+                } else {
+                    full
+                };
+                let tw = gw / cols as f32;
+                let n = if show_pinned {
+                    self.pins.start.len()
+                } else {
+                    0
+                };
                 rects.grid = RectF::new(PAD, gy, gw, grid_rows as f32 * tile_h());
                 if show_pinned && n == 0 {
                     p.text(
@@ -1180,11 +1608,16 @@ impl Start {
                     let item = order.remove(from);
                     order.insert(to.min(order.len()), item);
                 }
-                for (slot, &i) in order.iter().enumerate().skip(pin_row * COLS).take(COLS * grid_rows) {
+                for (slot, &i) in order
+                    .iter()
+                    .enumerate()
+                    .skip(pin_row * cols)
+                    .take(cols * grid_rows)
+                {
                     let pin = &self.pins.start[i];
                     let r = RectF::new(
-                        PAD + (slot % COLS) as f32 * tw + 2.0,
-                        gy + (slot / COLS - pin_row) as f32 * tile_h() + 2.0,
+                        PAD + (slot % cols) as f32 * tw + 2.0,
+                        gy + (slot / cols - pin_row) as f32 * tile_h() + 2.0,
                         tw - 4.0,
                         tile_h() - 4.0,
                     );
@@ -1204,13 +1637,8 @@ impl Start {
                         draw_folder_icon(p, ir, pin, &theme);
                     } else {
                         match for_shortcut(&pin.target, p.px(ir.w)) {
-                        Some(b) => p.bitmap(&b, ir, 1.0),
-                        None => p.glyph(
-                            shortcut_glyph(&pin.target),
-                            ir,
-                            24.0,
-                            theme.text,
-                        ),
+                            Some(b) => p.bitmap(&b, ir, 1.0),
+                            None => p.glyph(shortcut_glyph(&pin.target), ir, 24.0, theme.text),
                         }
                     }
                     p.text(
@@ -1226,36 +1654,91 @@ impl Start {
                 }
 
                 p.scroll_thumb(
-                    RectF::new(w - 5.0, gy, 3.0, rects.grid.h),
+                    RectF::new(
+                        if self.wide { PAD + gw + 3.0 } else { w - 5.0 },
+                        gy,
+                        3.0,
+                        rects.grid.h,
+                    ),
                     pin_row as f32,
                     grid_rows as f32,
                     pin_rows as f32,
                     theme.text_dim.with_alpha(0.6),
                 );
 
-                // All apps.
-                let ly = gy + grid_rows as f32 * tile_h() + 8.0;
+                // All apps, beside the pins or below them.
+                let under = gy + grid_rows as f32 * tile_h();
+                let (lx, ly) = if self.wide {
+                    let x = PAD + gw + WIDE_GAP;
+                    let line = RectF::new(
+                        x - WIDE_GAP / 2.0 + 2.0,
+                        body_top + 4.0,
+                        1.0,
+                        body_bottom - body_top - 12.0,
+                    );
+                    p.fill_round_rect(line, 0.0, theme.bar_border);
+                    self.draw_recent(
+                        p,
+                        RectF::new(PAD, under, gw, body_bottom - under),
+                        &state,
+                        &mut rects,
+                    );
+                    (x, body_top)
+                } else {
+                    (PAD, under + 8.0)
+                };
                 if show_apps {
-                    p.text("All apps", RectF::new(PAD + 8.0, ly, 200.0, HEADER_H), 13.0, 600, false, theme.text);
+                    p.text(
+                        "All apps",
+                        RectF::new(lx + 8.0, ly, 200.0, HEADER_H),
+                        13.0,
+                        600,
+                        false,
+                        theme.text,
+                    );
                 }
-                let list_h = if show_apps { (body_bottom - 8.0 - (ly + HEADER_H)).max(0.0) } else { 0.0 };
-                let list = RectF::new(PAD, ly + HEADER_H, w - 2.0 * PAD, list_h);
+                let list_h = if show_apps {
+                    (body_bottom - 8.0 - (ly + HEADER_H)).max(0.0)
+                } else {
+                    0.0
+                };
+                let list = RectF::new(lx, ly + HEADER_H, w - PAD - lx, list_h);
                 rects.list = list;
                 if self.jump && show_apps {
                     // Letter grid: jump to a letter.
                     let letters: Vec<char> = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
-                    let present: Vec<char> = list_rows.iter().filter(|(_, a)| a.is_none()).map(|(l, _)| *l).collect();
-                    let cols = 7usize;
+                    let present: Vec<char> = list_rows
+                        .iter()
+                        .filter(|(_, a)| a.is_none())
+                        .map(|(l, _)| *l)
+                        .collect();
+                    let cols = if self.wide { 5usize } else { 7 };
                     let cw = (list.w / cols as f32).min(64.0);
                     let x0 = list.x + (list.w - cw * cols as f32) / 2.0;
                     for (i, l) in letters.iter().enumerate() {
-                        let r = RectF::new(x0 + (i % cols) as f32 * cw + 2.0, list.y + 8.0 + (i / cols) as f32 * 44.0, cw - 4.0, 40.0);
+                        let r = RectF::new(
+                            x0 + (i % cols) as f32 * cw + 2.0,
+                            list.y + 8.0 + (i / cols) as f32 * 44.0,
+                            cw - 4.0,
+                            40.0,
+                        );
                         let on = present.contains(l);
                         if on {
                             state(Hit::Jump(*l), r);
                             rects.items.push((r, Hit::Jump(*l)));
                         }
-                        p.text(&l.to_string(), r, 15.0, 600, true, if on { theme.text } else { theme.text_dim.with_alpha(0.35) });
+                        p.text(
+                            &l.to_string(),
+                            r,
+                            15.0,
+                            600,
+                            true,
+                            if on {
+                                theme.text
+                            } else {
+                                theme.text_dim.with_alpha(0.35)
+                            },
+                        );
                     }
                 } else {
                     p.push_clip(list);
@@ -1267,33 +1750,63 @@ impl Start {
                         if r.y + r.h < list.y || r.y > list.y + list.h {
                             continue;
                         }
-                        let visible = RectF::new(r.x, r.y.max(list.y), r.w, (r.y + r.h).min(list.y + list.h) - r.y.max(list.y));
+                        let visible = RectF::new(
+                            r.x,
+                            r.y.max(list.y),
+                            r.w,
+                            (r.y + r.h).min(list.y + list.h) - r.y.max(list.y),
+                        );
                         match app {
                             None => {
                                 let lr = RectF::new(r.x + 4.0, r.y + 3.0, 28.0, rh - 6.0);
                                 state(Hit::Letter, lr);
                                 p.text(&l.to_string(), lr, 13.0, 600, true, theme.accent);
-                                rects.items.push((RectF::new(lr.x, visible.y, lr.w, visible.h), Hit::Letter));
+                                rects.items.push((
+                                    RectF::new(lr.x, visible.y, lr.w, visible.h),
+                                    Hit::Letter,
+                                ));
                             }
                             Some(i) => {
                                 let a = &self.apps[*i];
                                 state(Hit::App(*i), r);
-                                let ir = RectF::new(r.x + 10.0, r.y + (rh - 22.0) / 2.0, 22.0, 22.0);
+                                let ir =
+                                    RectF::new(r.x + 10.0, r.y + (rh - 22.0) / 2.0, 22.0, 22.0);
                                 match crate::icons::for_target(&a.target, true, p.px(ir.w)) {
                                     Some(b) => p.bitmap(&b, ir, 1.0),
-                                    None => p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.3)),
+                                    None => {
+                                        p.fill_round_rect(ir, 4.0, theme.text_dim.with_alpha(0.3))
+                                    }
                                 }
-                                p.text(&a.name, RectF::new(ir.x + 34.0, r.y, r.w - 60.0, rh), 13.0, 400, false, theme.text);
+                                p.text(
+                                    &a.name,
+                                    RectF::new(ir.x + 34.0, r.y, r.w - 60.0, rh),
+                                    13.0,
+                                    400,
+                                    false,
+                                    theme.text,
+                                );
                                 rects.items.push((visible, Hit::App(*i)));
                             }
                         }
                     }
                     content_h = y + self.scroll - list.y;
                     p.pop_clip();
-                    bar.set(RectF::new(w - 14.0, list.y, 14.0, list.h), self.scroll, list.h, content_h);
+                    bar.set(
+                        RectF::new(w - 14.0, list.y, 14.0, list.h),
+                        self.scroll,
+                        list.h,
+                        content_h,
+                    );
                     bar.draw(p, &theme);
                     if self.apps.is_empty() && show_apps {
-                        p.text("Loading apps…", RectF::new(list.x + 10.0, list.y, list.w, row_h()), 13.0, 400, false, theme.text_dim);
+                        p.text(
+                            "Loading apps…",
+                            RectF::new(list.x + 10.0, list.y, list.w, row_h()),
+                            13.0,
+                            400,
+                            false,
+                            theme.text_dim,
+                        );
                     }
                 }
             }
@@ -1311,13 +1824,30 @@ impl Start {
                 crate::media::draw_art(p, art, np.art_version, &theme);
                 let tx = art.x + art.w + 12.0;
                 let tw = info.x + info.w - tx - 4.0;
-                p.text(&np.title, RectF::new(tx, mr.y + 4.0, tw, 20.0), 13.0, 600, false, theme.text);
-                p.text(&np.artist, RectF::new(tx, mr.y + 23.0, tw, 18.0), 11.5, 400, false, theme.text_dim);
+                p.text(
+                    &np.title,
+                    RectF::new(tx, mr.y + 4.0, tw, 20.0),
+                    13.0,
+                    600,
+                    false,
+                    theme.text,
+                );
+                p.text(
+                    &np.artist,
+                    RectF::new(tx, mr.y + 23.0, tw, 18.0),
+                    11.5,
+                    400,
+                    false,
+                    theme.text_dim,
+                );
                 let mut bx = mr.x + mr.w - controls_w + 8.0;
                 let by = mr.y + (mr.h - btn) / 2.0;
                 for (cmd, g) in [
                     (crate::media::Cmd::Previous, '\u{E892}'),
-                    (crate::media::Cmd::PlayPause, crate::media::play_glyph(np.playing)),
+                    (
+                        crate::media::Cmd::PlayPause,
+                        crate::media::play_glyph(np.playing),
+                    ),
                     (crate::media::Cmd::Next, '\u{E893}'),
                 ] {
                     let r = RectF::new(bx, by, btn, btn);
@@ -1349,19 +1879,43 @@ impl Start {
                 let ur = RectF::new(PAD - 4.0, cy, 240.0, cell);
                 state(Hit::User, ur);
                 let pic = RectF::new(ur.x + 6.0, ur.y + 6.0, 28.0, 28.0);
-                match self.user_pic.as_deref().and_then(|f| crate::icons::for_target(f, false, p.px(pic.w))) {
+                match self
+                    .user_pic
+                    .as_deref()
+                    .and_then(|f| crate::icons::for_target(f, false, p.px(pic.w)))
+                {
                     Some(b) => p.bitmap(&b, pic, 1.0),
                     None => {
-                        p.fill_circle(pic.x + 14.0, pic.y + 14.0, 14.0, theme.text_dim.with_alpha(0.25));
+                        p.fill_circle(
+                            pic.x + 14.0,
+                            pic.y + 14.0,
+                            14.0,
+                            theme.text_dim.with_alpha(0.25),
+                        );
                         p.glyph('\u{E77B}', pic, 14.0, theme.text);
                     }
                 }
-                p.text(&self.user_name, RectF::new(pic.x + 38.0, ur.y, ur.w - 50.0, ur.h), 13.0, 400, false, theme.text);
+                p.text(
+                    &self.user_name,
+                    RectF::new(pic.x + 38.0, ur.y, ur.w - 50.0, ur.h),
+                    13.0,
+                    400,
+                    false,
+                    theme.text,
+                );
                 rects.items.push((ur, Hit::User));
             }
             let area = RectF::new(PAD, fr.y, w - 2.0 * PAD, FOOTER_H);
-            let (icons, menu_rect) =
-                crate::footer::draw(p, area, &self.footer, footer_hover, &self.confirm, &theme, PAD + 4.0, menu);
+            let (icons, menu_rect) = crate::footer::draw(
+                p,
+                area,
+                &self.footer,
+                footer_hover,
+                &self.confirm,
+                &theme,
+                PAD + 4.0,
+                menu,
+            );
             for (r, it) in icons {
                 rects.items.push((r, Hit::Footer(it)));
             }
@@ -1370,23 +1924,36 @@ impl Start {
             }
 
             // An open pin folder: a panel over the menu with its shortcuts.
-            if let Some(f) = &folder {
+            if let Some(f) = folder {
                 // Everything underneath is out of reach while it is open.
                 rects.items.clear();
                 p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, Rgba::hex(0x000000, 0.35));
                 let tw = ((w - 2.0 * PAD - 48.0) / COLS as f32).min(110.0);
-                let pw = cols as f32 * tw + 24.0;
+                let pw = folder_cols as f32 * tw + 24.0;
                 let ph = FOLDER_TOP + folder_fit as f32 * tile_h() + 16.0;
                 let pr = RectF::new((w - pw) / 2.0, (h - ph) / 2.0 - 20.0, pw, ph);
                 let bg = theme.raised(0x2B2B2B, 0xF3F3F3);
                 p.fill_round_rect(pr, 10.0, bg);
                 p.stroke_round_rect(pr, 10.0, theme.bar_border, 1.0);
-                p.text(&f.name, RectF::new(pr.x + 16.0, pr.y + 8.0, pr.w - 32.0, 32.0), 14.0, 600, false, theme.text);
+                p.text(
+                    &f.name,
+                    RectF::new(pr.x + 16.0, pr.y + 8.0, pr.w - 32.0, 32.0),
+                    14.0,
+                    600,
+                    false,
+                    theme.text,
+                );
                 rects.items.push((pr, Hit::FolderPanel));
-                for (j, it) in f.items.iter().enumerate().skip(folder_row * cols).take(folder_fit * cols) {
+                for (j, it) in f
+                    .items
+                    .iter()
+                    .enumerate()
+                    .skip(folder_row * folder_cols)
+                    .take(folder_fit * folder_cols)
+                {
                     let r = RectF::new(
-                        pr.x + 12.0 + (j % cols) as f32 * tw + 2.0,
-                        pr.y + FOLDER_TOP + (j / cols - folder_row) as f32 * tile_h() + 2.0,
+                        pr.x + 12.0 + (j % folder_cols) as f32 * tw + 2.0,
+                        pr.y + FOLDER_TOP + (j / folder_cols - folder_row) as f32 * tile_h() + 2.0,
                         tw - 4.0,
                         tile_h() - 4.0,
                     );
@@ -1400,11 +1967,23 @@ impl Start {
                         Some(b) => p.bitmap(&b, ir, 1.0),
                         None => p.glyph(shortcut_glyph(&it.target), ir, 24.0, theme.text),
                     }
-                    p.text(&it.name, RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0), 12.0, 400, true, theme.text);
+                    p.text(
+                        &it.name,
+                        RectF::new(r.x + 4.0, r.y + 50.0, r.w - 8.0, 22.0),
+                        12.0,
+                        400,
+                        true,
+                        theme.text,
+                    );
                     rects.items.push((r, Hit::FolderItem(j)));
                 }
                 p.scroll_thumb(
-                    RectF::new(pr.x + pr.w - 6.0, pr.y + FOLDER_TOP, 3.0, folder_fit as f32 * tile_h()),
+                    RectF::new(
+                        pr.x + pr.w - 6.0,
+                        pr.y + FOLDER_TOP,
+                        3.0,
+                        folder_fit as f32 * tile_h(),
+                    ),
                     folder_row as f32,
                     folder_fit as f32,
                     folder_rows as f32,
@@ -1422,19 +2001,18 @@ impl Start {
                 }
                 folder_rect = Some(pr);
             }
-        });
-        self.folder_rect = folder_rect;
-        if self.query.trim().is_empty() && !self.jump {
-            self.content_h = content_h;
         }
-        self.rects = rects;
-        self.bar = bar;
-        ok
+        Drawn {
+            rects,
+            content_h,
+            bar,
+            folder: folder_rect,
+        }
     }
 }
 
 /// A folder's icon: up to four of its shortcuts' icons in a 2x2 grid.
-fn draw_folder_icon(p: &crate::render::Painter, ir: RectF, pin: &Pin, theme: &Theme) {
+fn draw_folder_icon(p: &Painter, ir: RectF, pin: &Pin, theme: &Theme) {
     let bg = if theme.dark {
         Rgba::hex(0xFFFFFF, 0.10)
     } else {
@@ -1531,6 +2109,16 @@ fn activate(hit: Hit) {
             if let Some(a) = app {
                 hide();
                 apps::launch(&a);
+            }
+        }
+        Hit::Recent(i) => {
+            let it = with_start(|m| m.recent.get(i).cloned()).flatten();
+            if let Some(it) = it {
+                hide();
+                match it.what {
+                    RecentKind::App(a) => apps::launch(&a),
+                    RecentKind::Found(f) => f.open(),
+                }
             }
         }
         Hit::Result(i) => {
@@ -1642,6 +2230,11 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     const LOCATION: usize = 7;
     const PIN_BAR: usize = 8;
     const UNPIN_BAR: usize = 9;
+    const FORGET: usize = 11;
+    let used = match hit {
+        Hit::Recent(i) => with_start(|m| m.recent.get(i).map(|r| r.key.clone())).flatten(),
+        _ => None,
+    };
     let info = with_start(|m| {
         // With its place, if it is pinned.
         let known = |p: Pin| {
@@ -1652,6 +2245,17 @@ fn context_menu(hwnd: HWND, hit: Hit) {
         match hit {
             Hit::Pin(i) => m.pins.start.get(i).map(|p| (p.clone(), Some(i))),
             Hit::App(i) => m.apps.get(i).map(|a| known(pins::for_app(a))),
+            Hit::Recent(i) => m.recent.get(i).map(|r| match &r.what {
+                RecentKind::App(a) => known(pins::for_app(a)),
+                RecentKind::Found(crate::find::Found::File { path, .. }) => {
+                    known(pins::for_path(path))
+                }
+                RecentKind::Found(_) => known(Pin {
+                    name: r.title.clone(),
+                    target: r.key.clone(),
+                    ..Default::default()
+                }),
+            }),
             Hit::Result(i) => match m.results.get(i).map(|l| &l.res) {
                 Some(Res::Pin(j)) => m.pins.start.get(*j).map(|p| (p.clone(), Some(*j))),
                 Some(Res::App(j)) => m.apps.get(*j).map(|a| known(pins::for_app(a))),
@@ -1669,14 +2273,16 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     .flatten();
     let Some((pin, pinned_at)) = info else { return };
     let count = with_start(|m| m.pins.start.len()).unwrap_or(0);
-    let is_file =
-        !pin.target.to_ascii_lowercase().starts_with("shell:") && !pins::is_url(&pin.target);
+    let is_page = pin.target.to_ascii_lowercase().starts_with("ms-");
+    let is_file = !is_page
+        && !pin.target.to_ascii_lowercase().starts_with("shell:")
+        && !pins::is_url(&pin.target);
     use crate::popup::{icons, Image, Item};
     let mut items = Vec::new();
     let open = Item::header(OPEN, &pin.name);
     items.push(if pin.group {
         open.icon(icons::FOLDER)
-    } else if pins::is_url(&pin.target) {
+    } else if is_page || pins::is_url(&pin.target) {
         open.icon(icons::OPEN)
     } else {
         open.image(Image::Target(pin.target.clone()))
@@ -1707,6 +2313,9 @@ fn context_menu(hwnd: HWND, hit: Hit) {
     if is_file && !pin.group {
         items.push(Item::new(LOCATION, "Open file location").icon(icons::FOLDER_OPEN));
     }
+    if used.is_some() {
+        items.push(Item::new(FORGET, "Remove from Recent").icon(icons::UNPIN));
+    }
     let Some(theme) = with_start(|m| m.theme) else {
         return;
     };
@@ -1728,6 +2337,11 @@ fn context_menu(hwnd: HWND, hit: Hit) {
         OPEN => {
             hide();
             pins::launch(&pin);
+        }
+        FORGET => {
+            crate::learn::forget_one(&used.unwrap_or_default());
+            with_start(|m| m.refresh_recent());
+            paint();
         }
         UNGROUP => {
             if let Some(i) = pinned_at {
@@ -1753,6 +2367,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 if m.pins.add_start(pin.clone()) {
                     m.pins.save_start();
                 }
+                m.refresh_recent();
                 m.rebuild_results();
             });
             paint();
@@ -1762,6 +2377,7 @@ fn context_menu(hwnd: HWND, hit: Hit) {
                 m.pins = Pins::load();
                 m.pins.remove_start(&pin.target);
                 m.pins.save_start();
+                m.refresh_recent();
                 m.rebuild_results();
             });
             paint();
@@ -1900,6 +2516,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 true
             });
             if got == Some(true) {
+                paint();
+            }
+            LRESULT(0)
+        }
+        WM_START_FILES => {
+            let shown = with_start(|m| {
+                m.refresh_recent();
+                // Others are in their places now.
+                m.down = None;
+                m.visible
+            });
+            if shown == Some(true) {
                 paint();
             }
             LRESULT(0)
@@ -2377,5 +3005,129 @@ mod tests {
         assert_eq!(step(7, 5, 10, false), 9);
         assert_eq!(step(2, -5, 10, false), 0);
         assert_eq!(step(0, 1, 0, true), 0);
+    }
+
+    fn filled(w: i32, h: i32) -> Start {
+        let none = HWND::default();
+        let mut m = Start::new(none, none);
+        m.theme = Theme::current(crate::config::ThemeMode::Dark, true);
+        m.opts.show_media = false;
+        m.user_name = "Your name".into();
+        m.size_px = (w, h);
+        m.wide = m.goes_wide(w as f32);
+        m.footer = vec![crate::footer::Item::Lock, crate::footer::Item::Settings];
+        let pin = |i: usize| Pin {
+            name: format!("Pin {i}"),
+            target: format!(r"C:\pin{i}.exe"),
+            ..Default::default()
+        };
+        m.pins.start = (1..=13).map(pin).collect();
+        let app = |n: &str| apps::App {
+            name: n.into(),
+            target: format!("{n}.app"),
+            id: Default::default(),
+        };
+        let names = [
+            "Archive tool",
+            "Audio editor",
+            "Backup",
+            "Blender",
+            "Books",
+            "Calculator",
+            "Calendar",
+            "Camera",
+            "Chess",
+            "Discord",
+            "Editor",
+            "Files",
+            "Games",
+            "Music",
+            "Notes",
+            "Photos",
+        ];
+        m.apps = names.map(app).to_vec();
+        let used = |what, title: &str, detail: &str| Recent {
+            what,
+            title: title.into(),
+            detail: detail.into(),
+            key: String::new(),
+        };
+        let file = crate::find::Found::File {
+            path: r"D:\Documents\Holiday plans.docx".into(),
+            name: "Holiday plans.docx".into(),
+            folder: false,
+        };
+        let page = crate::find::setting_at("MS-settings:display").expect("a page");
+        m.recent = vec![
+            used(RecentKind::App(app("Music")), "Music", "App, today"),
+            used(
+                RecentKind::Found(file),
+                "Holiday plans.docx",
+                r"D:\Documents, yesterday",
+            ),
+            used(RecentKind::App(app("Games")), "Games", "App, yesterday"),
+            used(RecentKind::Found(page), "Display", "Settings, 3 days ago"),
+            used(RecentKind::App(app("Chess")), "Chess", "App, 5 days ago"),
+        ];
+        m
+    }
+
+    fn shown(m: &mut Start, name: &str) {
+        let size = m.size_dips();
+        let playing = m.settle();
+        let mut drawn = Drawn::default();
+        crate::render::picture::save(name, size, 0, |p| drawn = m.draw(p, &playing));
+        m.take_drawn(drawn);
+    }
+
+    /// The menu, to look at.
+    #[test]
+    #[ignore]
+    fn pictures() {
+        for (name, w, h, scale) in [
+            ("wide", 900, 700, 1.0),
+            ("wide-large", 920, 700, 1.5),
+            ("wide-low", 900, 440, 1.0),
+            ("narrow", 600, 700, 1.0),
+        ] {
+            crate::render::set_ui(scale, 1.0, 20.0);
+            let mut m = filled(w, h);
+            m.focus = Some(Hit::Recent(1));
+            shown(&mut m, &format!("start-{name}"));
+        }
+    }
+
+    /// The arrow keys go over to All apps and back, and through what was used
+    /// last.
+    #[test]
+    #[ignore]
+    fn arrows_go_from_side_to_side() {
+        crate::render::set_ui(1.0, 1.0, 20.0);
+        let mut m = filled(900, 700);
+        shown(&mut m, "start-keys");
+        let mut go = |from: Hit, go: Go| {
+            m.focus = Some(from);
+            m.move_focus(go);
+            m.focus
+        };
+        assert_eq!(go(Hit::Pin(3), Go::Right), Some(Hit::Pin(4)));
+        assert_eq!(go(Hit::Pin(4), Go::Right), Some(Hit::App(0)));
+        assert_eq!(go(Hit::App(2), Go::Left), Some(Hit::Pin(0)));
+        assert_eq!(go(Hit::Pin(12), Go::Down), Some(Hit::Recent(0)));
+        assert_eq!(go(Hit::Recent(0), Go::Right), Some(Hit::Recent(1)));
+        assert_eq!(go(Hit::Recent(1), Go::Right), Some(Hit::App(0)));
+        assert_eq!(go(Hit::Recent(0), Go::Up), Some(Hit::Pin(12)));
+        assert_eq!(go(Hit::Recent(4), Go::Next), Some(Hit::App(0)));
+        assert_eq!(go(Hit::App(0), Go::Back), Some(Hit::Recent(4)));
+    }
+
+    #[test]
+    fn what_counts_as_a_document() {
+        assert!(is_document(r"c:\users\me\plans.docx"));
+        assert!(!is_document(r"c:\games\game.exe"));
+        assert!(!is_document(r"\\server\share\plans.docx"));
+        assert!(!is_document("ms-settings:display"));
+        assert!(!is_document("lock"));
+        assert!(!is_document(""));
     }
 }

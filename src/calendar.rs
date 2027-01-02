@@ -227,6 +227,15 @@ fn local_offset(utc_ticks: i64) -> i64 {
     0
 }
 
+/// How many days ago a time (Unix seconds) was: 0 is today, 1 yesterday.
+pub fn days_ago(unix: u64) -> i64 {
+    let day = |secs: u64| {
+        let utc = EPOCH_1601 + secs as i64 * 10_000_000;
+        (utc + local_offset(utc)).div_euclid(TICKS_PER_DAY)
+    };
+    day(crate::util::now_secs()) - day(unix)
+}
+
 /// Shown when Windows doesn't let Beckon read the calendar; clicking it opens
 /// the privacy page where it can be allowed.
 pub const ACCESS_OFF: &str = "Calendar access is off. Click to allow";

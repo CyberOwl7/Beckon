@@ -983,6 +983,19 @@ pub fn setting_score(q: &str, name: &str, words: &str) -> Option<u32> {
     by_name.max(by_word)
 }
 
+/// The Settings page or tool with this address.
+pub fn setting_at(uri: &str) -> Option<Found> {
+    let (name, _, uri) = SETTINGS
+        .iter()
+        .chain(MORE_SETTINGS)
+        .find(|(_, _, u)| u.eq_ignore_ascii_case(uri))?;
+    Some(Found::Setting {
+        uri: (*uri).into(),
+        name: (*name).into(),
+        kind: "Settings",
+    })
+}
+
 /// Settings pages, Control Panel tasks and tools that match, best first.
 pub fn settings(q: &str) -> Vec<(u32, Found)> {
     load_tasks();

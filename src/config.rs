@@ -259,6 +259,11 @@ pub struct Start {
     pub sections: Vec<String>,
     /// Your picture and name at the bottom left.
     pub show_user: bool,
+    /// The pins on the left and All apps on the right, where the screen has
+    /// room for it. Off: one below the other.
+    pub side_by_side: bool,
+    /// What was used last, under the pins. Only side by side.
+    pub recent: bool,
     /// What's playing, with play/pause and skip, above the footer.
     pub show_media: bool,
     /// Size in DIPs.
@@ -271,6 +276,8 @@ impl Default for Start {
         Start {
             sections: words(&["pinned", "all_apps"]),
             show_user: true,
+            side_by_side: true,
+            recent: true,
             show_media: true,
             width: 600,
             height: 700,

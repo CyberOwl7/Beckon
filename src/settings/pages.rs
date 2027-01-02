@@ -647,6 +647,12 @@ impl Settings {
                     &c.windows_shortcuts.start_position,
                     &["windows_shortcuts", "start_position"],
                 ));
+                flag!(
+                    r,
+                    c.start.side_by_side,
+                    "Pins and apps side by side",
+                    "Start is at least 900 px wide then, if the screen has room. Off: All apps is below the pins"
+                );
                 amount!(
                     r,
                     c.start.width,
@@ -672,6 +678,12 @@ impl Settings {
                     c.start.show_media,
                     "Show what's playing",
                     "Song, cover and play/pause above the footer while music or video plays"
+                );
+                flag!(
+                    r,
+                    c.start.recent,
+                    "Show what you used last",
+                    "Under the pins, when those are beside the apps. Needs \"Learn from what you open\", below"
                 );
                 r.push(note("Sections", "Which parts Start has, and their order"));
                 fold(&mut r, "start sections", |r| {
