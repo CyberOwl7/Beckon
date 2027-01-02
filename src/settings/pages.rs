@@ -66,6 +66,26 @@ pub(super) const BAR_PINS: &str = "bar pins";
 pub(super) const SOUND_RULES: &str = "sound rules";
 pub(super) const STARTUP: &str = "startup";
 
+/// The bar's styles: their names in the config and here, and what they are.
+pub const BAR_STYLES: [(&str, &str, &str); 4] = [
+    (
+        "centered",
+        "Compact",
+        "A small bar in the middle that grows with your windows",
+    ),
+    (
+        "floating",
+        "Floating",
+        "Spans the screen, with a gap around it",
+    ),
+    (
+        "docked",
+        "Docked",
+        "Full width, and windows make room for it",
+    ),
+    ("off", "Off", "No bar"),
+];
+
 fn how_many(n: usize) -> String {
     match n {
         0 => "None yet. Add some here".into(),
@@ -270,26 +290,8 @@ impl Settings {
                 );
             }
             Page::Bar => {
-                let modes = [
-                    (
-                        "centered",
-                        "Compact",
-                        "A small bar in the middle that grows with your windows",
-                    ),
-                    (
-                        "floating",
-                        "Floating",
-                        "Spans the screen, with a gap around it",
-                    ),
-                    (
-                        "docked",
-                        "Docked",
-                        "Full width, and windows make room for it",
-                    ),
-                    ("off", "Off", "No bar"),
-                ];
                 let cards = |cur: &str, act: Act| {
-                    let list = modes.iter();
+                    let list = BAR_STYLES.iter();
                     let list = list.map(|(v, l, t)| (v.to_string(), l.to_string(), t.to_string()));
                     row(
                         "Bar style",
@@ -1267,6 +1269,12 @@ impl Settings {
                     Act::About(AboutAct::Pause),
                 ));
                 r.push(header("Help"));
+                r.push(row(
+                    "Welcome",
+                    "The first steps again: the bar, your taskbar pins, the menu, notifications and updates",
+                    buttons(&["Show"]),
+                    Act::About(AboutAct::Welcome),
+                ));
                 r.push(row(
                     "Report a problem",
                     "Makes one text file about Beckon and this PC for someone who can help. You read it first; Beckon doesn't send it",

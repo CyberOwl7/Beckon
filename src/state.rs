@@ -40,6 +40,8 @@ pub struct State {
     /// Beckon is new here (it found no settings), and the user hasn't been on
     /// its bar yet.
     pub new_here: bool,
+    /// The step of the welcome that someone new is at.
+    pub welcome: Option<u32>,
     /// The version installed last, until it has shown that it works.
     pub trial: Option<crate::trial::Trial>,
 }
@@ -129,6 +131,7 @@ impl State {
             let first = !crate::paths::state_file().exists();
             State::change(|s| {
                 s.new_here = true;
+                s.welcome = Some(0);
                 // No run before this one that could have ended badly.
                 s.clean_exit |= first;
             });

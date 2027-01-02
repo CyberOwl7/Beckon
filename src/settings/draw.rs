@@ -73,7 +73,7 @@ fn line_height(size: f32) -> f32 {
 }
 
 /// A screen with Beckon's bar on it, in the style `mode`.
-fn draw_screen(p: &Painter, r: RectF, mode: &str, top: bool, theme: &Theme) {
+pub fn draw_screen(p: &Painter, r: RectF, mode: &str, top: bool, theme: &Theme) {
     let screen = theme.text.fade(0.10);
     p.fill_round_rect(r, 4.0, screen);
     let window = theme.text.fade(0.16);
@@ -96,7 +96,7 @@ fn draw_screen(p: &Painter, r: RectF, mode: &str, top: bool, theme: &Theme) {
     }
 }
 
-pub(super) fn draw_switch(p: &Painter, r: RectF, on: bool, hov: bool, theme: &Theme) {
+pub fn draw_switch(p: &Painter, r: RectF, on: bool, hov: bool, theme: &Theme) {
     let grow = if hov { 1.0 } else { 0.0 };
     if on {
         p.fill_round_rect(r, 10.0, theme.accent);
