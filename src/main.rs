@@ -101,6 +101,7 @@ mod update;
 mod user;
 mod util;
 mod vdesk;
+mod welcome;
 mod wifi;
 mod winkey;
 mod winlist;

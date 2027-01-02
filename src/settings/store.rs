@@ -8,6 +8,11 @@ pub(super) fn write_value(path: &[String], value: Option<toml_edit::Value>) {
     write_values(vec![(path.to_vec(), value)]);
 }
 
+/// Saves one setting.
+pub fn set_value(at: &[&str], value: toml_edit::Value) {
+    write_value(&path(at), Some(value));
+}
+
 /// The answer to the question about updates ("auto" or "tell").
 pub fn set_updates(what: &str) {
     write_value(&path(&["general", "updates"]), Some(what.into()));

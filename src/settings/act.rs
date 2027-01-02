@@ -561,6 +561,7 @@ pub(super) fn run(row: &Row, part: i32, cfg: &Config, hwnd: HWND, main: HWND) {
             _ => crate::apps::open(&crate::paths::log_dir().to_string_lossy()),
         },
         (Act::About(AboutAct::Install), _) => crate::install::spawn_installer(),
+        (Act::About(AboutAct::Welcome), _) => crate::welcome::open(main),
         (Act::About(AboutAct::Problem), _) => crate::report::window::open(),
         (Act::About(AboutAct::Report), _) => {
             crate::stats::log_memory();

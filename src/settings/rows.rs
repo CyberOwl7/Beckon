@@ -172,7 +172,7 @@ pub(super) fn choice(title: &str, desc: &str, o: &[(&str, &str)], cur: &str, p: 
 }
 
 /// serde's lowercase name of an enum value ("centered", "bottom", ...).
-pub(super) fn name_of<T: serde::Serialize>(v: &T) -> String {
+pub fn name_of<T: serde::Serialize>(v: &T) -> String {
     toml::Value::try_from(v)
         .ok()
         .and_then(|v| v.as_str().map(String::from))

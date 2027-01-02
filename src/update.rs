@@ -632,7 +632,8 @@ pub fn about() -> (String, String, &'static str) {
 /// Whether something is left to say or ask: then `talk` is called now and then.
 pub fn has_to_talk(undecided: bool) -> bool {
     let s = State::load();
-    crate::install::running_installed() && (s.tell_step_back || (undecided && !s.asked_updates))
+    crate::install::running_installed()
+        && (s.tell_step_back || (undecided && !s.asked_updates && s.welcome.is_none()))
 }
 
 /// Says that Beckon went back to this version, or asks whether to install

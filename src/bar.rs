@@ -3661,6 +3661,7 @@ pub fn explain() -> String {
             let holds: Vec<&str> = [
                 (keeps_up(b.full_rect, b.monitor.rect, bottom, pt), "the pointer"),
                 (crate::settings::keeps_bar(), "Settings"),
+                (crate::welcome::is_open(), "the welcome"),
                 (panel_on(m), "a Beckon panel"),
                 (native_menu_on(m), "a Windows menu"),
                 (
@@ -3691,7 +3692,7 @@ pub fn explain() -> String {
 /// `holding`, not counting a preview, which only follows the pointer. Settings
 /// keep the bars up on every monitor, to show what a change does.
 fn held_by_panel(monitor: HMONITOR) -> bool {
-    crate::settings::keeps_bar() || menu_on(monitor)
+    crate::settings::keeps_bar() || crate::welcome::is_open() || menu_on(monitor)
 }
 
 /// A menu is open on `monitor`, Beckon's or another app's (a tray icon's).

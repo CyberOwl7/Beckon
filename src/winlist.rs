@@ -201,6 +201,11 @@ pub fn is_cloaked(hwnd: HWND) -> bool {
     cloak_reason(hwnd) != 0
 }
 
+/// Beckon's own windows that are listed like those of other apps.
+fn own_window_shown(class: &str) -> bool {
+    [crate::settings::CLASS, crate::welcome::CLASS].contains(&class)
+}
+
 /// True for windows that belong on a taskbar.
 pub fn is_task_window(hwnd: HWND) -> bool {
     unsafe {
@@ -229,8 +234,8 @@ pub fn is_task_window(hwnd: HWND) -> bool {
             }
         }
         let pid = crate::util::pid_of(hwnd);
-        // Beckon's own windows stay off the bar, except its settings window.
-        if pid == std::process::id() && crate::util::class_name(hwnd) != crate::settings::CLASS {
+        // Beckon's own windows stay off the bar, except a few.
+        if pid == std::process::id() && !own_window_shown(&crate::util::class_name(hwnd)) {
             return false;
         }
         if GetWindowTextLengthW(hwnd) == 0 {
@@ -354,7 +359,7 @@ fn count_use(active: Option<HWND>) {
     let listed = |h: &HWND| TRACKER.with(|t| t.borrow().windows.iter().any(|w| w.hwnd == *h));
     let next = active.filter(|h| {
         let known = TRACKER.with(|t| t.borrow().in_front.as_ref().map(|f| f.0) == Some(*h));
-        !known && listed(h) && crate::util::class_name(*h) != crate::settings::CLASS
+        !known && listed(h) && !own_window_shown(&crate::util::class_name(*h))
     });
     if let Some(h) = next {
         let id = crate::appgroup::of_window(h);

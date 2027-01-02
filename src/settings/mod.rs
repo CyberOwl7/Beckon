@@ -36,7 +36,10 @@ use rows::*;
 use store::*;
 
 pub use dialogs::{pick, save_as};
-pub use store::{save_tray_lists, set_quiet_app, set_updates};
+pub use draw::{draw_screen, draw_switch};
+pub use pages::BAR_STYLES;
+pub use rows::name_of;
+pub use store::{save_tray_lists, set_quiet_app, set_updates, set_value};
 
 pub const CLASS: &str = "Beckon.Settings";
 const HOTKEY_PROBE_ID: i32 = 0xBEC;
@@ -168,6 +171,7 @@ enum AboutAct {
     Backup,
     Report,
     Problem,
+    Welcome,
     Shell,
     ShellAtSignIn,
 }

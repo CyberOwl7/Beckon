@@ -678,7 +678,8 @@ fn put_in_place(quiet: bool) -> Result<Starts, String> {
             .spawn()
             .map_err(|e| format!("installed, but could not start Beckon: {e}"))?;
     }
-    if !quiet {
+    // Someone new gets the welcome instead.
+    if !quiet && crate::state::State::load().welcome.is_none() {
         let mut text = format!(
             "Beckon is installed in {} and is running now.{}",
             dir.display(),

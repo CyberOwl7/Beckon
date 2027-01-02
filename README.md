@@ -15,7 +15,7 @@ Everything can be changed in a settings window, and the Windows taskbar comes ba
 
 Download `beckon.exe` from the [latest release](https://github.com/CyberOwl7/Beckon/releases/latest), run it, and say yes when it offers to install itself. It needs Windows 11 and no admin rights. More under [Install](#install).
 
-First steps:
+The first time, a short welcome lets you pick how the bar looks, takes your pins over from the Windows taskbar, and shows the menu at the pointer. You can open it again under Settings > About and help. Without it:
 
 1. Move the pointer to the bottom of the screen: the bar comes up.
 2. Double right-click anywhere for the menu at the pointer.

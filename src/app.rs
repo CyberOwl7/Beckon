@@ -990,6 +990,7 @@ pub fn something_open() -> bool {
         || crate::settings::is_open()
         || crate::qnotes::is_open()
         || crate::report::window::is_open()
+        || crate::welcome::is_open()
 }
 
 fn updates() -> Updates {
@@ -1892,6 +1893,9 @@ pub fn run() -> Result<(), String> {
         }
         if !crate::shell::run_startup() {
             crate::startup::remember_later();
+        }
+        if State::load().welcome.is_some() {
+            crate::welcome::open(hwnd);
         }
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let bill = crate::stats::message_got(&msg);
