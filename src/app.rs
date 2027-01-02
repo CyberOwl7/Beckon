@@ -1778,6 +1778,8 @@ pub fn run() -> Result<(), String> {
     let hwnd = create_main_window().map_err(|e| format!("could not create main window: {e}"))?;
     MAIN_HWND.with(|c| c.set(util::hwnd_to_isize(hwnd)));
     crate::stats::mark("main window");
+    // First of all, so that it also sees a crash or a hang while starting.
+    crate::guard::start(util::hwnd_to_isize(hwnd));
     if crate::shell::active() {
         crate::shell::setup(hwnd);
         unsafe {
@@ -1870,7 +1872,7 @@ pub fn run() -> Result<(), String> {
     crate::bar::repaint_all();
 
     spawn_config_watcher(hwnd);
-    crate::guard::spawn(util::hwnd_to_isize(hwnd));
+    crate::guard::ready(hwnd);
 
     unsafe {
         let mut msg = MSG::default();

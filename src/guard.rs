@@ -4,15 +4,17 @@
 use std::os::windows::process::CommandExt;
 use std::time::Duration;
 
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    GetPropW, GetSystemMetrics, IsWindow, SendMessageTimeoutW, SetPropW, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SM_SHUTTINGDOWN, WM_NULL,
 };
 
 use crate::state::State;
@@ -22,6 +24,15 @@ use crate::util;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// How long Beckon may go without answering before it counts as hung.
 const HANG_TIMEOUT_MS: u32 = 5000;
+/// The same while it is still starting, which answers nothing and can be slow
+/// during sign-in.
+const START_TIMEOUT_MS: u32 = 60_000;
+/// How long after a guard went away the next one starts.
+const AGAIN_AFTER: Duration = Duration::from_secs(2);
+/// A guard that ran this long didn't fail because of Beckon.
+const LASTED: Duration = Duration::from_secs(10 * 60);
+/// Guards that may go away one after the other.
+const MAX_LOST: u32 = 5;
 /// How long Beckon may take to exit after closing its main window.
 const SHUTDOWN_GRACE_MS: u32 = 10_000;
 /// How long to wait for an ended Beckon to be gone. Usually an instant, but a
@@ -31,31 +42,91 @@ const GONE_MS: u32 = 30_000;
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW_SECS: u64 = 5 * 60;
 
-/// Starts a guard for the current process. Called by Beckon once its main window exists.
-pub fn spawn(hwnd: isize) {
+/// Set on the main window once Beckon answers messages.
+const READY: PCWSTR = w!("Beckon.Ready");
+
+/// Starts a guard for the current process, and a new one whenever it goes
+/// away. Called by Beckon as soon as its main window exists.
+pub fn start(hwnd: isize) {
+    let watched = std::thread::Builder::new()
+        .name("beckon-guard-watch".into())
+        .spawn(move || keep_guarded(hwnd));
+    if let Err(e) = watched {
+        tracing::error!("nobody watches the guard: {e}");
+        spawn(hwnd);
+    }
+}
+
+/// Tells the guard that Beckon is up: from now on it has to answer promptly.
+pub fn ready(hwnd: HWND) {
+    if let Err(e) = unsafe { SetPropW(hwnd, READY, Some(HANDLE(std::ptr::dangling_mut()))) } {
+        tracing::warn!("could not tell the guard that Beckon is ready: {e}");
+    }
+}
+
+/// The guard only ends by itself after Beckon did. When it is gone earlier,
+/// somebody ended it or it crashed, and nothing would bring the taskbar or the
+/// shell back any more.
+fn keep_guarded(hwnd: isize) {
+    let mut lost = 0;
+    while let Some(mut guard) = spawn(hwnd) {
+        let began = std::time::Instant::now();
+        let _ = guard.wait();
+        // Signing out ends both, and so does whoever ends every Beckon.
+        std::thread::sleep(AGAIN_AFTER);
+        let window = util::isize_to_hwnd(hwnd);
+        if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 || !IsWindow(Some(window)).as_bool() } {
+            return;
+        }
+        lost = lost_in_a_row(lost, began.elapsed());
+        if lost > MAX_LOST {
+            tracing::error!("the guard keeps going away; going on without one");
+            return;
+        }
+        tracing::warn!("the guard is gone; starting a new one");
+    }
+}
+
+/// How many guards in a row didn't last, with one more that ran for `ran`.
+fn lost_in_a_row(before: u32, ran: Duration) -> u32 {
+    if ran > LASTED {
+        1
+    } else {
+        before + 1
+    }
+}
+
+fn spawn(hwnd: isize) -> Option<std::process::Child> {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
             tracing::error!("cannot find own exe to start guard: {e}");
-            return;
+            return None;
         }
     };
-    match std::process::Command::new(exe)
-        .args([
-            "--guard",
-            &std::process::id().to_string(),
-            &hwnd.to_string(),
-            if crate::shell::active() {
-                "shell"
-            } else {
-                "taskbar"
-            },
-        ])
+    let shell = crate::shell::active();
+    let mut guard = std::process::Command::new(exe);
+    guard.args([
+        "--guard",
+        &std::process::id().to_string(),
+        &hwnd.to_string(),
+        if shell { "shell" } else { "taskbar" },
+    ]);
+    if crate::shell::run_startup() {
+        guard.arg(crate::shell::STARTUP_ARG);
+    }
+    match guard
         .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0)
         .spawn()
     {
-        Ok(child) => tracing::info!(pid = child.id(), "guard started"),
-        Err(e) => tracing::error!("could not start guard: {e}"),
+        Ok(child) => {
+            tracing::info!(pid = child.id(), "guard started");
+            Some(child)
+        }
+        Err(e) => {
+            tracing::error!("could not start guard: {e}");
+            None
+        }
     }
 }
 
@@ -89,6 +160,15 @@ fn exit_outcome() -> Outcome {
     }
 }
 
+/// How long Beckon may be silent before it counts as hung.
+fn patience_ms(ready: bool) -> u32 {
+    if ready {
+        HANG_TIMEOUT_MS
+    } else {
+        START_TIMEOUT_MS
+    }
+}
+
 enum Outcome {
     CleanExit,
     Crashed,
@@ -115,6 +195,7 @@ pub fn run(pid: u32, hwnd: isize) {
     }
 
     let mut unanswered_since: Option<std::time::Instant> = None;
+    let mut ready = false;
     let outcome = loop {
         let wait = unsafe { WaitForSingleObject(handle.0, PING_EVERY.as_millis() as u32) };
         if wait == WAIT_OBJECT_0 {
@@ -152,10 +233,15 @@ pub fn run(pid: u32, hwnd: isize) {
             unanswered_since = None;
             continue;
         }
+        if !ready && !unsafe { GetPropW(hwnd, READY) }.is_invalid() {
+            // It was busy starting until now: count from here.
+            ready = true;
+            unanswered_since = None;
+        }
         // No answer. SMTO_ABORTIFHUNG can return early, so measure the real silence
-        // and only act after HANG_TIMEOUT_MS of it.
+        // and only act after enough of it.
         let since = *unanswered_since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed().as_millis() < HANG_TIMEOUT_MS as u128 {
+        if since.elapsed().as_millis() < patience_ms(ready) as u128 {
             continue;
         }
         if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
@@ -234,7 +320,11 @@ fn recover_shell(may_restart: bool, stepped_back: bool) {
     };
     if allow_restart && count < MAX_CRASHES {
         tracing::warn!(count, "Beckon (shell) crashed; restarting it as the shell");
-        if crate::shell::spawn_self(&["--shell", "--session"]) {
+        let mut args = vec!["--shell", "--session"];
+        if crate::shell::run_startup() {
+            args.push(crate::shell::STARTUP_ARG);
+        }
+        if crate::shell::spawn_self(&args) {
             return;
         }
     }
@@ -259,4 +349,22 @@ fn give_up(count: usize, now: &str) {
         std::env::current_exe().unwrap_or_default().display(),
         crate::paths::log_dir().display()
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guard_that_lasted_does_not_count_against_the_next() {
+        let short = Duration::from_secs(3);
+        let lost = (0..MAX_LOST).fold(0, |n, _| lost_in_a_row(n, short));
+        assert_eq!(lost, MAX_LOST);
+        assert_eq!(lost_in_a_row(lost, LASTED * 2), 1);
+    }
+
+    #[test]
+    fn starting_may_take_longer_than_answering() {
+        assert!(patience_ms(false) > patience_ms(true));
+    }
 }

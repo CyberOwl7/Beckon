@@ -73,7 +73,7 @@ pub fn begin(shell: bool) -> Result<(), String> {
     let from = match kept {
         Some(t) => t.from,
         None => {
-            std::fs::copy(&exe, &previous)
+            crate::install::copy_flushed(&exe, &previous)
                 .map_err(|e| format!("could not keep a copy of the current version: {e}"))?;
             crate::install::installed_version().unwrap_or_default()
         }

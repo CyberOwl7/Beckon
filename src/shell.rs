@@ -81,6 +81,9 @@ pub fn run_startup() -> bool {
     RUN_STARTUP.load(Ordering::Relaxed)
 }
 
+/// For a restart after a crash: see `Mode::Shell`.
+pub const STARTUP_ARG: &str = "--startup";
+
 /// True once Beckon has started handing the shell back to Explorer.
 pub fn leaving() -> bool {
     LEAVING.load(Ordering::Relaxed)
@@ -610,6 +613,16 @@ pub fn leave(main: HWND, restart: bool) {
     }
     unsafe {
         let _ = DestroyWindow(main);
+    }
+}
+
+/// This process can't be the shell after all and is about to end: has the
+/// helper bring Explorer back then.
+pub fn give_back_after_exit() {
+    let pid = std::process::id().to_string();
+    if !spawn_self(&["--explorer-helper", &pid, "0"]) {
+        teardown();
+        start_explorer();
     }
 }
 
