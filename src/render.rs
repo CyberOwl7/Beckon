@@ -592,17 +592,24 @@ impl Surface {
         }
     }
 
-    /// Makes the surface in `slot`, or resizes it.
+    /// The surface in `slot` at this size: made, resized, or made again if its
+    /// graphics device has since been replaced.
     pub fn fit(
         slot: &mut Option<Surface>,
         hwnd: HWND,
         (width, height): (i32, i32),
     ) -> windows::core::Result<()> {
         let (width, height) = (width as u32, height as u32);
-        match slot {
-            Some(s) => s.resize(width, height),
-            None => Surface::panel(hwnd, width, height).map(|s| *slot = Some(s)),
+        // Dropped first: a window can have only one.
+        if let Some(mut s) = slot.take().filter(Surface::is_current) {
+            let resized = s.resize(width, height);
+            *slot = Some(s);
+            resized?;
         }
+        if slot.is_none() {
+            *slot = Some(Surface::panel(hwnd, width, height)?);
+        }
+        Ok(())
     }
 
     /// Shrinks the drawing buffers of a hidden window to 1x1 (memory back to

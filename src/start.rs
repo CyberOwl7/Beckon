@@ -349,10 +349,7 @@ pub fn toggle(at: POINT, cfg: &crate::config::Config, main: HWND) {
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
     }
-    winlist::activate(hwnd);
-    unsafe {
-        let _ = SetFocus(Some(hwnd));
-    }
+    crate::panel::focus(hwnd);
 }
 
 pub fn hide() {
@@ -1880,16 +1877,9 @@ fn on_drop(hdrop: HDROP) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE => {
-            let settling =
-                with_start(|m| util::now_ms().saturating_sub(m.opened_at) < 400).unwrap_or(false);
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
-                if crate::popup::is_open() {
-                    // A right-click menu of ours took focus; it hands it back.
-                } else if settling {
-                    crate::util::post(hwnd, WM_START_REACTIVATE, 0, 0);
-                } else {
-                    hide();
-                }
+            let opened = with_start(|m| m.visible.then_some(m.opened_at)).flatten();
+            if crate::panel::clicked_away(hwnd, wparam, opened, WM_START_REACTIVATE) {
+                hide();
             }
             LRESULT(0)
         }
@@ -1916,8 +1906,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_START_REACTIVATE => {
             if is_visible() {
-                winlist::activate(hwnd);
-                let _ = SetFocus(Some(hwnd));
+                crate::panel::focus(hwnd);
             }
             LRESULT(0)
         }

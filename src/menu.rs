@@ -715,10 +715,7 @@ pub fn toggle(section: MenuSection, at: POINT, cfg: &crate::config::Config, main
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_CARET, 530, None);
     }
-    winlist::activate(hwnd);
-    unsafe {
-        let _ = SetFocus(Some(hwnd));
-    }
+    crate::panel::focus(hwnd);
 }
 
 /// The clipboard history changed: rows point into it by index, so rebuild
@@ -2726,16 +2723,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // Clicking anywhere else closes the menu. Focus can bounce while the
-            // menu is being brought to the front; that is not a click-away.
-            let settling = with_menu(|m| crate::util::now_ms().saturating_sub(m.opened_at) < 400)
-                .unwrap_or(false);
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && crate::popup::is_open()
-            {
-                // A Beckon menu of ours took focus; it hands it back.
-            } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() && settling {
-                crate::util::post(hwnd, WM_MENU_REACTIVATE, 0, 0);
-            } else if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && is_visible() {
+            let opened = with_menu(|m| m.visible.then_some(m.opened_at)).flatten();
+            if crate::panel::clicked_away(hwnd, wparam, opened, WM_MENU_REACTIVATE) {
                 hide();
             }
             LRESULT(0)
@@ -2759,8 +2748,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MENU_REACTIVATE => {
             if is_visible() {
-                winlist::activate(hwnd);
-                let _ = SetFocus(Some(hwnd));
+                crate::panel::focus(hwnd);
             }
             LRESULT(0)
         }

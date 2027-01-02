@@ -89,16 +89,7 @@ impl Popup {
 
     /// The drawing surface at the popup's size, made or resized as needed.
     pub fn surface(&mut self) -> Option<&Surface> {
-        let (w, h) = self.size;
-        if self.surface.as_ref().is_some_and(|s| !s.is_current()) {
-            // Made on a graphics device that has since been replaced.
-            self.surface = None;
-        }
-        if self.surface.is_none() {
-            self.surface = Surface::panel(self.hwnd, w as u32, h as u32).ok();
-        } else if let Some(s) = self.surface.as_mut() {
-            let _ = s.resize(w as u32, h as u32);
-        }
+        let _ = Surface::fit(&mut self.surface, self.hwnd, self.size);
         self.surface.as_ref()
     }
 }
