@@ -328,14 +328,7 @@ fn show(note: Note, more: usize) {
     }
     paint();
     let motion = with(|t| t.popup.motion()).flatten();
-    let rise = crate::panel::rise_up(s);
-    crate::panel::show(
-        hwnd,
-        SW_SHOWNOACTIVATE,
-        motion,
-        rise,
-        crate::anim::PANEL_IN_MS,
-    );
+    crate::panel::come_up(hwnd, motion, s, crate::anim::PANEL_IN_MS);
 }
 
 fn hide() {

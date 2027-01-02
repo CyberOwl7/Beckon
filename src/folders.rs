@@ -234,10 +234,7 @@ fn close_from(depth: usize) {
         }
     });
     for l in gone {
-        unsafe {
-            crate::trail::panel(l.hwnd, false);
-            let _ = DestroyWindow(l.hwnd);
-        }
+        crate::panel::close(l.hwnd);
     }
 }
 
@@ -322,11 +319,7 @@ fn open_level(title: String, path: String, listing: Listing, place: Place) {
     let (x, y) = match place {
         Place::Bar(a, above) => (a.x - w / 2, if above { a.y - gap - h } else { a.y + gap }),
         Place::Beside(r) => {
-            let x = if r.right + 4 + w <= work.right {
-                r.right + 4
-            } else {
-                r.left - 4 - w
-            };
+            let x = crate::panel::beside(&r, 4, w, work.right);
             (x, r.top - (PAD * s) as i32)
         }
     };
@@ -423,12 +416,9 @@ fn paint(hwnd: HWND) {
             return;
         };
         let (w, h) = lv.size;
-        // None yet, or made on a graphics device that has since been replaced.
-        if !lv.surface.as_ref().is_some_and(|s| s.is_current()) {
-            lv.surface = Surface::panel(hwnd, w as u32, h as u32).ok();
-        }
         let s = lv.dpi as f32 / 96.0;
         let (wd, hd) = (w as f32 / s, h as f32 / s);
+        let _ = Surface::fit(&mut lv.surface, hwnd, lv.size);
         let Some(surf) = lv.surface.as_ref() else {
             return;
         };

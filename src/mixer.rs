@@ -151,9 +151,8 @@ pub fn toggle(anchor: POINT, above: bool, theme: Theme, all_devices: bool) {
     });
     let rise = crate::panel::rise_dressed(hwnd, anchor.y, dpi);
     crate::panel::show(hwnd, SW_SHOW, motion, rise, crate::anim::PANEL_IN_MS);
+    crate::panel::focus(hwnd);
     unsafe {
-        crate::winlist::activate(hwnd);
-        let _ = SetFocus(Some(hwnd));
         SetTimer(Some(hwnd), TIMER_METER, 50, None);
         SetTimer(Some(hwnd), TIMER_RELOAD, 1500, None);
     }

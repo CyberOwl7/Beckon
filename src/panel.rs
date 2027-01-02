@@ -2,7 +2,7 @@
 //! they come up and go away.
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
@@ -12,10 +12,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, ShowWindow,
-    SHOW_WINDOW_CMD, SW_HIDE, WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetWindowRect, IsWindowVisible, KillTimer, SetTimer,
+    ShowWindow, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOW_EX_STYLE,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{self, Curve};
@@ -193,6 +194,49 @@ pub fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD, motion: Option<Motion>, rise: f32,
     }
     if let Some(m) = motion {
         m.enter(rise, ms);
+    }
+}
+
+/// Shows something that comes up from below and leaves the focus where it is.
+pub fn come_up(hwnd: HWND, motion: Option<Motion>, scale: f32, ms: u32) {
+    show(hwnd, SW_SHOWNOACTIVATE, motion, rise_up(scale), ms);
+}
+
+/// Brings a panel to the front and gives it the keyboard.
+pub fn focus(hwnd: HWND) {
+    crate::winlist::activate(hwnd);
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+/// On WM_ACTIVATE of a panel up since `opened`: whether it lost the focus to a
+/// click elsewhere, which closes it. Focus can bounce while the panel is being
+/// brought to the front; then it posts `again` to itself, for `focus`.
+pub fn clicked_away(hwnd: HWND, wparam: WPARAM, opened: Option<u64>, again: u32) -> bool {
+    let Some(opened) = opened else { return false };
+    // A menu of ours hands the focus back.
+    if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE || crate::popup::is_open() {
+        return false;
+    }
+    let settling = crate::util::now_ms().saturating_sub(opened) < 400;
+    if settling {
+        crate::util::post(hwnd, again, 0, 0);
+    }
+    !settling
+}
+
+/// Destroys the window of a list or menu that opens anew each time.
+pub fn close(hwnd: HWND) {
+    crate::trail::panel(hwnd, false);
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+/// Where a list `w` wide goes that opens beside the row `r`: `gap` to its
+/// right, or to its left if it would reach past `right`.
+pub fn beside(r: &RECT, gap: i32, w: i32, right: i32) -> i32 {
+    if r.right + gap + w <= right {
+        r.right + gap
+    } else {
+        r.left - gap - w
     }
 }
 
