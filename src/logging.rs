@@ -1,7 +1,7 @@
 //! Rolling file logs in `%LOCALAPPDATA%\Beckon\logs`.
 
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 
 /// Starts logging to `<prefix>.<date>.log`. Keep the returned guard alive
 /// for the life of the process so buffered lines are flushed on exit.
@@ -18,11 +18,14 @@ pub fn init(prefix: &str) -> Option<WorkerGuard> {
         .build(&dir)
         .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_env("BECKON_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // A level: "debug", for example.
+    let level = std::env::var("BECKON_LOG")
+        .ok()
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(LevelFilter::INFO);
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_max_level(level)
         .with_writer(writer)
-        .with_ansi(false)
         .with_target(false)
         .init();
     tracing::info!(

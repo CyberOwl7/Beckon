@@ -9,7 +9,7 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tracing-appender = "0.2"
 windows-numerics = "0.101"
 windows-future = "0.101"
