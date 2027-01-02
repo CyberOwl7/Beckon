@@ -903,7 +903,7 @@ pub fn starting(off: &[String]) -> Vec<String> {
 /// what started the ones that run although they are off.
 pub fn explain(c: &mut crate::report::clean::Cleaner) -> String {
     use std::fmt::Write;
-    let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+    let off = crate::config::Config::load_usable().startup.off;
     com();
     let running = crate::launchedby::running();
     let mut s = String::new();
@@ -1014,7 +1014,7 @@ pub fn run_once_per_sign_in() {
             // Let the shell settle (tray window, desktop) first, as Explorer does.
             std::thread::sleep(std::time::Duration::from_secs(2));
             tracing::info!("running startup apps");
-            let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+            let off = crate::config::Config::load_usable().startup.off;
             // Look at all of them before starting any: a started app has run.
             let list = entries(&off);
             remember(&list);

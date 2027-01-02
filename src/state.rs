@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,18 +50,57 @@ pub struct State {
 }
 
 /// Held while the file is read, changed and written back, so that two threads
-/// don't undo each other's change. Gives up waiting after a second: a crash
-/// can stop a thread that holds it, and the taskbar must still come back.
-fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
+/// or two of Beckon's processes (the guard, an updater) don't undo each
+/// other's change. Released in this order.
+struct OneAtATime {
+    _process: Option<Turn>,
+    _thread: Option<MutexGuard<'static, ()>>,
+}
+
+/// Gives up waiting after a second: a crash can stop a thread that holds it,
+/// and the taskbar must still come back.
+fn one_at_a_time() -> OneAtATime {
     static LOCK: Mutex<()> = Mutex::new(());
-    for _ in 0..100 {
-        match LOCK.try_lock() {
-            Ok(g) => return Some(g),
-            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+    let thread = (0..100).find_map(|_| match LOCK.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        }
+    });
+    OneAtATime {
+        _process: Turn::take(),
+        _thread: thread,
+    }
+}
+
+/// A turn among the processes, by a named mutex.
+struct Turn(HANDLE);
+
+impl Turn {
+    fn take() -> Option<Turn> {
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\Beckon.State")).ok()?;
+            // Abandoned: the process that had it crashed, so it is ours too.
+            match WaitForSingleObject(h, 1000) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Turn(h)),
+                _ => {
+                    let _ = CloseHandle(h);
+                    None
+                }
+            }
         }
     }
-    None
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 impl State {
@@ -92,8 +134,8 @@ impl State {
         }
     }
 
-    /// Writes atomically (temp file + rename) so a crash mid-write never leaves a torn file.
-    pub fn save(&self) {
+    /// Only for `change` and `save_mine`, which hold the lock.
+    fn save(&self) {
         let path = crate::paths::state_file();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -105,7 +147,7 @@ impl State {
                 return;
             }
         };
-        if let Err(e) = crate::util::write_atomic(&path, text) {
+        if let Err(e) = crate::util::write_durable(&path, text) {
             tracing::error!("could not save state: {e}");
         }
     }

@@ -548,7 +548,7 @@ pub fn install_at_start(shell: bool) -> bool {
         return false;
     };
     let state = State::load();
-    let auto = crate::config::Config::load().is_ok_and(|c| c.general.updates() == Updates::Auto);
+    let auto = crate::config::Config::load_usable().general.updates() == Updates::Auto;
     if !auto
         || state.trial.is_some()
         || state.skipped_update.as_deref() == Some(&*version)
@@ -636,13 +636,15 @@ pub fn has_to_talk(undecided: bool) -> bool {
         && (s.tell_step_back || (undecided && !s.asked_updates && s.welcome.is_none()))
 }
 
+/// Someone is there to see a card, and it is in nobody's way.
+pub fn someone_to_tell() -> bool {
+    idle_ms() <= 20_000 && !crate::gamemode::fullscreen_now() && !crate::app::something_open()
+}
+
 /// Says that Beckon went back to this version, or asks whether to install
-/// updates automatically. Only while someone is there to see it, and the
-/// question only once ever, whatever the answer. True when a card is up.
+/// updates automatically: the question only once ever, whatever the answer.
+/// True when a card is up.
 pub fn talk() -> bool {
-    if idle_ms() > 20_000 || crate::gamemode::fullscreen_now() || crate::app::something_open() {
-        return false;
-    }
     let state = State::load();
     if state.tell_step_back {
         let bad = state.skipped_update.unwrap_or_default();

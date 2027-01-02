@@ -334,14 +334,14 @@ pub fn hide_minimized() -> bool {
 /// At sign-in as the shell: if the last two sign-ins never got Beckon ready,
 /// start Explorer instead this time. Returns false when Explorer took over.
 pub fn sign_in_check() -> bool {
-    let mut st = crate::state::State::load();
+    use crate::state::State;
+    let st = State::load();
     if st.shell_unready_starts >= 2 {
         tracing::error!(
             starts = st.shell_unready_starts,
             "Beckon did not get ready as the shell twice in a row; starting Explorer"
         );
-        st.shell_unready_starts = 0;
-        st.save();
+        State::change(|s| s.shell_unready_starts = 0);
         // Explorer now, then Beckon as a taskbar. This process holds no shell
         // window or instance lock yet, so the helper need not wait for it.
         if !spawn_self(&["--explorer-helper", "0", "1"]) {
@@ -352,8 +352,7 @@ pub fn sign_in_check() -> bool {
         );
         return false;
     }
-    st.shell_unready_starts += 1;
-    st.save();
+    State::change(|s| s.shell_unready_starts += 1);
     true
 }
 

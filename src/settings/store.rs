@@ -127,7 +127,7 @@ pub fn save_tray_lists(pinned: &[String], hidden: &[String]) {
 
 /// Adds `exe` to (or takes it off) the "quiet while gaming" list.
 pub fn set_quiet_app(exe: &str, on: bool) {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load_usable();
     let k = crate::quiet::key(exe);
     let mut list = cfg.general.quiet_apps;
     let had = list.iter().any(|a| crate::quiet::key(a) == k);

@@ -107,7 +107,7 @@ pub fn open() {
         }
         return;
     }
-    let mode = crate::config::Config::load().unwrap_or_default().bar.theme;
+    let mode = crate::config::Config::load_usable().bar.theme;
     match create(Theme::current(mode, false)) {
         Ok(hwnd) => {
             crate::trail::panel(hwnd, true);

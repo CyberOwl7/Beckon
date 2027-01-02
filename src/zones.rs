@@ -180,7 +180,7 @@ pub fn set_gap(px: u32) {
     GAP.with(|g| g.set(px));
 }
 
-fn file() -> std::path::PathBuf {
+pub fn file() -> std::path::PathBuf {
     crate::paths::config_dir().join("zones.toml")
 }
 
@@ -229,15 +229,20 @@ fn adopt() {
 /// Reads zones.toml. A broken file is logged and the previous settings stay.
 pub fn load() {
     let path = file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+    let read = match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<Store>(&text)
+            .inspect(|_| crate::good::keep(&path, &text))
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => Err(e.to_string()),
     };
-    match toml::from_str::<Store>(&text) {
-        Ok(s) => {
-            STORE.with(|st| *st.borrow_mut() = s);
-            adopt();
-        }
-        Err(e) => tracing::error!("zones.toml not applied: {e}"),
+    let store = read
+        .inspect_err(|e| tracing::error!("zones.toml not applied: {e}"))
+        .ok()
+        .or_else(|| crate::good::last(&path));
+    if let Some(s) = store {
+        STORE.with(|st| *st.borrow_mut() = s);
+        adopt();
     }
 }
 

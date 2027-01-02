@@ -167,7 +167,7 @@ pub fn import(src: &Path) -> Result<Vec<String>, String> {
             let _ = std::fs::copy(&path, dir.join(format!("{name}.before-import")));
         }
         // Whole or not at all: a half-written file would load as defaults.
-        crate::util::write_atomic(&path, data)
+        crate::util::write_durable(&path, data)
             .map_err(|e| format!("Could not write {name}: {e}"))?;
         done.push(name);
     }

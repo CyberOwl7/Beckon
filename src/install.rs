@@ -358,10 +358,10 @@ fn register_and_start(dir: &Path, exe: &Path, args: &[&str]) -> bool {
             String::new()
         }
     );
-    let mut state = crate::state::State::load();
-    state.package_dir = Some(dir.display().to_string());
-    state.package_manifest = Some(manifest_hash());
-    state.save();
+    crate::state::State::change(|s| {
+        s.package_dir = Some(dir.display().to_string());
+        s.package_manifest = Some(manifest_hash());
+    });
     powershell_command(&full).spawn().is_ok()
 }
 
@@ -396,7 +396,9 @@ fn register_entries(dir: &Path, exe: &Path) -> bool {
 
     crate::state::State::note_new_user();
     // Start on sign-in, unless turned off in settings.
-    let autostart = crate::config::Config::load().map_or(true, |c| c.general.start_with_windows);
+    let autostart = crate::config::Config::load_usable()
+        .general
+        .start_with_windows;
     if autostart {
         set_string(RUN_KEY, "Beckon", &format!("\"{exe_s}\""));
     }
@@ -787,7 +789,7 @@ pub fn offer_on_first_run() -> bool {
     if running_installed() || is_dev_build() {
         return false;
     }
-    let mut state = crate::state::State::load();
+    let state = crate::state::State::load();
     let updating = is_installed();
     if state.install_declined && !updating {
         return false;
@@ -799,8 +801,7 @@ pub fn offer_on_first_run() -> bool {
     };
     if !message(text, Kind::Question) {
         if !updating {
-            state.install_declined = true;
-            state.save();
+            crate::state::State::change(|s| s.install_declined = true);
         }
         return false;
     }
@@ -904,7 +905,7 @@ pub fn set_shell_at_sign_in(on: bool) -> Result<(), String> {
 /// Names what Beckon will start at sign-in, before it does so for the first time.
 fn offer_startup_list() {
     let done = "Done. Beckon is your shell from your next sign-in.";
-    let off = crate::config::Config::load().map_or(Vec::new(), |c| c.startup.off);
+    let off = crate::config::Config::load_usable().startup.off;
     let apps = crate::startup::starting(&off);
     let running = crate::app::find_running();
     let (true, Some(beckon)) = (!apps.is_empty(), running) else {
