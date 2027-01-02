@@ -6,9 +6,9 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES,
-    DWM_TNP_OPACITY,
+    DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -50,6 +50,13 @@ pub(crate) fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, v: T) {
 /// The colours of the frame Windows draws around the window.
 pub fn dark_frame(hwnd: HWND, dark: bool) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL::from(dark));
+    // The black theme goes up into the title bar.
+    let caption = if crate::theme::is_black() {
+        0
+    } else {
+        DWMWA_COLOR_DEFAULT
+    };
+    set(hwnd, DWMWA_CAPTION_COLOR, caption);
 }
 
 /// Rounded corners, and no border: Windows draws its own on the window, where

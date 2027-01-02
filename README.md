@@ -680,7 +680,7 @@ monitors = { "2" = "floating" }   # older per-monitor style overrides; [bar.layo
 floating_margin = 8         # gap around a floating bar
 floating_max_width = 0      # 0 spans the monitor; e.g. 1600 for a centered pill on an ultrawide
 blur = true
-theme = "system"            # "dark" or "light"
+theme = "system"            # "dark", "black" (for OLED screens) or "light"
 show_date = true
 task_scope = "monitor"      # each bar lists the windows on its own monitor; "all" lists every window
 task_area_max_width = 1600  # task buttons stay centered and never spread wider than this

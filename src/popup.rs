@@ -522,11 +522,12 @@ fn close_from(depth: usize) {
 fn panel(theme: &Theme, depth: usize) -> Rgba {
     // Submenus are inactive windows, where the acrylic backdrop doesn't show,
     // so they are drawn solid.
-    match (theme.dark, depth) {
-        (true, 0) => crate::panel::fill(Rgba::hex(0x202020, 0.82), true),
-        (true, _) => Rgba::hex(0x2B2B2B, 1.0),
-        (false, 0) => crate::panel::fill(Rgba::hex(0xF7F7F7, 0.85), false),
-        (false, _) => Rgba::hex(0xF9F9F9, 1.0),
+    match depth {
+        0 => {
+            let c = theme.surface((0x202020, 0.82), (0xF7F7F7, 0.85));
+            crate::panel::fill(c, theme.dark)
+        }
+        _ => theme.surface((0x2B2B2B, 1.0), (0xF9F9F9, 1.0)),
     }
 }
 

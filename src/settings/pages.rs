@@ -176,8 +176,8 @@ impl Settings {
                 r.push(header("Colours"));
                 r.push(choice(
                     "Theme",
-                    "",
-                    &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
+                    "Black is for OLED screens: the dark theme on true black, with nothing shining through",
+                    &[("system", "System"), ("dark", "Dark"), ("black", "Black"), ("light", "Light")],
                     &name_of(&c.bar.theme),
                     &["bar", "theme"],
                 ));
@@ -203,24 +203,26 @@ impl Settings {
                         Act::CustomColor,
                     ));
                 }
-                r.push(choice(
-                    "Translucency",
-                    "See-through bar and panels. System follows Windows' transparency effects",
-                    &[
-                        ("system", "System"),
-                        ("off", "Off"),
-                        ("light", "Light"),
-                        ("strong", "Strong"),
-                    ],
-                    &c.theme.translucency,
-                    &["theme", "translucency"],
-                ));
-                flag!(
-                    r,
-                    c.bar.blur,
-                    "Blur behind the bar",
-                    "Needs Windows transparency effects"
-                );
+                if c.bar.theme != crate::config::ThemeMode::Black {
+                    r.push(choice(
+                        "Translucency",
+                        "See-through bar and panels. System follows Windows' transparency effects",
+                        &[
+                            ("system", "System"),
+                            ("off", "Off"),
+                            ("light", "Light"),
+                            ("strong", "Strong"),
+                        ],
+                        &c.theme.translucency,
+                        &["theme", "translucency"],
+                    ));
+                    flag!(
+                        r,
+                        c.bar.blur,
+                        "Blur behind the bar",
+                        "Needs Windows transparency effects"
+                    );
+                }
                 r.push(choice(
                     "Animations",
                     "Bars slide, panels and highlights fade. Windows follows its animation effects switch",

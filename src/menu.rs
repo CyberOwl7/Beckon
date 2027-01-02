@@ -1526,11 +1526,7 @@ impl Menu {
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
-        let panel = if theme.dark {
-            Rgba::hex(0x202020, 0.80)
-        } else {
-            Rgba::hex(0xF7F7F7, 0.82)
-        };
+        let panel = theme.surface((0x202020, 0.80), (0xF7F7F7, 0.82));
         let panel = crate::panel::fill(panel, theme.dark);
         let field = if theme.dark {
             Rgba::hex(0xFFFFFF, 0.06)
@@ -2269,11 +2265,7 @@ fn draw_slider(
                     br.x + 7.0,
                     br.y + 7.0,
                     7.5,
-                    if theme.dark {
-                        Rgba::hex(0x2B2B2B, 1.0)
-                    } else {
-                        Rgba::hex(0xF3F3F3, 1.0)
-                    },
+                    theme.raised(0x2B2B2B, 0xF3F3F3),
                 );
                 p.glyph('\u{E74F}', br, 10.0, theme.text);
             } else if playing {
