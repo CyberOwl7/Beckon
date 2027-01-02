@@ -116,9 +116,13 @@ enum Mode {
         pid: u32,
         hwnd: isize,
         shell: bool,
+        startup: bool,
     },
     Shell {
         session: bool,
+        /// With `session`: a restart in a sign-in whose startup apps are
+        /// Beckon's to start, if that hasn't happened yet.
+        startup: bool,
     },
     ShellNow,
     ShellOn,
@@ -174,10 +178,17 @@ fn parse_args() -> Result<Mode, String> {
             let pid = number(&args, 1, "--guard needs a pid")?;
             let hwnd = number(&args, 2, "--guard needs a window handle")?;
             let shell = args.get(3).is_some_and(|s| s == "shell");
-            Ok(Mode::Guard { pid, hwnd, shell })
+            let startup = args.iter().any(|s| s == shell::STARTUP_ARG);
+            Ok(Mode::Guard {
+                pid,
+                hwnd,
+                shell,
+                startup,
+            })
         }
         Some("--shell") => Ok(Mode::Shell {
             session: args.get(1).is_some_and(|s| s == "--session"),
+            startup: args.iter().any(|s| s == shell::STARTUP_ARG),
         }),
         Some("--shell-now") => Ok(Mode::ShellNow),
         Some("--shell-on") => Ok(Mode::ShellOn),
@@ -309,8 +320,16 @@ fn main() -> ExitCode {
             app::request_quit();
             ExitCode::SUCCESS
         }
-        Mode::Guard { pid, hwnd, shell } => {
+        Mode::Guard {
+            pid,
+            hwnd,
+            shell,
+            startup,
+        } => {
             let _log = logging::init("guard");
+            if startup {
+                shell::set_run_startup();
+            }
             if shell {
                 shell::set_active();
             }
@@ -390,7 +409,7 @@ fn main() -> ExitCode {
             let _log = logging::init("beckon");
             if install::running_installed() {
                 let (shell, session) = match mode {
-                    Mode::Shell { session } => (true, session),
+                    Mode::Shell { session, .. } => (true, session),
                     _ => (false, false),
                 };
                 if trial::on_start(shell) {
@@ -401,7 +420,7 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS; // the new version runs instead
                 }
             }
-            if let Mode::Shell { session } = mode {
+            if let Mode::Shell { session, startup } = mode {
                 tracing::info!(session, "starting as the shell");
                 if session {
                     shell::clear_handed_back();
@@ -412,7 +431,7 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS; // Explorer took over this sign-in
                 }
                 shell::set_active();
-                if !session {
+                if !session || startup {
                     shell::set_run_startup();
                 }
                 shell::prepare();
@@ -423,6 +442,10 @@ fn main() -> ExitCode {
                 Ok(()) => 0,
                 Err(e) => {
                     tracing::error!("Beckon stopped with an error: {e:#}");
+                    if shell::active() {
+                        // It never came up, so no guard does this.
+                        shell::give_back_after_exit();
+                    }
                     1
                 }
             };

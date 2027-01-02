@@ -414,24 +414,41 @@ pub fn set_installed_version(version: &str) {
     }
 }
 
+/// Copies a file and waits until it is on the disk, so that a power cut can't
+/// leave an empty or half one under a name that is used next.
+pub fn copy_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
 /// Puts a copy of `new` in the place of `exe`, also while that one runs: a
 /// running exe can't be overwritten, but it can be renamed. The one moved
-/// aside is deleted at a later start.
+/// aside is deleted now or at a later start. The copy is made first, so that
+/// only two renames lie between the old program and the new one.
 pub fn swap_exe(new: &Path, exe: &Path) -> Result<(), String> {
     let old = exe.with_file_name(format!("beckon.old-{}.exe", std::process::id()));
+    let copy = exe.with_file_name(format!("beckon.new-{}.exe", std::process::id()));
+    let failed = |e| format!("could not copy Beckon to {}: {e}", exe.display());
+    if let Err(e) = copy_flushed(new, &copy) {
+        let _ = std::fs::remove_file(&copy);
+        return Err(failed(e));
+    }
     let moved = exe.exists();
     if moved {
-        std::fs::rename(exe, &old)
-            .map_err(|e| format!("could not move the running Beckon aside: {e}"))?;
+        if let Err(e) = std::fs::rename(exe, &old) {
+            let _ = std::fs::remove_file(&copy);
+            return Err(format!("could not move the running Beckon aside: {e}"));
+        }
     }
-    if let Err(e) = std::fs::copy(new, exe) {
-        // A copy that stopped halfway is in the way of the old one.
-        let _ = std::fs::remove_file(exe);
+    if let Err(e) = std::fs::rename(&copy, exe) {
         if moved {
             let _ = std::fs::rename(&old, exe);
         }
-        return Err(format!("could not copy Beckon to {}: {e}", exe.display()));
+        let _ = std::fs::remove_file(&copy);
+        return Err(failed(e));
     }
+    // Only works when it doesn't run.
+    let _ = std::fs::remove_file(&old);
     Ok(())
 }
 
@@ -511,7 +528,8 @@ pub fn remove_old_copies() {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
         let previous = name == "beckon.previous.exe" && !on_trial;
-        if previous || (name.starts_with("beckon.old-") && name.ends_with(".exe")) {
+        let left = name.starts_with("beckon.old-") || name.starts_with("beckon.new-");
+        if previous || (left && name.ends_with(".exe")) {
             match std::fs::remove_file(e.path()) {
                 Ok(()) => tracing::info!(file = %name, "removed the pre-update copy"),
                 Err(err) => tracing::debug!(file = %name, "pre-update copy still in use: {err}"),
@@ -631,18 +649,18 @@ fn put_in_place(quiet: bool) -> Result<Starts, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     if !same_path(&me, &exe) {
-        // The old exe can stay locked for a moment after it exits.
+        // Another program, such as a virus scanner, can hold it for a moment.
         let mut tries = 0;
         loop {
-            match std::fs::copy(&me, &exe) {
-                Ok(_) => break,
+            match swap_exe(&me, &exe) {
+                Ok(()) => break,
                 // Up to 15 s: as long as the guard gives Beckon to exit.
                 Err(e) if tries < 60 => {
                     tries += 1;
                     tracing::warn!("copy failed, retrying: {e}");
                     std::thread::sleep(Duration::from_millis(250));
                 }
-                Err(e) => return Err(format!("could not copy Beckon to {}: {e}", exe.display())),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -950,6 +968,24 @@ pub fn toggle_shell_at_sign_in(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_the_program_or_leaves_it() {
+        let dir = std::env::temp_dir().join(format!("beckon-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, exe) = (dir.join("download.exe"), dir.join("beckon.exe"));
+        std::fs::write(&new, "new").unwrap();
+        // Nothing installed yet, then over an older one.
+        swap_exe(&new, &exe).unwrap();
+        std::fs::write(&exe, "old").unwrap();
+        swap_exe(&new, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        // Nothing to copy: the installed one stays.
+        assert!(swap_exe(&dir.join("gone.exe"), &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn deletes_the_data_but_not_the_symbols() {
