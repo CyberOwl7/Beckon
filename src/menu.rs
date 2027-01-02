@@ -77,6 +77,8 @@ const SOUND_H: f32 = 40.0;
 /// Width of its icon-only buttons.
 const SOUND_ICON_W: f32 = 36.0;
 const NOW_H: f32 = 52.0;
+/// A row of the quick settings tiles that say how things are.
+const STATES_H: f32 = 60.0;
 const TILE_GAP: f32 = 6.0;
 /// One cell of the pinned-apps strip above the footer.
 const PIN_CELL: f32 = 44.0;
@@ -162,8 +164,8 @@ enum TileId {
     Mixer,
     /// Do not disturb (Focus).
     Dnd,
-    /// HDR on a display, by index into `toggles::hdr_displays()`.
-    Hdr(usize),
+    /// HDR: switches the only display that has it, or lists them.
+    Hdr,
     /// Switch to a profile, by index into `profiles::list()`.
     Profile(usize),
 }
@@ -177,30 +179,48 @@ impl TileId {
     fn glyph(self) -> char {
         match self {
             TileId::Mute => '\u{E74F}',
-            TileId::DarkMode => '\u{E790}',
+            TileId::DarkMode => '\u{E7A1}',
             TileId::Previous => '\u{E892}',
             // Only shown while there is no media: a player's own row has the rest.
             TileId::PlayPause => crate::media::play_glyph(false),
             TileId::Next => '\u{E893}',
             TileId::WiFi => '\u{E701}',
             TileId::Bluetooth => '\u{E702}',
-            TileId::NightLight => '\u{E706}',
+            TileId::NightLight => '\u{E708}',
             TileId::EditZones => '\u{E70F}',
             TileId::Desktop(_) => '\u{E7C4}',
             TileId::NewDesktop => '\u{E710}',
             TileId::Mixer => '\u{E9E9}',
-            TileId::Dnd => '\u{E708}',
+            TileId::Dnd => '\u{E7ED}',
             TileId::Profile(_) => '\u{E77B}',
-            TileId::Hdr(_) => '\u{E7F4}',
+            TileId::Hdr => '\u{E7F4}',
             TileId::Snap(_) | TileId::Zone(_) => ' ',
         }
     }
+
+    /// The page in Windows' settings for what the tile switches.
+    fn page(self) -> Option<&'static str> {
+        Some(match self {
+            TileId::WiFi => crate::wifi::SETTINGS,
+            TileId::Bluetooth => "ms-settings:bluetooth",
+            TileId::NightLight => "ms-settings:nightlight",
+            TileId::Dnd => "ms-settings:notifications",
+            TileId::DarkMode => "ms-settings:colors",
+            TileId::Hdr => "ms-settings:display-hdr",
+            TileId::Mute => SOUND_PAGE,
+            _ => return None,
+        })
+    }
 }
+
+const SOUND_PAGE: &str = "ms-settings:sound";
 
 #[derive(Debug, Clone)]
 struct Tile {
     id: TileId,
     label: String,
+    /// How it is now, under the label. Only on [`Kind::States`] tiles.
+    state: String,
     active: bool,
     /// Drawn as a small screen with this region filled, instead of a glyph.
     preview: Option<layout::Frac>,
@@ -210,11 +230,98 @@ fn tile(id: TileId, label: &str, active: bool) -> Tile {
     Tile {
         id,
         label: label.into(),
+        state: String::new(),
         active,
         preview: match id {
             TileId::Snap(s) => Some(s.frac()),
             _ => None,
         },
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "On"
+    } else {
+        "Off"
+    }
+}
+
+/// The tiles of one entry in `[menu] quick_tiles`.
+fn quick_tiles(name: &str) -> Vec<Tile> {
+    use crate::toggles::{self, RadioId};
+    let with = |t: Tile, state: String| Tile { state, ..t };
+    // What can't be read opens its page in Windows' settings.
+    let switch = |id: TileId, label: &str, on: Option<bool>| {
+        let state = on.map_or("Open settings", on_off);
+        with(tile(id, label, on == Some(true)), state.into())
+    };
+    let one = match name {
+        "dark_mode" => switch(
+            TileId::DarkMode,
+            "Dark mode",
+            Some(crate::theme::system_is_dark()),
+        ),
+        "night_light" => switch(TileId::NightLight, "Night light", toggles::night_light()),
+        "dnd" => switch(TileId::Dnd, "Do not disturb", toggles::dnd()),
+        "mute" => switch(TileId::Mute, "Mute", Some(system::muted())),
+        "wifi" => {
+            let t = switch(TileId::WiFi, "Wi-Fi", toggles::radio(RadioId::WiFi));
+            match crate::wifi::current().filter(|_| t.active) {
+                Some(s) => with(t, s.state()),
+                None => t,
+            }
+        }
+        "bluetooth" => {
+            let on = toggles::radio(RadioId::Bluetooth);
+            let t = switch(TileId::Bluetooth, "Bluetooth", on);
+            match crate::bt::connected().filter(|n| t.active && *n > 0) {
+                Some(n) => with(t, format!("{n} connected")),
+                None => t,
+            }
+        }
+        "hdr" => {
+            let all: Vec<bool> = toggles::hdr_displays().iter().map(|d| d.on).collect();
+            return hdr_tile(&all).into_iter().collect();
+        }
+        "profiles" => {
+            let active = crate::profiles::active();
+            return crate::profiles::list()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let on = active.as_deref() == Some(p.name.as_str());
+                    let state = if on { "Profile, in use" } else { "Profile" };
+                    with(tile(TileId::Profile(i), &p.name, on), state.into())
+                })
+                .collect();
+        }
+        _ => return Vec::new(),
+    };
+    vec![one]
+}
+
+/// One tile for HDR on all the displays that have it; `on` says where it is on.
+fn hdr_tile(on: &[bool]) -> Option<Tile> {
+    let lit = on.iter().filter(|on| **on).count();
+    let state = match on.len() {
+        0 => return None,
+        1 => on_off(lit == 1).to_string(),
+        n if lit == 0 || lit == n => format!("{} on {n} displays", on_off(lit > 0)),
+        n => format!("{lit} of {n} on"),
+    };
+    Some(Tile {
+        state,
+        ..tile(TileId::Hdr, "HDR", lit > 0)
+    })
+}
+
+/// How many quick settings tiles go side by side in a menu this wide.
+fn state_columns(width: f32) -> usize {
+    if width >= 400.0 * crate::render::text_scale() {
+        3
+    } else {
+        2
     }
 }
 
@@ -230,6 +337,8 @@ enum Kind {
     NowPlaying(crate::media::NowPlaying),
     Slider(SliderId, u32),
     Tiles(Vec<Tile>),
+    /// Quick settings tiles that say how things are, in this many columns.
+    States(Vec<Tile>, usize),
     /// Mute, the media keys and the mixer, in a lower row than [`Kind::Tiles`].
     Sound(Vec<Tile>),
     /// A clipboard history entry, by index (newest first).
@@ -247,6 +356,7 @@ impl Kind {
             Kind::Slider(..) => SLIDER_H,
             Kind::Tiles(_) => TILES_H,
             Kind::Sound(_) => SOUND_H,
+            Kind::States(..) => STATES_H,
             Kind::NowPlaying(_) => NOW_H,
             _ => ROW_H,
         }
@@ -259,9 +369,15 @@ fn slider_track(r: RectF) -> RectF {
     RectF::new(
         x,
         r.y + r.h / 2.0 - 2.0,
-        (r.x + r.w - 52.0 - x).max(40.0),
+        (outputs_rect(r).x - 50.0 - x).max(40.0),
         4.0,
     )
+}
+
+/// The arrow at the end of the volume slider, for where sound plays. The other
+/// sliders leave its place empty, so that they all line up.
+fn outputs_rect(r: RectF) -> RectF {
+    RectF::new(r.x + r.w - 32.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0)
 }
 
 /// Whether a press at `x` is on the track of a slider row (or its knob), not
@@ -314,6 +430,15 @@ fn tile_rects(r: RectF, n: usize) -> Vec<RectF> {
     }
     let inner = r.inset(4.0, 4.0);
     let w = (inner.w - TILE_GAP * (n as f32 - 1.0)) / n as f32;
+    (0..n)
+        .map(|i| RectF::new(inner.x + i as f32 * (w + TILE_GAP), inner.y, w, inner.h))
+        .collect()
+}
+
+/// The tiles of a quick settings row with room for `cols`.
+fn state_rects(r: RectF, n: usize, cols: usize) -> Vec<RectF> {
+    let inner = r.inset(TILE_GAP / 2.0, TILE_GAP / 2.0);
+    let w = (inner.w - TILE_GAP * (cols as f32 - 1.0)) / cols as f32;
     (0..n)
         .map(|i| RectF::new(inner.x + i as f32 * (w + TILE_GAP), inner.y, w, inner.h))
         .collect()
@@ -375,6 +500,16 @@ struct Row {
     header: Option<&'static str>,
     /// How well it fits what is typed, to pick the best matches of all groups.
     score: u32,
+}
+
+/// Where things were drawn.
+#[derive(Default)]
+struct Drawn {
+    rows: Vec<RectF>,
+    footer: Vec<(RectF, crate::footer::Item)>,
+    /// Pin cells, with their index into `bar_pins`.
+    pins: Vec<(RectF, usize)>,
+    commands: Option<RectF>,
 }
 
 struct Menu {
@@ -762,7 +897,13 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             Some(instance.into()),
             None,
         )?;
-        Ok(Menu {
+        Ok(Menu::new(hwnd, main))
+    }
+}
+
+impl Menu {
+    fn new(hwnd: HWND, main: HWND) -> Menu {
+        Menu {
             hwnd,
             main,
             surface: None,
@@ -814,11 +955,9 @@ fn create(main: HWND) -> windows::core::Result<Menu> {
             keep_top: false,
             previous: HWND::default(),
             opened_at: 0,
-        })
+        }
     }
-}
 
-impl Menu {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
@@ -964,120 +1103,24 @@ impl Menu {
 
         match section {
             MenuSection::QuickSettings => {
-                let mut group = vec![Row::slider(SliderId::Volume, "Volume", system::volume())];
-                group.extend(sound_rows(self.media.list()));
-                push_group(&mut rows, "Sound", group);
-                if self.quick_apps {
-                    let apps = app_sliders();
-                    if !apps.is_empty() {
-                        push_group(&mut rows, "Apps", apps);
-                    }
-                }
-
-                let known = system::brightness();
-                let mons = crate::monitors::all();
-                let mut bright: Vec<Row> = known
-                    .iter()
-                    .filter_map(|b| {
-                        let p = b.percent?;
-                        let n = mons
-                            .iter()
-                            .find(|m| m.handle.0 as isize == b.monitor)
-                            .map_or(0, |m| m.number);
-                        let label = if known.len() > 1 {
-                            format!("Display {n}")
-                        } else {
-                            "Display".into()
-                        };
-                        Some(Row::slider(
-                            SliderId::Brightness(b.monitor),
-                            &label,
-                            Some(p),
-                        ))
-                    })
-                    .collect();
-                if bright.is_empty() {
-                    bright.push(Row::note(if known.is_empty() {
-                        "Reading monitor brightness…"
-                    } else {
-                        "These monitors don't allow brightness control (DDC/CI)"
-                    }));
-                }
-                push_group(&mut rows, "Brightness", bright);
-                push_group(&mut rows, "Batteries", battery_rows());
-
+                let cols = state_columns(self.width_dips);
                 let tiles: Vec<Tile> = self
                     .quick_tiles
                     .iter()
-                    .filter_map(|name| {
-                        Some(match name.as_str() {
-                            "dark_mode" => tile(
-                                TileId::DarkMode,
-                                "Dark mode",
-                                crate::theme::system_is_dark(),
-                            ),
-                            "night_light" => tile(
-                                TileId::NightLight,
-                                "Night light",
-                                crate::toggles::night_light().unwrap_or(false),
-                            ),
-                            "wifi" => tile(
-                                TileId::WiFi,
-                                "Wi-Fi",
-                                crate::toggles::radio(crate::toggles::RadioId::WiFi)
-                                    .unwrap_or(false),
-                            ),
-                            "bluetooth" => tile(
-                                TileId::Bluetooth,
-                                "Bluetooth",
-                                crate::toggles::radio(crate::toggles::RadioId::Bluetooth)
-                                    .unwrap_or(false),
-                            ),
-                            "dnd" => tile(
-                                TileId::Dnd,
-                                "Do not disturb",
-                                crate::toggles::dnd().unwrap_or(false),
-                            ),
-                            "mute" => tile(TileId::Mute, "Mute", system::muted()),
-                            _ => return None,
-                        })
-                    })
-                    .chain(
-                        // Profiles: one tile each, the active one lit.
-                        {
-                            let active = crate::profiles::active();
-                            self.quick_tiles
-                                .iter()
-                                .any(|t| t == "profiles")
-                                .then(crate::profiles::list)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .enumerate()
-                                .map(move |(i, p)| {
-                                    let on = active.as_deref() == Some(p.name.as_str());
-                                    tile(TileId::Profile(i), &p.name, on)
-                                })
-                        },
-                    )
-                    .chain(
-                        // HDR: one tile per display that supports it.
-                        self.quick_tiles
-                            .iter()
-                            .any(|t| t == "hdr")
-                            .then(crate::toggles::hdr_displays)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, d)| {
-                                let short: String = d.name.chars().take(14).collect();
-                                tile(TileId::Hdr(i), &format!("HDR {short}"), d.on)
-                            }),
-                    )
+                    .flat_map(|n| quick_tiles(n))
                     .collect();
-                if !tiles.is_empty() {
-                    let rows_: Vec<Row> = tiles.chunks(4).map(|c| Row::tiles(c.to_vec())).collect();
-                    push_group(&mut rows, "System", rows_);
+                rows.extend(
+                    tiles
+                        .chunks(cols)
+                        .map(|c| Row::new(Kind::States(c.to_vec(), cols), "", "")),
+                );
+                rows.push(Row::slider(SliderId::Volume, "Volume", system::volume()));
+                if self.quick_apps {
+                    rows.extend(app_sliders());
                 }
+                rows.extend(brightness_rows());
+                rows.extend(battery_rows());
+                rows.extend(self.media.list().into_iter().map(Row::now_playing));
             }
             MenuSection::Layout => {
                 let target = self.layout_target();
@@ -1103,6 +1146,7 @@ impl Menu {
                             .map(|(i, f)| Tile {
                                 id: TileId::Zone(i),
                                 label: format!("Zone {}", i + 1),
+                                state: String::new(),
                                 active: false,
                                 preview: Some(*f),
                             })
@@ -1177,6 +1221,13 @@ impl Menu {
                 self.selected = next;
             }
         }
+        if section == MenuSection::QuickSettings {
+            // Left and Right change the volume right away; the tiles are above.
+            let volume = |r: &Row| matches!(r.kind, Kind::Slider(SliderId::Volume, _));
+            if let Some(i) = self.rows.iter().position(volume) {
+                self.selected = i;
+            }
+        }
         self.col = 0;
     }
 
@@ -1229,7 +1280,7 @@ impl Menu {
         let picked_player = self.rows.get(sel).and_then(player);
         // Tile rows have no title: they are followed by the chosen tile.
         let picked_tile = self.rows.get(sel).and_then(|r| match &r.kind {
-            Kind::Tiles(t) | Kind::Sound(t) => t.get(col).map(|t| t.id),
+            Kind::Tiles(t) | Kind::Sound(t) | Kind::States(t, _) => t.get(col).map(|t| t.id),
             _ => None,
         });
         let dragged = self.dragging.and_then(|i| match self.rows.get(i)?.kind {
@@ -1258,7 +1309,7 @@ impl Menu {
                 .iter()
                 .enumerate()
                 .find_map(|(i, r)| match &r.kind {
-                    Kind::Tiles(t) | Kind::Sound(t) => {
+                    Kind::Tiles(t) | Kind::Sound(t) | Kind::States(t, _) => {
                         Some((i, t.iter().position(|t| t.id == id)?))
                     }
                     _ => None,
@@ -1287,14 +1338,14 @@ impl Menu {
         self.rows.get(row).is_some_and(|r| {
             matches!(
                 r.kind,
-                Kind::Tiles(_) | Kind::Sound(_) | Kind::NowPlaying(_)
+                Kind::Tiles(_) | Kind::Sound(_) | Kind::States(_, _) | Kind::NowPlaying(_)
             )
         })
     }
 
     fn tile_count(&self, row: usize) -> usize {
         match self.rows.get(row).map(|r| &r.kind) {
-            Some(Kind::Tiles(t) | Kind::Sound(t)) => t.len(),
+            Some(Kind::Tiles(t) | Kind::Sound(t) | Kind::States(t, _)) => t.len(),
             Some(Kind::NowPlaying(_)) => 4,
             _ => 1,
         }
@@ -1475,6 +1526,28 @@ impl Menu {
             .map(|(_, i)| *i)
     }
 
+    /// What a right-click on a tile or slider opens in Windows' settings.
+    fn page_of(&self, row: usize, col: usize) -> Option<&'static str> {
+        match &self.rows.get(row)?.kind {
+            Kind::States(t, _) => t.get(col)?.id.page(),
+            Kind::Slider(SliderId::Volume, _) => Some(SOUND_PAGE),
+            Kind::Slider(SliderId::App(_), _) => Some("ms-settings:apps-volume"),
+            Kind::Slider(SliderId::Brightness(_), _) => Some("ms-settings:display"),
+            _ => None,
+        }
+    }
+
+    /// What the footer says about what the pointer is on.
+    fn hint(&self) -> Option<&'static str> {
+        let (row, col) = self.hover?;
+        match self.rows.get(row)?.kind {
+            Kind::Slider(SliderId::Volume, _) if col == 1 => Some("Where sound plays"),
+            _ => self
+                .page_of(row, col)
+                .map(|_| "Right-click for Windows settings"),
+        }
+    }
+
     fn on_cmd(&self, x: f32, y: f32) -> bool {
         self.cmd_rect.is_some_and(|r| r.contains(x, y))
     }
@@ -1512,14 +1585,28 @@ impl Menu {
 
     fn render(&mut self) -> bool {
         self.settle_scroll();
-        let (scroll, (rows_view, rows_max)) = (self.scroll, self.rows_view());
-        let (wp, hp) = self.size_px;
         if let Err(e) = Surface::fit(&mut self.surface, self.hwnd, self.size_px) {
             tracing::error!("menu surface failed: {e}");
             if self.surface.is_none() {
                 return true;
             }
         }
+        let Some(surface) = self.surface.as_ref() else {
+            return true;
+        };
+        let mut drawn = Drawn::default();
+        let ok = surface.draw(self.dpi as f32, |p| drawn = self.draw(p));
+        self.row_rects = drawn.rows;
+        self.footer_rects = drawn.footer;
+        self.pin_rects = drawn.pins;
+        self.cmd_rect = drawn.commands;
+        ok
+    }
+
+    /// Draws the menu; returns where everything is.
+    fn draw(&self, p: &Painter) -> Drawn {
+        let (scroll, (rows_view, rows_max)) = (self.scroll, self.rows_view());
+        let (wp, hp) = self.size_px;
         let s = self.scale();
         let (w, h) = (wp as f32 / s, hp as f32 / s);
         let theme = self.theme;
@@ -1531,9 +1618,6 @@ impl Menu {
             Rgba::hex(0xFFFFFF, 0.75)
         };
         let mut rects = Vec::with_capacity(self.rows.len());
-        let Some(surface) = self.surface.as_ref() else {
-            return true;
-        };
         let rows = &self.rows;
         let query = &self.query;
         let (selected, col, hover, caret_on, section) = (
@@ -1562,10 +1646,10 @@ impl Menu {
             Vec::new()
         };
         let active = crate::winlist::active();
-        let mut frects = Vec::new();
+        let frects;
         let mut prects = Vec::new();
         let mut cmd_rect = None;
-        let ok = surface.draw(self.dpi as f32, |p| {
+        {
             p.fill_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, panel);
             p.stroke_round_rect(RectF::new(0.0, 0.0, w, h), 8.0, theme.bar_border, 1.0);
 
@@ -1622,7 +1706,9 @@ impl Menu {
                 }
                 match &row.kind {
                     Kind::Slider(id, value) => {
-                        draw_slider(p, &theme, r, *id, &row.title, *value, i == selected);
+                        let arrow = hover == Some((i, 1));
+                        let sel = i == selected;
+                        draw_slider(p, &theme, r, *id, &row.title, *value, sel, arrow);
                         continue;
                     }
                     Kind::NowPlaying(np) => {
@@ -1683,13 +1769,13 @@ impl Menu {
                         }
                         continue;
                     }
-                    Kind::Tiles(tiles) | Kind::Sound(tiles) => {
+                    Kind::Tiles(tiles) | Kind::Sound(tiles) | Kind::States(tiles, _) => {
                         let sel = (i == selected).then_some(col);
                         let hov = hover.filter(|(hr, _)| *hr == i).map(|(_, c)| c);
-                        if matches!(row.kind, Kind::Sound(_)) {
-                            draw_sound(p, &theme, r, tiles, sel, hov);
-                        } else {
-                            draw_tiles(p, &theme, r, tiles, sel, hov);
+                        match row.kind {
+                            Kind::Sound(_) => draw_sound(p, &theme, r, tiles, sel, hov),
+                            Kind::States(_, n) => draw_states(p, &theme, r, tiles, n, sel, hov),
+                            _ => draw_tiles(p, &theme, r, tiles, sel, hov),
                         }
                         continue;
                     }
@@ -1940,6 +2026,7 @@ impl Menu {
                     pin_hover
                         .and_then(|i| bar_pins.get(i))
                         .map(|p| p.name.clone())
+                        .or_else(|| self.hint().map(Into::into))
                 };
                 if let (Some(name), None) = (hovered, footer_hover) {
                     let left_of = frects.first().map_or(area.x + area.w, |(r, _)| r.x);
@@ -1953,12 +2040,13 @@ impl Menu {
                     );
                 }
             }
-        });
-        self.row_rects = rects;
-        self.footer_rects = frects;
-        self.pin_rects = prects;
-        self.cmd_rect = cmd_rect;
-        ok
+        }
+        Drawn {
+            rows: rects,
+            footer: frects,
+            pins: prects,
+            commands: cmd_rect,
+        }
     }
 
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
@@ -1996,7 +2084,7 @@ impl Menu {
         let r = &self.rows[i];
         let title = match &r.kind {
             // These rows have no title of their own.
-            Kind::Tiles(t) | Kind::Sound(t) => &t.get(c)?.label,
+            Kind::Tiles(t) | Kind::Sound(t) | Kind::States(t, _) => &t.get(c)?.label,
             _ => &r.title,
         };
         Some(Target::Row(title.clone(), r.subtitle.clone(), c))
@@ -2011,6 +2099,14 @@ impl Menu {
                 .iter()
                 .position(|r| r.contains(x, y))
                 .map(|c| (i, c)),
+            Kind::States(t, cols) => state_rects(self.row_rects[i], t.len(), *cols)
+                .iter()
+                .position(|r| r.contains(x, y))
+                .map(|c| (i, c)),
+            Kind::Slider(SliderId::Volume, _) => {
+                let arrow = outputs_rect(self.row_rects[i]).contains(x, y);
+                Some((i, arrow as usize))
+            }
             Kind::Sound(t) => sound_rects(self.row_rects[i], t)
                 .iter()
                 .position(|r| r.contains(x, y))
@@ -2062,6 +2158,40 @@ impl Menu {
         let t = slider_track(r);
         Some((((x - t.x) / t.w).clamp(0.0, 1.0) * 100.0).round() as u32)
     }
+}
+
+/// A slider for each monitor.
+fn brightness_rows() -> Vec<Row> {
+    let known = system::brightness();
+    let mons = crate::monitors::all();
+    let rows: Vec<Row> = known
+        .iter()
+        .filter_map(|b| {
+            let p = b.percent?;
+            let n = mons
+                .iter()
+                .find(|m| m.handle.0 as isize == b.monitor)
+                .map_or(0, |m| m.number);
+            let label = if known.len() > 1 {
+                format!("Display {n}")
+            } else {
+                "Display".into()
+            };
+            Some(Row::slider(
+                SliderId::Brightness(b.monitor),
+                &label,
+                Some(p),
+            ))
+        })
+        .collect();
+    if !rows.is_empty() {
+        return rows;
+    }
+    vec![Row::note(if known.is_empty() {
+        "Reading monitor brightness…"
+    } else {
+        "These monitors don't allow brightness control (DDC/CI)"
+    })]
 }
 
 /// One row for each battery.
@@ -2225,6 +2355,7 @@ fn window_title(h: HWND) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_slider(
     p: &Painter,
     theme: &Theme,
@@ -2233,9 +2364,20 @@ fn draw_slider(
     label: &str,
     value: u32,
     selected: bool,
+    on_arrow: bool,
 ) {
     if selected {
         p.fill_round_rect(r, 6.0, theme.hover);
+    }
+    if id == SliderId::Volume {
+        let arrow = outputs_rect(r);
+        let back = if on_arrow {
+            theme.pressed
+        } else {
+            theme.text.with_alpha(0.06)
+        };
+        p.fill_round_rect(arrow, 6.0, back);
+        p.glyph('\u{E76C}', arrow, 11.0, theme.text);
     }
     let glyph = match id {
         SliderId::Volume if system::muted() => '\u{E74F}',
@@ -2304,7 +2446,7 @@ fn draw_slider(
     p.fill_circle(cx, cy, if selected { 6.0 } else { 5.0 }, tint);
     p.text(
         &value.to_string(),
-        RectF::new(r.x + r.w - 44.0, r.y, 36.0, r.h),
+        RectF::new(t.x + t.w + 10.0, r.y, 36.0, r.h),
         12.5,
         400,
         true,
@@ -2371,6 +2513,45 @@ fn draw_sound(
             false,
             fg,
         );
+    }
+}
+
+/// Quick settings tiles: the symbol, and beside it the name over how it is.
+fn draw_states(
+    p: &Painter,
+    theme: &Theme,
+    r: RectF,
+    tiles: &[Tile],
+    cols: usize,
+    selected: Option<usize>,
+    hover: Option<usize>,
+) {
+    let scale = crate::render::text_scale().max(1.0);
+    let (big, small) = (19.0 * scale, 16.0 * scale);
+    for (c, (t, tr)) in tiles
+        .iter()
+        .zip(state_rects(r, tiles.len(), cols))
+        .enumerate()
+    {
+        let (sel, hov) = (selected == Some(c), hover == Some(c));
+        let fg = tile_back(p, theme, tr, t.active, sel, hov);
+        let icon = RectF::new(tr.x + 6.0, tr.y, 24.0, tr.h);
+        match crate::wifi::current().filter(|_| t.id == TileId::WiFi) {
+            Some(s) => crate::wifi::draw(p, icon, 16.0, &s, fg),
+            None => p.glyph(t.id.glyph(), icon, 16.0, fg),
+        }
+        let x = icon.x + icon.w + 5.0;
+        let w = tr.x + tr.w - 3.0 - x;
+        let y = tr.y + (tr.h - big - small) / 2.0;
+        let name = RectF::new(x, y, w, big);
+        p.text(&t.label, name, 13.0, 600, false, fg);
+        let dim = if t.active {
+            fg.fade(0.8)
+        } else {
+            theme.text_dim
+        };
+        let state = RectF::new(x, y + big, w, small);
+        p.text(&t.state, state, 11.5, 400, false, dim);
     }
 }
 
@@ -2492,6 +2673,7 @@ fn execute(index: usize) {
     };
     let Some(row) = row else { return };
     match row.kind {
+        Kind::Slider(SliderId::Volume, _) => outputs_menu(index),
         Kind::Note | Kind::Slider(..) => {}
         Kind::Battery(b) => {
             hide();
@@ -2509,7 +2691,7 @@ fn execute(index: usize) {
                 }
             }
         }
-        Kind::Tiles(tiles) | Kind::Sound(tiles) => {
+        Kind::Tiles(tiles) | Kind::Sound(tiles) | Kind::States(tiles, _) => {
             let col = with_menu(|m| m.col).unwrap_or(0);
             if let Some(t) = tiles.get(col) {
                 run_tile(t.id);
@@ -2658,9 +2840,23 @@ fn run_tile(id: TileId) {
             }
             refresh();
         }
-        TileId::Hdr(i) => {
-            let d = crate::toggles::hdr_displays().into_iter().nth(i);
-            let set = d.is_some_and(|d| crate::toggles::set_hdr(&d, !d.on));
+        TileId::Hdr => {
+            let all = crate::toggles::hdr_displays();
+            let which = match all.len() {
+                0 | 1 => Some(0),
+                _ => {
+                    use crate::popup::Item;
+                    let item = |(i, d): (usize, &crate::toggles::HdrDisplay)| {
+                        Item::new(i + 1, &d.name).checked(d.on)
+                    };
+                    let items = all.iter().enumerate().map(item).collect();
+                    ask_below(items).map(|n| n - 1)
+                }
+            };
+            let Some(i) = which else { return };
+            let set = all
+                .get(i)
+                .is_some_and(|d| crate::toggles::set_hdr(d, !d.on));
             done(set, "ms-settings:display-hdr");
         }
         TileId::Zone(i) => {
@@ -3124,7 +3320,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let (i, c) = m.hit(x, y)?;
                     m.selected = i;
                     m.col = c;
-                    Some(i)
+                    // A slider's name and number do nothing.
+                    let beside = matches!(m.rows[i].kind, Kind::Slider(..)) && c == 0;
+                    (!beside).then_some(i)
                 })
                 .flatten();
                 if let Some(i) = hit {
@@ -3141,13 +3339,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let row = with_menu(|m| {
                     let i = m.hit_row(x, y)?;
-                    Some((i, m.rows[i].kind.clone(), m.theme))
+                    let page = m.hit(x, y).and_then(|(i, c)| m.page_of(i, c));
+                    Some((i, m.rows[i].kind.clone(), m.theme, page))
                 });
                 match row.flatten() {
-                    Some((i, Kind::Clip(_) | Kind::Snippet(_), _)) => clip_menu(hwnd, i),
-                    Some((_, Kind::Window(h), theme)) => {
+                    Some((i, Kind::Clip(_) | Kind::Snippet(_), ..)) => clip_menu(hwnd, i),
+                    Some((_, Kind::Window(h), theme, _)) => {
                         crate::bar::window_menu(util::isize_to_hwnd(h), theme)
                     }
+                    Some((.., Some(page))) => hide_and_open(page),
                     _ => {}
                 }
             }
@@ -3275,6 +3475,80 @@ pub fn ask(items: Vec<crate::popup::Item>, theme: Theme) -> Option<usize> {
         after_popup(hwnd);
     }
     picked
+}
+
+/// Shows `items` under the selected tile, or under the arrow of the volume
+/// slider.
+fn ask_below(items: Vec<crate::popup::Item>) -> Option<usize> {
+    let (hwnd, theme, at) = with_menu(|m| {
+        let r = *m.row_rects.get(m.selected)?;
+        let r = match &m.rows.get(m.selected)?.kind {
+            Kind::States(t, cols) => *state_rects(r, t.len(), *cols).get(m.col)?,
+            _ => outputs_rect(r),
+        };
+        let s = m.scale();
+        let at = POINT {
+            x: m.pos.0 + (r.x * s) as i32,
+            y: m.pos.1 + ((r.y + r.h + 4.0) * s) as i32,
+        };
+        Some((m.hwnd, m.theme, at))
+    })
+    .flatten()?;
+    let picked = crate::popup::show_at(items, theme, at);
+    after_popup(hwnd).then_some(picked).flatten()
+}
+
+/// The arrow of the volume slider: where sound plays, mute and the mixer.
+fn outputs_menu(row: usize) {
+    use crate::popup::{icons, Item};
+    const MUTE: usize = 1;
+    const MIXER: usize = 2;
+    const SETTINGS: usize = 3;
+    const OUT: usize = 100;
+    with_menu(|m| m.selected = row);
+    let outs = crate::audio::endpoints(false);
+    let can_switch = crate::audio::can_set_default();
+    let mut items: Vec<Item> = outs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let name = match crate::bt::battery_for(&d.name) {
+                Some(p) => format!("{}, {p}%", d.name),
+                None => d.name.clone(),
+            };
+            let it = Item::new(OUT + i, &name).checked(d.default);
+            it.disabled(!can_switch && !d.default)
+        })
+        .collect();
+    if !items.is_empty() {
+        items.push(Item::sep());
+    }
+    let (mute, icon) = if system::muted() {
+        ("Unmute", '\u{E767}')
+    } else {
+        ("Mute", '\u{E74F}')
+    };
+    items.push(Item::new(MUTE, mute).icon(icon));
+    items.push(Item::new(MIXER, "Volume mixer").icon('\u{E9E9}'));
+    items.push(Item::new(SETTINGS, "Sound settings").icon(icons::SETTINGS));
+    match ask_below(items) {
+        Some(MUTE) => crate::audio::toggle_master_mute(),
+        Some(MIXER) => return hide_and_run(crate::footer::Item::Mixer),
+        Some(SETTINGS) => return hide_and_open(SOUND_PAGE),
+        Some(n) => {
+            if let Some(d) = outs.get(n.wrapping_sub(OUT)) {
+                crate::audio::set_default(&d.id);
+            }
+        }
+        None => return,
+    }
+    with_menu(Menu::rebuild_keep_selection);
+    layout_and_paint();
+}
+
+fn hide_and_open(page: &str) {
+    hide();
+    apps::open(page);
 }
 
 fn hide_and_run(it: crate::footer::Item) {
@@ -3654,6 +3928,84 @@ mod tests {
             for (t, tr) in tiles.iter().zip(&rects) {
                 assert_eq!(t.id.is_media_key(), tr.w == SOUND_ICON_W);
             }
+        }
+    }
+
+    #[test]
+    fn hdr_has_one_tile_for_all_displays() {
+        let of = |on: &[bool]| hdr_tile(on).map(|t| (t.state, t.active));
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[true]), Some(("On".into(), true)));
+        assert_eq!(of(&[true, false]), Some(("1 of 2 on".into(), true)));
+        assert_eq!(
+            of(&[false, false]),
+            Some(("Off on 2 displays".into(), false))
+        );
+    }
+
+    /// The arrow for the outputs never takes presses meant for the slider.
+    #[test]
+    fn the_outputs_arrow_is_beside_the_slider() {
+        for w in [304.0, 424.0, 784.0] {
+            let r = RectF::new(8.0, 100.0, w, SLIDER_H);
+            let arrow = outputs_rect(r);
+            assert!(!on_track(r, arrow.x), "{w}");
+            assert!(arrow.x + arrow.w <= r.x + r.w, "{w}");
+        }
+    }
+
+    /// Quick settings, to look at.
+    #[test]
+    #[ignore]
+    fn pictures() {
+        let none = HWND::default();
+        for (name, width, scale, mode) in [
+            ("dark", 440.0, 1.0, crate::config::ThemeMode::Dark),
+            ("light", 440.0, 1.0, crate::config::ThemeMode::Light),
+            ("large", 440.0, 1.5, crate::config::ThemeMode::Dark),
+            ("narrow", 320.0, 1.0, crate::config::ThemeMode::Dark),
+        ] {
+            crate::render::set_ui(scale, 1.0, 20.0);
+            let mut m = Menu::new(none, none);
+            m.theme = Theme::current(mode, true);
+            m.section = MenuSection::QuickSettings;
+            m.width_dips = width;
+            let item = crate::footer::Item::Settings;
+            (m.footer, m.popup) = (vec![item], vec![item]);
+            let cols = state_columns(width);
+            let t = |id, label: &str, state: &str, on| Tile {
+                state: state.into(),
+                ..tile(id, label, on)
+            };
+            let mut tiles = vec![
+                t(TileId::WiFi, "Wi-Fi", "Home, excellent", true),
+                t(TileId::Bluetooth, "Bluetooth", "2 connected", true),
+                t(TileId::Dnd, "Do not disturb", "Off", false),
+                t(TileId::NightLight, "Night light", "Off", false),
+                t(TileId::DarkMode, "Dark mode", "On", true),
+            ];
+            tiles.extend(hdr_tile(&[true, false]));
+            tiles.push(t(TileId::Profile(0), "Work", "Profile", false));
+            let states = |c: &[Tile]| Row::new(Kind::States(c.to_vec(), cols), "", "");
+            m.rows = tiles.chunks(cols).map(states).collect();
+            m.selected = m.rows.len();
+            m.hover = Some((1, 0));
+            m.rows.extend([
+                Row::slider(SliderId::Volume, "Volume", Some(53)),
+                Row::slider(SliderId::Brightness(1), "Display 1", Some(100)),
+                Row::slider(SliderId::Brightness(2), "Display 2", Some(12)),
+                Row::now_playing(crate::media::NowPlaying {
+                    title: "Song title".into(),
+                    artist: "Artist".into(),
+                    playing: true,
+                    ..Default::default()
+                }),
+            ]);
+            let size = (width, m.content_height());
+            m.size_px = (size.0 as i32, size.1 as i32);
+            crate::render::picture::save(&format!("quick-{name}"), size, 0, |p| {
+                m.draw(p);
+            });
         }
     }
 }

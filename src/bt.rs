@@ -7,7 +7,7 @@
 //! opens, and every few minutes, while `[mixer] bluetooth_battery` is on.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ const THIS_PC: GUID = GUID::from_u128(0x00000000_0000_0000_FFFF_FFFFFFFFFFFF);
 pub const WM_BECKON_BATTERIES: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 76;
 
 static LIST: Mutex<Vec<Battery>> = Mutex::new(Vec::new());
+/// How many devices are connected, with or without a battery level.
+static CONNECTED_NOW: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -148,6 +150,13 @@ fn publish(found: Vec<Battery>, main: isize) {
     }
 }
 
+/// Notes how many devices are connected.
+fn count(n: usize, main: isize) {
+    if CONNECTED_NOW.swap(n, Ordering::SeqCst) != n {
+        tell(main);
+    }
+}
+
 fn tell(main: isize) {
     crate::util::post(crate::util::isize_to_hwnd(main), WM_BECKON_BATTERIES, 0, 0);
 }
@@ -186,6 +195,7 @@ pub fn set_enabled(on: bool, main: isize) {
             let read_at = Instant::now();
             if let Some(mut list) = crate::battery::simulated() {
                 list.retain(|b| b.kind != Kind::ThisPc);
+                count(list.len(), main);
                 publish(list, main);
             } else {
                 let nodes = {
@@ -194,6 +204,7 @@ pub fn set_enabled(on: bool, main: isize) {
                 };
                 let connected = CONNECTED_LE.lock().map(|c| c.clone()).unwrap_or_default();
                 told.retain(|t: &Told| connected.contains(&t.id));
+                count(connected_devices(&nodes), main);
                 publish(connected_batteries(&nodes, &told), main);
                 // Asking takes a moment, over the air.
                 if !connected.is_empty() {
@@ -359,6 +370,13 @@ fn kind_of_appearance(look: u16) -> Kind {
     }
 }
 
+/// How many devices are connected, if that is being followed.
+pub fn connected() -> Option<usize> {
+    ENABLED
+        .load(Ordering::SeqCst)
+        .then(|| CONNECTED_NOW.load(Ordering::SeqCst))
+}
+
 /// Connected devices that report a battery level.
 pub fn devices() -> Vec<Battery> {
     LIST.lock().map(|l| l.clone()).unwrap_or_default()
@@ -514,6 +532,17 @@ fn read() -> Vec<Node> {
     nodes
 }
 
+/// How many devices say that they are connected, each counted once.
+fn connected_devices(nodes: &[Node]) -> usize {
+    let on = nodes.iter().filter(|n| n.connected == Some(true));
+    let all: BTreeSet<_> = on
+        .filter_map(|n| n.container)
+        .filter(|c| *c != THIS_PC)
+        .map(|c| c.to_u128())
+        .collect();
+    all.len()
+}
+
 /// The batteries of devices that are connected. A device shows up as several
 /// nodes (one for each service, and for each kind of Bluetooth): it is away
 /// when some say so and none says it is connected. What a device `told` itself
@@ -662,6 +691,18 @@ mod tests {
         // The first keeps the name that Windows shows.
         let expected = [("Keys", 35), ("Mouse", 90), ("New", 5)];
         assert_eq!(levels(&nodes, &told), named(&expected));
+    }
+
+    #[test]
+    fn connected_devices_count_once() {
+        let nodes = [
+            node(1, Some(true), None),
+            node(1, Some(true), Some(("Headphones", 60))),
+            node(2, Some(false), None),
+            node(3, Some(true), None),
+            node(4, None, Some(("Old", 10))),
+        ];
+        assert_eq!(connected_devices(&nodes), 2);
     }
 
     #[test]

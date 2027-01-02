@@ -793,7 +793,7 @@ impl Settings {
                             ("wifi", "Wi-Fi"),
                             ("bluetooth", "Bluetooth"),
                             ("dnd", "Do not disturb"),
-                            ("hdr", "HDR (one tile per display)"),
+                            ("hdr", "HDR"),
                             ("profiles", "Profiles (one tile each)"),
                             ("mute", "Mute"),
                         ],
