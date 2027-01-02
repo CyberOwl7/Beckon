@@ -17,6 +17,8 @@ pub struct Theme {
     pub hover: Rgba,
     pub pressed: Rgba,
     pub accent: Rgba,
+    /// Text and symbols on the accent colour.
+    pub on_accent: Rgba,
 }
 
 fn personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
@@ -100,6 +102,49 @@ pub fn parse_color(s: &str) -> Option<Rgba> {
         .then(|| u32::from_str_radix(h, 16).ok())
         .flatten()
         .map(|v| Rgba::hex(v, 1.0))
+}
+
+/// How bright a colour looks (WCAG's relative luminance, 0 to 1).
+fn luminance(c: Rgba) -> f32 {
+    let lin = |v: f32| match v <= 0.04045 {
+        true => v / 12.92,
+        false => ((v + 0.055) / 1.055).powf(2.4),
+    };
+    0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+}
+
+/// How well two colours stand out from each other: 1 (not at all) to 21.
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `c` made just light (or in the light theme dark) enough to be read on
+/// Beckon's panels. Windows' own accent colours are meant to have white text on
+/// them and can be too dark for a dark panel. The hue stays.
+fn readable(c: Rgba, dark: bool) -> Rgba {
+    const ENOUGH: f32 = 4.5;
+    // The lightest dark surface and the darkest light one.
+    let under = Rgba::hex(if dark { 0x2C2C2C } else { 0xEBEBEB }, 1.0);
+    let (h, s, v) = hsv(c.0, c.1, c.2);
+    let shade = |i: u32| {
+        let t = i as f32 / 50.0;
+        // Brighter first, and only then paler: that keeps the colour lively.
+        let (s, v) = match (dark, t <= 1.0) {
+            (true, true) => (s, v + (1.0 - v) * t),
+            (true, false) => (s * (2.0 - t), 1.0),
+            (false, _) => (s, v * (1.0 - t / 2.0)),
+        };
+        let (r, g, b) = from_hsv(h, s, v);
+        Rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, c.3)
+    };
+    if contrast(c, under) >= ENOUGH {
+        return c;
+    }
+    (1..=100)
+        .map(shade)
+        .find(|c| contrast(*c, under) >= ENOUGH)
+        .unwrap_or(c)
 }
 
 fn accent() -> Rgba {
@@ -305,7 +350,8 @@ impl Theme {
                 text_dim: Rgba::hex(0xFFFFFF, 0.65),
                 hover: Rgba::hex(0xFFFFFF, 0.08),
                 pressed: Rgba::hex(0xFFFFFF, 0.05),
-                accent: accent(),
+                accent: readable(accent(), dark),
+                on_accent: Rgba::hex(0x000000, 1.0),
             }
         } else {
             Theme {
@@ -316,7 +362,8 @@ impl Theme {
                 text_dim: Rgba::hex(0x000000, 0.60),
                 hover: Rgba::hex(0x000000, 0.06),
                 pressed: Rgba::hex(0x000000, 0.04),
-                accent: accent(),
+                accent: readable(accent(), dark),
+                on_accent: Rgba::hex(0xFFFFFF, 1.0),
             }
         }
     }
@@ -362,5 +409,31 @@ mod tests {
         let (r, g, b) = pick_accent(&px).unwrap();
         assert!(b > r && b > g);
         assert!(pick_accent(&[128, 128, 128, 255].repeat(100)).is_none());
+    }
+
+    #[test]
+    fn accents_can_be_read() {
+        // Windows' default blue, navy, purple, dark grey, yellow, black, white.
+        for rgb in [
+            0x0078D4, 0x000080, 0x744DA9, 0x4C4A48, 0xFFB900, 0x000000, 0xFFFFFF, 0xFF0000,
+        ] {
+            let c = Rgba::hex(rgb, 1.0);
+            for (dark, unders, on) in [
+                (true, [0x1C1C1C, 0x202020, 0x2B2B2B], 0x000000),
+                (false, [0xF3F3F3, 0xF7F7F7, 0xFFFFFF], 0xFFFFFF),
+            ] {
+                let r = readable(c, dark);
+                for u in unders.into_iter().chain([on]) {
+                    let got = contrast(r, Rgba::hex(u, 1.0));
+                    assert!(got >= 4.49, "{rgb:06X} dark={dark} on {u:06X}: {got}");
+                }
+            }
+        }
+        // One that is fine already stays as it is.
+        let c = Rgba::hex(0x4CC2FF, 1.0);
+        assert_eq!(readable(c, true), c);
+        // Blue stays blue.
+        let r = readable(Rgba::hex(0x0078D4, 1.0), true);
+        assert!(r.2 > r.1 && r.1 > r.0);
     }
 }

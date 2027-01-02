@@ -440,7 +440,7 @@ impl App {
     fn apply_all(&mut self) {
         let g = &self.config.general;
         crate::render::set_ui(
-            g.text_scale as f32 / 100.0,
+            crate::render::text_scale_for(g.text_scale),
             g.density.factor(),
             self.config.bar.effective_icon(),
         );
@@ -1456,6 +1456,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     crate::anim::set(mode);
                 }
             }
+            // Windows' text size comes without a name of its own.
+            let _ = with_app(|a| {
+                let now = crate::render::text_scale_for(a.config.general.text_scale);
+                if now != crate::render::text_scale() {
+                    a.apply_all();
+                }
+            });
             if lparam.0 != 0 {
                 let area = PCWSTR(lparam.0 as *const u16)
                     .to_string()
@@ -1731,7 +1738,9 @@ pub fn run() -> Result<(), String> {
 
     // Startup safety net: a previous run left the taskbar hidden (power cut, kill -9).
     let first = !crate::paths::state_file().exists();
+    State::note_new_user();
     let mut state = State::load();
+    crate::bar::wait_for_pointer(state.new_here);
     // As the shell there is no Explorer taskbar; the flag stays for when
     // Explorer and the taskbar Beckon come back.
     if state.taskbar_hidden && !crate::shell::active() {

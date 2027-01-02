@@ -1608,7 +1608,7 @@ impl Settings {
                     r,
                     c.general.text_scale,
                     "Text size",
-                    "In menus, the start menu and the bar",
+                    "In menus, Start and the bar. Comes on top of Windows' own text size, up to 150% in all",
                     "%",
                     80..=150,
                     5
@@ -2406,7 +2406,6 @@ impl Settings {
         let bg = shade((0x202020, 1.0), (0xF3F3F3, 1.0));
         let card = shade((0x2B2B2B, 1.0), (0xFFFFFF, 1.0));
         let field = shade((0xFFFFFF, 0.08), (0x000000, 0.05));
-        let on_accent = shade((0x000000, 1.0), (0xFFFFFF, 1.0));
         let Some(surface) = self.surface.as_ref() else {
             return true;
         };
@@ -2479,7 +2478,7 @@ impl Settings {
             }
             p.text("Show bar", RectF::new(sr.x + 10.0, sr.y, sr.w - 70.0, sr.h), 13.0, 400, false, theme.text);
             let tr = RectF::new(sr.x + sr.w - 54.0, sr.y + 10.0, 44.0, 20.0);
-            draw_switch(p, tr, show, false, &theme, on_accent);
+            draw_switch(p, tr, show, false, &theme);
             hits.push((sr, Hit::ShowBar));
 
             // Page content.
@@ -2542,7 +2541,7 @@ impl Settings {
                         let tr = RectF::new(cr.x + cr.w - 44.0, cr.y + 5.0, 44.0, 20.0);
                         let label = if *on { "On" } else { "Off" };
                         p.text(label, RectF::new(cr.x, cr.y, cr.w - 52.0, cr.h), 13.0, 400, false, theme.text);
-                        draw_switch(p, tr, *on, hov(0), &theme, on_accent);
+                        draw_switch(p, tr, *on, hov(0), &theme);
                         hits.push((cr, Hit::Ctl(i, 0)));
                     }
                     Ctl::Choice(options, cur) if options.len() > MAX_INLINE => {
@@ -2564,7 +2563,7 @@ impl Settings {
                             } else {
                                 p.fill_round_rect(br, 5.0, if hov(k as i32) { theme.hover } else { field });
                             }
-                            p.text(label, br, 13.0, 400, true, if selected { on_accent } else { theme.text });
+                            p.text(label, br, 13.0, 400, true, if selected { theme.on_accent } else { theme.text });
                             hits.push((br, Hit::Ctl(i, k as i32)));
                         }
                     }
@@ -2684,11 +2683,11 @@ impl Settings {
 
 const ZONE_BUTTONS: [&str; 3] = ["Previous", "Next", "Edit zones"];
 
-fn draw_switch(p: &Painter, r: RectF, on: bool, hov: bool, theme: &Theme, on_accent: Rgba) {
+fn draw_switch(p: &Painter, r: RectF, on: bool, hov: bool, theme: &Theme) {
     let grow = if hov { 1.0 } else { 0.0 };
     if on {
         p.fill_round_rect(r, 10.0, theme.accent);
-        p.fill_circle(r.x + r.w - 10.0, r.y + 10.0, 6.0 + grow, on_accent);
+        p.fill_circle(r.x + r.w - 10.0, r.y + 10.0, 6.0 + grow, theme.on_accent);
     } else {
         p.stroke_round_rect(r, 10.0, theme.text_dim, 1.0);
         p.fill_circle(r.x + 10.0, r.y + 10.0, 5.0 + grow, theme.text_dim);

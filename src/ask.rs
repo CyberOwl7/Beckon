@@ -124,7 +124,7 @@ pub fn show(title: &str, text: &str, kind: Kind) -> bool {
         kind,
         text: text.into(),
         theme,
-        text_scale: (cfg.general.text_scale as f32 / 100.0).clamp(0.8, 1.5),
+        text_scale: crate::render::text_scale_for(cfg.general.text_scale),
         back: unsafe { CreateSolidBrush(colorref(theme.bar_bg)) },
         fonts: Cell::default(),
         icon: Cell::default(),

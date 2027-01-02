@@ -613,6 +613,98 @@ fn activate_row(depth: usize, i: usize) {
     }
 }
 
+/// The row a key goes to from `at`, of `n`. None for a key that doesn't move.
+fn step(key: VIRTUAL_KEY, at: Option<usize>, n: usize) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    Some(match (key, at) {
+        (VK_DOWN, None) | (VK_HOME, _) => 0,
+        (VK_UP, None) | (VK_END, _) => last,
+        (VK_DOWN, Some(i)) => (i + 1) % n,
+        (VK_UP, Some(i)) => i.checked_sub(1).unwrap_or(last),
+        (VK_NEXT, i) => (i.unwrap_or(0) + MAX_ROWS - 1).min(last),
+        (VK_PRIOR, i) => i.unwrap_or(0).saturating_sub(MAX_ROWS - 1),
+        _ => return None,
+    })
+}
+
+/// Lights row `i` of the list at `depth` and scrolls it into view.
+fn light(depth: usize, i: usize) {
+    let hwnd = LEVELS.with(|l| {
+        let mut l = l.try_borrow_mut().ok()?;
+        let lv = l.get_mut(depth)?;
+        lv.hover = Some(i);
+        lv.coast.stop();
+        let (i, first) = (i as f32, lv.scroll);
+        lv.scroll = first.clamp((i + 1.0 - MAX_ROWS as f32).max(0.0), i);
+        Some(lv.hwnd)
+    });
+    if let Some(h) = hwnd {
+        paint(h);
+    }
+}
+
+/// A key pressed while a list is open: it goes to the one opened last.
+/// False if it means nothing there.
+fn key(key: VIRTUAL_KEY) -> bool {
+    let Some((depth, at, n, dir)) = LEVELS.with(|l| {
+        let l = l.try_borrow().ok()?;
+        let lv = l.last()?;
+        let dir = lv.hover.and_then(|i| lv.entries.get(i)).map(|e| e.is_dir);
+        Some((l.len() - 1, lv.hover, lv.entries.len(), dir))
+    }) else {
+        return false;
+    };
+    match key {
+        VK_RETURN | VK_RIGHT => {
+            let Some(i) = at.filter(|_| key == VK_RETURN || dir == Some(true)) else {
+                return true;
+            };
+            activate_row(depth, i);
+            let filled = LEVELS.with(|l| {
+                let l = l.borrow();
+                l.get(depth + 1).is_some_and(|lv| !lv.entries.is_empty())
+            });
+            if filled {
+                light(depth + 1, 0);
+            }
+        }
+        VK_LEFT if depth > 0 => {
+            close_from(depth);
+            let parent = LEVELS.with(|l| {
+                let mut l = l.borrow_mut();
+                let lv = l.get_mut(depth - 1)?;
+                lv.open_child.take().or(lv.hover)
+            });
+            light(depth - 1, parent.unwrap_or(0));
+        }
+        _ => match step(key, at, n) {
+            Some(i) => light(depth, i),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// A letter typed: on to the next name that starts with it.
+fn typed(c: char) {
+    let found = LEVELS.with(|l| {
+        let l = l.try_borrow().ok()?;
+        let lv = l.last()?;
+        let n = lv.entries.len();
+        let from = lv.hover.map_or(0, |i| i + 1);
+        let low = c.to_lowercase().next()?;
+        let starts = |i: &usize| {
+            let first = lv.entries[*i].name.chars().next();
+            first.and_then(|f| f.to_lowercase().next()) == Some(low)
+        };
+        let i = (0..n).map(|k| (from + k) % n).find(starts)?;
+        Some((l.len() - 1, i))
+    });
+    if let Some((depth, i)) = found {
+        light(depth, i);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
@@ -633,6 +725,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
             close_all();
+            LRESULT(0)
+        }
+        WM_KEYDOWN if key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
+        WM_CHAR => {
+            let c = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control() && *c != ' ');
+            if let Some(c) = c {
+                typed(c);
+            }
             LRESULT(0)
         }
         crate::anim::WM_FRAME => {
@@ -747,5 +847,18 @@ mod tests {
         let r = row_rect(7, 2.25);
         assert_eq!(row_at(r.y + 1.0, 2.25), Some(7));
         assert_eq!(row_at(top + MAX_ROWS as f32 * ROW_H, 0.0), None);
+    }
+
+    #[test]
+    fn keys_go_through_the_rows() {
+        assert_eq!(step(VK_DOWN, None, 3), Some(0));
+        assert_eq!(step(VK_UP, None, 3), Some(2));
+        assert_eq!(step(VK_DOWN, Some(2), 3), Some(0));
+        assert_eq!(step(VK_UP, Some(0), 3), Some(2));
+        assert_eq!(step(VK_NEXT, Some(0), 40), Some(MAX_ROWS - 1));
+        assert_eq!(step(VK_NEXT, Some(38), 40), Some(39));
+        assert_eq!(step(VK_PRIOR, Some(3), 40), Some(0));
+        assert_eq!(step(VK_DOWN, None, 0), None);
+        assert_eq!(step(VK_F5, Some(0), 3), None);
     }
 }

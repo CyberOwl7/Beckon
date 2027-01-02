@@ -37,6 +37,9 @@ pub struct State {
     pub skipped_update: Option<String>,
     /// Beckon went back from `skipped_update` and hasn't said so yet.
     pub tell_step_back: bool,
+    /// Beckon is new here (it found no settings), and the user hasn't been on
+    /// its bar yet.
+    pub new_here: bool,
     /// The version installed last, until it has shown that it works.
     pub trial: Option<crate::trial::Trial>,
 }
@@ -117,6 +120,19 @@ impl State {
         disk.clean_exit = self.clean_exit;
         *self = disk;
         self.save();
+    }
+
+    /// Remembers a user without settings as new. Call it before the config is
+    /// read for the first time: that writes one.
+    pub fn note_new_user() {
+        if !crate::paths::config_file().exists() {
+            let first = !crate::paths::state_file().exists();
+            State::change(|s| {
+                s.new_here = true;
+                // No run before this one that could have ended badly.
+                s.clean_exit |= first;
+            });
+        }
     }
 
     /// Changes the file as it is now, from any thread.

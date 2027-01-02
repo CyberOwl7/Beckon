@@ -895,20 +895,93 @@ fn fly_screen_point(lparam: LPARAM) -> POINT {
     }
 }
 
+impl Flyout {
+    /// Icon `i` and its place on the screen.
+    fn icon_at(&self, i: usize) -> Option<(u64, POINT)> {
+        let id = self.icons.get(i)?.id;
+        let s = self.popup.scale();
+        let c = cell_rect(i);
+        // Top edge of the cell: tooltips open above it, clear of the pointer.
+        let center = POINT {
+            x: self.origin.x + ((c.x + c.w / 2.0) * s) as i32,
+            y: self.origin.y + (c.y * s) as i32,
+        };
+        Some((id, center))
+    }
+}
+
 fn fly_hit(lparam: LPARAM) -> Option<(u64, POINT)> {
     let (x, y) = crate::util::lparam_xy(lparam);
     with_fly(|f| {
         let s = f.popup.scale();
         let i = (0..f.icons.len()).find(|i| cell_rect(*i).contains(x / s, y / s))?;
-        let c = cell_rect(i);
-        // Top edge of the cell: tooltips open above it, clear of the pointer.
-        let center = POINT {
-            x: f.origin.x + ((c.x + c.w / 2.0) * s) as i32,
-            y: f.origin.y + (c.y * s) as i32,
-        };
-        Some((f.icons[i].id, center))
+        f.icon_at(i)
     })
     .flatten()
+}
+
+/// The icon a key goes to from `at`, of `n` in rows of `COLS`. None for a key
+/// that doesn't move.
+fn fly_step(key: VIRTUAL_KEY, at: Option<usize>, n: usize) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let Some(i) = at else {
+        return matches!(
+            key,
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_TAB | VK_HOME | VK_END
+        )
+        .then_some(if key == VK_END { last } else { 0 });
+    };
+    Some(match key {
+        VK_TAB if back => i.checked_sub(1).unwrap_or(last),
+        VK_TAB => (i + 1) % n,
+        VK_LEFT => i.saturating_sub(1),
+        VK_RIGHT => (i + 1).min(last),
+        VK_UP => i.checked_sub(COLS).unwrap_or(i),
+        // From above a shorter last row, its last icon.
+        VK_DOWN if i / COLS < last / COLS => (i + COLS).min(last),
+        VK_DOWN => i,
+        VK_HOME => 0,
+        VK_END => last,
+        _ => return None,
+    })
+}
+
+/// Clicks an icon of the flyout for the user.
+fn fly_click(hwnd: HWND, (id, center): (u64, POINT), kind: Click) {
+    hide_tip();
+    // The flyout stays up: it closes only once the click opens a window or
+    // runs a menu item (see `watch_app`).
+    let owner = with_fly(|f| f.icons.iter().find(|i| i.id == id).map(|i| i.hwnd)).flatten();
+    if let Some(owner) = owner {
+        watch_app(hwnd, owner, kind == Click::Right);
+    }
+    tray::click(id, kind, center);
+}
+
+/// A key pressed in the flyout. False if it means nothing there.
+fn fly_key(hwnd: HWND, key: VIRTUAL_KEY) -> bool {
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let kind = match key {
+        VK_RETURN | VK_SPACE => Click::Left,
+        VK_APPS => Click::Right,
+        VK_F10 if shift => Click::Right,
+        _ => {
+            let moved = with_fly(|f| {
+                f.hover = Some(fly_step(key, f.hover, f.icons.len())?);
+                Some(())
+            });
+            if moved.flatten().is_none() {
+                return false;
+            }
+            paint_flyout();
+            return true;
+        }
+    };
+    if let Some(icon) = with_fly(|f| f.icon_at(f.hover?)).flatten() {
+        fly_click(hwnd, icon, kind);
+    }
+    true
 }
 
 unsafe extern "system" fn fly_proc(
@@ -973,6 +1046,13 @@ unsafe extern "system" fn fly_proc(
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
             close_flyout();
+            LRESULT(0)
+        }
+        // Shift+F10 comes as a system key.
+        WM_KEYDOWN | WM_SYSKEYDOWN
+            if (msg == WM_KEYDOWN || wparam.0 as u16 == VK_F10.0)
+                && fly_key(hwnd, VIRTUAL_KEY(wparam.0 as u16)) =>
+        {
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1085,24 +1165,37 @@ unsafe extern "system" fn fly_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
-            if let Some((id, center)) = fly_hit(lparam) {
-                hide_tip();
+            if let Some(icon) = fly_hit(lparam) {
                 let kind = match msg {
                     WM_RBUTTONUP => Click::Right,
                     WM_LBUTTONDBLCLK => Click::Double,
                     _ => Click::Left,
                 };
-                // The flyout stays up: it closes only once the click opens a
-                // window or runs a menu item (see `watch_app`).
-                let owner =
-                    with_fly(|f| f.icons.iter().find(|i| i.id == id).map(|i| i.hwnd)).flatten();
-                if let Some(owner) = owner {
-                    watch_app(hwnd, owner, kind == Click::Right);
-                }
-                tray::click(id, kind, center);
+                fly_click(hwnd, icon, kind);
             }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_go_through_the_icons() {
+        // Two rows: 0 to 5, 6 and 7.
+        assert_eq!(fly_step(VK_RIGHT, None, 8), Some(0));
+        assert_eq!(fly_step(VK_RIGHT, Some(5), 8), Some(6));
+        assert_eq!(fly_step(VK_RIGHT, Some(7), 8), Some(7));
+        assert_eq!(fly_step(VK_DOWN, Some(1), 8), Some(7));
+        assert_eq!(fly_step(VK_DOWN, Some(4), 8), Some(7));
+        assert_eq!(fly_step(VK_DOWN, Some(7), 8), Some(7));
+        assert_eq!(fly_step(VK_UP, Some(7), 8), Some(1));
+        assert_eq!(fly_step(VK_UP, Some(3), 8), Some(3));
+        assert_eq!(fly_step(VK_TAB, Some(7), 8), Some(0));
+        assert_eq!(fly_step(VK_A, Some(7), 8), None);
+        assert_eq!(fly_step(VK_RIGHT, None, 0), None);
     }
 }
