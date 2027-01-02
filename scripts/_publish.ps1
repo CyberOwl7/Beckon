@@ -208,8 +208,9 @@ if (-not $finish) {
 
 Step "Building $tag"
 # In a folder of its own, and without this PC's folder names in the program.
+# These replace the flags in .cargo/config.toml, so its C runtime is here too.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-$flags = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$repo=beckon")
+$flags = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$repo=beckon")
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 cargo build --release --locked --target-dir target/publish
 $ok = $LASTEXITCODE -eq 0
@@ -223,6 +224,7 @@ Copy-Item 'target/publish/release/beckon.exe' $exe -Force
 $said = (& $exe --version | Out-String).Trim()
 if ($said -notmatch "^Beckon $([regex]::Escape($Version)) \(" -or $said -match '\+changes') { Undo "the built program says '$said', not $Version." }
 $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+if ($ascii.IndexOf('VCRUNTIME140.dll', [StringComparison]::OrdinalIgnoreCase) -ge 0) { Undo 'the program needs VCRUNTIME140.dll, which not every PC has.' }
 if ($ascii.IndexOf($HOME, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Warn "the program has the path $HOME in it." }
 $signature = Get-Signature $key $exe $Version
 Write-Text "$exe.sig" "$signature`n"

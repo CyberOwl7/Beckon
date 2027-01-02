@@ -95,6 +95,9 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
             manifest.display()
         );
+        // Windows' own libraries only come from Windows' folder, not from
+        // the one Beckon is in.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         // Keeps RivaTuner's overlay out of Beckon: see src/hooked.rs.
         println!("cargo:rustc-link-arg-bins=/EXPORT:RTSSHooksCompatibility,DATA");
         println!("cargo:rustc-link-arg-bins=/NOIMPLIB");

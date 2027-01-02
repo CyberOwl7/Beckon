@@ -150,7 +150,9 @@ enum Mode {
         registering: bool,
     },
     Version,
-    Uninstall,
+    Uninstall {
+        quiet: bool,
+    },
     Apps {
         out: Option<String>,
     },
@@ -219,7 +221,9 @@ fn parse_args() -> Result<Mode, String> {
             registering: args.get(1).is_some_and(|a| a == trial::REGISTERING_ARG),
         }),
         Some("--version") => Ok(Mode::Version),
-        Some("--uninstall") => Ok(Mode::Uninstall),
+        Some("--uninstall") => Ok(Mode::Uninstall {
+            quiet: args[1..].iter().any(|a| a == "--quiet"),
+        }),
         Some("--apps") => Ok(Mode::Apps {
             out: args.get(1).cloned(),
         }),
@@ -382,9 +386,9 @@ fn main() -> ExitCode {
             println!("Beckon {}", report::BUILD);
             ExitCode::SUCCESS
         }
-        Mode::Uninstall => {
+        Mode::Uninstall { quiet } => {
             let _log = logging::init("install");
-            install::uninstall();
+            install::uninstall(quiet);
             ExitCode::SUCCESS
         }
         Mode::ShellNow => {

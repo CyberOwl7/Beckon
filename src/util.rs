@@ -337,6 +337,22 @@ pub fn reg_qword(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) 
     reg_number(root, key, name, RRF_RT_REG_QWORD)
 }
 
+/// The full path of a program in System32. Started by its name alone, one next
+/// to beckon.exe or in the current folder would come first.
+pub fn system_program(name: &str) -> std::path::PathBuf {
+    system_dir().join(name)
+}
+
+pub fn system_dir() -> std::path::PathBuf {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return r"C:\Windows\System32".into();
+    }
+    String::from_utf16_lossy(&buf[..n]).into()
+}
+
 /// A REG_SZ value of up to 1023 characters.
 pub fn reg_string(root: HKEY, key: impl Param<PCWSTR>, name: impl Param<PCWSTR>) -> Option<String> {
     let mut buf = [0u16; 1024];

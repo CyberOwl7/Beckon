@@ -405,6 +405,7 @@ fn fetch_weather(city: &str, fahrenheit: bool) -> Result<Weather, String> {
     let body = crate::update::https_get(
         &format!("/v1/search?name={}&count=5&format=json", encode(name)),
         "geocoding-api.open-meteo.com",
+        crate::update::MOST_JSON,
     )?;
     let geo: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let results = geo["results"].as_array().cloned().unwrap_or_default();
@@ -440,6 +441,7 @@ fn fetch_weather(city: &str, fahrenheit: bool) -> Result<Weather, String> {
             "/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5{unit}"
         ),
         "api.open-meteo.com",
+        crate::update::MOST_JSON,
     )?;
     let f: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let daily = &f["daily"];
