@@ -348,10 +348,10 @@ Right-click a window for the same menu as on the bar.
 
 ### Quick settings (`Alt`+`Shift`+`Q`)
 
-- **Sound:** volume slider, mute and the mixer. With no media to control, small dimmed previous / play-pause / next buttons press the media keys. The full menu has all of this too.
-- **Now playing:** a row for every app that reports its media to Windows (Spotify, browsers, media players), playing or paused, with its cover art and its own previous, play/pause and next. It says Playing or Paused next to the artist, and the pause button is highlighted while the app plays. Click the song to bring the app forward. AIMP, which doesn't report to Windows, gets a row too. Browsers report one item each, so two tabs in the same browser share a row.
+- **Tiles** on top, each with how it is now: Wi-Fi (network and strength), Bluetooth (how many devices are connected), Do not disturb, night light, dark mode, HDR, your profiles and, if you add it, mute. A click switches it; with HDR on several displays it asks which one. A right-click opens its page in Windows' settings. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
+- **Volume:** the arrow beside it (or `Enter`) lists where sound can play, with the battery of Bluetooth headphones, plus mute, the mixer and Windows' sound settings. Click the speaker to mute. Under it are the apps that made sound lately.
 - **Brightness:** a slider per monitor. External monitors are controlled over DDC/CI, which most monitors support (sometimes it has to be switched on in the monitor's own menu). Monitors without it are listed as unsupported.
-- **System:** dark mode, night light, Wi-Fi, Bluetooth, Do not disturb and HDR (one tile per HDR display) switch directly; mute too. Wi-Fi and Bluetooth use Windows' radio API. Night light and Do not disturb have no public Windows API, so Beckon flips the same settings Windows does; if that ever fails, the tile opens the matching Settings page instead. Pick and order the tiles on the Menus and sizes page in Settings.
+- **Now playing:** a row for every app that reports its media to Windows (Spotify, browsers, media players), playing or paused, with its cover art and its own previous, play/pause and next. It says Playing or Paused next to the artist, and the pause button is highlighted while the app plays. Click the song to bring the app forward. AIMP, which doesn't report to Windows, gets a row too. Browsers report one item each, so two tabs in the same browser share a row. The full menu also has small buttons that press the media keys when there is no media to control.
 
 Sliders follow the mouse wheel when the pointer is over them. Drag or click the track to set one; a click on its name or number changes nothing.
 
@@ -417,7 +417,7 @@ next five days from [Open-Meteo](https://open-meteo.com) (no account needed;
 
 A detailed mixer in Beckon's style: every output device and every app playing sound on it, each with its own volume slider, mute button and live level meter.
 
-- **Open it** with the volume icon on the bar (next to the tray), the **Mixer** tile in quick settings, "Volume mixer" in the cursor menu, or `Alt`+`Shift`+`V`.
+- **Open it** with the volume icon on the bar (next to the tray), the arrow beside Volume in quick settings, "Volume mixer" in the cursor menu, or `Alt`+`Shift`+`V`.
 - **The volume icon** shows the current level. Scroll over it to change the volume, middle-click it to mute.
 - **In the mixer:** drag or scroll a slider, click the speaker to mute. Click a device's name to make it the default output. Right-click an app for **Play on**, which sends just that app to another device (or back to the default). Right-click anything for Sound settings.
 - **Keys:** Up/Down pick a row, Left/Right change its volume (`Ctrl` for steps of 10), `M` or `Space` mutes, `Enter` makes a device the default, `Esc` closes.
@@ -432,13 +432,13 @@ sound for 30 seconds is marked "Inactive", also when it keeps a silent sound
 stream open.
 
 Quick per-app volume:
-- Quick settings (the cursor menu and Win+A) has an "Apps" section with a
+- Quick settings (the cursor menu and Win+A) has a
   slider for up to 5 apps that made sound in the last 30 seconds, playing ones
-  first; the Mixer button has all of them. A slider stays while the menu is open. Click an app's icon to mute it.
+  first; the mixer has all of them. A slider stays while the menu is open. Click an app's icon to mute it.
 - Alt+wheel over a window button on the bar changes that app's volume, and
   Alt+middle-click mutes it. A muted app's buttons show a small crossed
   speaker.
-- Settings > Sound > "App volumes in quick settings" turns the Apps section off.
+- Settings > Sound > "App volumes in quick settings" turns these sliders off.
 
 **On the bar.** Scroll over the volume icon to change the volume. Click the icon for the mixer, middle-click to mute. Right-click it for Mute, Mute microphone, Output device and Input device (pick the default), Volume mixer, the legacy Windows volume mixer, Sound settings and the classic playback and recording control panels.
 

@@ -335,8 +335,8 @@ pub struct Menu {
     /// What the full menu shows, in order: "windows", "desktops", "quick", "apps", "search"
     /// (files, tabs and Settings pages while you type), "commands".
     pub sections: Vec<String>,
-    /// Tiles in Quick settings' System row: dark_mode, night_light, wifi, bluetooth,
-    /// dnd (Do not disturb), hdr (one per HDR display), mute.
+    /// Tiles in quick settings: wifi, bluetooth, dnd (Do not disturb),
+    /// night_light, dark_mode, hdr, profiles (one each), mute.
     pub quick_tiles: Vec<String>,
 }
 
@@ -351,11 +351,11 @@ impl Default for Menu {
             width: 440,
             sections: words(&["windows", "desktops", "quick", "apps", "search", "commands"]),
             quick_tiles: words(&[
-                "dark_mode",
-                "night_light",
                 "wifi",
                 "bluetooth",
                 "dnd",
+                "night_light",
+                "dark_mode",
                 "hdr",
                 "profiles",
             ]),

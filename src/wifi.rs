@@ -78,14 +78,30 @@ impl Signal {
         let Some(bars) = bars else {
             return format!("{name}: connected");
         };
-        let word = match bars {
-            0 | 1 => "very weak",
-            2 => "weak",
-            3 => "fair",
-            4 => "good",
-            _ => "excellent",
-        };
-        format!("{name}: {word} ({bars} of 5)")
+        format!("{name}: {} ({bars} of 5)", word(*bars))
+    }
+
+    /// The same, short, for under "Wi-Fi": "Home, good".
+    pub fn state(&self) -> String {
+        match self {
+            Signal::NotConnected => "Not connected".into(),
+            Signal::Connected { name, bars } => match (name.is_empty(), bars) {
+                (true, None) => "Connected".into(),
+                (true, Some(b)) => format!("Connected, {}", word(*b)),
+                (false, None) => name.clone(),
+                (false, Some(b)) => format!("{name}, {}", word(*b)),
+            },
+        }
+    }
+}
+
+fn word(bars: u8) -> &'static str {
+    match bars {
+        0 | 1 => "very weak",
+        2 => "weak",
+        3 => "fair",
+        4 => "good",
+        _ => "excellent",
     }
 }
 
