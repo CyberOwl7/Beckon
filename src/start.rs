@@ -883,7 +883,8 @@ impl Start {
         // As many as were drawn.
         let recent = self.recent_shown();
         let app = (apps > 0).then(|| Hit::App(self.first_app_shown()));
-        let right_edge = |i: usize, n: usize, cols: usize| (i + 1) % cols == 0 || i + 1 == n;
+        let right_edge =
+            |i: usize, n: usize, cols: usize| (i + 1).is_multiple_of(cols) || i + 1 == n;
         self.focus = match self.focus {
             // Side by side, Left and Right go over to the other side.
             Some(Hit::Pin(i)) if self.wide && go == Go::Right && right_edge(i, pins, cols) => {
